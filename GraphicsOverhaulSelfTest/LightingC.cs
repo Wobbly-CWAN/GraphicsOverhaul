@@ -526,23 +526,26 @@ namespace GraphicsOverhaulSelfTest
             var mode0 = GraphicsSettings.GetShaderMode(BuiltinShaderType.DeferredShading);
             var custom0 = GraphicsSettings.GetCustomShader(BuiltinShaderType.DeferredShading);
             var sun = ModTime.Sun;
-            if (!sun) yield break;
-            Color l0 = default, r0 = default, l1 = default, r1 = default;
-            yield return FrameRegion(new Rect(0, 0, 1, 1), 0.05f, 0.45f, 0.05f, 0.5f, c => l0 = c);
-            yield return FrameRegion(new Rect(0, 0, 1, 1), 0.55f, 0.95f, 0.05f, 0.5f, c => r0 = c);
+            var c0 = ModCameras.All.FirstOrDefault(c => c.LocalPlayerId == 0)?.Camera;
+            var c1 = ModCameras.All.FirstOrDefault(c => c.LocalPlayerId != 0)?.Camera;
+            if (!sun || !c0 || !c1) { Check("T18 split: the sun and both cameras", false); yield break; }
+            Rect r0v = c0.rect, r1v = c1.rect;   // each camera's own part of the screen
+            Color a0 = default, b0 = default, a1 = default, b1 = default;
+            yield return FrameRegion(r0v, 0.05f, 0.95f, 0.05f, 0.5f, c => a0 = c);
+            yield return FrameRegion(r1v, 0.05f, 0.95f, 0.05f, 0.5f, c => b0 = c);
             GraphicsSettings.SetCustomShader(BuiltinShaderType.DeferredShading, _dsTest);
             GraphicsSettings.SetShaderMode(BuiltinShaderType.DeferredShading, BuiltinShaderMode.UseCustom);
             _gateOn = true; _gateTarget = 0; _gateRatio = 0f; _gateDir = sun.transform.forward;
             yield return Frames(15);
-            yield return FrameRegion(new Rect(0, 0, 1, 1), 0.05f, 0.45f, 0.05f, 0.5f, c => l1 = c);
-            yield return FrameRegion(new Rect(0, 0, 1, 1), 0.55f, 0.95f, 0.05f, 0.5f, c => r1 = c);
+            yield return FrameRegion(r0v, 0.05f, 0.95f, 0.05f, 0.5f, c => a1 = c);
+            yield return FrameRegion(r1v, 0.05f, 0.95f, 0.05f, 0.5f, c => b1 = c);
             yield return Shot("light-c-t18-split-gate-p1");
             _gateOn = false;
             GraphicsSettings.SetCustomShader(BuiltinShaderType.DeferredShading, custom0);
             GraphicsSettings.SetShaderMode(BuiltinShaderType.DeferredShading, mode0);
             yield return Frames(15);
-            Info($"T18 split: the sun off on camera 0 only: left {C(l0)} -> {C(l1)}, right {C(r0)} -> {C(r1)}");
-            Check("T18 split: the per-camera gate darkens camera 0's view only", Rgb4(l0) - Rgb4(l1) > 0.05f && Mathf.Abs(Rgb4(r0) - Rgb4(r1)) < 0.02f, $"left -{Rgb4(l0) - Rgb4(l1):0.000}, right {Rgb4(r1) - Rgb4(r0):+0.000;-0.000}");
+            Info($"T18 split: the sun off on camera 0 only: camera 0 {r0v} {C(a0)} -> {C(a1)}, camera 1 {r1v} {C(b0)} -> {C(b1)}");
+            Check("T18 split: the per-camera gate darkens camera 0's view only", Rgb4(a0) - Rgb4(a1) > 0.05f && Mathf.Abs(Rgb4(b0) - Rgb4(b1)) < 0.02f, $"camera 0 -{Rgb4(a0) - Rgb4(a1):0.000}, camera 1 {Rgb4(b1) - Rgb4(b0):+0.000;-0.000}");
         }
     }
 }
