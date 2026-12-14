@@ -41,9 +41,22 @@ In `BepInEx/config/cwan.graphicsoverhaul.cfg`, or in game with a configuration m
 | `Clouds.Quality` | `Medium` | `Low` for older graphics cards (a GTX 1050 Ti): softer cloud edges, about half the cost. `Medium` for cards like an RTX 3060 Ti. `High` draws the clouds at full resolution everywhere, for the fastest cards. |
 | `Clouds.Enabled` | `true` | Off: the new sky with the game's own flat clouds. |
 | `Sky.Mode` | `Overhaul` | `Game` turns the mod off. |
-| `Clouds.Renderer` | `Spheres` | `Marched`: an older, slower way of drawing the clouds, kept for comparison. |
 
 What it costs, on an RTX 3060 Ti at 3440x1440: the clouds add about 0.5 ms a frame at `Low`, 1 ms at `Medium` and 3-4 ms at `High` on a cloudy sky, a little more under an overcast or a storm.
+
+## Console
+
+For trying out skies, the `clouds` command in ModdingToolkit's console (F6) changes them on the spot. Nothing is saved: a restart brings the weather's own sky back.
+
+| Command | What it does |
+|---|---|
+| `clouds` | Shows the weather, the kind of sky and every value. |
+| `clouds mood <kind>` | Holds a kind of sky whatever the weather, for example `clouds mood towering`. With no kind, lists them all. |
+| `clouds next` | Blends into the current weather's next kind of sky. |
+| `clouds <value> <number>` | Pins one value: `cover` (0-1), `size`, `height`, `storm`, `overcast`, `dark` (0-1) or `wind` (m/s). `auto` instead of a number lets it go. |
+| `clouds auto` | Lets go of everything: the weather picks again. |
+
+Changes blend in over about a minute; add `now` at the end to see them at once (`clouds cover 0.8 now`).
 
 ## Building
 
@@ -61,6 +74,8 @@ The game's post-processing assembly comes from the `WobblyLife.GameLibs` package
 
 - `judge`: every view (noon, dawn, dusk, each weather, night, a clear sky, `Low` quality) with the game's clouds and then the mod's, each held 5 s under a caption, then frame times per quality;
 - `explore`: free play with the mod on. F9 saves a screenshot and logs the view; F10 moves the sky on to its next kind for the current weather;
+- `split`: a second local player joins; both views must draw the clouds at their own size, then frame times per quality;
+- `console`: types `clouds` commands into the console and checks what each does to the sky;
 - `rig-island`, `rig-space`, `rig-arcade`: fixed views of each scene; `probe`, `sky`, `clouds`: the checks the mod was built on.
 
 It goes through the toolkit's shared runner (`ModdingToolkit/tools/selftest/run.sh`), which refuses to start while a game is running and puts the copy's saves and plugins back afterwards.

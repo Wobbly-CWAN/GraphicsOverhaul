@@ -25,41 +25,24 @@ namespace GraphicsOverhaul
         High,
     }
 
-    /// <summary>How the clouds are drawn.</summary>
-    public enum CloudTechnique
-    {
-        /// <summary>Thousands of opaque spheres from a noise field (PuffClouds.cs), joined on screen.</summary>
-        Spheres,
-        /// <summary>The older ray-marched clusters of spheres (CloudField.cs), kept for comparison.</summary>
-        Marched,
-    }
-
     /// <summary>
-    /// The clouds (D64): 3D clouds built from spheres, managed by the mod (CloudField.cs), drawn over the overhaul's sky in
+    /// The clouds (D64): 3D clouds built from spheres (PuffClouds.cs), their moods from the weather (CloudMoods.cs), drawn over the overhaul's sky in
     /// each gameplay camera, with the game's own cloud cubemap left out for those cameras. Their mood (how many, how big,
     /// storms, packed into an overcast) follows the weather, which the game's fog tells apart, and changes every half hour within
     /// it. Only where the overhaul's sky is up; the main menu's camera isn't reached (the toolkit doesn't hook it), so it
     /// keeps the game's clouds.
     /// </summary>
-    internal sealed class CloudsFeature : IDisposable
+    internal sealed partial class CloudsFeature : IDisposable
     {
         private static readonly int IdCloudsOn = Shader.PropertyToID("_GOCloudsOn");
-        private static readonly int IdTime = Shader.PropertyToID("_GOTime");
-        private static readonly int IdWind = Shader.PropertyToID("_GOWind");
         private static readonly int IdBuf = Shader.PropertyToID("_GOCloudBuf");
-        private static readonly int IdViewProj = Shader.PropertyToID("_GOViewProj");
-        private static readonly int IdZTest = Shader.PropertyToID("_GOZTest");
-        private static readonly int IdOffscreen = Shader.PropertyToID("_GOOffscreen");
 
         private readonly ManualLogSource _log;
         private readonly SkyFeature _sky;
         private readonly ConfigEntry<bool> _enabled;
         private readonly ConfigEntry<CloudQuality> _quality;
-        private readonly ConfigEntry<CloudTechnique> _technique;
-        private readonly Material _direct, _offscreen, _composite, _puffMat;
+        private readonly Material _composite, _puffMat;
         private readonly PuffRenderer _puffs;
-        private readonly CloudRenderer _drawDirect, _drawOffscreen;
-        private readonly CloudField _field = new CloudField();
         private readonly CloudSky _moods = new CloudSky();
         private CloudSky.Mood _lastMood;
         private bool _hadMood;
@@ -89,7 +72,7 @@ namespace GraphicsOverhaul
 
         private sealed class View
         {
-            public CommandBuffer Sky;      // at the camera's sky step: the clouds, or the composite of their buffer
+            public CommandBuffer Sky;      // at the camera's sky step: the composite of the clouds' buffer
             public CommandBuffer Buffer;   // run just before the camera renders: the clouds into Target
             public RenderTexture Target;
         }
@@ -112,18 +95,14 @@ namespace GraphicsOverhaul
         /// <summary>Starts the blend into the next mood now and returns its kind (the self-test's explore, F10).</summary>
         public string NextMood() => _moods.Next(_clock0 + Time.unscaledTimeAsDouble);
 
-        /// <summary>Clouds in the field last frame (Marched), or sphere slots drawn for the last camera (Spheres).</summary>
-        public int Count => Spheres ? _puffs.Slots : _field.Visible.Count;
-
-        private bool Spheres => _puffs != null && _technique.Value == CloudTechnique.Spheres;
+        /// <summary>Sphere slots drawn for the last camera.</summary>
+        public int Count => _puffs != null ? _puffs.Slots : 0;
 
         /// <summary>Main-thread time the clouds took last frame (field update and every camera's draws), milliseconds.</summary>
         public float CpuMs { get; private set; }
 
-        public CloudsFeature(BaseUnityPlugin mod, ManualLogSource log, SkyFeature sky, ConfigEntry<bool> enabled, ConfigEntry<CloudQuality> quality,
-            ConfigEntry<CloudTechnique> technique)
+        public CloudsFeature(BaseUnityPlugin mod, ManualLogSource log, SkyFeature sky, ConfigEntry<bool> enabled, ConfigEntry<CloudQuality> quality)
         {
-            _technique = technique;
             _log = log;
             _sky = sky;
             _enabled = enabled;
@@ -131,29 +110,21 @@ namespace GraphicsOverhaul
             var rng = new System.Random();
             _clock0 = rng.NextDouble() * 1e6;   // each session starts somewhere else in the moods
             _moods.Seed = (uint)rng.Next();
-            _field.Seed = (uint)rng.Next();
-            if (!sky.Ready || !sky.CloudShader || !sky.CompositeShader || !sky.CloudShader.isSupported || !sky.CompositeShader.isSupported)
+            ModConsole.Add(mod, "clouds", Usage, Command);
+            if (!sky.Ready || !sky.CompositeShader || !sky.CompositeShader.isSupported || !sky.PuffShader || !sky.PuffShader.isSupported
+                || !sky.PuffTrace || !SystemInfo.supportsComputeShaders)
             {
-                _log.LogWarning("Clouds: shaders missing or unsupported; the game's clouds stay.");
+                _log.LogWarning($"Clouds: the clouds need {(sky.Ready ? "" : "the mod's shaders, ")}{(sky.CompositeShader && sky.CompositeShader.isSupported ? "" : "a supported composite shader, ")}" +
+                                $"{(sky.PuffShader && sky.PuffShader.isSupported ? "" : "a supported light shader, ")}{(sky.PuffTrace ? "" : "the trace shader, ")}" +
+                                $"{(SystemInfo.supportsComputeShaders ? "" : "compute shaders, ")}which this card or build lacks; the game's clouds stay.");
                 return;
             }
-            _direct = new Material(sky.CloudShader) { name = "GraphicsOverhaul clouds", hideFlags = HideFlags.HideAndDontSave };
-            _offscreen = new Material(sky.CloudShader) { name = "GraphicsOverhaul clouds (buffer)", hideFlags = HideFlags.HideAndDontSave };
-            _offscreen.SetFloat(IdZTest, (float)CompareFunction.Always);
-            _offscreen.SetFloat(IdOffscreen, 1f);
             _composite = new Material(sky.CompositeShader) { name = "GraphicsOverhaul cloud composite", hideFlags = HideFlags.HideAndDontSave };
-            _drawDirect = new CloudRenderer(_direct);
-            _drawOffscreen = new CloudRenderer(_offscreen) { Pass = 1 };
-            if (sky.PuffShader && sky.PuffShader.isSupported && sky.PuffTrace && SystemInfo.supportsComputeShaders)
-            {
-                _puffMat = new Material(sky.PuffShader) { name = "GraphicsOverhaul sphere clouds", hideFlags = HideFlags.HideAndDontSave };
-                _puffs = new PuffRenderer(_puffMat, sky.PuffTrace) { Seed = _field.Seed % 100000u };
-                ApplyQuality();
-                // Set when the setting changes, not every frame, so a test can still set the renderer's fields itself.
-                _quality.SettingChanged += (_, __) => ApplyQuality();
-            }
-            else _log.LogWarning($"Clouds: the sphere clouds need {(sky.PuffShader ? (sky.PuffShader.isSupported ? "" : "a supported light shader, ") : "the light shader, ")}" +
-                                 $"{(sky.PuffTrace ? "" : "the trace shader, ")}{(SystemInfo.supportsComputeShaders ? "" : "compute shaders, ")}which this card or build lacks; the ray-marched ones are drawn.");
+            _puffMat = new Material(sky.PuffShader) { name = "GraphicsOverhaul sphere clouds", hideFlags = HideFlags.HideAndDontSave };
+            _puffs = new PuffRenderer(_puffMat, sky.PuffTrace) { Seed = (uint)rng.Next() % 100000u };
+            ApplyQuality();
+            // Set when the setting changes, not every frame, so a test can still set the renderer's fields itself.
+            _quality.SettingChanged += (_, __) => ApplyQuality();
             _triangle = new Mesh { name = "GraphicsOverhaul full-screen triangle", hideFlags = HideFlags.HideAndDontSave };
             _triangle.vertices = new[] { new Vector3(-1f, -1f, 0f), new Vector3(3f, -1f, 0f), new Vector3(-1f, 3f, 0f) };
             _triangle.triangles = new[] { 0, 1, 2 };
@@ -163,7 +134,7 @@ namespace GraphicsOverhaul
             _log.LogInfo("Clouds: ready");
         }
 
-        public bool Ready => _direct;
+        public bool Ready => _puffs != null;
 
         /// <summary>The weather from the game's fog. Fog ends at 2000 m in clear weather, 800 in light fog, 200 in heavy
         /// fog and light rain, 150 in a thunderstorm; at 200, rain's fog is the grey-blue one, fog's a saturated blue.
@@ -198,38 +169,25 @@ namespace GraphicsOverhaul
             Weather = Classify(RenderSettings.fogEndDistance, _sky.GameFog);
             _moods.Update(Weather, _clock0 + Time.unscaledTimeAsDouble, Time.unscaledDeltaTime);
             var mood = Mood;
-            _field.Density = mood.Density;
-            _field.SizeBias = mood.Size;
-            _field.HeightBias = mood.Height;
-            _field.Storminess = mood.Storm;
-            _field.Overcast = mood.Overcast;
             _sky.Overcast = mood.Overcast;   // the sky sets the global and greys its haze
             _sky.Storm = mood.Storm;
-            float time = Time.time;
-            if (!Spheres) _field.Update(viewer.transform.position, time);
-            else
-            {
-                // How fast the sky is changing (a whole change of weather eases over about a minute): the clouds evolve
-                // faster while it does (owner).
-                float dt = Time.deltaTime;
-                float moved = Mathf.Abs(mood.Density - _lastMood.Density) + Mathf.Abs(mood.Storm - _lastMood.Storm)
-                            + Mathf.Abs(mood.Overcast - _lastMood.Overcast) + 0.5f * Mathf.Abs(mood.Size - _lastMood.Size)
-                            + 0.5f * Mathf.Abs(mood.Height - _lastMood.Height);
-                float change = dt > 1e-4f && _hadMood ? Mathf.Min(moved / dt * _moods.Ease, 2f) : 0f;
-                _lastMood = mood;
-                _hadMood = true;
-                // Only a change of the game's weather speeds them up, not the slow drift between moods within one
-                // weather (owner). The mood eases over a minute, so the speed-up gets about three.
-                if (_hadWeather && Weather != _lastWeather) _weatherShiftUntil = Time.unscaledTime + 3f * _moods.Ease;
-                _lastWeather = Weather;
-                _hadWeather = true;
-                if (Time.unscaledTime > _weatherShiftUntil) change = 0f;
-                _puffs.SetMood(mood.Density, mood.Size, mood.Height, mood.Storm, mood.Overcast, mood.Dark, mood.Wind);
-                _puffs.BaseHeight = _field.BaseHeight;
-                _puffs.Advance(dt, _clock0 + Time.timeAsDouble, change);
-            }
-            Shader.SetGlobalFloat(IdTime, time);
-            Shader.SetGlobalVector(IdWind, new Vector4(_field.Wind.x, 0f, _field.Wind.y, 0f));
+            // How fast the sky is changing (a whole change of weather eases over about a minute): the clouds evolve
+            // faster while it does (owner).
+            float dt = Time.deltaTime;
+            float moved = Mathf.Abs(mood.Density - _lastMood.Density) + Mathf.Abs(mood.Storm - _lastMood.Storm)
+                        + Mathf.Abs(mood.Overcast - _lastMood.Overcast) + 0.5f * Mathf.Abs(mood.Size - _lastMood.Size)
+                        + 0.5f * Mathf.Abs(mood.Height - _lastMood.Height);
+            float change = dt > 1e-4f && _hadMood ? Mathf.Min(moved / dt * _moods.Ease, 2f) : 0f;
+            _lastMood = mood;
+            _hadMood = true;
+            // Only a change of the game's weather speeds them up, not the slow drift between moods within one
+            // weather (owner). The mood eases over a minute, so the speed-up gets about three.
+            if (_hadWeather && Weather != _lastWeather) _weatherShiftUntil = Time.unscaledTime + 3f * _moods.Ease;
+            _lastWeather = Weather;
+            _hadWeather = true;
+            if (Time.unscaledTime > _weatherShiftUntil) change = 0f;
+            _puffs.SetMood(mood.Density, mood.Size, mood.Height, mood.Storm, mood.Overcast, mood.Dark, mood.Wind);
+            _puffs.Advance(dt, _clock0 + Time.timeAsDouble, change);
             CpuMs = (float)sw.Elapsed.TotalMilliseconds + draws;
             Report();
         }
@@ -256,43 +214,16 @@ namespace GraphicsOverhaul
             view.Sky.Clear();
             var sky = _sky.Swapped;
             if (!_active || !sky) return;
-            var eye = cam.transform.position;
-            var q = _quality.Value;
-            if (Spheres)
-            {
-                int w = Mathf.Max(16, cam.pixelWidth), h = Mathf.Max(16, cam.pixelHeight);   // the trace's own size: ApplyQuality
-                Target(view, w, h);
-                var b = view.Buffer;
-                b.Clear();
-                _puffs.Record(b, cam, eye, view.Target, w, h);
-                Graphics.ExecuteCommandBuffer(b);
-                view.Sky.SetGlobalTexture(IdBuf, view.Target);
-                view.Sky.DrawMesh(_triangle, Matrix4x4.identity, _composite, 0, 0);
-            }
-            else if (q == CloudQuality.High)
-            {
-                _drawDirect.SetView(cam);
-                _drawDirect.Fill(view.Sky, _field, eye);
-            }
-            else
-            {
-                // A packed overcast is big soft shapes covering the sky: a third of the size looks the same and costs much less;
-                // a storm deck, dark and soft, a quarter.
-                int div = q == CloudQuality.Low ? 4 : Mood.Overcast > 0.5f ? (Mood.Storm > 0.5f ? 4 : 3) : 2;
-                int w = Mathf.Max(16, cam.pixelWidth / div), h = Mathf.Max(16, cam.pixelHeight / div);
-                Target(view, w, h);
-                // Drawn now, before the camera renders, with the camera's own view; then laid over its sky.
-                var b = view.Buffer;
-                b.Clear();
-                b.SetRenderTarget(view.Target);
-                b.ClearRenderTarget(true, true, Color.clear);
-                b.SetGlobalMatrix(IdViewProj, CloudRenderer.BufferViewProj(cam));
-                _drawOffscreen.SetView(cam);
-                _drawOffscreen.Fill(b, _field, eye);
-                Graphics.ExecuteCommandBuffer(b);
-                view.Sky.SetGlobalTexture(IdBuf, view.Target);
-                view.Sky.DrawMesh(_triangle, Matrix4x4.identity, _composite, 0, 0);
-            }
+            // Drawn now, before the camera renders, with the camera's own view, at its own size (the trace's size: ApplyQuality);
+            // then laid over its sky.
+            int w = Mathf.Max(16, cam.pixelWidth), h = Mathf.Max(16, cam.pixelHeight);
+            Target(view, w, h);
+            var b = view.Buffer;
+            b.Clear();
+            _puffs.Record(b, cam, cam.transform.position, view.Target, w, h);
+            Graphics.ExecuteCommandBuffer(b);
+            view.Sky.SetGlobalTexture(IdBuf, view.Target);
+            view.Sky.DrawMesh(_triangle, Matrix4x4.identity, _composite, 0, 0);
             sky.SetFloat(IdCloudsOn, 1f);
             _cloudless = sky;
             if (!c.InAmbientTrigger) Shade();
@@ -422,7 +353,6 @@ namespace GraphicsOverhaul
         /// <summary>The sphere renderer's settings for the quality (see <see cref="CloudQuality"/>).</summary>
         private void ApplyQuality()
         {
-            if (_puffs == null) return;
             var q = _quality.Value;
             _puffs.TraceScale = q == CloudQuality.High ? 1f : q == CloudQuality.Low ? 0.5f : 0f;   // 0: the pixel budget
             _puffs.Refine = q == CloudQuality.Medium;
@@ -439,7 +369,7 @@ namespace GraphicsOverhaul
             float span = Time.realtimeSinceStartup - _reportSince;
             if (span < 60f) return;
             _reported = true;
-            _log.LogInfo($"Clouds: over {span:0} s, {_countSum / (float)_frames:0} clouds and {_cpuSum / _frames:0.00} ms of main thread a frame " +
+            _log.LogInfo($"Clouds: over {span:0} s, {_countSum / (float)_frames:0} sphere slots and {_cpuSum / _frames:0.00} ms of main thread a frame " +
                          $"(field update and every camera's draws); {_quality.Value} quality; weather {Weather}, mood {MoodKind}: {Mood}");
         }
 
@@ -455,8 +385,6 @@ namespace GraphicsOverhaul
                 Free(kv.Value);
             }
             _views.Clear();
-            if (_direct) UnityEngine.Object.Destroy(_direct);
-            if (_offscreen) UnityEngine.Object.Destroy(_offscreen);
             if (_composite) UnityEngine.Object.Destroy(_composite);
             if (_puffMat) UnityEngine.Object.Destroy(_puffMat);
             _puffs?.Dispose();

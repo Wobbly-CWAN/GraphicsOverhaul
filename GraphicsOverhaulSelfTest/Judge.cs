@@ -1,6 +1,5 @@
 // The judging views (the cloud review's step 1): six fixed views the owner judges cloud changes on, the same every run so two
-// runs compare tile for tile. Each view is shot with the game's own sky, then with the overhaul (each cloud renderer the mod
-// has, when it has a Renderer setting). The contact sheet (reference | vanilla | last accepted | candidate, with a crop at
+// runs compare tile for tile. Each view is shot with the game's own sky, then with the overhaul. The contact sheet (reference | vanilla | last accepted | candidate, with a crop at
 // native pixels) is built offline from these shots.
 //   sea-noon, village-noon, up-noon: the cloudy mood at noon.
 //   sun-dusk, away-dusk: the cloudy mood at sunset, looking toward the sun and away from it (the sun's side of the clouds and
@@ -55,7 +54,6 @@ namespace GraphicsOverhaulSelfTest
             var clouds = ModField("_clouds");
             var enabled = ModConfig("Clouds", "Enabled");
             var res = ModConfig("Clouds", "Quality");
-            var renderer = ModConfig("Clouds", "Renderer");   // absent before the sphere renderer
             Check("judge: the mod is loaded with its clouds", _skyMode != null && clouds != null && enabled != null && res != null);
             if (_skyMode == null || clouds == null || enabled == null || res == null) yield break;
             if (_traceScale.Value > 0f)
@@ -72,16 +70,13 @@ namespace GraphicsOverhaulSelfTest
                 }
             }
             string modeWas = _skyMode.GetSerializedValue(), enWas = enabled.GetSerializedValue(), resWas = res.GetSerializedValue();
-            string rWas = renderer?.GetSerializedValue();
             _restore.Add(() =>
             {
                 _skyMode.SetSerializedValue(modeWas); enabled.SetSerializedValue(enWas); res.SetSerializedValue(resWas);
-                if (renderer != null) renderer.SetSerializedValue(rWas);
                 Force(clouds, null);
             });
             enabled.SetSerializedValue("true");
             res.SetSerializedValue("Medium");
-            var renderers = renderer != null ? new[] { "Spheres" } : new[] { "current" };   // the old ray-marched clouds: not shown any more (owner)
             var cloudy = CloudMoods.First(m => m.Name == "cloudy").Mood;
             yield return ClearWeather();
 
@@ -107,18 +102,18 @@ namespace GraphicsOverhaulSelfTest
             for (int v = 0; v < views.Count; v++)
             {
                 var view = views[v];
-                yield return Guard($"judge {view.Name}", JudgeView(clouds, renderer, res, renderers, $"judge{v + 1:00}-{view.Name}", view.Where, view.Time, view.Weather, view.Mood), 200f);
+                yield return Guard($"judge {view.Name}", JudgeView(clouds, res, $"judge{v + 1:00}-{view.Name}", view.Where, view.Time, view.Weather, view.Mood), 200f);
             }
             // A clear sky (density 0: no cloud at all), and one view at Low quality.
-            yield return Guard("judge clear", JudgeView(clouds, renderer, res, renderers, $"judge{views.Count + 1:00}-clear", () => sea, 90f, null, new[] { 0f, 1f, 1f, 0f, 0f }), 200f);
-            yield return Guard("judge low", JudgeView(clouds, renderer, res, renderers, $"judge{views.Count + 2:00}-sea-noon-low", () => sea, 90f, null, cloudy, "Low"), 200f);
-            if (renderer != null) yield return Guard("judge: frame time", JudgeTiming(clouds, enabled, res, renderer, cloudy), 300f);
+            yield return Guard("judge clear", JudgeView(clouds, res, $"judge{views.Count + 1:00}-clear", () => sea, 90f, null, new[] { 0f, 1f, 1f, 0f, 0f }), 200f);
+            yield return Guard("judge low", JudgeView(clouds, res, $"judge{views.Count + 2:00}-sea-noon-low", () => sea, 90f, null, cloudy, "Low"), 200f);
+            yield return Guard("judge: frame time", JudgeTiming(clouds, enabled, res, cloudy), 300f);
             Unpin();
         }
 
-        // Frame time at the village at noon (vsync off): clouds off, each renderer on the cloudy sky, then the spheres on a
+        // Frame time at the village at noon (vsync off): clouds off, each quality on the cloudy sky, then the spheres on a
         // packed sky (overcast) and in a storm.
-        private IEnumerator JudgeTiming(object clouds, ConfigEntryBase enabled, ConfigEntryBase res, ConfigEntryBase renderer, float[] cloudy)
+        private IEnumerator JudgeTiming(object clouds, ConfigEntryBase enabled, ConfigEntryBase res, float[] cloudy)
         {
             var s = SkySpots[0];
             yield return MoveTo(s.Stand);
@@ -135,7 +130,6 @@ namespace GraphicsOverhaulSelfTest
                 enabled.SetSerializedValue("false");
                 yield return Timing("judge clouds off");
                 enabled.SetSerializedValue("true");
-                renderer.SetSerializedValue("Spheres");
                 _judgeLabel = "FRAME TIME TEST (new clouds)";
                 foreach (var qn in new[] { "Low", "High", "Medium" })
                 {
@@ -185,7 +179,7 @@ namespace GraphicsOverhaulSelfTest
             return new Spot(toward ? "sun" : "away", at.Stand, at.Eye, at.Eye + flat * 300f + Vector3.up * 40f);
         }
 
-        private IEnumerator JudgeView(object clouds, ConfigEntryBase renderer, ConfigEntryBase res, string[] renderers, string name, Func<Spot> where, float time, string weather, float[] mood, string quality = "Medium")
+        private IEnumerator JudgeView(object clouds, ConfigEntryBase res, string name, Func<Spot> where, float time, string weather, float[] mood, string quality = "Medium")
         {
             if (ModTime.HasCycle) yield return SetTimeAndWait(time);   // first: the sun views aim from the sun's position
             var s = where();
@@ -211,18 +205,14 @@ namespace GraphicsOverhaulSelfTest
                 yield return Hold($"{name}: GAME'S OWN CLOUDS");
                 yield return Shot($"{name}-a-game");
                 yield return SetMode("Overhaul");
-                foreach (var r in renderers)
-                {
-                    if (renderer != null) renderer.SetSerializedValue(r);
-                    res.SetSerializedValue(quality);
-                    if (storm) { Force(clouds, null); clouds.GetType().GetMethod("Snap").Invoke(clouds, null); }
-                    else Force(clouds, mood);
-                    yield return Frames(20);
-                    yield return Hold($"{name}: NEW CLOUDS ({(r == "Spheres" ? "spheres" : r.ToLowerInvariant())}, {quality} quality)");
-                    LogCamera(clouds, name);
-                    Info($"judge {name} {r}: {(int)Prop(clouds, "Count")} {(r == "Spheres" ? "sphere slots" : "clouds")}, mood {Prop(clouds, "Mood")}, main thread {(float)Prop(clouds, "CpuMs"):0.00} ms");
-                    yield return Shot($"{name}-b-{r.ToLowerInvariant()}");
-                }
+                res.SetSerializedValue(quality);
+                if (storm) { Force(clouds, null); clouds.GetType().GetMethod("Snap").Invoke(clouds, null); }
+                else Force(clouds, mood);
+                yield return Frames(20);
+                yield return Hold($"{name}: NEW CLOUDS ({quality} quality)");
+                LogCamera(clouds, name);
+                Info($"judge {name} Spheres: {(int)Prop(clouds, "Count")} sphere slots, mood {Prop(clouds, "Mood")}, main thread {(float)Prop(clouds, "CpuMs"):0.00} ms");
+                yield return Shot($"{name}-b-spheres");
             }
             finally
             {

@@ -207,6 +207,17 @@ namespace GraphicsOverhaul
             _rect = new ComputeBuffer(MaxSpheres, 8);
         }
 
+        /// <summary>The camera's view-projection with a depth range that reaches the clouds (the game clips each camera at
+        /// about fog distance + 300 m).</summary>
+        internal static Matrix4x4 BufferViewProj(Camera cam)
+        {
+            var p = cam.projectionMatrix;
+            const float n = 1f, f = 200000f;
+            p.m22 = -(f + n) / (f - n);
+            p.m23 = -2f * f * n / (f - n);
+            return GL.GetGPUProjectionMatrix(p, true) * cam.worldToCameraMatrix;
+        }
+
         public void Dispose()
         {
             _count?.Release(); _sph?.Release(); _info?.Release(); _rect?.Release();
@@ -234,7 +245,7 @@ namespace GraphicsOverhaul
             CoarseBuffers(cx * cy);
             var cs = _trace;
 
-            var vp = CloudRenderer.BufferViewProj(cam);
+            var vp = BufferViewProj(cam);
             float focal = h / (2f * Mathf.Tan(cam.fieldOfView * 0.5f * Mathf.Deg2Rad)), focalT = focal * th / h;
             var tr = cam.transform;
             float ty = Mathf.Tan(cam.fieldOfView * 0.5f * Mathf.Deg2Rad), tx = ty * cam.aspect;

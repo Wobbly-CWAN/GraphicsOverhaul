@@ -39,6 +39,7 @@
     <Reference Include="Utils" HintPath="$(GameManaged)/Utils.dll" Private="false" Publicize="true" />
     <Reference Include="HawkNetworking" HintPath="$(GameManaged)/HawkNetworking.dll" Private="false" Publicize="true" />
     <Reference Include="Rewired_Core" HintPath="$(GameManaged)/Rewired_Core.dll" Private="false" />
+    <Reference Include="IngameDebugConsole.Runtime" HintPath="$(GameManaged)/IngameDebugConsole.Runtime.dll" Private="false" Publicize="true" />
     <Reference Include="Unity.Postprocessing.Runtime" HintPath="$(GameManaged)/Unity.Postprocessing.Runtime.dll" Private="false" />
     <Reference Include="UnityEngine.UI" HintPath="$(GameManaged)/UnityEngine.UI.dll" Private="false" />
     <Reference Include="SimpleLUT" HintPath="$(GameManaged)/SimpleLUT.dll" Private="false" />

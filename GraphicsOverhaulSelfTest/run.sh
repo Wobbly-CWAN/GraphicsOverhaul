@@ -22,7 +22,7 @@ repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 . "$repo/local.env"
 mode="${1:?usage: run.sh <mode> [exe]}"
 exe="${2:-Wobbly Life_EOS.exe}"
-case "$mode" in probe|rig-island|rig-space|rig-arcade|sky|clouds|judge|split|explore) ;; *) echo "unknown mode '$mode'" >&2; exit 2 ;; esac
+case "$mode" in probe|rig-island|rig-space|rig-arcade|sky|clouds|judge|split|console|explore) ;; *) echo "unknown mode '$mode'" >&2; exit 2 ;; esac
 tk_repo="${TOOLKIT_REPO:?set TOOLKIT_REPO in local.env}"
 kit="${KIT:?set KIT in local.env: ModdingToolkit.Testing.dll built at the toolkit v0.4.1 tag}"
 ref="${GAME_REF_COPY:?set GAME_REF_COPY in local.env}"

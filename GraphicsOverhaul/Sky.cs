@@ -84,7 +84,6 @@ namespace GraphicsOverhaul
         private static readonly int IdOvercast = Shader.PropertyToID("_GOOvercast");
 
         /// <summary>The cloud shaders, from the same bundle (null when missing).</summary>
-        public Shader CloudShader { get; private set; }
         public Shader CompositeShader { get; private set; }
         public Shader PuffShader { get; private set; }
         public ComputeShader PuffTrace { get; private set; }
@@ -130,7 +129,6 @@ namespace GraphicsOverhaul
             {
                 if (s.name == "GraphicsOverhaul/Sky") _sky = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/SkyLut") _lutShader = s;
-                else if (s.name == "GraphicsOverhaul/Cloud") CloudShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/CloudComposite") CompositeShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/Puffs") PuffShader = s;
             }
@@ -212,7 +210,7 @@ namespace GraphicsOverhaul
             _swapped.SetFloat(IdSaturation, _saturation);
             _swapped.SetFloat(IdHaze, _haze);
             _swapped.SetFloat(IdStorm, Storm);
-            // The same state as globals, for the clouds (Cloud.shader declares none of these as material properties).
+            // The same state as globals, for the clouds (Puffs.shader declares none of these as material properties).
             Shader.SetGlobalTexture(IdLut, _lut);
             Shader.SetGlobalVector(IdSunDir, sun);
             Shader.SetGlobalFloat(IdHaze, _haze);

@@ -18,7 +18,6 @@ namespace GraphicsOverhaul
         private SkyFeature _sky;
         private ConfigEntry<bool> _cloudsOn;
         private ConfigEntry<CloudQuality> _cloudQuality;
-        private ConfigEntry<CloudTechnique> _cloudRenderer;
         private CloudsFeature _clouds;
 
         private void Awake()
@@ -29,12 +28,10 @@ namespace GraphicsOverhaul
                 "3D clouds that follow the weather, over the Overhaul sky (instead of the game's flat ones).");
             _cloudQuality = Config.Bind("Clouds", "Quality", CloudQuality.Medium,
                 "Low: softer cloud edges, about half the cost (older graphics cards, like a GTX 1050 Ti). Medium: sharp edges (cards like an RTX 3060 Ti). High: the clouds at full resolution everywhere (the fastest cards). To save more, turn Enabled off: the new sky stays, with the game's own clouds.");
-            _cloudRenderer = Config.Bind("Clouds", "Renderer", CloudTechnique.Spheres,
-                "Spheres: clouds built from thousands of opaque spheres, joined on screen (sharp at any size). Marched: the older ray-marched clouds (for comparison).");
             _sky = new SkyFeature(this, Log, _skyMode);
-            _clouds = new CloudsFeature(this, Log, _sky, _cloudsOn, _cloudQuality, _cloudRenderer);
+            _clouds = new CloudsFeature(this, Log, _sky, _cloudsOn, _cloudQuality);
             Log.LogInfo($"Graphics Overhaul {MyPluginInfo.PLUGIN_VERSION} on game {GameInfo.Version} ({GameInfo.Flavour}): sky {(_sky.Ready ? _skyMode.Value.ToString() : "off (no shaders)")}, " +
-                        $"clouds {(_clouds.Ready ? (_cloudsOn.Value ? _cloudRenderer.Value + ", " + _cloudQuality.Value + " quality" : "off") : "off (no shaders)")}");
+                        $"clouds {(_clouds.Ready ? (_cloudsOn.Value ? _cloudQuality.Value + " quality" : "off") : "off (no shaders)")}");
         }
 
         private void Update()
