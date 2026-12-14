@@ -6,7 +6,7 @@ A BepInEx mod for Wobbly Life that keeps the game's cartoon look and makes it pr
 - **Puffy 3D clouds** that drift with the wind and slowly grow, split and fade. They're lit by the sun from any side, glow at the edges when the sun is behind them, take the sunset's colours, and only their edges catch the moonlight at night.
 - **Clouds follow the weather.** Clear weather can be anything from a completely clear sky to towering cumulus or a high overcast. Fog brings a hazy sky, rain a grey packed one, and a storm big dark blue-grey clouds. A new sky comes about every 12 minutes and blends in over three; the clouds change faster while the weather turns.
 
-Still to come, in this order: softer lighting and shadows, colours that work with bloom, and colour grading.
+Still to come, in this order: softer lighting and shadows, colours that work with bloom, and colour grading. This is an early version: expect the look to keep changing.
 
 ## Where it works
 

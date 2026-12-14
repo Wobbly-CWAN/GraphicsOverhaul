@@ -67,6 +67,7 @@ namespace GraphicsOverhaulSelfTest
                 case "sky": yield return Guard("sky", SkyTest(), 1400f); break;
                 case "clouds": yield return Guard("clouds", CloudsTest(), 1750f); break;
                 case "judge": yield return Guard("judge", JudgeTest(), 2600f); break;
+                case "split": yield return Guard("split", SplitTest(), 600f); break;
                 case "explore":   // the owner plays: no checks, nothing touched; the run ends when the game is closed
                     Info("explore: free play with the mod on; close the game when done; F9 logs the view and saves a shot, F10 moves the sky on to its next mood");
                     float labelUntil = 0f;
