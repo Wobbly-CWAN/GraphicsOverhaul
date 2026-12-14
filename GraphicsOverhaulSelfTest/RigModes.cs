@@ -32,10 +32,13 @@ namespace GraphicsOverhaulSelfTest
         {
             new Spot("museum", new Vector3(-627, 53, -286), new Vector3(-627, 56, -286), new Vector3(-610, 55, -286), interior: true),
             new Spot("cave", new Vector3(1214, 3, 921), new Vector3(1214, 6, 921), new Vector3(1230, 4, 921), interior: true),
+            // The jungle temple, the owner's main reference: its door icon ("Ancient Wobbly Trials", "Mysterious Door").
+            new Spot("temple", new Vector3(1161, 29, 853), new Vector3(1161, 32, 853), new Vector3(1175, 31, 853), interior: true),
         };
 
         private IEnumerator RigIsland()
         {
+            ForceHdr();
             float startTime = ModTime.TimeOfDay;
             _restore.Insert(0, () => SetTime(startTime));
             FreezeClock();
@@ -50,6 +53,7 @@ namespace GraphicsOverhaulSelfTest
         /// <summary>Views from where the player stands: the game's own camera with the HUD hidden, then a high view behind.</summary>
         private IEnumerator AroundPlayer(string name, float[] times)
         {
+            ForceHdr();   // each scene adds its camera again
             var pc = Player1();
             var ch = pc ? pc.GetPlayerCharacter() : null;
             var cam = ModCameras.All.FirstOrDefault(c => c.LocalPlayerId == 0)?.Camera;
@@ -61,6 +65,7 @@ namespace GraphicsOverhaulSelfTest
             foreach (var t in times)
             {
                 if (ModTime.HasCycle && times.Length > 1) yield return SetTimeAndWait(t);
+                NeutralLuts();
                 string tag = times.Length > 1 ? $"-t{t:000}" : "";
                 pc.SetAllUIVisible(false);
                 yield return Frames(5);
@@ -74,6 +79,22 @@ namespace GraphicsOverhaulSelfTest
                 yield return Frames(10);
             }
             pc.SetAllUIVisible(true);
+        }
+
+        /// <summary>"Allow HDR" on for the rig's cameras (the game's default; the test copy has it off), put back in Restore.</summary>
+        private bool _hdrForced;
+
+        private void ForceHdr()
+        {
+            _hdrForced = true;
+            foreach (var c in ModCameras.All)
+            {
+                var cam = c.Camera;
+                if (!cam || cam.allowHDR) continue;
+                cam.allowHDR = true;
+                _restore.Add(() => { if (cam) cam.allowHDR = false; });
+            }
+            Info($"rig: HDR {string.Join(", ", ModCameras.All.Select(c => c.Camera ? c.Camera.allowHDR.ToString() : "?"))}");
         }
 
         // ---- Space: the game's own trip (needs the astronaut training on the slot) ----

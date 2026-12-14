@@ -4,12 +4,15 @@
 # plugins and config, and copies the log and screenshots out.
 #
 # Usage: [env...] GraphicsOverhaulSelfTest/run.sh <mode> [exe]
-#   mode  probe | rig-island | rig-space | rig-arcade   (written as [SelfTest] Mode)
+#   mode  probe | rig-island | rig-space | rig-arcade | sky | clouds   (written as [SelfTest] Mode)
 #   exe   "Wobbly Life_EOS.exe" (default) or "Wobbly Life.exe"
 # Env (local.env at the repo root, or the environment):
 #   TOOLKIT_REPO   the ModdingToolkit checkout (its runner is used)
 #   KIT            ModdingToolkit.Testing.dll built at the toolkit tag the mod needs (v0.4.1)
 #   GAME_REF_COPY  the game copy the test compiles against
+#   SHADER_BUNDLE  the shader test bundle to embed (sky mode; built by the Unity 2022.3.62f2 test project), optional
+#   MOD_SHADERS    the mod's shader bundle (graphicsoverhaul-shaders, built from Shaders/ by the same project), optional:
+#                  without it the mod leaves the game's sky alone
 #   COPY, SLOT, TIMEOUT, OUT: passed through to the shared runner
 # The toolkit deployed for the run is the released 0.4.1 from the NuGet cache, not the checkout's working tree.
 set -u
@@ -18,7 +21,7 @@ repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 . "$repo/local.env"
 mode="${1:?usage: run.sh <mode> [exe]}"
 exe="${2:-Wobbly Life_EOS.exe}"
-case "$mode" in probe|rig-island|rig-space|rig-arcade) ;; *) echo "unknown mode '$mode'" >&2; exit 2 ;; esac
+case "$mode" in probe|rig-island|rig-space|rig-arcade|sky|clouds) ;; *) echo "unknown mode '$mode'" >&2; exit 2 ;; esac
 tk_repo="${TOOLKIT_REPO:?set TOOLKIT_REPO in local.env}"
 kit="${KIT:?set KIT in local.env: ModdingToolkit.Testing.dll built at the toolkit v0.4.1 tag}"
 ref="${GAME_REF_COPY:?set GAME_REF_COPY in local.env}"
@@ -26,9 +29,9 @@ tk_dll="${TK:-$HOME/.nuget/packages/wobblycwan.moddingtoolkit/0.4.1/lib/net472/M
 [ -f "$tk_dll" ] || { echo "no toolkit DLL at $tk_dll (restore the mod once so NuGet fetches 0.4.1)" >&2; exit 2; }
 [ -f "$kit" ] || { echo "no Testing kit at $kit" >&2; exit 2; }
 
-dotnet build "$repo/GraphicsOverhaul/GraphicsOverhaul.csproj" -c Release -v q -nologo || exit 1
+dotnet build "$repo/GraphicsOverhaul/GraphicsOverhaul.csproj" -c Release -v q -nologo -p:ModShaders="${MOD_SHADERS:-}" || exit 1
 dotnet build "$repo/GraphicsOverhaulSelfTest/GraphicsOverhaulSelfTest.csproj" -c Release -v q -nologo \
-  -p:WobblyLifeDir="$ref" -p:ToolkitDll="$tk_dll" -p:KitDll="$kit" || exit 1
+  -p:WobblyLifeDir="$ref" -p:ToolkitDll="$tk_dll" -p:KitDll="$kit" -p:ShaderBundle="${SHADER_BUNDLE:-}" || exit 1
 mod_dll="$repo/GraphicsOverhaul/bin/Release/net472/GraphicsOverhaul.dll"
 st_dll="$repo/GraphicsOverhaulSelfTest/bin/Release/net472/GraphicsOverhaulSelfTest.dll"
 

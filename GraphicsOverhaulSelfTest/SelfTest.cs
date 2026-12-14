@@ -3,6 +3,8 @@
 //   probe       facts the v0.1 plan needs: rendering path and tier, ambient and sky state, light probes, Trilight per camera,
 //               same-frame volume blending, bloom with HDR on and off, the sky band, GPU time at 1 and 2 cameras.
 //   rig-*       fixed-view screenshots per scene kind (filled in from scene-access.md).
+//   sky         the mod's sky: a neutral-brightness check, its copy of the game's sky against the game's, and the game's
+//               sky beside the overhaul's per view and time (Sky.cs).
 // Every change it makes is undone in Restore (and the runner puts the copy's saves back).
 using System;
 using System.Collections;
@@ -31,7 +33,7 @@ namespace GraphicsOverhaulSelfTest
 
         private void Awake()
         {
-            _mode = Config.Bind("SelfTest", "Mode", "probe", "probe, rig-island, rig-space or rig-arcade");
+            _mode = Config.Bind("SelfTest", "Mode", "probe", "probe, rig-island, rig-space, rig-arcade or sky");
             ModCameras.Added += c => Info($"camera added: id {c.LocalPlayerId}, layer {LayerMask.LayerToName(c.PlayerLayer)}, ModWorld.Kind {ModWorld.Kind}, active scene '{SceneManager.GetActiveScene().name}', in ambient trigger {c.InAmbientTrigger}");
             ModCameras.Removed += c => Info($"camera removed: id {c.LocalPlayerId}, ModWorld.Kind {ModWorld.Kind}");
             ModWorld.Loaded += k => Info($"world loaded: {k}, active scene '{SceneManager.GetActiveScene().name}', cameras All {ModCameras.All.Count} Count {ModCameras.Count}");
@@ -48,6 +50,10 @@ namespace GraphicsOverhaulSelfTest
             yield return Shot("menu-vanilla");
         }
 
+        // The kit runs all of WorldChecks inside one section with this limit, so it must cover the longest mode; each mode has
+        // its own limit inside.
+        protected override float SectionLimit => 1800f;
+
         protected override IEnumerator WorldChecks()
         {
             Info($"mode {_mode.Value}");
@@ -56,6 +62,8 @@ namespace GraphicsOverhaulSelfTest
                 case "probe": yield return Guard("probe", Probe(), 1100f); break;
                 case "rig-island": yield return Guard("rig island", RigIsland(), 1500f); break;
                 case "rig-space": yield return Guard("rig space", RigSpace(), 900f); break;
+                case "sky": yield return Guard("sky", SkyTest(), 1400f); break;
+                case "clouds": yield return Guard("clouds", CloudsTest(), 1750f); break;
                 default: Skip($"mode {_mode.Value}", "not written yet"); break;
             }
         }

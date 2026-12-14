@@ -95,6 +95,8 @@ namespace GraphicsOverhaulSelfTest
                 ch.SetPlayerPositionAndRotation(stand + Vector3.up * 0.15f, ch.GetPlayerTransform().rotation, true);
                 float settled = 0;
                 yield return Settle(new List<PlayerController> { pc }, 20f, s => settled = s);
+                ch = Player1() ? Player1().GetPlayerCharacter() : null;   // a fall can respawn the character
+                if (!ch) { Check("rig: player 1 still has a character after the move", false); yield break; }
                 var p = ch.GetPlayerTransform().position;
                 Info($"rig: moved to ({stand.x:0},{stand.y:0},{stand.z:0}), now at ({p.x:0.0},{p.y:0.0},{p.z:0.0}), still after {settled:0.0} s");
             }
@@ -123,7 +125,10 @@ namespace GraphicsOverhaulSelfTest
         /// <summary>The views of one spot at the given times, each saved as spot-time.png.</summary>
         private IEnumerator ShootSpot(Spot s, float[] times, string suffix = "")
         {
-            yield return MoveTo(s.Stand, ground: !s.Interior);
+            var stand = s.Stand;
+            // Inside, stand on the floor under the eye (a ray from far above would land on the roof).
+            if (s.Interior && Physics.Raycast(s.Eye, Vector3.down, out var floor, 30f, ~0, QueryTriggerInteraction.Ignore)) stand = floor.point;
+            yield return MoveTo(stand, ground: !s.Interior);
             var eye = s.Eye;
             if (s.Interior) eye = InsideAmbient(s.Name, eye);
             yield return Pin(eye, s.Look);
@@ -134,6 +139,7 @@ namespace GraphicsOverhaulSelfTest
             foreach (var t in times)
             {
                 if (ModTime.HasCycle) yield return SetTimeAndWait(t);
+                NeutralLuts();   // pictures at the colours drawn, whatever the copy's Brightness and Contrast
                 Info($"rig {s.Name} t{t:0}: in ambient trigger {ModCameras.All.FirstOrDefault()?.InAmbientTrigger}, ambient {RenderSettings.ambientMode} {C(RenderSettings.ambientSkyColor)}");
                 yield return Shot($"{s.Name}-t{t:000}{suffix}");
                 if (_withLook) { yield return LookOn(); yield return Shot($"{s.Name}-t{t:000}{suffix}-look"); LookOff(); yield return Frames(5); }

@@ -22,7 +22,7 @@ namespace GraphicsOverhaulSelfTest
         private PostProcessProfile LookProfile(ModCamera c)
         {
             var p = ScriptableObject.CreateInstance<PostProcessProfile>();
-            bool hdr = c.Camera && c.Camera.allowHDR;
+            bool hdr = _hdrForced || (c.Camera && c.Camera.allowHDR);   // the rig forces HDR after the camera is added
             var bl = p.AddSettings<Bloom>();
             bl.enabled.Override(true);
             // LDR clips at 1, so its threshold has to sit below 1; HDR can keep sunlit white out of it.

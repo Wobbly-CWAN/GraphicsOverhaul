@@ -16,6 +16,11 @@
     <KitDll Condition="'$(KitDll)' == ''">$(MSBuildThisFileDirectory)../../ModdingToolkit/src/ModdingToolkit.Testing/bin/Release/net472/ModdingToolkit.Testing.dll</KitDll>
   </PropertyGroup>
 
+  <!-- The shader test bundle (sky mode), embedded when run.sh passes -p:ShaderBundle=<file>; Sky.cs skips the shader parts without it. -->
+  <ItemGroup Condition="'$(ShaderBundle)' != '' and Exists('$(ShaderBundle)')">
+    <EmbeddedResource Include="$(ShaderBundle)" LogicalName="go-shadertest" />
+  </ItemGroup>
+
   <Target Name="NeedGameDir" BeforeTargets="ResolveAssemblyReferences" Condition="'$(WobblyLifeDir)' == ''">
     <Error Text="Pass -p:WobblyLifeDir=&lt;game copy&gt; (a game copy with Wobbly Life_EOS_Data)." />
   </Target>
@@ -36,5 +41,6 @@
     <Reference Include="Rewired_Core" HintPath="$(GameManaged)/Rewired_Core.dll" Private="false" />
     <Reference Include="Unity.Postprocessing.Runtime" HintPath="$(GameManaged)/Unity.Postprocessing.Runtime.dll" Private="false" />
     <Reference Include="UnityEngine.UI" HintPath="$(GameManaged)/UnityEngine.UI.dll" Private="false" />
+    <Reference Include="SimpleLUT" HintPath="$(GameManaged)/SimpleLUT.dll" Private="false" />
   </ItemGroup>
 </Project>

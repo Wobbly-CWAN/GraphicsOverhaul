@@ -37,6 +37,12 @@
     <Reference Include="Unity.Postprocessing.Runtime" HintPath="$(WobblyLifeDir)/Wobbly Life_Data/Managed/Unity.Postprocessing.Runtime.dll" Private="false" />
   </ItemGroup>
 
+  <!-- The shader bundle (Shaders/, built with Unity 2022.3.62f2, the game's version). CI can't build it, so for now it's
+       passed in: -p:ModShaders=<path to graphicsoverhaul-shaders>. Without it the mod runs and leaves the game's sky alone. -->
+  <ItemGroup Condition="'$(ModShaders)' != '' and Exists('$(ModShaders)')">
+    <EmbeddedResource Include="$(ModShaders)" LogicalName="graphicsoverhaul-shaders" />
+  </ItemGroup>
+
   <!-- Opt-in copy into the game: needs BOTH -p:WobblyLifeDir=... and -p:DeployToGame=true. -->
   <Target Name="DeployToGame" AfterTargets="Build" Condition="'$(DeployToGame)' == 'true' And '$(WobblyLifeDir)' != ''">
     <ItemGroup>
