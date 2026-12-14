@@ -4,7 +4,7 @@
 # plugins and config, and copies the log and screenshots out.
 #
 # Usage: [env...] GraphicsOverhaulSelfTest/run.sh <mode> [exe]
-#   mode  probe | rig-island | rig-space | rig-arcade | sky | clouds | judge | split | console | light-a | light-a2 | explore
+#   mode  probe | rig-island | rig-space | rig-arcade | sky | clouds | judge | split | console | light-a | light-a2 | light-c | explore
 #         (written as [SelfTest] Mode; light-* modes run the game at 1280x720 in a window, set by the test plugin)
 #   exe   "Wobbly Life_EOS.exe" (default) or "Wobbly Life.exe"
 # Env (local.env at the repo root, or the environment):
@@ -12,6 +12,7 @@
 #   KIT            ModdingToolkit.Testing.dll built at the toolkit tag the mod needs (v0.4.1)
 #   GAME_REF_COPY  the game copy the test compiles against
 #   SHADER_BUNDLE  the shader test bundle to embed (sky mode; built by the Unity 2022.3.62f2 test project), optional
+#   LIGHT_BUNDLE   the lighting test bundle to embed (light-c; BuildBundle.BuildLight in the same project), optional
 #   MOD_SHADERS    another shader bundle to embed instead of Shaders/Built/graphicsoverhaul-shaders (look-dev builds), optional
 #   EXTRA_PLUGINS  more plugins beside the mod, ';'-separated <folder>=<dll> (explore: the Cheats Menu for time and weather)
 #   SELFTEST_CFG   more [SelfTest] lines, '\n'-separated (judge: 'TraceScale = 0.5' runs the edge re-trace at 1280x720)
@@ -23,7 +24,7 @@ repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 . "$repo/local.env"
 mode="${1:?usage: run.sh <mode> [exe]}"
 exe="${2:-Wobbly Life_EOS.exe}"
-case "$mode" in probe|rig-island|rig-space|rig-arcade|sky|clouds|judge|split|console|light-a|light-a2|explore) ;; *) echo "unknown mode '$mode'" >&2; exit 2 ;; esac
+case "$mode" in probe|rig-island|rig-space|rig-arcade|sky|clouds|judge|split|console|light-a|light-a2|light-c|explore) ;; *) echo "unknown mode '$mode'" >&2; exit 2 ;; esac
 tk_repo="${TOOLKIT_REPO:?set TOOLKIT_REPO in local.env}"
 kit="${KIT:?set KIT in local.env: ModdingToolkit.Testing.dll built at the toolkit v0.4.1 tag}"
 ref="${GAME_REF_COPY:?set GAME_REF_COPY in local.env}"
@@ -33,7 +34,7 @@ tk_dll="${TK:-$HOME/.nuget/packages/wobblycwan.moddingtoolkit/0.4.3/lib/net472/M
 
 dotnet build "$repo/GraphicsOverhaul/GraphicsOverhaul.csproj" -c Release -v q -nologo ${MOD_SHADERS:+-p:ModShaders="$MOD_SHADERS"} || exit 1
 dotnet build "$repo/GraphicsOverhaulSelfTest/GraphicsOverhaulSelfTest.csproj" -c Release -v q -nologo \
-  -p:WobblyLifeDir="$ref" -p:ToolkitDll="$tk_dll" -p:KitDll="$kit" -p:ShaderBundle="${SHADER_BUNDLE:-}" || exit 1
+  -p:WobblyLifeDir="$ref" -p:ToolkitDll="$tk_dll" -p:KitDll="$kit" -p:ShaderBundle="${SHADER_BUNDLE:-}" -p:LightBundle="${LIGHT_BUNDLE:-}" || exit 1
 mod_dll="$repo/GraphicsOverhaul/bin/Release/net472/GraphicsOverhaul.dll"
 st_dll="$repo/GraphicsOverhaulSelfTest/bin/Release/net472/GraphicsOverhaulSelfTest.dll"
 

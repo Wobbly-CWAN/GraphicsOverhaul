@@ -20,6 +20,10 @@
   <ItemGroup Condition="'$(ShaderBundle)' != '' and Exists('$(ShaderBundle)')">
     <EmbeddedResource Include="$(ShaderBundle)" LogicalName="go-shadertest" />
   </ItemGroup>
+  <!-- The lighting test bundle (mode light-c), embedded when run.sh passes -p:LightBundle=<file>. -->
+  <ItemGroup Condition="'$(LightBundle)' != '' and Exists('$(LightBundle)')">
+    <EmbeddedResource Include="$(LightBundle)" LogicalName="go-lighttest" />
+  </ItemGroup>
 
   <Target Name="NeedGameDir" BeforeTargets="ResolveAssemblyReferences" Condition="'$(WobblyLifeDir)' == ''">
     <Error Text="Pass -p:WobblyLifeDir=&lt;game copy&gt; (a game copy with Wobbly Life_EOS_Data)." />

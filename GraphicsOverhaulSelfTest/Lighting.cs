@@ -47,6 +47,7 @@ namespace GraphicsOverhaulSelfTest
         private float _sunScale = 1f;      // the sun's intensity times this (0: the "no sun" reference)
         private float _fogEnd = -1f, _farClip = -1f;
         private Light _waterSun;           // T4's fallback: an uncookied copy of the sun that lights only the water's layers
+        private RenderTexture _uniformCookie;  // T4's control: an all-1 cookie
 
         private bool _lightHooked;
         private readonly Dictionary<Camera, CommandBuffer> _composeCbs = new Dictionary<Camera, CommandBuffer>();
@@ -254,56 +255,116 @@ namespace GraphicsOverhaulSelfTest
             Graphics.Blit(_checkerTex, _cookie);
         }
 
+        /// <summary>64x64 samples of the frame's green channel over a region (y from the bottom), the channel that carries most
+        /// of the sea's sun.</summary>
+        private static IEnumerator FrameGreens(float x0, float x1, float y0, float y1, Action<float[]> got)
+        {
+            Texture2D shot = null;
+            yield return Capture(t => shot = t);
+            var g = new float[64 * 64];
+            for (int i = 0; i < 64; i++)
+                for (int j = 0; j < 64; j++)
+                    g[i * 64 + j] = shot.GetPixel((int)((x0 + (x1 - x0) * (i + 0.5f) / 64f) * shot.width), (int)((y0 + (y1 - y0) * (j + 0.5f) / 64f) * shot.height)).g;
+            UnityEngine.Object.Destroy(shot);
+            got(g);
+        }
+
+        /// <summary>Per sample, how much of the sun's share a state keeps: (state - no sun) / (as is - no sun), over the samples
+        /// where the sun's share is above 0.1. Returns the median, the share above 0.7 and the share below 0.45.</summary>
+        private static (float median, float high, float low, int n) Kept(float[] asIs, float[] noSun, float[] state)
+        {
+            var k = new List<float>();
+            for (int i = 0; i < asIs.Length; i++)
+            {
+                float share = asIs[i] - noSun[i];
+                if (share > 0.1f) k.Add((state[i] - noSun[i]) / share);
+            }
+            if (k.Count == 0) return (0, 0, 0, 0);
+            k.Sort();
+            return (k[k.Count / 2], k.Count(x => x > 0.7f) / (float)k.Count, k.Count(x => x < 0.45f) / (float)k.Count, k.Count);
+        }
+
+        private static string KeptText((float median, float high, float low, int n) k) => $"median {k.median:0.00}, above 0.7 {k.high:P0}, below 0.45 {k.low:P0} ({k.n} samples)";
+
+        /// <summary>Forward water under a cookied sun, per pixel. States: as is, a uniform (all 1) cookie, the checker cookie, the
+        /// checker with the sun masked off the Water layer, no sun, and the two-light fallback (checker sun masked off Water plus an
+        /// uncookied copy that lights only Water). The near sea, bottom 40% of the frame.</summary>
         private IEnumerator CookieWater()
         {
             var sun = ModTime.Sun;
             if (!sun) { Check("T4: the sun light exists", false); yield break; }
             EnsureCookie();
+            if (!_uniformCookie)
+            {
+                var white = new Texture2D(4, 4, TextureFormat.RGBA32, false, true) { hideFlags = HideFlags.HideAndDontSave };
+                white.SetPixels(Enumerable.Repeat(Color.white, 16).ToArray()); white.Apply(false);
+                _uniformCookie = new RenderTexture(4, 4, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear) { name = "GO selftest uniform cookie", hideFlags = HideFlags.HideAndDontSave, wrapMode = TextureWrapMode.Repeat };
+                _uniformCookie.Create();
+                Graphics.Blit(white, _uniformCookie);
+                UnityEngine.Object.Destroy(white);
+            }
             Texture sunCookie0 = sun.cookie; float sunSize0 = sun.cookieSize; int sunMask0 = sun.cullingMask;
             _restore.Add(() => { if (sun) { sun.cookie = sunCookie0; sun.cookieSize = sunSize0; sun.cullingMask = sunMask0; } });
             bool ok = false;
             yield return SeaView(r => ok = r);
             if (!ok) yield break;
-            // Three looks at the sea: as is, with the sun cookied, with no sun at all.
-            Color w0 = default, w1 = default, w2 = default, w3 = default;
-            float sd0 = 0, sd1 = 0;
-            yield return FrameRegion(Full, SeaX0, SeaX1, SeaY0, SeaY1, c => w0 = c);
-            yield return FrameSpread(SeaX0, SeaX1, SeaY0, SeaY1, (m, sd) => sd0 = sd);
-            sun.cookie = _cookie; sun.cookieSize = 24f;
+
+            // What's under the view: the colliders straight down, and the water renderers whose bounds hold the point.
+            var cam = ModCameras.All.FirstOrDefault()?.Camera;
+            if (cam && Physics.Raycast(cam.transform.position, cam.transform.forward, out var look, 500f, ~0, QueryTriggerInteraction.Collide))
+                Info($"T4 water: the view's centre hits '{look.collider.name}' (layer {LayerMask.LayerToName(look.collider.gameObject.layer)}) at y {look.point.y:0.0}");
+            if (cam)
+            {
+                var p = cam.transform.position + cam.transform.forward * 40f;
+                var hits = Physics.RaycastAll(new Vector3(p.x, 300f, p.z), Vector3.down, 600f, ~0, QueryTriggerInteraction.Collide);
+                Info($"T4 water: colliders under ({p.x:0},{p.z:0}): {string.Join(", ", hits.OrderByDescending(h => h.point.y).Select(h => $"'{h.collider.name}' ({LayerMask.LayerToName(h.collider.gameObject.layer)}) y {h.point.y:0.0}"))}");
+                var under = UnityEngine.Object.FindObjectsOfType<Renderer>().Where(r => r && r.enabled && r.bounds.min.x <= p.x && r.bounds.max.x >= p.x && r.bounds.min.z <= p.z && r.bounds.max.z >= p.z && r.bounds.max.y < 50f)
+                    .Select(r => $"'{r.name}' ({LayerMask.LayerToName(r.gameObject.layer)}, {(r.sharedMaterial && r.sharedMaterial.shader ? r.sharedMaterial.shader.name : "?")}, top {r.bounds.max.y:0.0})").Take(12);
+                Info($"T4 water: renderers over that point: {string.Join(", ", under)}");
+            }
+
+            const float X0 = 0.15f, X1 = 0.85f, Y0 = 0.05f, Y1 = 0.45f;
+            int waterMask = LayerMask.GetMask("Water");
+            float[] a = null, u = null, c = null, m = null, z = null, f = null;
+            yield return FrameGreens(X0, X1, Y0, Y1, g => a = g);
+            sun.cookie = _uniformCookie; sun.cookieSize = 24f;
             yield return Frames(20);
-            yield return FrameRegion(Full, SeaX0, SeaX1, SeaY0, SeaY1, c => w1 = c);
-            yield return FrameSpread(SeaX0, SeaX1, SeaY0, SeaY1, (m, sd) => sd1 = sd);
+            yield return FrameGreens(X0, X1, Y0, Y1, g => u = g);
+            yield return Shot("light-a2-sea-uniform-cookie");
+            sun.cookie = _cookie;
+            yield return Frames(20);
+            yield return FrameGreens(X0, X1, Y0, Y1, g => c = g);
             yield return Shot("light-a2-sea-sun-cookie");
-            sun.cookie = sunCookie0;
+            sun.cullingMask = sunMask0 & ~waterMask;
+            yield return Frames(20);
+            yield return FrameGreens(X0, X1, Y0, Y1, g => m = g);
+            yield return Shot("light-a2-sea-cookie-water-masked");
+            sun.cookie = sunCookie0; sun.cullingMask = sunMask0;
             _sunScale = 0f;
             yield return Frames(20);
-            yield return FrameRegion(Full, SeaX0, SeaX1, SeaY0, SeaY1, c => w2 = c);
+            yield return FrameGreens(X0, X1, Y0, Y1, g => z = g);
             yield return Shot("light-a2-sea-no-sun");
             _sunScale = 1f;
             yield return Frames(20);
-            float share = Rgb4(w0) - Rgb4(w2);
-            float lost = (Rgb4(w0) - Rgb4(w1)) / Mathf.Max(1e-4f, share);
-            Info($"T4 water: the sea as is {C(w0)}, sun cookied {C(w1)} (spread {sd0:0.000} -> {sd1:0.000}), no sun {C(w2)}: the sun's share {share:0.000}, the cookie takes {lost:0.00} of it " +
-                 "(about 1: the water lost its sun; about 0.5 with more spread: the checker shows on the water; about 0: unaffected)");
-            if (share < 0.02f) { Info("T4 water: inconclusive: the sun barely lights this water"); yield break; }
-            Check("T4 (expected to fail on the desk reading): forward water keeps its sun under a cookied sun", lost < 0.6f, $"the cookie takes {lost:0.00} of the sun's share");
-            if (lost < 0.6f) yield break;
-            // The fallback: the cookied sun leaves out the water's layers, an uncookied copy lights only them.
-            int waterMask = 0;
-            foreach (var r in UnityEngine.Object.FindObjectsOfType<Renderer>())
-                if (r && r.sharedMaterial && r.sharedMaterial.shader && r.sharedMaterial.shader.name.IndexOf("Water", StringComparison.OrdinalIgnoreCase) >= 0 && LayerMask.LayerToName(r.gameObject.layer) == "Water")
-                    waterMask |= 1 << r.gameObject.layer;
+            // The fallback: the checker sun leaves out the Water layer, an uncookied copy lights only it.
             var go = new GameObject("GraphicsOverhaul selftest water sun");
             _waterSun = go.AddComponent<Light>();
             _waterSun.type = LightType.Directional; _waterSun.shadows = LightShadows.None; _waterSun.cullingMask = waterMask;
             sun.cookie = _cookie; sun.cullingMask = sunMask0 & ~waterMask;
             yield return Frames(20);
-            yield return FrameRegion(Full, SeaX0, SeaX1, SeaY0, SeaY1, c => w3 = c);
+            yield return FrameGreens(X0, X1, Y0, Y1, g => f = g);
             yield return Shot("light-a2-sea-cookie-plus-water-sun");
             sun.cookie = sunCookie0; sun.cullingMask = sunMask0;
             UnityEngine.Object.Destroy(go); _waterSun = null;
-            Info($"T4 fallback: the sea with the cookied sun masked off the Water layer and an uncookied copy on it: {C(w3)} (as is {C(w0)})");
-            Check("T4 fallback: the water keeps its sun through a second, uncookied directional on its layer", Dist(w3, w0) < 0.03f, $"off by {Dist(w3, w0):0.000}");
+            yield return Frames(10);
+
+            var ku = Kept(a, z, u); var kc = Kept(a, z, c); var km = Kept(a, z, m); var kf = Kept(a, z, f);
+            Info($"T4 water, kept share of the sun per sample: uniform cookie {KeptText(ku)}; checker {KeptText(kc)}; checker with the sun off Water {KeptText(km)}; fallback {KeptText(kf)}");
+            if (ku.n < 500) { Info("T4 water: inconclusive: the sun barely lights this view"); yield break; }
+            Info($"T4 water: {(ku.median < 0.8f ? "a uniform cookie already costs the water its sun: the cookied sun leaves ForwardBase, as the desk reading said" : "a uniform cookie keeps the water's sun")}; " +
+                 $"{(kc.high > 0.25f && kc.low > 0.25f ? "the checker shows on the water" : "no sunlit checker on the water")}; " +
+                 $"{(Mathf.Abs(km.median - kc.median) < 0.05f ? "masking the sun off Water changes nothing, so what's left is from below the water" : "masking the sun off Water changes it")}");
+            Check("T4 fallback: with the cookied sun off the Water layer and an uncookied copy on it, the water keeps its full sun", kf.median > 0.85f && kf.low < 0.1f, KeptText(kf));
         }
 
         private IEnumerator RainThinning()
@@ -508,7 +569,7 @@ namespace GraphicsOverhaulSelfTest
                 foreach (var kv in _composeCbs) if (kv.Key) kv.Key.RemoveCommandBuffer(CameraEvent.BeforeReflections, kv.Value);
                 foreach (var kv in _composeCbs) kv.Value.Release();
                 _composeCbs.Clear();
-                foreach (var r in new[] { _copyBefore, _copyAfter, _copyG3, _cube, _cookie }) if (r) { r.Release(); UnityEngine.Object.Destroy(r); }
+                foreach (var r in new[] { _copyBefore, _copyAfter, _copyG3, _cube, _cookie, _uniformCookie }) if (r) { r.Release(); UnityEngine.Object.Destroy(r); }
                 if (_cubeTex) UnityEngine.Object.Destroy(_cubeTex);
                 if (_checkerTex) UnityEngine.Object.Destroy(_checkerTex);
                 if (_waterSun) UnityEngine.Object.Destroy(_waterSun.gameObject);
