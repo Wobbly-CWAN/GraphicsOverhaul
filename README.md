@@ -16,6 +16,12 @@ Still to come, in this order: softer lighting and shadows, colours that work wit
 - Needs [ModdingToolkit](https://github.com/Wobbly-CWAN/ModdingToolkit) 0.4.3 or later.
 - Local only: it changes how this PC draws the game, so it's fine in any online session. Other players see their own sky.
 
+## Known issues
+
+- Where the edges of two cloud lobes cross, small steps can show, most visibly along the flat bases of an overcast.
+- `Low` quality keeps a few hard notches along cloud edges at high resolutions.
+- Split-screen hasn't been tried yet.
+
 ## Settings
 
 In `BepInEx/config/cwan.graphicsoverhaul.cfg`, or in game with a configuration manager:
