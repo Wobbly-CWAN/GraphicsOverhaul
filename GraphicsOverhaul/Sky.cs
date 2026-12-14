@@ -252,7 +252,7 @@ namespace GraphicsOverhaul
         }
 
         /// <summary>Exposure by the sun's height in degrees: brighter through dusk, the blue hour and the night, so they read
-        /// as evening light and a navy night rather than black. Tuned with scratch/graphics-overhaul/scripts/skypreview.py.</summary>
+        /// as evening light and a navy night rather than black.</summary>
         internal static float Exposure(float sunElevation)
         {
             float[] e = { -90f, -18f, -10f, -4f, 2f, 15f, 90f };

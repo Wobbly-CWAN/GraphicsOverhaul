@@ -1,4 +1,4 @@
-// GraphicsOverhaulSelfTest: the overhaul's step 0 probe and look-dev rig (docs: knowledge/mods/graphics-overhaul.md, "Order of work").
+// GraphicsOverhaulSelfTest: the overhaul's in-game probe, screenshot rig and look checks (modes: see the README).
 // Never released. One mode per run ([SelfTest] Mode, written by run.sh):
 //   probe       facts the v0.1 plan needs: rendering path and tier, ambient and sky state, light probes, Trilight per camera,
 //               same-frame volume blending, bloom with HDR on and off, the sky band, GPU time at 1 and 2 cameras.
