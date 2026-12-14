@@ -36,8 +36,7 @@ namespace GraphicsOverhaul
             switch (verb)
             {
                 case "auto":
-                    _moods.Hold(null, out _);
-                    for (int i = 0; i < _moods.Pinned.Length; i++) _moods.Pinned[i] = null;
+                    _moods.Release();
                     call.Reply("Back to the weather's own sky" + (now ? "." : ", blending in over about a minute."));
                     break;
                 case "mood":
@@ -61,7 +60,8 @@ namespace GraphicsOverhaul
                     break;
                 }
                 case "next":
-                    call.Reply($"Blending into the next kind of sky for this weather (about 3 minutes): {NextMood()}.");
+                    if (_moods.Held != null) { call.Reply($"Let go of '{_moods.Held}'."); _moods.Hold(null, out _); }
+                    call.Reply($"Blending into the next kind of sky for this weather (about 3 minutes): {NextMood()}. clouds auto lets go.");
                     break;
                 default:
                 {
@@ -91,8 +91,9 @@ namespace GraphicsOverhaul
                        $"Weather {Weather}, sky: {MoodKind}.");
             call.Reply("Now: " + string.Join(", ", CloudSky.PinNames.Select((p, i) => $"{p} {Value(m, i):0.##}")) + ".");
             var pins = CloudSky.PinNames.Select((p, i) => _moods.Pinned[i] is float v ? $"{p} {v:0.##}" : null).Where(x => x != null).ToList();
-            if (_moods.Held != null || pins.Count > 0)
-                call.Reply("From the console: " + string.Join(", ", new[] { _moods.Held != null ? $"kind '{_moods.Held}'" : null }.Where(x => x != null).Concat(pins)) + " (clouds auto lets go).");
+            var kinds = new[] { _moods.Held != null ? $"kind '{_moods.Held}'" : null, _moods.Stepped != null ? $"stepped to '{_moods.Stepped}'" : null }.Where(x => x != null);
+            if (kinds.Any() || pins.Count > 0)
+                call.Reply("From the console: " + string.Join(", ", kinds.Concat(pins)) + " (clouds auto lets go).");
             call.Reply(Usage);
         }
 

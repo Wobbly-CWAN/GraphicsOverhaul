@@ -103,6 +103,27 @@ namespace GraphicsOverhaul
         Kind? _held;
         static readonly string[] WeatherNames = { "clear weather", "light fog", "heavy fog", "rain", "storm" };
 
+        /// <summary>The kind <see cref="Next"/> last stepped to, for the current weather, or null.</summary>
+        public string Stepped
+        {
+            get
+            {
+                if (_pins.Count == 0) return null;
+                var table = Table[(int)_weather];
+                return table[_pins[_pins.Count - 1].Kind % table.Length].Name;
+            }
+        }
+
+        /// <summary>Lets go of everything set by hand: the held kind, pinned values and <see cref="Next"/>'s picks. The
+        /// weather picks the sky again (the drawn sky eases there).</summary>
+        public void Release()
+        {
+            _held = null;
+            for (int i = 0; i < Pinned.Length; i++) Pinned[i] = null;
+            _pins.Clear();
+            _browse = -1;
+        }
+
         /// <summary>Every kind of sky, by weather, for the console.</summary>
         public static string KindList()
         {

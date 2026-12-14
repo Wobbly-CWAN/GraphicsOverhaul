@@ -68,9 +68,19 @@ namespace GraphicsOverhaulSelfTest
             yield return Hold("CONSOLE: clouds mood clear now");
             yield return Shot("console-clear");
 
+            var moods = clouds.GetType().GetField("_moods", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).GetValue(clouds);
+            string Held() => (string)moods.GetType().GetProperty("Held").GetValue(moods);
+            string Stepped() => (string)moods.GetType().GetProperty("Stepped").GetValue(moods);
+            lines = Run("clouds next");
+            Check("console: 'clouds next' while a kind is held lets go of it and steps", Held() == null && Stepped() != null && lines.Any(l => l.Contains("Let go of 'clear'")), $"held {Held() ?? "none"}, stepped {Stepped() ?? "none"}; {string.Join(" | ", lines)}");
+            lines = Run("clouds");
+            Check("console: the status shows the stepped kind and the pins", lines.Any(l => l.StartsWith("From the console") && l.Contains("stepped to") && l.Contains("wind 60")), string.Join(" | ", lines));
+
             Run("clouds auto now");
             yield return Frames(5);
             Check("console: 'clouds auto now' gives the sky back to the weather", !Kind().Contains("(held)") && !Kind().Contains("pinned") && F("Wind") < 59f, $"{Kind()}, wind {F("Wind"):0.0}");
+            lines = Run("clouds");
+            Check("console: after 'clouds auto' nothing from the console is left", Held() == null && Stepped() == null && !lines.Any(l => l.StartsWith("From the console")), $"held {Held() ?? "none"}, stepped {Stepped() ?? "none"}; {string.Join(" | ", lines)}");
             Unpin();
         }
 
