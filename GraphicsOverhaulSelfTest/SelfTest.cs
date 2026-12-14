@@ -5,6 +5,7 @@
 //   rig-*       fixed-view screenshots per scene kind (filled in from scene-access.md).
 //   sky         the mod's sky: a neutral-brightness check, its copy of the game's sky against the game's, and the game's
 //               sky beside the overhaul's per view and time (Sky.cs).
+//   light-a     the lighting plan's run A: the hooks the lighting foundation rests on, at 1280x720 (Lighting.cs).
 // Every change it makes is undone in Restore (and the runner puts the copy's saves back).
 using System;
 using System.Collections;
@@ -36,6 +37,14 @@ namespace GraphicsOverhaulSelfTest
         {
             _mode = Config.Bind("SelfTest", "Mode", "probe", "probe, rig-island, rig-space, rig-arcade or sky");
             _traceScale = Config.Bind("SelfTest", "TraceScale", 0f, "judge: force the sphere trace's scale (0.5 runs the edge re-trace on a small window); 0 keeps the mod's");
+            if (_mode.Value.StartsWith("light", StringComparison.Ordinal))
+            {
+                // Lighting runs stay at 1280x720 (the GPU is the owner's desktop's): after the game applies its saved resolution,
+                // and once now in case it already has. The copy's Graphics.sav isn't touched.
+                new HarmonyLib.Harmony(Guid).Patch(HarmonyLib.AccessTools.Method(typeof(SaveGraphicsData), nameof(SaveGraphicsData.PostLoad)),
+                    postfix: new HarmonyLib.HarmonyMethod(typeof(SelfTest), nameof(ResolutionPostfix)));
+                ResolutionPostfix();
+            }
             ModCameras.Added += c => Info($"camera added: id {c.LocalPlayerId}, layer {LayerMask.LayerToName(c.PlayerLayer)}, ModWorld.Kind {ModWorld.Kind}, active scene '{SceneManager.GetActiveScene().name}', in ambient trigger {c.InAmbientTrigger}");
             ModCameras.Removed += c => Info($"camera removed: id {c.LocalPlayerId}, ModWorld.Kind {ModWorld.Kind}");
             ModWorld.Loaded += k => Info($"world loaded: {k}, active scene '{SceneManager.GetActiveScene().name}', cameras All {ModCameras.All.Count} Count {ModCameras.Count}");
@@ -69,6 +78,7 @@ namespace GraphicsOverhaulSelfTest
                 case "judge": yield return Guard("judge", JudgeTest(), 2600f); break;
                 case "split": yield return Guard("split", SplitTest(), 600f); break;
                 case "console": yield return Guard("console", ConsoleTest(), 400f); break;
+                case "light-a": yield return Guard("light-a", LightA(), 1700f); break;
                 case "explore":   // the owner plays: no checks, nothing touched; the run ends when the game is closed
                     Info("explore: free play with the mod on; close the game when done; F9 logs the view and saves a shot, F10 moves the sky on to its next mood");
                     float labelUntil = 0f;

@@ -43,5 +43,6 @@
     <Reference Include="Unity.Postprocessing.Runtime" HintPath="$(GameManaged)/Unity.Postprocessing.Runtime.dll" Private="false" />
     <Reference Include="UnityEngine.UI" HintPath="$(GameManaged)/UnityEngine.UI.dll" Private="false" />
     <Reference Include="SimpleLUT" HintPath="$(GameManaged)/SimpleLUT.dll" Private="false" />
+    <Reference Include="FMODUnity" HintPath="$(GameManaged)/FMODUnity.dll" Private="false" />
   </ItemGroup>
 </Project>

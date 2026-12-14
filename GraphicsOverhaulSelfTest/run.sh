@@ -4,7 +4,8 @@
 # plugins and config, and copies the log and screenshots out.
 #
 # Usage: [env...] GraphicsOverhaulSelfTest/run.sh <mode> [exe]
-#   mode  probe | rig-island | rig-space | rig-arcade | sky | clouds   (written as [SelfTest] Mode)
+#   mode  probe | rig-island | rig-space | rig-arcade | sky | clouds | judge | split | console | light-a | explore
+#         (written as [SelfTest] Mode; light-* modes run the game at 1280x720 in a window, set by the test plugin)
 #   exe   "Wobbly Life_EOS.exe" (default) or "Wobbly Life.exe"
 # Env (local.env at the repo root, or the environment):
 #   TOOLKIT_REPO   the ModdingToolkit checkout (its runner is used)
@@ -22,7 +23,7 @@ repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 . "$repo/local.env"
 mode="${1:?usage: run.sh <mode> [exe]}"
 exe="${2:-Wobbly Life_EOS.exe}"
-case "$mode" in probe|rig-island|rig-space|rig-arcade|sky|clouds|judge|split|console|explore) ;; *) echo "unknown mode '$mode'" >&2; exit 2 ;; esac
+case "$mode" in probe|rig-island|rig-space|rig-arcade|sky|clouds|judge|split|console|light-a|explore) ;; *) echo "unknown mode '$mode'" >&2; exit 2 ;; esac
 tk_repo="${TOOLKIT_REPO:?set TOOLKIT_REPO in local.env}"
 kit="${KIT:?set KIT in local.env: ModdingToolkit.Testing.dll built at the toolkit v0.4.1 tag}"
 ref="${GAME_REF_COPY:?set GAME_REF_COPY in local.env}"
