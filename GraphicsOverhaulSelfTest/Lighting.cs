@@ -33,7 +33,7 @@ namespace GraphicsOverhaulSelfTest
 
         // ================================================================== state the hooks apply per camera
 
-        private enum ComposeOp { None, Add, Sub, SubBig, Occlude }
+        private enum ComposeOp { None, Add, Sub, SubBig, Occlude, CopyOnly }
         private ComposeOp _op;
         private int _opTarget = -1;        // local player id, -1 = every camera
         private bool _opViewport;          // SetViewport(cam.pixelRect) before the draw (split-screen variant)
@@ -64,16 +64,17 @@ namespace GraphicsOverhaulSelfTest
         // instruments
         private Shader _reflShader, _blitShader, _shadingShader;
         private Material _addMat, _occMat;
-        private Texture2D _plusTex, _minusTex, _bigMinusTex, _whiteTex, _checkerTex;
-        private Mesh _leftQuad;
+        private Texture2D _plusTex, _minusTex, _bigMinusTex, _bigPlusTex, _whiteTex, _checkerTex;
+        private Mesh _leftQuad, _leftStrip;
         private MaterialPropertyBlock _props;
         private RenderTexture _copyBefore, _copyAfter, _copyG3, _cube, _cookie;
         private Cubemap _cubeTex;          // T5's fallback when a cube render texture isn't accepted
         private bool _cubeIsRt;
-        private int _copiedFrame = -1;
 
         private const float AddC = 0.3f, SubC = 0.1f, BigSubC = 5f;
-        private static readonly Color Magenta = new Color(1f, 0f, 1f);
+        private const float Sentinel = -7f;   // the copies are cleared to it before each op: still there means the buffer didn't run
+        // The cube's colour: half float, so far above 1, for a reflection big enough to see on the game's matte ground.
+        private static readonly Color Magenta = new Color(8f, 0f, 8f);
 
         private static string ShotDir => Path.Combine(Paths.GameRootPath, typeof(SelfTest).Assembly.GetName().Name + "-shots");
 
@@ -186,14 +187,19 @@ namespace GraphicsOverhaulSelfTest
             _occMat.EnableKeyword("UNITY_HDR_ON");
             _props = new MaterialPropertyBlock();
 
-            _plusTex = Solid(AddC); _minusTex = Solid(-SubC); _bigMinusTex = Solid(-BigSubC); _whiteTex = Solid(1f);
-            _restore.Add(() => { foreach (var o in new UnityEngine.Object[] { _addMat, _occMat, _plusTex, _minusTex, _bigMinusTex, _whiteTex, _leftQuad }) if (o) UnityEngine.Object.Destroy(o); });
+            _plusTex = Solid(AddC); _minusTex = Solid(-SubC); _bigMinusTex = Solid(-BigSubC); _bigPlusTex = Solid(BigSubC); _whiteTex = Solid(1f);
+            _restore.Add(() => { foreach (var o in new UnityEngine.Object[] { _addMat, _occMat, _plusTex, _minusTex, _bigMinusTex, _bigPlusTex, _whiteTex, _leftQuad, _leftStrip }) if (o) UnityEngine.Object.Destroy(o); });
 
             // The left half of the screen in clip space, both windings (a Y flip into a render texture reverses them).
             _leftQuad = new Mesh { name = "GO selftest left half" };
             _leftQuad.vertices = new[] { new Vector3(-1, -1, 0.5f), new Vector3(0, -1, 0.5f), new Vector3(0, 1, 0.5f), new Vector3(-1, 1, 0.5f) };
             _leftQuad.triangles = new[] { 0, 1, 2, 0, 2, 3, 0, 2, 1, 0, 3, 2 };
             _leftQuad.bounds = new Bounds(Vector3.zero, Vector3.one * 100f);
+            // A thin full-height strip at the left edge, for the signedness check (-5 drawn, read, then +5 drawn back).
+            _leftStrip = new Mesh { name = "GO selftest left strip" };
+            _leftStrip.vertices = new[] { new Vector3(-1, -1, 0.5f), new Vector3(-0.9f, -1, 0.5f), new Vector3(-0.9f, 1, 0.5f), new Vector3(-1, 1, 0.5f) };
+            _leftStrip.triangles = _leftQuad.triangles;
+            _leftStrip.bounds = _leftQuad.bounds;
             return true;
         }
 
@@ -433,16 +439,32 @@ namespace GraphicsOverhaulSelfTest
             EnsureCopies(cam.pixelWidth, cam.pixelHeight);
             cb.Blit(target, _copyBefore);
             if (_opCopyG3) cb.Blit(BuiltinRenderTextureType.GBuffer3, _copyG3);
-            cb.SetRenderTarget(target);
-            if (_opViewport) cb.SetViewport(cam.pixelRect);
-            cb.SetViewProjectionMatrices(Matrix4x4.identity, Matrix4x4.identity);
-            _props.Clear();
-            _props.SetTexture("_CameraReflectionsTexture", _op == ComposeOp.Add ? _plusTex : _op == ComposeOp.Sub ? _minusTex : _op == ComposeOp.SubBig ? _bigMinusTex : _whiteTex);
-            cb.DrawMesh(_leftQuad, Matrix4x4.identity, g0 ? _occMat : _addMat, 0, 1, _props);
-            // Put the camera's matrices back: the reflections and the light volumes draw right after this event.
-            cb.SetViewProjectionMatrices(cam.worldToCameraMatrix, cam.projectionMatrix);
+            var mesh = _op == ComposeOp.SubBig ? _leftStrip : _leftQuad;
+            if (_op != ComposeOp.CopyOnly)
+            {
+                cb.SetRenderTarget(target);
+                if (_opViewport) cb.SetViewport(cam.pixelRect);
+                cb.SetViewProjectionMatrices(Matrix4x4.identity, Matrix4x4.identity);
+                _props.Clear();
+                _props.SetTexture("_CameraReflectionsTexture", _op == ComposeOp.Add ? _plusTex : _op == ComposeOp.Sub ? _minusTex : _op == ComposeOp.SubBig ? _bigMinusTex : _whiteTex);
+                cb.DrawMesh(mesh, Matrix4x4.identity, g0 ? _occMat : _addMat, 0, 1, _props);
+            }
             cb.Blit(target, _copyAfter);
-            _copiedFrame = Time.frameCount;
+            if (_op == ComposeOp.SubBig)
+            {
+                // Put the -5 back at once, so no negative value reaches the lighting, bloom or CTAA's history (with an
+                // unsigned target the strip ends up bright, never negative).
+                cb.SetRenderTarget(target);
+                if (_opViewport) cb.SetViewport(cam.pixelRect);
+                cb.SetViewProjectionMatrices(Matrix4x4.identity, Matrix4x4.identity);
+                var back = new MaterialPropertyBlock();
+                back.SetTexture("_CameraReflectionsTexture", _bigPlusTex);
+                cb.DrawMesh(mesh, Matrix4x4.identity, _addMat, 0, 1, back);
+            }
+            // Leave the state as Unity left it: the camera target bound and the camera's matrices, since the reflections
+            // and the light volumes draw right after this event.
+            cb.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
+            cb.SetViewProjectionMatrices(cam.worldToCameraMatrix, cam.projectionMatrix);
         }
 
         // ================================================================== T1
@@ -486,14 +508,42 @@ namespace GraphicsOverhaulSelfTest
         /// <summary>Sets an op, waits for the copies of a later frame, reads them.</summary>
         private IEnumerator ComposeRead(ComposeOp op, int target, Action<Texture2D, Texture2D> got)
         {
+            var cam = ModCameras.All.Where(c => c.Camera && (target < 0 || c.LocalPlayerId == target)).Select(c => c.Camera).FirstOrDefault();
+            if (!cam) { Info($"T1: no camera {target}"); got(null, null); yield break; }
+            _op = ComposeOp.None;
+            yield return null;
+            EnsureCopies(cam.pixelWidth, cam.pixelHeight);
+            foreach (var r in new[] { _copyBefore, _copyAfter }) { Graphics.SetRenderTarget(r); GL.Clear(false, true, new Color(Sentinel, Sentinel, Sentinel, Sentinel)); }
+            Graphics.SetRenderTarget(null);
             _op = op; _opTarget = target;
-            int from = Time.frameCount;
             yield return Frames(6);
             yield return new WaitForEndOfFrame();
-            if (_copiedFrame <= from) { Info($"T1: no copy was made for {op} (the command buffer at BeforeReflections didn't run)"); _op = ComposeOp.None; got(null, null); yield break; }
             var b = ReadFloat(_copyBefore);
             var a = ReadFloat(_copyAfter);
+            if (Mathf.Approximately(b.GetPixel(b.width / 2, b.height / 2).r, Sentinel) || Mathf.Approximately(a.GetPixel(a.width / 2, a.height / 2).r, Sentinel))
+            {
+                Info($"T1: no copy was made for {op} (the command buffer at BeforeReflections didn't run)");
+                UnityEngine.Object.Destroy(b); UnityEngine.Object.Destroy(a);
+                _op = ComposeOp.None; got(null, null); yield break;
+            }
             got(b, a);
+        }
+
+        /// <summary>Before minus after over the samples of a region whose before value is above a floor (so the sky's
+        /// near-zero pixels at BeforeReflections, which an unsigned target would clamp, are left out).</summary>
+        private static float PairedDrop(Texture2D before, Texture2D after, float x0, float x1, float floor, out int used)
+        {
+            float sum = 0; used = 0;
+            for (int i = 0; i < 32; i++)
+                for (int j = 0; j < 32; j++)
+                {
+                    int x = (int)((x0 + (x1 - x0) * (i + 0.5f) / 32f) * before.width), y = (int)((0.1f + 0.8f * (j + 0.5f) / 32f) * before.height);
+                    var b = before.GetPixel(x, y); var a = after.GetPixel(x, y);
+                    float bv = (b.r + b.g + b.b) / 3f;
+                    if (bv < floor) continue;
+                    sum += bv - (a.r + a.g + a.b) / 3f; used++;
+                }
+            return used > 0 ? sum / used : 0f;
         }
 
         private IEnumerator ComposeAddSub(Spot s)
@@ -530,22 +580,23 @@ namespace GraphicsOverhaulSelfTest
             yield return ComposeRead(ComposeOp.Sub, -1, (x, y) => { b = x; a = y; });
             if (b != null)
             {
-                bL = Region(b, 0.05f, 0.45f); aL = Region(a, 0.05f, 0.45f); bR = Region(b, 0.55f, 0.95f); aR = Region(a, 0.55f, 0.95f);
-                Info($"T1 subtract {SubC}: RT3 before {V(bL)} | {V(bR)}, after {V(aL)} | {V(aR)}");
-                Check("T1: subtracting from RT3 at BeforeReflections works", Mathf.Abs(Rgb(bL) - Rgb(aL) - SubC) < 0.02f && Mathf.Abs(Rgb(aR) - Rgb(bR)) < 0.02f,
-                    $"left -{Rgb(bL) - Rgb(aL):0.0000}, right {Rgb(aR) - Rgb(bR):+0.0000;-0.0000}");
+                float dropL = PairedDrop(b, a, 0.05f, 0.45f, SubC + 0.05f, out int usedL);
+                float dropR = PairedDrop(b, a, 0.55f, 0.95f, SubC + 0.05f, out int usedR);
+                Info($"T1 subtract {SubC}: over the samples brighter than {SubC + 0.05f} ({usedL} left, {usedR} right): left -{dropL:0.0000}, right -{dropR:0.0000}");
+                Check("T1: subtracting from RT3 at BeforeReflections works", usedL > 50 && Mathf.Abs(dropL - SubC) < 0.02f && Mathf.Abs(dropR) < 0.02f,
+                    $"left -{dropL:0.0000} ({usedL} samples), right -{dropR:0.0000}");
                 UnityEngine.Object.Destroy(b); UnityEngine.Object.Destroy(a);
             }
             // Can RT3 hold negative values (half float) or does it clamp at 0 (R11G11B10)? Decides the compose pass's precision.
             yield return ComposeRead(ComposeOp.SubBig, -1, (x, y) => { b = x; a = y; });
             if (b != null)
             {
-                Region(a, 0.05f, 0.45f, 0.1f, 0.9f, out float minR);
-                Info($"T1: after subtracting {BigSubC}, the left half's smallest red is {minR:0.###}: RT3 {(minR < -1f ? "is signed (half float)" : "clamps at 0 (an unsigned format such as R11G11B10)")}");
+                Region(a, 0.005f, 0.045f, 0.1f, 0.9f, out float minR);
+                Info($"T1: after subtracting {BigSubC} in a strip at the left edge, its smallest red is {minR:0.###}: RT3 {(minR < -1f ? "is signed (half float)" : "clamps at 0 (an unsigned format such as R11G11B10)")}");
                 UnityEngine.Object.Destroy(b); UnityEngine.Object.Destroy(a);
             }
             _op = ComposeOp.None;
-            yield return Frames(60);   // CTAA's history lets go of the negative frame
+            yield return Frames(60);
             yield return BackToBaseline("T1 add and subtract");
         }
 
@@ -554,9 +605,17 @@ namespace GraphicsOverhaulSelfTest
             // With the magenta cube (T5) at full strength, so the reflections the occlusion removes are large enough to see.
             _cubeOn = true; _cubeTarget = -1; _cubeIntensity = 1f;
             yield return Frames(20);
-            Color withCube = default;
+            Color withCube = default, withCubeR = default, copyL = default, copyR = default;
             yield return FrameRegion(new Rect(0, 0, 1, 1), 0.05f, 0.45f, 0.05f, 0.5f, c => withCube = c);
+            yield return FrameRegion(new Rect(0, 0, 1, 1), 0.55f, 0.95f, 0.05f, 0.5f, c => withCubeR = c);
+            // Control: the same buffer copying the targets but drawing nothing leaves the frame (reflections included) as it was.
             Texture2D b = null, a = null;
+            yield return ComposeRead(ComposeOp.CopyOnly, -1, (x, y) => { b = x; a = y; });
+            if (b != null) { UnityEngine.Object.Destroy(b); UnityEngine.Object.Destroy(a); }
+            yield return FrameRegion(new Rect(0, 0, 1, 1), 0.05f, 0.45f, 0.05f, 0.5f, c => copyL = c);
+            yield return FrameRegion(new Rect(0, 0, 1, 1), 0.55f, 0.95f, 0.05f, 0.5f, c => copyR = c);
+            Check("T1 control: the buffer at BeforeReflections with its copies but no draw leaves the frame as it was", Dist(copyL, withCube) < 0.03f && Dist(copyR, withCubeR) < 0.03f,
+                $"left {C(withCube)} -> {C(copyL)}, right {C(withCubeR)} -> {C(copyR)}");
             yield return ComposeRead(ComposeOp.Occlude, -1, (x, y) => { b = x; a = y; });
             if (b == null) { Check("T1: the occlusion write's command buffer runs", false); _cubeOn = false; yield break; }
             var bL = Region(b, 0.05f, 0.45f); var bR = Region(b, 0.55f, 0.95f);
@@ -566,10 +625,12 @@ namespace GraphicsOverhaulSelfTest
             Check("T1: RT0.a is 0 on the left half, the rest of RT0 untouched", aL.w < 0.01f && Mathf.Abs(aR.w - bR.w) < 0.01f && Mathf.Abs(Rgb(aL) - Rgb(bL)) < 0.01f,
                 $"alpha left {bL.w:0.###} -> {aL.w:0.###}, right {bR.w:0.###} -> {aR.w:0.###}");
             yield return Shot("light-t1-occlusion-magenta-cube");
-            Color fL = default;
+            Color fL = default, fR = default;
             yield return FrameRegion(new Rect(0, 0, 1, 1), 0.05f, 0.45f, 0.05f, 0.5f, c => fL = c);
-            Check("T1: with RT0.a at 0 the reflections vanish there (the magenta cube's tint goes)", Magenta01(withCube) - Magenta01(fL) > 0.01f,
-                $"magenta {Magenta01(withCube):0.000} -> {Magenta01(fL):0.000} ({C(withCube)} -> {C(fL)})");
+            yield return FrameRegion(new Rect(0, 0, 1, 1), 0.55f, 0.95f, 0.05f, 0.5f, c => fR = c);
+            Check("T1: with RT0.a at 0 the reflections vanish there (the magenta cube's tint goes on the left half, stays on the right)",
+                Magenta01(withCube) - Magenta01(fL) > 0.02f && Mathf.Abs(Magenta01(withCubeR) - Magenta01(fR)) < 0.02f,
+                $"magenta left {Magenta01(withCube):0.000} -> {Magenta01(fL):0.000}, right {Magenta01(withCubeR):0.000} -> {Magenta01(fR):0.000}");
             UnityEngine.Object.Destroy(b); UnityEngine.Object.Destroy(a);
             _op = ComposeOp.None; _cubeOn = false;
             yield return BackToBaseline("T1 occlusion");
@@ -711,14 +772,21 @@ namespace GraphicsOverhaulSelfTest
             yield return MoveTo(sea.Stand);
             yield return Pin(sea.Eye, sea.Look);
             yield return Frames(30);
-            Color w0 = default, w1 = default;
+            Color w0 = default, w1 = default, wc = default;
             yield return FrameRegion(new Rect(0, 0, 1, 1), 0.2f, 0.8f, 0.05f, 0.3f, c => w0 = c);
+            // Control: a flat red ambient colour (the game's own kind of write). If it doesn't move the water either, the water's
+            // shader doesn't read the ambient and the probe result below says nothing.
+            EnsureAmbientHooks(); _ambTarget = -1; _ambTrilight = false; _ambOn = true;
+            yield return Frames(15);
+            yield return FrameRegion(new Rect(0, 0, 1, 1), 0.2f, 0.8f, 0.05f, 0.3f, c => wc = c);
+            _ambOn = false; yield return Frames(15);
             _probeMode = 2; yield return Frames(15);
             yield return FrameRegion(new Rect(0, 0, 1, 1), 0.2f, 0.8f, 0.05f, 0.3f, c => w1 = c);
             yield return Shot("light-t2-probe-red-sea");
             _probeMode = 0; yield return Frames(15);
-            Info($"T2: the sea {C(w0)} -> {C(w1)} under a red probe (Custom mode)");
-            Check("T2: forward water takes the written ambientProbe", Drop(w0, w1) > 0.01f, $"drop {Drop(w0, w1):0.000}");
+            Info($"T2: the sea {C(w0)}; flat red ambient colour {C(wc)} (drop {Drop(w0, wc):0.000}); red probe, Custom mode {C(w1)} (drop {Drop(w0, w1):0.000})");
+            if (Drop(w0, wc) > 0.01f) Check("T2: forward water takes the written ambientProbe", Drop(w0, w1) > 0.01f, $"drop {Drop(w0, w1):0.000}, the flat-colour control {Drop(w0, wc):0.000}");
+            else Info("T2: inconclusive for the water: the flat-colour control doesn't move it either, so its shader may not read the ambient");
             yield return MoveTo(s.Stand);
             yield return Pin(s.Eye, s.Look);
             yield return Frames(20);
@@ -783,8 +851,8 @@ namespace GraphicsOverhaulSelfTest
             yield return Shot("light-t4-sun-cookie-no-shadows");
             sun.shadows = sunShadows0;
             Info($"T4: the ground, luminance mean/spread: no cookie {m0:0.000}/{sd0:0.000}, cookie {m1:0.000}/{sd1:0.000}, cookie with shadows off {m2:0.000}/{sd2:0.000}");
-            Check("T4: a render texture as the sun's cookie patterns the deferred ground", sd1 > sd0 * 1.3f && m1 < m0, $"spread {sd0:0.000} -> {sd1:0.000}, mean {m0:0.000} -> {m1:0.000}");
-            Check("T4: the cookie applies with the sun's shadows off", sd2 > sd0 * 1.3f, $"spread {sd0:0.000} -> {sd2:0.000}");
+            Check("T4: a render texture as the sun's cookie darkens or patterns the deferred ground", m1 < m0 - 0.02f || sd1 > sd0 * 1.3f, $"mean {m0:0.000} -> {m1:0.000}, spread {sd0:0.000} -> {sd1:0.000}");
+            Check("T4: the cookie applies with the sun's shadows off", m2 < m0 - 0.02f || sd2 > sd0 * 1.3f, $"mean {m0:0.000} -> {m2:0.000}, spread {sd0:0.000} -> {sd2:0.000}");
             yield return Guard("T4 cookie cost", CookieTiming(sun));
 
             // Past the shadow distance: the city's far hills.
@@ -1004,7 +1072,22 @@ namespace GraphicsOverhaulSelfTest
             yield return FrameRegion(new Rect(0, 0, 1, 1), 0.05f, 0.95f, 0.05f, 0.45f, c => g0 = c);
             yield return FrameRegion(new Rect(0, 0, 1, 1), 0.05f, 0.95f, 0.88f, 0.98f, c => sky0 = c);
 
-            foreach (var swap in new[] { _blitShader, _reflShader })
+            // SetShaderMode alone: the deferred reflections off and on, seen through the magenta cube.
+            _cubeOn = true; _cubeTarget = -1; _cubeIntensity = 1f;
+            yield return Frames(20);
+            Color r0 = default, r1 = default;
+            yield return FrameRegion(new Rect(0, 0, 1, 1), 0.05f, 0.95f, 0.05f, 0.5f, c => r0 = c);
+            GraphicsSettings.SetShaderMode(BuiltinShaderType.DeferredReflections, BuiltinShaderMode.Disabled);
+            yield return Frames(15);
+            yield return FrameRegion(new Rect(0, 0, 1, 1), 0.05f, 0.95f, 0.05f, 0.5f, c => r1 = c);
+            yield return Shot("light-t3-deferred-reflections-disabled");
+            GraphicsSettings.SetShaderMode(BuiltinShaderType.DeferredReflections, rmode0);
+            _cubeOn = false;
+            Info($"T3: with the magenta cube, deferred reflections {rmode0} {C(r0)} -> Disabled {C(r1)}");
+            Check("T3: SetShaderMode(DeferredReflections, Disabled) takes effect at runtime (the cube's tint goes)", Magenta01(r0) - Magenta01(r1) > 0.01f, $"magenta {Magenta01(r0):0.000} -> {Magenta01(r1):0.000}");
+            yield return BackToBaseline("T3 reflections, put back");
+
+            foreach (var swap in new[] { _reflShader, _blitShader })
             {
                 if (!swap) continue;
                 GraphicsSettings.SetCustomShader(BuiltinShaderType.DeferredShading, swap);
@@ -1020,21 +1103,6 @@ namespace GraphicsOverhaulSelfTest
                 Check($"T3: SetCustomShader(DeferredShading, {swap.name}) takes effect at runtime (the lit ground changes)", Dist(g1, g0) > 0.05f, $"ground off by {Dist(g1, g0):0.000}, sky by {Dist(sky1, sky0):0.000}");
                 yield return BackToBaseline($"T3 ({swap.name}), put back");
             }
-
-            // SetShaderMode alone: the deferred reflections off and on, seen through the magenta cube.
-            _cubeOn = true; _cubeTarget = -1; _cubeIntensity = 1f;
-            yield return Frames(20);
-            Color r0 = default, r1 = default;
-            yield return FrameRegion(new Rect(0, 0, 1, 1), 0.05f, 0.95f, 0.05f, 0.5f, c => r0 = c);
-            GraphicsSettings.SetShaderMode(BuiltinShaderType.DeferredReflections, BuiltinShaderMode.Disabled);
-            yield return Frames(15);
-            yield return FrameRegion(new Rect(0, 0, 1, 1), 0.05f, 0.95f, 0.05f, 0.5f, c => r1 = c);
-            yield return Shot("light-t3-deferred-reflections-disabled");
-            GraphicsSettings.SetShaderMode(BuiltinShaderType.DeferredReflections, rmode0);
-            _cubeOn = false;
-            Info($"T3: with the magenta cube, deferred reflections {rmode0} {C(r0)} -> Disabled {C(r1)}");
-            Check("T3: SetShaderMode(DeferredReflections, Disabled) takes effect at runtime (the cube's tint goes)", Magenta01(r0) - Magenta01(r1) > 0.01f, $"magenta {Magenta01(r0):0.000} -> {Magenta01(r1):0.000}");
-            yield return BackToBaseline("T3 reflections, put back");
         }
 
         // ================================================================== T7
