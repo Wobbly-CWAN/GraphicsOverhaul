@@ -1,0 +1,13 @@
+bin/
+obj/
+*.user
+.vs/
+.idea/
+*.nupkg
+artifacts/
+
+# Machine settings and test output
+local.env
+runs/
+*.log
+*.out

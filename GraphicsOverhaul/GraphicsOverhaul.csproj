@@ -1,0 +1,48 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net472</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <!-- The DLL file name must equal the assembly name (BepInEx Chainloader constraint). -->
+    <AssemblyName>GraphicsOverhaul</AssemblyName>
+    <RootNamespace>GraphicsOverhaul</RootNamespace>
+    <Product>GraphicsOverhaul</Product>
+    <Version>0.0.1</Version>
+    <!-- Used by BepInEx.PluginInfoProps to generate MyPluginInfo. -->
+    <BepInExPluginGuid>cwan.graphicsoverhaul</BepInExPluginGuid>
+    <BepInExPluginName>Graphics Overhaul</BepInExPluginName>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);1591</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <!-- BepInEx.Core and UnityEngine.Modules come in through the toolkit package. Pinned to the minimum the mod declares
+         (BepInDependency and the netkan), so nothing newer than 0.4.1 is compiled against by accident. -->
+    <PackageReference Include="WobblyCWAN.ModdingToolkit" Version="0.4.1" />
+    <PackageReference Include="BepInEx.PluginInfoProps" Version="2.1.0" PrivateAssets="all" />
+    <PackageReference Include="BepInEx.Analyzers" Version="1.0.8" PrivateAssets="all" />
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+
+  <!-- The game's Post Processing v2 assembly, compile-time only, for building PostProcessProfiles. No game types:
+       everything game-specific goes through the toolkit. RefCheck covers these calls on every build. -->
+  <ItemGroup Condition="'$(WobblyLifeDir)' == ''">
+    <PackageReference Include="WobblyLife.GameLibs" Version="1.2.0" GeneratePathProperty="true" ExcludeAssets="all" PrivateAssets="all" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(WobblyLifeDir)' == ''">
+    <Reference Include="Unity.Postprocessing.Runtime" HintPath="$(PkgWobblyLife_GameLibs)/lib/Unity.Postprocessing.Runtime.dll" Private="false" />
+  </ItemGroup>
+  <!-- Or a local install: -p:WobblyLifeDir="C:\path\to\Wobbly Life". -->
+  <ItemGroup Condition="'$(WobblyLifeDir)' != ''">
+    <Reference Include="Unity.Postprocessing.Runtime" HintPath="$(WobblyLifeDir)/Wobbly Life_Data/Managed/Unity.Postprocessing.Runtime.dll" Private="false" />
+  </ItemGroup>
+
+  <!-- Opt-in copy into the game: needs BOTH -p:WobblyLifeDir=... and -p:DeployToGame=true. -->
+  <Target Name="DeployToGame" AfterTargets="Build" Condition="'$(DeployToGame)' == 'true' And '$(WobblyLifeDir)' != ''">
+    <ItemGroup>
+      <DeployFiles Include="$(OutDir)$(AssemblyName).dll;$(OutDir)$(AssemblyName).pdb;$(OutDir)$(AssemblyName).xml" />
+    </ItemGroup>
+    <Copy SourceFiles="@(DeployFiles)" DestinationFolder="$(WobblyLifeDir)/BepInEx/plugins/$(AssemblyName)" SkipUnchangedFiles="true" />
+  </Target>
+
+</Project>

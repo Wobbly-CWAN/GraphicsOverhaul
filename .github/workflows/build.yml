@@ -1,0 +1,23 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+    # Image and text changes don't need a build. Tag pushes ignore these filters, so releases still build.
+    paths-ignore: ['icon.*', 'screenshots/**', '*.md']
+  pull_request:
+    branches: [main]
+    paths-ignore: ['icon.*', 'screenshots/**', '*.md']
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    # Runs in repos created from the template, not in the template itself (see template-ci.yml).
+    if: github.repository != 'Wobbly-CWAN/mod-template'
+    uses: Wobbly-CWAN/.github/.github/workflows/mod-build.yml@main
+    with:
+      project: GraphicsOverhaul/GraphicsOverhaul.csproj
+      mod-id: GraphicsOverhaul

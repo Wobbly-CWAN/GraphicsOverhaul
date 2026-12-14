@@ -1,0 +1,40 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- In-game probe and look-dev rig for the Graphics Overhaul. Never released. Run through run.sh. -->
+  <PropertyGroup>
+    <TargetFramework>net472</TargetFramework>
+    <LangVersion>latest</LangVersion>
+    <AssemblyName>GraphicsOverhaulSelfTest</AssemblyName>
+    <RootNamespace>GraphicsOverhaulSelfTest</RootNamespace>
+    <Product>GraphicsOverhaulSelfTest</Product>
+    <Version>0.0.1</Version>
+    <Nullable>disable</Nullable>
+    <NoWarn>$(NoWarn);BepInEx001;1591</NoWarn>
+    <!-- Game files to compile against (read only): pass -p:WobblyLifeDir=<a game copy with Wobbly Life_EOS_Data> (run.sh passes GAME_REF_COPY). -->
+    <GameManaged>$(WobblyLifeDir)/Wobbly Life_EOS_Data/Managed</GameManaged>
+    <!-- The released toolkit the mod declares (NuGet 0.4.1), and the Testing kit built at the same tag (run.sh passes it). -->
+    <ToolkitDll Condition="'$(ToolkitDll)' == ''">$(NuGetPackageRoot)wobblycwan.moddingtoolkit/0.4.1/lib/net472/ModdingToolkit.dll</ToolkitDll>
+    <KitDll Condition="'$(KitDll)' == ''">$(MSBuildThisFileDirectory)../../ModdingToolkit/src/ModdingToolkit.Testing/bin/Release/net472/ModdingToolkit.Testing.dll</KitDll>
+  </PropertyGroup>
+
+  <Target Name="NeedGameDir" BeforeTargets="ResolveAssemblyReferences" Condition="'$(WobblyLifeDir)' == ''">
+    <Error Text="Pass -p:WobblyLifeDir=&lt;game copy&gt; (a game copy with Wobbly Life_EOS_Data)." />
+  </Target>
+
+  <ItemGroup>
+    <!-- Only so the toolkit's 0.4.1 package is in the NuGet cache for ToolkitDll; nothing from it is copied. -->
+    <PackageReference Include="WobblyCWAN.ModdingToolkit" Version="0.4.1" ExcludeAssets="all" PrivateAssets="all" />
+    <PackageReference Include="BepInEx.Core" Version="5.4.21" />
+    <PackageReference Include="UnityEngine.Modules" Version="2022.3.62" IncludeAssets="compile" />
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+    <PackageReference Include="BepInEx.AssemblyPublicizer.MSBuild" Version="0.4.3" PrivateAssets="all" ExcludeAssets="runtime" />
+    <Reference Include="ModdingToolkit" HintPath="$(ToolkitDll)" Private="false" />
+    <Reference Include="ModdingToolkit.Testing" HintPath="$(KitDll)" Private="false" />
+    <Reference Include="Game" HintPath="$(GameManaged)/Game.dll" Private="false" Publicize="true" />
+    <Reference Include="Space" HintPath="$(GameManaged)/Space.dll" Private="false" Publicize="true" />
+    <Reference Include="Utils" HintPath="$(GameManaged)/Utils.dll" Private="false" Publicize="true" />
+    <Reference Include="HawkNetworking" HintPath="$(GameManaged)/HawkNetworking.dll" Private="false" Publicize="true" />
+    <Reference Include="Rewired_Core" HintPath="$(GameManaged)/Rewired_Core.dll" Private="false" />
+    <Reference Include="Unity.Postprocessing.Runtime" HintPath="$(GameManaged)/Unity.Postprocessing.Runtime.dll" Private="false" />
+    <Reference Include="UnityEngine.UI" HintPath="$(GameManaged)/UnityEngine.UI.dll" Private="false" />
+  </ItemGroup>
+</Project>

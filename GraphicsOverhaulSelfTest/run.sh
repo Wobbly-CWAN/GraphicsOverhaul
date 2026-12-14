@@ -1,0 +1,36 @@
+#!/usr/bin/env bash
+# One unattended GraphicsOverhaulSelfTest run, through the toolkit's shared runner (tools/selftest/run.sh in the
+# ModdingToolkit checkout), which holds the prefix lock, refuses while a game runs, snapshots and restores saves,
+# plugins and config, and copies the log and screenshots out.
+#
+# Usage: [env...] GraphicsOverhaulSelfTest/run.sh <mode> [exe]
+#   mode  probe | rig-island | rig-space | rig-arcade   (written as [SelfTest] Mode)
+#   exe   "Wobbly Life_EOS.exe" (default) or "Wobbly Life.exe"
+# Env (local.env at the repo root, or the environment):
+#   TOOLKIT_REPO   the ModdingToolkit checkout (its runner is used)
+#   KIT            ModdingToolkit.Testing.dll built at the toolkit tag the mod needs (v0.4.1)
+#   GAME_REF_COPY  the game copy the test compiles against
+#   COPY, SLOT, TIMEOUT, OUT: passed through to the shared runner
+# The toolkit deployed for the run is the released 0.4.1 from the NuGet cache, not the checkout's working tree.
+set -u
+repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+[ -f "$repo/local.env" ] || { echo "Copy $repo/local.env.example to $repo/local.env and fill it in." >&2; exit 2; }
+. "$repo/local.env"
+mode="${1:?usage: run.sh <mode> [exe]}"
+exe="${2:-Wobbly Life_EOS.exe}"
+case "$mode" in probe|rig-island|rig-space|rig-arcade) ;; *) echo "unknown mode '$mode'" >&2; exit 2 ;; esac
+tk_repo="${TOOLKIT_REPO:?set TOOLKIT_REPO in local.env}"
+kit="${KIT:?set KIT in local.env: ModdingToolkit.Testing.dll built at the toolkit v0.4.1 tag}"
+ref="${GAME_REF_COPY:?set GAME_REF_COPY in local.env}"
+tk_dll="${TK:-$HOME/.nuget/packages/wobblycwan.moddingtoolkit/0.4.1/lib/net472/ModdingToolkit.dll}"
+[ -f "$tk_dll" ] || { echo "no toolkit DLL at $tk_dll (restore the mod once so NuGet fetches 0.4.1)" >&2; exit 2; }
+[ -f "$kit" ] || { echo "no Testing kit at $kit" >&2; exit 2; }
+
+dotnet build "$repo/GraphicsOverhaul/GraphicsOverhaul.csproj" -c Release -v q -nologo || exit 1
+dotnet build "$repo/GraphicsOverhaulSelfTest/GraphicsOverhaulSelfTest.csproj" -c Release -v q -nologo \
+  -p:WobblyLifeDir="$ref" -p:ToolkitDll="$tk_dll" -p:KitDll="$kit" || exit 1
+mod_dll="$repo/GraphicsOverhaul/bin/Release/net472/GraphicsOverhaul.dll"
+st_dll="$repo/GraphicsOverhaulSelfTest/bin/Release/net472/GraphicsOverhaulSelfTest.dll"
+
+TK="$tk_dll" KIT="$kit" PLUGINS="GraphicsOverhaul=$mod_dll" CFG="Mode = $mode" \
+  "$tk_repo/tools/selftest/run.sh" cwan.graphicsoverhaulselftest "$st_dll" "$exe"

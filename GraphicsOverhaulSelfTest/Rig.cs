@@ -1,0 +1,143 @@
+// The rig: fixed-view screenshots for the owner's contact sheets. The camera is pinned with a bare CameraFocusLookAt (the way the
+// game's TrailerMaker does it), the HUD is hidden, the clock is frozen, and the player stands near the view so its chunks load.
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Linq;
+using ModdingToolkit;
+using UnityEngine;
+
+namespace GraphicsOverhaulSelfTest
+{
+    public partial class SelfTest
+    {
+        /// <summary>One view: where the player stands (so chunks load), where the camera is and what it looks at.</summary>
+        private sealed class Spot
+        {
+            public string Name;
+            public Vector3 Stand, Eye, Look;
+            public bool Interior;   // stand as given (a ray from above would hit the roof) and check the camera is in an ambient area
+            public Spot(string name, Vector3 stand, Vector3 eye, Vector3 look, bool interior = false) { Name = name; Stand = stand; Eye = eye; Look = look; Interior = interior; }
+        }
+
+        private GameObject _focusGo;
+        private bool _withLook = true;   // after each vanilla shot, the same view with the quick look (Look.cs)
+
+        private static PlayerController Player1() =>
+            UnitySingleton<GameInstance>.Instance.GetPlayerControllers().FirstOrDefault(p => p && p.IsLocal() && p.GetLocalPlayerid() == 0);
+
+        /// <summary>Pins player 1's camera at eye, looking at look, with the HUD hidden. Undone by Unpin (and Restore).</summary>
+        private IEnumerator Pin(Vector3 eye, Vector3 look)
+        {
+            var pc = Player1();
+            if (!pc) { Check("rig: player 1 exists", false); yield break; }
+            if (_focusGo == null)
+            {
+                _focusGo = new GameObject("GraphicsOverhaulSelfTest camera focus");
+                _focusGo.AddComponent<CameraFocusLookAt>();   // bSmooth is off by default: the pose is set exactly every LateUpdate
+                _restore.Add(Unpin);
+            }
+            _focusGo.transform.SetPositionAndRotation(eye, Quaternion.LookRotation(look - eye, Vector3.up));
+            pc.SetOwnerCameraFocus(_focusGo.GetComponent<CameraFocusLookAt>());
+            pc.SetAllUIVisible(false);
+            yield return Frames(3);
+            var cam = ModCameras.All.FirstOrDefault(c => c.LocalPlayerId == 0)?.Camera;
+            float off = cam ? (cam.transform.position - eye).magnitude : -1f;
+            if (off < 0f || off > 0.05f) Info($"rig: camera is {off:0.00} m from the pinned eye");
+        }
+
+        private void Unpin()
+        {
+            var pc = Player1();
+            if (pc) { pc.SetOwnerCameraFocusPlayer(); pc.SetAllUIVisible(true); }
+            if (_focusGo != null) { UnityEngine.Object.Destroy(_focusGo); _focusGo = null; }
+        }
+
+        // TOOLKIT-GAP: teleport with a chunk and terrain wait, after CheatsMenu's Teleport.LoadAt and Go (no ModPlayer.Teleport in 0.4.1;
+        // a 0.5.0 candidate). The test stands the player on a spot it knows is ground, so the column search isn't needed.
+        private IEnumerator MoveTo(Vector3 stand, bool ground = true, float timeout = 30f)
+        {
+            var pc = Player1();
+            var ch = pc ? pc.GetPlayerCharacter() : null;
+            if (!ch) { Check("rig: player 1 has a character", false); yield break; }
+            var holder = new GameObject("GraphicsOverhaulSelfTest chunk loader");
+            holder.transform.position = new Vector3(stand.x, 0f, stand.z);
+            holder.AddComponent<WorldKeepChunkLoadedLock>();
+            try
+            {
+                var wm = UnityEngine.Object.FindObjectOfType<WorldManager>();
+                if (wm != null)
+                {
+                    var chunk = WorldManager.WorldToChunkSpace(new Vector3(stand.x, 0f, stand.z));
+                    if (wm.IsChunkValid(chunk))
+                    {
+                        float t0 = Time.realtimeSinceStartup;
+                        while (!wm.IsSceneChunkLoaded(chunk) && Time.realtimeSinceStartup - t0 <= timeout) yield return null;
+                    }
+                }
+                var tm = UnityEngine.Object.FindObjectOfType<WobblyTerrainManager>();
+                if (tm != null)
+                {
+                    yield return null;
+                    tm.UpdateTerrains();
+                    yield return null;
+                    float t1 = Time.realtimeSinceStartup;
+                    while (!tm.HasFinishedLoadingTerrain() && Time.realtimeSinceStartup - t1 <= timeout) yield return null;
+                }
+                if (ground)
+                {
+                    // Map icon heights aren't the ground: drop onto whatever is below.
+                    if (Physics.Raycast(new Vector3(stand.x, stand.y + 100f, stand.z), Vector3.down, out var hit, 400f, ~0, QueryTriggerInteraction.Ignore))
+                    { Info($"rig: ground under ({stand.x:0},{stand.z:0}) at y {hit.point.y:0.0} ('{hit.collider.name}'), icon said {stand.y:0}"); stand = hit.point; }
+                    else Info($"rig: no ground found under ({stand.x:0},{stand.z:0}); standing at the given height");
+                }
+                UnitySingleton<GameInstance>.Instance.ForceNoLoadingDelay();
+                ch.SetPlayerPositionAndRotation(stand + Vector3.up * 0.15f, ch.GetPlayerTransform().rotation, true);
+                float settled = 0;
+                yield return Settle(new List<PlayerController> { pc }, 20f, s => settled = s);
+                var p = ch.GetPlayerTransform().position;
+                Info($"rig: moved to ({stand.x:0},{stand.y:0},{stand.z:0}), now at ({p.x:0.0},{p.y:0.0},{p.z:0.0}), still after {settled:0.0} s");
+            }
+            finally { UnityEngine.Object.Destroy(holder, 2f); }
+        }
+
+        /// <summary>
+        /// The eye if it's already inside an AmbientTrigger (tested the way GameplayCameraAmbient does, a 0.01 sphere), else the
+        /// centre of the nearest loaded trigger collider. Logs what it found either way.
+        /// </summary>
+        private Vector3 InsideAmbient(string name, Vector3 eye)
+        {
+            bool Inside(Vector3 p) => Physics.OverlapSphere(p, 0.01f, int.MaxValue, QueryTriggerInteraction.Collide)
+                .Any(c => c && c.GetComponentInParent<AmbientTrigger>() != null);
+            if (Inside(eye)) { Info($"rig {name}: the planned eye is inside an ambient area"); return eye; }
+            var cols = UnityEngine.Object.FindObjectsOfType<AmbientTrigger>()
+                .SelectMany(t => t.GetComponentsInChildren<Collider>(true).Select(c => new { t, c }))
+                .OrderBy(x => (x.c.transform.position - eye).sqrMagnitude).Take(3).ToList();
+            Info($"rig {name}: the planned eye isn't inside an ambient area; nearest trigger colliders: " +
+                 string.Join("; ", cols.Select(x => $"'{x.t.name}' {x.c.GetType().Name} enabled {x.c.enabled && x.c.gameObject.activeInHierarchy} centre {x.c.bounds.center} size {x.c.bounds.size}")));
+            foreach (var x in cols)
+                if (x.c.enabled && Inside(x.c.bounds.center)) { Info($"rig {name}: using the centre of '{x.t.name}'"); return x.c.bounds.center; }
+            return eye;
+        }
+
+        /// <summary>The views of one spot at the given times, each saved as spot-time.png.</summary>
+        private IEnumerator ShootSpot(Spot s, float[] times, string suffix = "")
+        {
+            yield return MoveTo(s.Stand, ground: !s.Interior);
+            var eye = s.Eye;
+            if (s.Interior) eye = InsideAmbient(s.Name, eye);
+            yield return Pin(eye, s.Look);
+            yield return Wait(2f);   // streaming, LOD, the 0.5 s ambient tick and its fog blend
+            if (s.Interior)
+                Check($"rig {s.Name}: the pinned camera is inside an ambient area", ModCameras.All.FirstOrDefault(c => c.LocalPlayerId == 0)?.InAmbientTrigger == true,
+                      $"eye ({eye.x:0.0},{eye.y:0.0},{eye.z:0.0})");
+            foreach (var t in times)
+            {
+                if (ModTime.HasCycle) yield return SetTimeAndWait(t);
+                Info($"rig {s.Name} t{t:0}: in ambient trigger {ModCameras.All.FirstOrDefault()?.InAmbientTrigger}, ambient {RenderSettings.ambientMode} {C(RenderSettings.ambientSkyColor)}");
+                yield return Shot($"{s.Name}-t{t:000}{suffix}");
+                if (_withLook) { yield return LookOn(); yield return Shot($"{s.Name}-t{t:000}{suffix}-look"); LookOff(); yield return Frames(5); }
+            }
+        }
+    }
+}
