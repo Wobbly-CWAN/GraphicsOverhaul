@@ -102,7 +102,7 @@ Shader "Hidden/GraphicsOverhaul/SkyLut"
                     float lum = dot(haze, float3(0.2126, 0.7152, 0.0722));
                     // Rain and storm: a wet steel blue (the owner's storm-at-sea reference has 2.5x more blue than red in its
                     // distance; this is about 1.4x, kept lighter than the clouds over it: the owner asked for a slight blue).
-                    float3 grey = lum.xxx * 1.15 * lerp(float3(1, 1, 1), float3(0.82, 0.97, 1.15), saturate(_GOStorm * 1.4));
+                    float3 grey = lum.xxx * 1.15 * lerp(float3(1, 1, 1), float3(0.62, 0.84, 1.22), saturate(_GOStorm * 1.4));   // storms: a deep, wet blue
                     return float4(lerp(haze, grey, saturate(_GOOvercast) * 0.75), 1);
                 }
                 if (idx == GO_MISC_AMBIENT)

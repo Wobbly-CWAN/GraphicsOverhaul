@@ -1,0 +1,10 @@
+# Unity's own folders, and the copy of ../Shaders made by tools/build-shaders.sh
+Library/
+Logs/
+Temp/
+UserSettings/
+Bundles/
+Assets/GraphicsOverhaul/
+Assets/GraphicsOverhaul.meta
+*.csproj
+*.sln

@@ -28,12 +28,14 @@ namespace GraphicsOverhaulSelfTest
         public const string Guid = "cwan.graphicsoverhaulselftest";
 
         private ConfigEntry<string> _mode;
+        private ConfigEntry<float> _traceScale;
         private readonly List<IDisposable> _undo = new List<IDisposable>();
         private readonly List<Action> _restore = new List<Action>();
 
         private void Awake()
         {
             _mode = Config.Bind("SelfTest", "Mode", "probe", "probe, rig-island, rig-space, rig-arcade or sky");
+            _traceScale = Config.Bind("SelfTest", "TraceScale", 0f, "judge: force the sphere trace's scale (0.5 runs the edge re-trace on a small window); 0 keeps the mod's");
             ModCameras.Added += c => Info($"camera added: id {c.LocalPlayerId}, layer {LayerMask.LayerToName(c.PlayerLayer)}, ModWorld.Kind {ModWorld.Kind}, active scene '{SceneManager.GetActiveScene().name}', in ambient trigger {c.InAmbientTrigger}");
             ModCameras.Removed += c => Info($"camera removed: id {c.LocalPlayerId}, ModWorld.Kind {ModWorld.Kind}");
             ModWorld.Loaded += k => Info($"world loaded: {k}, active scene '{SceneManager.GetActiveScene().name}', cameras All {ModCameras.All.Count} Count {ModCameras.Count}");
@@ -52,7 +54,7 @@ namespace GraphicsOverhaulSelfTest
 
         // The kit runs all of WorldChecks inside one section with this limit, so it must cover the longest mode; each mode has
         // its own limit inside.
-        protected override float SectionLimit => 1800f;
+        protected override float SectionLimit => _mode != null && _mode.Value == "explore" ? 6 * 3600f : 1800f;
 
         protected override IEnumerator WorldChecks()
         {
@@ -64,6 +66,36 @@ namespace GraphicsOverhaulSelfTest
                 case "rig-space": yield return Guard("rig space", RigSpace(), 900f); break;
                 case "sky": yield return Guard("sky", SkyTest(), 1400f); break;
                 case "clouds": yield return Guard("clouds", CloudsTest(), 1750f); break;
+                case "judge": yield return Guard("judge", JudgeTest(), 2600f); break;
+                case "explore":   // the owner plays: no checks, nothing touched; the run ends when the game is closed
+                    Info("explore: free play with the mod on; close the game when done; F9 logs the view and saves a shot, F10 moves the sky on to its next mood");
+                    float labelUntil = 0f;
+                    for (int mark = 1; ; )
+                    {
+                        yield return null;
+                        if (_judgeLabel != null && Time.unscaledTime > labelUntil) _judgeLabel = null;
+                        if (Input.GetKeyDown(KeyCode.F10))
+                        {
+                            var c10 = ModField("_clouds");
+                            var kind = c10?.GetType().GetMethod("NextMood")?.Invoke(c10, null);
+                            Info($"explore: blending into the next mood: {kind}");
+                            _judgeLabel = $"NEXT SKY: {kind} (about 3 minutes)";
+                            labelUntil = Time.unscaledTime + 6f;
+                            continue;
+                        }
+                        if (!Input.GetKeyDown(KeyCode.F9)) continue;
+                        if (_judgeLabel != null) { _judgeLabel = null; yield return Frames(2); }
+                        // Everything look-dev needs to draw the same frame, so a frame the owner reports can be rebuilt.
+                        var clouds = ModField("_clouds");
+                        string name = $"mark{mark++:00}";
+                        if (clouds != null)
+                        {
+                            LogCamera(clouds, name);
+                            var t = clouds.GetType();
+                            Info($"judge {name} sky: weather {t.GetProperty("Weather")?.GetValue(clouds)} mood {t.GetProperty("MoodKind")?.GetValue(clouds)}: {t.GetProperty("Mood")?.GetValue(clouds)} time of day {ModTime.TimeOfDay:0.00}");
+                        }
+                        yield return Shot(name);
+                    }
                 default: Skip($"mode {_mode.Value}", "not written yet"); break;
             }
         }

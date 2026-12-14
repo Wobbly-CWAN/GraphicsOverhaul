@@ -20,8 +20,9 @@ namespace GraphicsOverhaulSelfTest
         // Density, size, height, storminess, overcast (CloudSky.Mood's constructor).
         private static readonly (string Name, float[] Mood)[] CloudMoods =
         {
-            ("fair", new[] { 0.18f, 1f, 0.9f, 0f, 0f }),
-            ("cloudy", new[] { 0.6f, 1.15f, 1.1f, 0f, 0f }),
+            // Height 1: it now scales the towers in fair weather too, and the owner approved the look at 1.
+            ("fair", new[] { 0.18f, 1f, 1f, 0f, 0f }),
+            ("cloudy", new[] { 0.6f, 1.15f, 1f, 0f, 0f }),
             ("overcast", new[] { 0.5f, 1f, 1f, 0f, 1f }),
             ("storm", new[] { 0.9f, 1.45f, 1.2f, 1f, 0.75f }),
         };
@@ -36,7 +37,7 @@ namespace GraphicsOverhaulSelfTest
             _skyMode = SkyModeEntry();
             var clouds = ModField("_clouds");
             var enabled = ModConfig("Clouds", "Enabled");
-            var res = ModConfig("Clouds", "Resolution");
+            var res = ModConfig("Clouds", "Quality");
             Check("clouds: the mod is loaded with its clouds and their settings", _skyMode != null && clouds != null && enabled != null && res != null);
             if (_skyMode == null || clouds == null || enabled == null || res == null) yield break;
             bool ready = (bool)Prop(clouds, "Ready");
@@ -46,7 +47,7 @@ namespace GraphicsOverhaulSelfTest
             _restore.Add(() => { _skyMode.SetSerializedValue(modeWas); enabled.SetSerializedValue(enWas); res.SetSerializedValue(resWas); Force(clouds, null); });
             _skyMode.SetSerializedValue("Overhaul");
             enabled.SetSerializedValue("true");
-            res.SetSerializedValue("Half");
+            res.SetSerializedValue("Medium");
             // Order 1 runs after the mod's hooks (order 0): the light player 1's camera renders with.
             _undo.Add(ModCameras.OnBeforeRender(this, "clouds light probe", c =>
             {
@@ -69,7 +70,7 @@ namespace GraphicsOverhaulSelfTest
 
             // 2. Cost, at the village at noon with the cloudy mood.
             yield return Guard("clouds: frame time", CloudTiming(clouds, enabled, res), 240f);
-            res.SetSerializedValue("Half");
+            res.SetSerializedValue("Medium");
             enabled.SetSerializedValue("true");
 
             // 3. Every weather, the mod's own mood.
@@ -159,18 +160,18 @@ namespace GraphicsOverhaulSelfTest
                 enabled.SetSerializedValue("false");
                 yield return Timing("clouds off");
                 enabled.SetSerializedValue("true");
-                foreach (var r in new[] { "Quarter", "Half", "Full" })
+                foreach (var r in new[] { "Low", "Medium", "High" })
                 {
                     res.SetSerializedValue(r);
                     yield return Timing($"clouds {r}");
                     Info($"clouds timing {r}: {(int)Prop(clouds, "Count")} clouds, main thread {(float)Prop(clouds, "CpuMs"):0.00} ms");
                 }
-                res.SetSerializedValue("Half");
+                res.SetSerializedValue("Medium");
                 foreach (var m in new[] { "overcast", "storm" })
                 {
                     Force(clouds, CloudMoods.First(x => x.Name == m).Mood);
-                    yield return Timing($"clouds Half, {m}");
-                    Info($"clouds timing Half {m}: {(int)Prop(clouds, "Count")} clouds, main thread {(float)Prop(clouds, "CpuMs"):0.00} ms");
+                    yield return Timing($"clouds Medium, {m}");
+                    Info($"clouds timing Medium {m}: {(int)Prop(clouds, "Count")} clouds, main thread {(float)Prop(clouds, "CpuMs"):0.00} ms");
                 }
                 enabled.SetSerializedValue("false");
                 yield return Timing("clouds off again");

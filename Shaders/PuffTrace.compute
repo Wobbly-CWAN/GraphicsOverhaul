@@ -1,0 +1,684 @@
+// Graphics Overhaul: the sphere clouds as one surface (D64, owner: "a union between all the spheres, and then a shrinkwrap
+// effect around it"). Every pixel traces the smooth union of the spheres near its ray, so balls melt into each other in 3D
+// at any distance, with no screen-space blur.
+//   Clear: zeroes the counters.
+//   Gen: one thread per sphere slot of a ring (PuffGen.cginc's SlotSphere). Keeps the spheres in view and big enough to
+//     matter, with the rectangle of 16-pixel tiles each one can touch (grown by its blend reach).
+//   Coarse: one group per 128-pixel tile: lists the spheres whose rectangle reaches it.
+//   Trace: one group per 16-pixel tile. Narrows its coarse tile's list to its own, then each pixel finds the spheres its
+//     ray passes near, keeps the nearest few, and sphere-traces their smooth union (ordered by a fixed key, so the blend is
+//     the same in every pixel). Writes the normal and coverage, and the distance, height in the cloud, the cloud toward the
+//     sun and how deep the pixel sits in a crease, for Puffs.shader's light pass.
+//   Refine: when the trace is smaller than the screen, re-traces the screen pixels on its edges at full size.
+#pragma kernel Clear
+#pragma kernel Gen
+#pragma kernel Coarse
+#pragma kernel Trace
+#pragma kernel Refine
+
+#include "HLSLSupport.cginc"
+#include "PuffGen.cginc"
+
+#define TILE 16
+#define COARSE 8            // fine tiles per coarse tile, each way
+#define COARSE_CAP 8192     // spheres per coarse tile
+#define FINE_CAP 2048       // spheres per fine tile
+#define NCAND 8             // spheres a pixel blends
+#define MAX_STEPS 32
+
+float4x4 _GOViewProj, _GOInvViewProj;
+float4 _GOBufSize;   // x, y the target's size in pixels, z its focal length in pixels
+float4 _GOTiles;     // x, y fine tiles across and down; z, w coarse tiles
+float4 _GOBlend;     // x blend reach as a share of each ball's radius, y the base's softness (m), z max spheres
+uint _GOMaxSpheres;
+uint _GOTraceStop;   // look-dev timing: 1 after the tile's list, 2 after its sort, 3 after the walk, 0 the whole trace
+uint _GODbgFlags;    // look-dev: 2 no inner-edge blend
+float _GOMinStep;    // the march's shortest step, in pixels (PuffRenderer.MinStep)
+
+RWStructuredBuffer<uint> _Count;          // 0 spheres; 1 overflow flags (1 spheres, 2 coarse, 4 fine); 2, 3 longest coarse, fine list;
+                                          // look-dev (_GOTraceStop 4): 4, 5 balls walked and pixels, that hit; 6, 7 that missed
+RWStructuredBuffer<float4> _Sph;          // centre, radius
+RWStructuredBuffer<float4> _SphInfo;      // the cloud's top, the cloud toward the sun, its nearest reach from the eye, the order key (as bits)
+RWStructuredBuffer<uint2> _SphRect;       // fine tiles it can touch: x0 | y0 << 16, x1 | y1 << 16 (inclusive)
+RWStructuredBuffer<uint> _CoarseList;
+RWStructuredBuffer<uint> _CoarseCount;
+// The same buffers, read-only, for Trace: a kernel gets 8 writable slots (D3D11, and image units on GL), and Trace
+// writes only the counters and its two outputs.
+StructuredBuffer<float4> _SphR, _SphInfoR;
+StructuredBuffer<uint2> _SphRectR;
+StructuredBuffer<uint> _CoarseListR, _CoarseCountR;
+RWTexture2D<float4> _OutN;                // normal, coverage
+RWTexture2D<float4> _OutT;                // distance, height in the cloud, cloud toward the sun, crease
+// Refine: the trace's output read back, and the full-size pixels it re-traces (the rest keep the clear: coverage -1).
+Texture2D<float4> _GOPuffN, _GOPuffT;
+RWTexture2D<float4> _OutN2, _OutT2;
+float4 _GOScreenSize;                     // x, y the screen in pixels, z its focal length in pixels
+#include "PuffEdge.cginc"
+
+[numthreads(1, 1, 1)]
+void Clear(uint3 id : SV_DispatchThreadID)
+{
+    [unroll] for (int i = 0; i < 8; i++) _Count[i] = 0;
+}
+
+// ---- Gen ----
+float2 ToPixel(float3 w, out bool behind)
+{
+    float4 c = mul(_GOViewProj, float4(w, 1));
+    behind = c.w < 1.0;
+    float2 ndc = c.xy / max(c.w, 1e-3);
+#if UNITY_UV_STARTS_AT_TOP
+    float2 uv = float2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+#else
+    float2 uv = ndc * 0.5 + 0.5;
+#endif
+    return uv * _GOBufSize.xy;
+}
+
+[numthreads(64, 1, 1)]
+void Gen(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= (uint)_GOPuffRing2.w) return;
+    float4 b, info;
+    uint key;
+    if (!SlotSphere(id.x, b, info, key)) return;
+    float dist = length(b.xyz - _GOEye.xyz);
+    if (dist < b.w * 1.02) return;   // the eye inside a ball (a plane flying through): skip it
+    float pix = dist / _GOBufSize.z;   // metres a pixel covers there
+    if (b.w < 0.4 * pix) return;      // under half a pixel: it can't change the outline
+    float R = b.w * (1 + 2 * _GOBlend.x) + 2 * pix;
+    if (!InView(b.xyz, R)) return;
+    // The rectangle: the grown ball's exact outline on screen (the tangents from the eye, each way), its corners
+    // through the projection so any flip of the target is the projection's.
+    float3 v = b.xyz - _GOEye.xyz;
+    float z = dot(v, _GOCamFwd.xyz), x = dot(v, _GOCamRight.xyz), y = dot(v, _GOCamUp.xyz);
+    float2 lo = 1e9, hi = -1e9;
+    if (z <= R * 1.01 + 1.0) { lo = 0; hi = _GOBufSize.xy; }   // reaches round the eye: the whole screen
+    else
+    {
+        float den = z * z - R * R;
+        float sx = sqrt(max(x * x + z * z - R * R, 0)), sy = sqrt(max(y * y + z * z - R * R, 0));
+        float2 bx = float2(x * z - R * sx, x * z + R * sx) / den, by = float2(y * z - R * sy, y * z + R * sy) / den;
+        [unroll] for (int k = 0; k < 4; k++)
+        {
+            float3 w = _GOEye.xyz + _GOCamFwd.xyz + _GOCamRight.xyz * ((k & 1) ? bx.y : bx.x) + _GOCamUp.xyz * ((k & 2) ? by.y : by.x);
+            bool behind;
+            float2 pxc = ToPixel(w, behind);
+            lo = min(lo, pxc); hi = max(hi, pxc);
+        }
+    }
+    if (hi.x < 0 || hi.y < 0 || lo.x >= _GOBufSize.x || lo.y >= _GOBufSize.y) return;
+    uint2 t0 = (uint2)clamp(floor(lo / TILE), 0, _GOTiles.xy - 1);
+    uint2 t1 = (uint2)clamp(floor(hi / TILE), 0, _GOTiles.xy - 1);
+    uint idx;
+    InterlockedAdd(_Count[0], 1, idx);
+    if (idx >= _GOMaxSpheres) { InterlockedOr(_Count[1], 1); return; }
+    _Sph[idx] = b;
+    _SphInfo[idx] = float4(info.y, info.z, max(dist - R, 0), asfloat(key));   // z: where the ray can first meet it, for the front-to-back order
+    _SphRect[idx] = uint2(t0.x | (t0.y << 16), t1.x | (t1.y << 16));
+}
+
+// ---- Coarse ----
+groupshared uint gsCount;
+
+bool Overlaps(uint2 r, uint2 lo, uint2 hi)
+{
+    uint x0 = r.x & 0xffffu, y0 = r.x >> 16, x1 = r.y & 0xffffu, y1 = r.y >> 16;
+    return x0 <= hi.x && x1 >= lo.x && y0 <= hi.y && y1 >= lo.y;
+}
+
+[numthreads(256, 1, 1)]
+void Coarse(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    if (gi == 0) gsCount = 0;
+    GroupMemoryBarrierWithGroupSync();
+    uint ct = gid.y * (uint)_GOTiles.z + gid.x;
+    uint2 lo = gid.xy * COARSE, hi = lo + COARSE - 1;
+    uint n = min(_Count[0], _GOMaxSpheres);
+    for (uint i = gi; i < n; i += 256)
+    {
+        if (Overlaps(_SphRect[i], lo, hi))
+        {
+            uint k;
+            InterlockedAdd(gsCount, 1, k);
+            if (k < COARSE_CAP) _CoarseList[ct * COARSE_CAP + k] = i;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    if (gi == 0)
+    {
+        _CoarseCount[ct] = min(gsCount, (uint)COARSE_CAP);
+        InterlockedMax(_Count[2], gsCount);
+        if (gsCount > COARSE_CAP) InterlockedOr(_Count[1], 2);
+    }
+}
+
+// ---- Trace ----
+groupshared uint gsList[FINE_CAP];
+groupshared float gsNear[FINE_CAP];
+groupshared uint gsN;
+
+// A ball's own shape: the upper half a sphere, the lower half squashed so its bottom just reaches the cloud base.
+float BallD(float3 p, float4 b, float base)
+{
+    float3 q = p - b.xyz;
+    if (q.y >= 0) return length(q) - b.w;
+    float ry = clamp(b.y - base, 0.35 * b.w, b.w);
+    float3 rad = float3(b.w, ry, b.w);
+    float k0 = length(q / rad), k1 = length(q / (rad * rad));
+    return k0 * (k0 - 1) / max(k1, 1e-6);
+}
+
+// Where the ray first meets a ball's own shape, cut flat at the base. Only a bound for the trace.
+bool BallHit(float3 ro, float3 rd, float4 b, float base, out float tHit)
+{
+    tHit = 1e9;
+    float3 oc = ro - b.xyz;
+    float r = b.w;
+    // The discriminant from the ray's closest approach to the centre: bb * bb - (oc . oc - r * r) subtracts two numbers of
+    // about 1e7 (the clouds are kilometres away) to find one of a few square metres. With this, the base-face test below and
+    // the hard hit's ball kept in the 8, far clouds' base edges lost small bright notches and dents (A/B, 2026-12-14).
+    float bb = dot(oc, rd);
+    float3 perp = oc - bb * rd;
+    float h = r * r - dot(perp, perp);
+    if (h < 0) return false;
+    h = sqrt(h);
+    float t = -bb - h, t2 = -bb + h;
+    if (t <= 0) return false;
+    float3 p = ro + rd * t;
+    if (p.y < b.y)
+    {
+        float ry = clamp(b.y - base, 0.35 * r, r);
+        float k = r / ry;
+        float3 o2 = float3(oc.x, oc.y * k, oc.z), d2 = float3(rd.x, rd.y * k, rd.z);
+        float qa = dot(d2, d2), qb = dot(o2, d2);
+        float3 perp2 = o2 - (qb / qa) * d2;
+        float he = qa * (r * r - dot(perp2, perp2));   // = qb * qb - qa * (o2 . o2 - r * r), without the cancellation
+        float te = he >= 0 ? (-qb - sqrt(he)) / qa : 1e9;
+        if (te > 0 && te < 1e8 && ro.y + rd.y * te < b.y) t = te;
+        else
+        {
+            // Passes the squashed half: it can still come up into the upper half through the middle.
+            if (rd.y <= 0) return false;
+            float tq = (b.y - ro.y) / rd.y;
+            float3 pq = ro + rd * tq;
+            if (tq <= t || tq >= t2 || dot(pq.xz - b.xz, pq.xz - b.xz) > r * r) return false;
+            t = tq;
+        }
+        p = ro + rd * t;
+    }
+    if (p.y < base)
+    {
+        if (ro.y >= base || rd.y <= 0) return false;
+        float tp = (base - ro.y) / rd.y;
+        if (tp > t2) return false;
+        // It must come up through the ball's flat face: a ray grazing under a cloud's base edge can go in and out of the
+        // squashed cap below the cut, and its crossing of the plane is then outside the ball.
+        float3 q = ro + rd * tp - b.xyz;
+        float ryc = clamp(b.y - base, 0.35 * r, r);
+        float inside = q.y < 0 ? dot(q.xz, q.xz) / (r * r) + q.y * q.y / (ryc * ryc) : dot(q, q) / (r * r);
+        if (inside > 1) return false;
+        t = tp;
+    }
+    tHit = t;
+    return true;
+}
+
+static float4 cB[NCAND];
+static float4 cI[NCAND];
+static float cT[NCAND];
+static float cS[NCAND];
+static uint cK[NCAND];
+static uint nc;
+
+// The smooth union of the kept balls, cut softly at the base. Also blends the clouds' tops and shading the same way, and
+// gives the nearest ball's own distance (the hard union) for the creases.
+float Sdf(float3 p, out float top, out float occ, out float dHard)
+{
+    float base = _GOPuffB.x;
+    float d = 1e9;
+    top = 0; occ = 0; dHard = 1e9;
+    [unroll] for (int i = 0; i < NCAND; i++)
+    {
+        if ((uint)i < nc)
+        {
+            float di = BallD(p, cB[i], base);
+            dHard = min(dHard, di);
+            if (i == 0) { d = di; top = cI[i].x; occ = cI[i].y; }
+            else
+            {
+                float k = _GOBlend.x * cB[i].w;
+                float h = saturate(0.5 + 0.5 * (di - d) / k);   // 1: the union so far, 0: this ball
+                d = lerp(di, d, h) - k * h * (1 - h);
+                top = lerp(cI[i].x, top, h);
+                occ = lerp(cI[i].y, occ, h);
+            }
+        }
+    }
+    // The base: a soft flat cut (a smooth max with the plane).
+    float kb = _GOBlend.y, a = base - p.y;
+    float hb = saturate(0.5 - 0.5 * (a - d) / kb);
+    return lerp(a, d, hb) + kb * hb * (1 - hb);
+}
+
+float SdfOnly(float3 p) { float a, b, c; return Sdf(p, a, b, c); }
+
+// A ball's distance and its gradient.
+float BallDG(float3 p, float4 b, float base, out float3 g)
+{
+    float3 q = p - b.xyz;
+    if (q.y >= 0) { float l = length(q); g = q / max(l, 1e-4); return l - b.w; }
+    float ry = clamp(b.y - base, 0.35 * b.w, b.w);
+    float3 rad = float3(b.w, ry, b.w);
+    float k0 = length(q / rad), k1 = length(q / (rad * rad));
+    g = normalize(q / (rad * rad) + 1e-7);
+    return k0 * (k0 - 1) / max(k1, 1e-6);
+}
+
+// The union's surface normal at p: the smooth union's gradient, blended with the same weights as the distance (exact
+// for this smooth minimum).
+float3 UnionNormal(float3 p)
+{
+    float base = _GOPuffB.x;
+    float d = 1e9;
+    float3 g = float3(0, 1, 0);
+    [unroll] for (int i = 0; i < NCAND; i++)
+    {
+        if ((uint)i < nc)
+        {
+            float3 gi;
+            float di = BallDG(p, cB[i], base, gi);
+            if (i == 0) { d = di; g = gi; }
+            else
+            {
+                float k = _GOBlend.x * cB[i].w;
+                float h = saturate(0.5 + 0.5 * (di - d) / k);
+                d = lerp(di, d, h) - k * h * (1 - h);
+                g = lerp(gi, g, h);
+            }
+        }
+    }
+    float kb = _GOBlend.y, a = base - p.y;
+    float hb = saturate(0.5 - 0.5 * (a - d) / kb);
+    g = lerp(float3(0, -1, 0), g, hb);
+    return normalize(g + 1e-7);
+}
+
+// This tile's spheres (a 16-pixel tile of the trace) from its coarse tile's list, unsorted. Every thread of the group
+// calls it. Returns how many.
+uint TileList(uint2 ft, uint gi)
+{
+    if (gi == 0) gsN = 0;
+    GroupMemoryBarrierWithGroupSync();
+    uint ct = (ft.y / COARSE) * (uint)_GOTiles.z + ft.x / COARSE;
+    uint cn = _CoarseCountR[ct];
+    for (uint i = gi; i < cn; i += TILE * TILE)
+    {
+        uint s = _CoarseListR[ct * COARSE_CAP + i];
+        if (Overlaps(_SphRectR[s], ft, ft))
+        {
+            uint k;
+            InterlockedAdd(gsN, 1, k);
+            if (k < FINE_CAP) { gsList[k] = s; gsNear[k] = _SphInfoR[s].z; }
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint n = min(gsN, (uint)FINE_CAP);
+    if (gi == 0)
+    {
+        InterlockedMax(_Count[3], gsN);
+        if (gsN > FINE_CAP) InterlockedOr(_Count[1], 4);
+    }
+    return n;
+}
+
+// The tile's list sorted by near reach, nearest first: a pixel stops at its first surface. Every thread calls it.
+void SortList(uint n, uint gi)
+{
+    // Bitonic sort by near reach, padded to a power of two.
+    uint np = 1;
+    while (np < n) np <<= 1;
+    for (uint pi = n + gi; pi < np; pi += TILE * TILE) { gsNear[pi] = 1e30; gsList[pi] = 0; }
+    GroupMemoryBarrierWithGroupSync();
+    for (uint kb = 2; kb <= np; kb <<= 1)
+    {
+        for (uint jb = kb >> 1; jb > 0; jb >>= 1)
+        {
+            for (uint e = gi; e < np; e += TILE * TILE)
+            {
+                uint l = e ^ jb;
+                if (l > e)
+                {
+                    bool up = (e & kb) == 0;
+                    float a0 = gsNear[e], a1 = gsNear[l];
+                    if ((a0 > a1) == up)
+                    {
+                        gsNear[e] = a1; gsNear[l] = a0;
+                        uint t0 = gsList[e]; gsList[e] = gsList[l]; gsList[l] = t0;
+                    }
+                }
+            }
+            GroupMemoryBarrierWithGroupSync();
+        }
+    }
+}
+
+// One pixel's ray through the union of the tile's (sorted) spheres. size: the target in pixels; pixA: the radians a pixel
+// covers (the outline's anti-aliasing is one pixel wide). oN: normal, coverage; oT: distance, height in the cloud, the
+// cloud toward the sun, crease. Zero where the ray misses.
+void TracePixel(uint2 px, float2 size, float pixA, uint n, out float4 oN, out float4 oT)
+{
+    oN = 0; oT = 0;
+    // The ray.
+    float2 uv = (px + 0.5) / size;
+#if UNITY_UV_STARTS_AT_TOP
+    float2 ndc = float2(uv.x * 2 - 1, 1 - uv.y * 2);
+#else
+    float2 ndc = uv * 2 - 1;
+#endif
+    float4 wp = mul(_GOInvViewProj, float4(ndc, 0.5, 1));
+    float3 ro = _GOEye.xyz;
+    float3 rd = normalize(wp.xyz / wp.w - ro);
+    float base = _GOPuffB.x;
+
+    // One walk, nearest first: the first hard hit (the nearest ball's own surface; the union's is at or before it), and
+    // the balls that come nearest the ray before it, measured in their own blend reach, so a big body the ray only skims
+    // doesn't crowd out the puffs it actually meets. Stops once the balls start beyond the hit.
+    float tHard = 1e9, tLast = 0;
+    float margin = 2 * _GOBlend.y;
+    nc = 0;
+    bool evicted = false;   // look-dev (_GOTraceStop 5): a ball the ray touches didn't fit
+    int hardSlot = -1;      // the slot holding the nearest hard hit's ball, and that ball's own score
+    float hardScore = 0;
+    for (uint j = 0; j < n; j++)
+    {
+        if (gsNear[j] > tHard + margin) break;
+        uint si = gsList[j];
+        float4 b = _SphR[si];
+        float3 oc = ro - b.xyz;
+        float bb = dot(oc, rd), cc = dot(oc, oc);
+        float3 perp = oc - bb * rd;   // the closest approach: see BallHit on precision
+        float pp = dot(perp, perp);
+        float k = _GOBlend.x * b.w + pixA * sqrt(cc);
+        float R = b.w + 2 * k;
+        float h = R * R - pp;
+        if (h < 0) continue;
+        h = sqrt(h);
+        float t0 = max(-bb - h, 0), t1 = -bb + h;
+        if (t1 <= 0 || t0 > tHard + margin) continue;
+        // The hard hit, on the ball shrunk by the base's rounding (the soft cut takes up to a quarter of its softness off a
+        // corner): a point surely inside the union, so the root search below always has the surface between.
+        bool newHard = false;
+        float shr = min(0.35 * _GOBlend.y, 0.5 * b.w);   // a small puff: half its size, never a negative radius
+        if ((b.w - shr) * (b.w - shr) - pp >= 0)
+        {
+            float th;
+            if (BallHit(ro, rd, float4(b.xyz, b.w - shr), base + shr, th) && th < tHard) { tHard = th; newHard = true; }
+        }
+        float tc = clamp(-bb, 0, tHard + margin);
+        float score = (length(oc + rd * tc) - b.w) / k;   // <= 0: the ray goes into it
+        if (score > 2.0) continue;
+        float4 inf = _SphInfoR[si];
+        uint key = asuint(inf.w);
+        // The ball of the nearest hard hit is never dropped: the union must hold the point the root search ends at, and a
+        // big body scores low against puffs (its blend reach is large).
+        float keep = newHard ? -1e9 : score;
+        if (newHard && hardSlot >= 0)
+            [unroll] for (int q0 = 0; q0 < NCAND; q0++) if (q0 == hardSlot) cS[q0] = hardScore;
+        if (nc < NCAND)
+        {
+            [unroll] for (int q = 0; q < NCAND; q++)
+                if ((uint)q == nc) { cB[q] = b; cI[q] = inf; cT[q] = t0; cK[q] = key; cS[q] = keep; }
+            if (newHard) { hardSlot = (int)nc; hardScore = score; }
+            nc++;
+        }
+        else
+        {
+            int worst = 0;
+            [unroll] for (int q = 1; q < NCAND; q++) if (cS[q] > cS[worst]) worst = q;
+            evicted = evicted || min(score, cS[worst]) < 1.0;
+            if (keep < cS[worst])
+            {
+                [unroll] for (int q2 = 0; q2 < NCAND; q2++)
+                    if (q2 == worst) { cB[q2] = b; cI[q2] = inf; cT[q2] = t0; cK[q2] = key; cS[q2] = keep; }
+                if (newHard) { hardSlot = worst; hardScore = score; }
+            }
+        }
+        tLast = max(tLast, t1);
+    }
+
+    if (_GOTraceStop == 4)
+    {
+        uint walked = 0;
+        for (uint w = 0; w < n; w++) { if (gsNear[w] > tHard + margin) break; walked++; }
+        uint slot = tHard < 1e8 ? 4 : 6;
+        InterlockedAdd(_Count[slot], walked);
+        InterlockedAdd(_Count[slot + 1], 1);
+    }
+    if (_GOTraceStop == 5)
+    {
+        uint slot5 = tHard < 1e8 ? 4 : 6;
+        if (evicted) InterlockedAdd(_Count[slot5], 1);
+        InterlockedAdd(_Count[slot5 + 1], 1);
+        return;
+    }
+    if (_GOTraceStop == 3) { oN = float4(0, 0, 0, nc > 0 ? 0.001 : 0); oT = tHard; return; }
+    // Order the kept balls by key: bodies, lobes, puffs, each by site. Empty slots, and balls the ray only reaches after
+    // the first hit (kept before a nearer one turned up), go last and drop out.
+    [unroll] for (int q3 = 0; q3 < NCAND; q3++)
+        if ((uint)q3 >= nc || cT[q3] > tHard + margin) { cK[q3] = 0xffffffffu; cT[q3] = 1e9; }
+    [unroll] for (int a = 0; a < NCAND - 1; a++)
+    {
+        [unroll] for (int bI = 0; bI < NCAND - 1 - a; bI++)
+        {
+            if (cK[bI] > cK[bI + 1])
+            {
+                float4 tb = cB[bI]; cB[bI] = cB[bI + 1]; cB[bI + 1] = tb;
+                float4 ti = cI[bI]; cI[bI] = cI[bI + 1]; cI[bI + 1] = ti;
+                float tt = cT[bI]; cT[bI] = cT[bI + 1]; cT[bI + 1] = tt;
+                float ts = cS[bI]; cS[bI] = cS[bI + 1]; cS[bI + 1] = ts;
+                uint tk = cK[bI]; cK[bI] = cK[bI + 1]; cK[bI + 1] = tk;
+            }
+        }
+    }
+    uint kept = 0;
+    [unroll] for (int q6 = 0; q6 < NCAND; q6++) if (cK[q6] != 0xffffffffu) kept++;
+    nc = kept;
+    if (nc == 0) return;
+    float tStart = 1e9;
+    [unroll] for (int q4 = 0; q4 < NCAND; q4++) tStart = min(tStart, cT[q4]);
+    float tEnd = min(tLast, tHard + margin);
+
+    // Sphere-trace the union. Coverage: how close the ray came, in pixels (the outline's anti-aliasing). If the steps run
+    // out short of the surface (a grazing ray), bisect toward the hard hit, which is inside the union.
+    // From the first ball the ray meets (outside the union). Skipping ahead to near the hard hit saved nothing measurable
+    // and could jump past a nearer surface (stray bright pixels at a cloud's tip).
+    // Rising under the base: nothing lies below it, and the ray counts toward coverage only within a pixel of the surface,
+    // so start two pixels below where it comes up through the plane. Stepping there from further down (each step the
+    // height left times 1 - rd.y) ran out of steps short of a far base's rim on a grazing view: the rim's coverage stayed
+    // 0 and it cut across the moon in a hard one-pixel step (look-dev 2026-12-14). (No branch: one costs ~10% here.)
+    float t = max(max(tStart, 0.5), (base - ro.y) * (1 - 2 * pixA / max(rd.y, 1e-4)) / max(rd.y, 1e-4));
+    float cov = 0, tCov = t;
+    bool hit = false;
+    float dLast = 1e9;
+    int steps = tHard < 1e8 ? 8 : MAX_STEPS;   // with a hard hit ahead, a few steps then the root between
+    for (int st = 0; st < steps; st++)
+    {
+        if (t > tEnd) break;
+        float d = SdfOnly(ro + rd * t);
+        dLast = d;
+        float fp = max(t * pixA, 1e-3);
+        float c = saturate(1 - d / fp);
+        if (c > cov) { cov = c; tCov = t; }
+        if (d < 0.25 * fp) { hit = true; break; }
+        t += max(d * 0.9, _GOMinStep * fp);
+    }
+    if (!hit && tHard < 1e8)
+    {
+        // The surface lies between t (outside) and the hard hit (inside): regula falsi (Illinois), which doesn't slow
+        // down on grazing rays the way stepping does. (Past the hard hit a small ball can be left behind.)
+        float lo = min(t, tHard), hi = tHard;
+        float flo = lo == t && dLast < 1e8 ? dLast : SdfOnly(ro + rd * lo), fhi = SdfOnly(ro + rd * hi);
+        // Still outside at the hard hit (a small puff near the base, shrunk less than the rounding): step on a little
+        // rather than call a point off the surface a hit.
+        [loop] for (int e = 0; e < 8 && flo > 0 && fhi > 0; e++)
+        {
+            float fpe = max(hi * pixA, 1e-3);
+            float ce = saturate(1 - fhi / fpe);
+            if (ce > cov) { cov = ce; tCov = hi; }
+            if (hi > tLast) break;
+            lo = hi; flo = fhi;
+            hi += max(fhi * 0.9, 0.5 * fpe);
+            fhi = SdfOnly(ro + rd * hi);
+        }
+        if (flo <= 0) hi = lo;
+        else if (fhi < 0)
+        {
+            int side = 0;
+            [loop] for (int it = 0; it < 7; it++)
+            {
+                float tm = (lo * fhi - hi * flo) / (fhi - flo);
+                float fm = SdfOnly(ro + rd * tm);
+                if (fm > 0) { lo = tm; flo = fm; if (side == 1) fhi *= 0.5; side = 1; }
+                else { hi = tm; fhi = fm; if (side == -1) flo *= 0.5; side = -1; }
+                if (hi - lo < 0.25 * max(tm * pixA, 1e-3)) break;
+            }
+        }
+        hit = flo <= 0 || fhi <= 0;
+        t = hi;
+    }
+    if (hit) { cov = 1; tCov = t; }
+    if (cov <= 0.002) { return; }
+
+    float3 p = ro + rd * tCov;
+    float top, occ, dHard;
+    float d0 = Sdf(p, top, occ, dHard);
+    float3 nrm = UnionNormal(p);
+    float hf = saturate((p.y - base) / max(top - base, 1.0));
+    // A crease: the union filled in between balls, in front of the nearest ball's own surface.
+    float kLocal = 1e9;
+    [unroll] for (int q5 = 0; q5 < NCAND; q5++) if ((uint)q5 < nc) kLocal = min(kLocal, _GOBlend.x * cB[q5].w);
+    float crease = saturate((dHard - d0) / max(kLocal, 1.0) * 2.0);
+    // An inner edge (a lobe's outline over the cloud behind it): the ray hit the far surface, but first passed within a
+    // pixel of the union's surface, at a fold. Blend that nearer surface in by how much of the pixel it covers, so the line
+    // is smooth, not the trace's pixel steps (owner: jagged edges). Found from the balls the ray passes closest to in front
+    // of the hit; measured on the union there, the same way as the outline's coverage.
+    if (hit && (_GODbgFlags & 2u) == 0)
+    {
+        float best = 1.5, tBall = 0;
+        [unroll] for (int q8 = 0; q8 < NCAND; q8++)
+        {
+            if ((uint)q8 < nc)
+            {
+                float4 bq = cB[q8];
+                float tq = -dot(ro - bq.xyz, rd);
+                float fq = max(tq * pixA, 1e-3);
+                if (tq > 0 && tq < tCov - 3 * fq)
+                {
+                    float3 pq = ro + rd * tq;
+                    // Less its blend reach: where balls merge, the union's outline bulges up to k / 4 past each ball's own
+                    // surface, so a ray beside a merged outline passed no single ball within a pixel and wasn't blended
+                    // (stair-steps along inner edges, at full trace size too).
+                    float r = (BallD(pq, bq, base) - 0.25 * _GOBlend.x * bq.w) / fq;
+                    if (pq.y > base && r < best) { best = r; tBall = tq; }
+                }
+            }
+        }
+        float fc = 0, ftc = 0;
+        if (tBall > 0)
+        {
+            fc = saturate(1 - max(SdfOnly(ro + rd * tBall), 0) / max(tBall * pixA, 1e-3));
+            ftc = tBall;
+        }
+        // A near cloud's base edge, seen from below: there the ray passes closest to it where it comes up through the base,
+        // which no ball shows (they're cut off below it).
+        if (ro.y < base && rd.y > 1e-4)
+        {
+            float tb = (base - ro.y) / rd.y;
+            float fb = max(tb * pixA, 1e-3);
+            if (tb < tCov - 3 * fb)
+            {
+                float cb = saturate(1 - max(SdfOnly(ro + rd * tb), 0) / fb);
+                if (cb > fc) { fc = cb; ftc = tb; }
+            }
+        }
+        if (fc > 0)
+        {
+            float3 pf = ro + rd * ftc;
+            float topF, occF, dHardF;
+            Sdf(pf, topF, occF, dHardF);
+            nrm = normalize(lerp(nrm, UnionNormal(pf), fc) + 1e-7);
+            hf = lerp(hf, saturate((pf.y - base) / max(topF - base, 1.0)), fc);
+            occ = lerp(occ, occF, fc);
+            crease *= 1 - fc;
+            tCov = lerp(tCov, ftc, fc);
+        }
+    }
+    oN = float4(nrm, cov);
+    oT = float4(tCov, hf, occ, crease);
+}
+
+[numthreads(TILE, TILE, 1)]
+void Trace(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID, uint gi : SV_GroupIndex)
+{
+    uint n = TileList(gid.xy, gi);
+    uint2 px = gid.xy * TILE + gtid.xy;
+    bool onScreen = px.x < (uint)_GOBufSize.x && px.y < (uint)_GOBufSize.y;
+    if (n == 0 || _GOTraceStop == 1)
+    {
+        if (onScreen) { _OutN[px] = 0; _OutT[px] = 0; }
+        return;
+    }
+    SortList(n, gi);
+    if (!onScreen) return;
+    if (_GOTraceStop == 2) { _OutN[px] = 0; _OutT[px] = 0; return; }
+    float4 oN, oT;
+    TracePixel(px, _GOBufSize.xy, 1.0 / _GOBufSize.z, n, oN, oT);
+    _OutN[px] = oN;
+    _OutT[px] = oT;
+}
+
+// The full-size re-trace (owner: "not perfectly crisp"). The half-size trace is smooth inside a cloud, but its outlines,
+// the lines where a near cloud crosses a far one and the creases between lobes step by its pixel. Each group takes one
+// trace tile: the screen pixels whose centres fall in it (so its sphere list covers them), keeps those PuffIsEdge picks
+// (about 5% of the screen), packs them so no thread idles, and gives each its own ray at the screen's pixel size.
+#define REFINE_SIDE 34   // screen pixels a trace tile spans, each way, at the smallest trace (half size), with room
+groupshared uint gsEdge[REFINE_SIDE * REFINE_SIDE];
+groupshared uint gsEdgeN;
+
+[numthreads(256, 1, 1)]
+void Refine(uint3 gid : SV_GroupID, uint gi : SV_GroupIndex)
+{
+    float2 k = _GOScreenSize.xy / _GOBufSize.xy;   // screen pixels a trace pixel spans
+    int2 p0 = int2(ceil(gid.xy * TILE * k - 0.5));
+    int2 p1 = min(int2(ceil((gid.xy + 1) * TILE * k - 0.5)), int2(_GOScreenSize.xy));
+    int2 span = max(p1 - p0, 0);
+    if (gi == 0) gsEdgeN = 0;
+    GroupMemoryBarrierWithGroupSync();
+    uint count = (uint)(span.x * span.y);
+    for (uint e = gi; e < count; e += 256)
+    {
+        int2 sp = p0 + int2(e % (uint)span.x, e / (uint)span.x);
+        if (PuffIsEdge(sp + 0.5, _GOBufSize.xy, _GOScreenSize.xy))
+        {
+            uint slot;
+            InterlockedAdd(gsEdgeN, 1, slot);
+            if (slot < REFINE_SIDE * REFINE_SIDE) gsEdge[slot] = (uint)sp.x | ((uint)sp.y << 16);
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint ne = min(gsEdgeN, (uint)(REFINE_SIDE * REFINE_SIDE));
+    if (ne == 0) return;
+    uint n = TileList(gid.xy, gi);
+    if (n == 0 || _GOTraceStop == 1) return;   // the pixels keep the clear: the light pass upsamples them
+    SortList(n, gi);
+    if (_GOTraceStop == 2) return;
+    for (uint r = gi; r < ne; r += 256)
+    {
+        uint2 sp = uint2(gsEdge[r] & 0xffffu, gsEdge[r] >> 16);
+        float4 oN, oT;
+        TracePixel(sp, _GOScreenSize.xy, 1.0 / _GOScreenSize.z, n, oN, oT);
+        _OutN2[sp] = oN;
+        _OutT2[sp] = oT;
+    }
+}

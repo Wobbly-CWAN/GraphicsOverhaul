@@ -1,0 +1,9 @@
+# Changelog
+
+## 0.1.0
+
+- A new sky: lit by the sun and the moon, blue overhead and paler at the horizon, with warm dawns and dusks, a glow around the sun and a dark night. Fog and rain grey it over, and distant land and sea fade into the same haze as the horizon.
+- 3D clouds instead of the game's flat ones: puffy cumulus that drift with the wind and slowly grow, split and fade, lit by the sun and the moon from any side.
+- The clouds follow the weather. Clear weather picks a new sky about every 12 minutes, from completely clear to towering cumulus or a high overcast; fog, rain and storms each have their own. The clouds change faster while the weather turns.
+- `Clouds.Quality`: `Low` for older graphics cards, `Medium` (default), `High` for the fastest.
+- Game 1.1 and 1.2. Space keeps its own sky; the main menu gets the new sky with the game's clouds. Needs ModdingToolkit 0.4.3 or later.

@@ -30,7 +30,7 @@ Shader "GraphicsOverhaul/Sky"
         [NoScaleOffset] _GOSkyLut ("Sky lookup (SkyLut.shader)", 2D) = "black" {}
         _GOExposure ("Exposure", Float) = 1
         _GOSaturation ("Saturation", Float) = 1
-        [HDR] _GONightSky ("Night sky base (linear)", Color) = (0.004, 0.007, 0.018, 1)
+        [HDR] _GONightSky ("Night sky base (linear)", Color) = (0.002, 0.0035, 0.009, 1)
         _GOCloudAmbient ("Cloud: sky light", Float) = 1
         _GOCloudDirect ("Cloud: sunlight", Float) = 0.08
         _GOCloudMoon ("Cloud: moonlight", Float) = 0.6
@@ -145,18 +145,22 @@ Shader "GraphicsOverhaul/Sky"
             }
 
             // The sun's and moon's discs: the sun opposite the light's forward axis, the moon along it (the game's rule).
-            // rgb: the disc texture; a: 1 inside the sun, 2 inside the moon, 0 elsewhere.
-            float4 Discs(float3 toCam)
+            // rgb: the disc texture times how much of the pixel the disc covers (a hard edge left the moon's lit rim
+            // jagged); a: 1 on the sun, 2 on the moon, 0 elsewhere.
+            float4 Discs(float3 toCam, out float cover)
             {
                 float3 right = _LightTransformMatrix._m00_m10_m20;
                 float3 up = _LightTransformMatrix._m01_m11_m21;
                 float3 fwd = _LightTransformMatrix._m02_m12_m22;
-                float sun = acos(dot(fwd, toCam)) <= _SunSize ? 1 : 0;
-                float moon = acos(dot(-fwd, toCam)) <= _MoonSize ? 1 : 0;
+                float aSun = acos(clamp(dot(fwd, toCam), -1, 1)), aMoon = acos(clamp(dot(-fwd, toCam), -1, 1));
+                float px = max(fwidth(aSun), 1e-5);   // the angle a pixel covers
+                float sun = 1 - smoothstep(_SunSize - 0.6 * px, _SunSize + 0.6 * px, aSun);
+                float moon = 1 - smoothstep(_MoonSize - 0.6 * px, _MoonSize + 0.6 * px, aMoon);
                 float2 uv = float2(dot(right, toCam), dot(up, toCam));
                 float3 sunTex = tex2D(_SunTexture, uv * _SunUVScale + _SunOffset.xy).rgb;
                 float3 moonTex = tex2D(_MoonTexture, uv * _MoonUVScale + _MoonOffset.xy).rgb;
-                return float4(lerp(moonTex, sunTex, sun), sun > 0 ? 1 : (moon > 0 ? 2 : 0));
+                cover = sun > 0 ? sun : moon;
+                return float4(sun > 0 ? sunTex * sun : moonTex * moon, sun > 0 ? 1 : (moon > 0 ? 2 : 0));
             }
 
             // The horizon band towards the fog colour, and the whole sky in thick weather (_FogFill).
@@ -171,8 +175,9 @@ Shader "GraphicsOverhaul/Sky"
             float3 GameSky(v2f i, float3 toCam)
             {
                 float3 col = _Tint.rgb * (saturate(i.objPos.y) * 0.1132076 + 0.8867924) + Stars(i.objPos) * _StarsVisibility;
-                float4 d = Discs(toCam);
-                col = lerp(col, d.rgb, d.a > 0 ? 1 : 0);
+                float cover;
+                float4 d = Discs(toCam, cover);
+                col = col * (1 - cover) + d.rgb;
                 float4 cloud = texCUBE(_CloudTexture, i.cloudDir);
                 float shade = saturate((cloud.r - _CloudBottomGradient) / _CloudBottomGradient);
                 col = lerp(col, lerp(unity_FogColor.rgb, 1.0, shade), cloud.a);
@@ -198,7 +203,8 @@ Shader "GraphicsOverhaul/Sky"
                 float clearAir = 1.0 - saturate(_GOHaze);
                 float3 col = ToScreen(L) + Stars(i.objPos) * _StarsVisibility * _GOStars * clearAir;
                 // The discs add to the sky (the game replaces it), so their textures' dark edges don't cut holes in a bright sky.
-                float4 d = Discs(toCam);
+                float cover;
+                float4 d = Discs(toCam, cover);
                 if (d.a > 0) col += d.rgb * (d.a < 1.5 ? _GOSunBoost : _GOMoonBoost) * clearAir * clearAir;
                 [branch] if (_GOCloudsOn > 0.5)
                 {

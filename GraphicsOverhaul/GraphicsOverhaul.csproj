@@ -7,7 +7,7 @@
     <AssemblyName>GraphicsOverhaul</AssemblyName>
     <RootNamespace>GraphicsOverhaul</RootNamespace>
     <Product>GraphicsOverhaul</Product>
-    <Version>0.0.1</Version>
+    <Version>0.1.0</Version>
     <!-- Used by BepInEx.PluginInfoProps to generate MyPluginInfo. -->
     <BepInExPluginGuid>cwan.graphicsoverhaul</BepInExPluginGuid>
     <BepInExPluginName>Graphics Overhaul</BepInExPluginName>
@@ -17,8 +17,9 @@
 
   <ItemGroup>
     <!-- BepInEx.Core and UnityEngine.Modules come in through the toolkit package. Pinned to the minimum the mod declares
-         (BepInDependency and the netkan), so nothing newer than 0.4.1 is compiled against by accident. -->
-    <PackageReference Include="WobblyCWAN.ModdingToolkit" Version="0.4.1" />
+         (BepInDependency and the netkan), so nothing newer than 0.4.3 is compiled against by accident. 0.4.3: the version
+         every in-game test of 0.1.0 ran on. -->
+    <PackageReference Include="WobblyCWAN.ModdingToolkit" Version="0.4.3" />
     <PackageReference Include="BepInEx.PluginInfoProps" Version="2.1.0" PrivateAssets="all" />
     <PackageReference Include="BepInEx.Analyzers" Version="1.0.8" PrivateAssets="all" />
     <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
@@ -37,9 +38,13 @@
     <Reference Include="Unity.Postprocessing.Runtime" HintPath="$(WobblyLifeDir)/Wobbly Life_Data/Managed/Unity.Postprocessing.Runtime.dll" Private="false" />
   </ItemGroup>
 
-  <!-- The shader bundle (Shaders/, built with Unity 2022.3.62f2, the game's version). CI can't build it, so for now it's
-       passed in: -p:ModShaders=<path to graphicsoverhaul-shaders>. Without it the mod runs and leaves the game's sky alone. -->
-  <ItemGroup Condition="'$(ModShaders)' != '' and Exists('$(ModShaders)')">
+  <!-- The shader bundle, built from Shaders/ with Unity 2022.3.62f2 (the game's version) by tools/build-shaders.sh. CI can't
+       run Unity, so the built bundle is committed (Shaders/Built) and embedded from there; -p:ModShaders=<file> uses another.
+       Without one the mod runs and leaves the game's sky alone. -->
+  <PropertyGroup>
+    <ModShaders Condition="'$(ModShaders)' == ''">$(MSBuildThisFileDirectory)../Shaders/Built/graphicsoverhaul-shaders</ModShaders>
+  </PropertyGroup>
+  <ItemGroup Condition="Exists('$(ModShaders)')">
     <EmbeddedResource Include="$(ModShaders)" LogicalName="graphicsoverhaul-shaders" />
   </ItemGroup>
 

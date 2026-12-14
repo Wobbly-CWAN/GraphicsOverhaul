@@ -1,0 +1,42 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <!-- Graphics Overhaul: a puffy cumulus in front of a low sun, in a dusk sky. Original artwork, Wobbly-CWAN. -->
+  <defs>
+    <linearGradient id="sky" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#4F46E5"/>
+      <stop offset="0.55" stop-color="#A78BFA"/>
+      <stop offset="1" stop-color="#FDBA74"/>
+    </linearGradient>
+    <radialGradient id="sun" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#FFF7C2"/>
+      <stop offset="1" stop-color="#FBBF24"/>
+    </radialGradient>
+    <clipPath id="frame"><rect x="12" y="12" width="232" height="232" rx="44"/></clipPath>
+    <clipPath id="cloud">
+      <circle cx="78" cy="160" r="34"/>
+      <circle cx="118" cy="128" r="44"/>
+      <circle cx="166" cy="142" r="36"/>
+      <circle cx="196" cy="170" r="26"/>
+      <rect x="58" y="160" width="150" height="36" rx="18"/>
+    </clipPath>
+  </defs>
+  <rect x="8" y="8" width="240" height="240" rx="48" fill="url(#sky)"/>
+  <g clip-path="url(#frame)">
+    <!-- sun and its glow, low behind the cloud -->
+    <circle cx="176" cy="96" r="58" fill="#FDE68A" opacity="0.35"/>
+    <circle cx="176" cy="96" r="38" fill="url(#sun)" stroke="#0B2545" stroke-width="8"/>
+    <!-- the cloud: its outline first (the stroked spheres), then the fill on top, so only the outer edge stays dark -->
+    <g fill="#0B2545" stroke="#0B2545" stroke-width="16" stroke-linejoin="round">
+      <circle cx="78" cy="160" r="34"/>
+      <circle cx="118" cy="128" r="44"/>
+      <circle cx="166" cy="142" r="36"/>
+      <circle cx="196" cy="170" r="26"/>
+      <rect x="58" y="160" width="150" height="36" rx="18"/>
+    </g>
+    <g clip-path="url(#cloud)">
+      <rect x="0" y="0" width="256" height="256" fill="#FFFFFF"/>
+      <!-- the shaded underside, lilac like the dusk -->
+      <ellipse cx="136" cy="212" rx="110" ry="40" fill="#C4B5FD"/>
+    </g>
+  </g>
+  <rect x="8" y="8" width="240" height="240" rx="48" fill="none" stroke="#0B2545" stroke-width="8"/>
+</svg>

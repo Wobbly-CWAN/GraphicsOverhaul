@@ -86,6 +86,8 @@ namespace GraphicsOverhaul
         /// <summary>The cloud shaders, from the same bundle (null when missing).</summary>
         public Shader CloudShader { get; private set; }
         public Shader CompositeShader { get; private set; }
+        public Shader PuffShader { get; private set; }
+        public ComputeShader PuffTrace { get; private set; }
 
         /// <summary>The game's own fog colour as it last set it for a camera, before the mod's fog: with the fog distance it
         /// tells the weathers apart.</summary>
@@ -95,7 +97,7 @@ namespace GraphicsOverhaul
         public bool Overhaul => _swapped && _mode.Value == SkyMode.Overhaul;
 
         /// <summary>Sky.shader's _GONightSky default, added to the haze as the shader adds it.</summary>
-        private static readonly Color NightSky = new Color(0.004f, 0.007f, 0.018f, 0f);
+        private static readonly Color NightSky = new Color(0.002f, 0.0035f, 0.009f, 0f);   // owner: darker at night
 
         public SkyFeature(BaseUnityPlugin mod, ManualLogSource log, ConfigEntry<SkyMode> mode)
         {
@@ -130,7 +132,10 @@ namespace GraphicsOverhaul
                 else if (s.name == "Hidden/GraphicsOverhaul/SkyLut") _lutShader = s;
                 else if (s.name == "GraphicsOverhaul/Cloud") CloudShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/CloudComposite") CompositeShader = s;
+                else if (s.name == "Hidden/GraphicsOverhaul/Puffs") PuffShader = s;
             }
+            foreach (var c in _bundle.LoadAllAssets<ComputeShader>())
+                if (c.name == "PuffTrace") PuffTrace = c;
             if (!Ready)
             {
                 _log.LogWarning($"Sky: shaders missing or unsupported (sky {(_sky ? _sky.isSupported.ToString() : "missing")}, " +
@@ -250,8 +255,8 @@ namespace GraphicsOverhaul
         /// as evening light and a navy night rather than black. Tuned with scratch/graphics-overhaul/scripts/skypreview.py.</summary>
         internal static float Exposure(float sunElevation)
         {
-            float[] e = { -90f, -10f, -4f, 2f, 15f, 90f };
-            float[] v = { 2.6f, 3.0f, 4.0f, 3.0f, 1.6f, 1.5f };
+            float[] e = { -90f, -18f, -10f, -4f, 2f, 15f, 90f };
+            float[] v = { 0.5f, 0.6f, 1.6f, 4.0f, 3.0f, 1.6f, 1.5f };   // night: much darker (owner, twice)
             if (sunElevation <= e[0]) return v[0];
             for (int i = 1; i < e.Length; i++)
                 if (sunElevation <= e[i]) return Mathf.Lerp(v[i - 1], v[i], (sunElevation - e[i - 1]) / (e[i] - e[i - 1]));

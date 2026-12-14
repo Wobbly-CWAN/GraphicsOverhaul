@@ -1,6 +1,6 @@
 identifier: GraphicsOverhaul
 name: Graphics Overhaul
-abstract: The game's cartoon look with more fidelity, in every scene. Bloom on the lights, colour grading, softer sky and ambient light, and more to come.
+abstract: A new sky and puffy 3D clouds that follow the weather, keeping the game's cartoon look. Lit by the sun and the moon, with warm dawns and dusks. Lighting and colours come next.
 author: Wobbly-CWAN
 license: LGPL-3.0
 game_version_min: '1.1'
@@ -23,7 +23,7 @@ x_cwan_network: local
 depends:
   - name: BepInEx
   - name: ModdingToolkit
-    min_version: 0.4.1
+    min_version: 0.4.3
 install:
   - find: GraphicsOverhaul
     install_to: BepInEx/plugins
