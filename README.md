@@ -34,6 +34,8 @@ Screenshots from game 1.1, Medium quality.
 
 ## Settings
 
+More of the clouds (how much cloud, which kind of sky, the wind) can be changed live from the console; see [Console](#console).
+
 In `BepInEx/config/cwan.graphicsoverhaul.cfg`, or in game with a configuration manager:
 
 | Setting | Default | What it does |
@@ -46,17 +48,39 @@ What it costs, on an RTX 3060 Ti at 3440x1440: the clouds add about 0.5 ms a fra
 
 ## Console
 
-For trying out skies, the `clouds` command in ModdingToolkit's console (F6) changes them on the spot. Nothing is saved: a restart brings the weather's own sky back.
+For trying out skies, the `clouds` command in ModdingToolkit's console (F6) changes the clouds on the spot. Nothing is saved: a restart brings the weather's own sky back. Changes blend in over about a minute, like a change of weather; add `now` at the end of any command to see them at once.
 
 | Command | What it does |
 |---|---|
-| `clouds` | Shows the weather, the kind of sky and every value. |
-| `clouds mood <kind>` | Holds a kind of sky whatever the weather, for example `clouds mood towering`. With no kind, lists them all. |
-| `clouds next` | Blends into the current weather's next kind of sky. |
-| `clouds <value> <number>` | Pins one value: `cover` (0-1), `size`, `height`, `storm`, `overcast`, `dark` (0-1) or `wind` (m/s). `auto` instead of a number lets it go. |
+| `clouds` | Shows the weather, the kind of sky, every value, and what the console has changed. |
+| `clouds mood` | Lists the kinds of sky (below). |
+| `clouds mood <kind>` | Holds a kind of sky whatever the weather. The start of a name is enough: `clouds mood towering`. |
+| `clouds mood auto` | Lets the weather pick the kind again (pinned values stay). |
+| `clouds next` | Blends into the current weather's next kind of sky (about 3 minutes); lets go of a held kind first. |
+| `clouds <value> <number>` | Pins one value (below), for example `clouds cover 0.8 now`. |
+| `clouds <value>` | Shows that value and its range. |
+| `clouds <value> auto` | Lets that value go back to the sky's own. |
 | `clouds auto` | Lets go of everything: the weather picks again. |
 
-Changes blend in over about a minute; add `now` at the end to see them at once (`clouds cover 0.8 now`).
+| Value | Range | What it changes |
+|---|---|---|
+| `cover` | 0 to 1 | How much of the sky is cloud: 0 is a clear sky, 1 is packed. |
+| `size` | 0.3 to 2 | How big the clouds are. |
+| `height` | 0 to 3 | How tall they grow: low, flat cumulus up to towers. |
+| `storm` | 0 to 1 | How stormy they look: bigger, darker and bluer. |
+| `overcast` | 0 to 1 | How tightly the clouds pack together to fill the sky, with a paler, foggier sky between them. |
+| `dark` | 0 to 1 | How grey and heavy they look. |
+| `wind` | 0 to 60 | Wind speed, in m/s. |
+
+Out-of-range numbers are clamped to the range.
+
+The kinds of sky, by the weather that brings them:
+
+- Clear weather: clear, fair-weather cumulus, scattered cumulus, towering cumulus, mostly cloudy, high overcast.
+- Light fog: hazy, partly cloudy; hazy overcast.
+- Heavy fog: fog overcast.
+- Rain: rain, showers.
+- Storm: storm.
 
 ## Building
 

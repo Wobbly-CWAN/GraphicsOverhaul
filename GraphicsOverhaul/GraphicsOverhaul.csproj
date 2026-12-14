@@ -7,7 +7,7 @@
     <AssemblyName>GraphicsOverhaul</AssemblyName>
     <RootNamespace>GraphicsOverhaul</RootNamespace>
     <Product>GraphicsOverhaul</Product>
-    <Version>0.1.0</Version>
+    <Version>0.1.1</Version>
     <!-- Used by BepInEx.PluginInfoProps to generate MyPluginInfo. -->
     <BepInExPluginGuid>cwan.graphicsoverhaul</BepInExPluginGuid>
     <BepInExPluginName>Graphics Overhaul</BepInExPluginName>
@@ -18,7 +18,7 @@
   <ItemGroup>
     <!-- BepInEx.Core and UnityEngine.Modules come in through the toolkit package. Pinned to the minimum the mod declares
          (BepInDependency and the netkan), so nothing newer than 0.4.3 is compiled against by accident. 0.4.3: the version
-         every in-game test of 0.1.0 ran on. -->
+         every in-game test of 0.1.0 and 0.1.1 ran on. -->
     <PackageReference Include="WobblyCWAN.ModdingToolkit" Version="0.4.3" />
     <PackageReference Include="BepInEx.PluginInfoProps" Version="2.1.0" PrivateAssets="all" />
     <PackageReference Include="BepInEx.Analyzers" Version="1.0.8" PrivateAssets="all" />

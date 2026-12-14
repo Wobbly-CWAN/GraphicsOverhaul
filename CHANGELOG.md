@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.1.1
 
 - The older ray-marched clouds are gone, with their `Clouds.Renderer` setting: the sphere clouds are the only ones.
 - A `clouds` console command (F6) to try out skies: hold a kind of sky, pin the cover, size, darkness or wind, then let go. Nothing is saved.
