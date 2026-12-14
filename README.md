@@ -8,6 +8,17 @@ A BepInEx mod for Wobbly Life that keeps the game's cartoon look and makes it pr
 
 Still to come, in this order: softer lighting and shadows, colours that work with bloom, and colour grading. This is an early version: expect the look to keep changing.
 
+![Clouds at dusk over the island](screenshots/01-dusk.jpg)
+
+<p>
+<img src="screenshots/02-village-noon.jpg" width="49%" alt="The village at noon, with cumulus clouds">
+<img src="screenshots/03-sea-noon.jpg" width="49%" alt="The harbour and the sea at noon">
+<img src="screenshots/04-dawn.jpg" width="49%" alt="Dawn: the glow on the horizon and lit cloud undersides">
+<img src="screenshots/05-night.jpg" width="49%" alt="Night: dark clouds with moonlit edges">
+</p>
+
+Screenshots from game 1.1, Medium quality.
+
 ## Where it works
 
 - Game 1.1 and 1.2 (both the Steam and the Crossplay exe). Not 0.9 or 1.0: the shaders only load on the Unity version 1.1 and 1.2 use.
