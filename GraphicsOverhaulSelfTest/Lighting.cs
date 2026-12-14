@@ -80,18 +80,19 @@ namespace GraphicsOverhaulSelfTest
 
         // ================================================================== the run
 
-        private IEnumerator LightA()
+        /// <summary>What every lighting mode starts from: 1280x720, its instruments, the mod's sky and clouds off, HDR on,
+        /// clear weather at noon, the hooks in place.</summary>
+        private IEnumerator LightSetup(Action<bool> ok)
         {
-            Info("light-a: run A of the lighting plan (strategy.md T1 to T7), C# and built-in shaders only");
-            if (!ResolutionOk("start")) yield break;
-            if (!LightInstruments()) yield break;
+            if (!ResolutionOk("start")) { ok(false); yield break; }
+            if (!LightInstruments()) { ok(false); yield break; }
 
             // The game's own look as the baseline: the mod's sky and clouds off (and with them every cloud dispatch).
             _skyMode = SkyModeEntry();
             var clouds = ModField("_clouds");
             var enabled = ModConfig("Clouds", "Enabled");
             Check("light: the mod is loaded (sky mode and clouds setting found)", _skyMode != null && enabled != null && clouds != null);
-            if (_skyMode == null || enabled == null || clouds == null) yield break;
+            if (_skyMode == null || enabled == null || clouds == null) { ok(false); yield break; }
             string modeWas = _skyMode.GetSerializedValue(), enWas = enabled.GetSerializedValue();
             _restore.Add(() => { _skyMode.SetSerializedValue(modeWas); enabled.SetSerializedValue(enWas); });
             enabled.SetSerializedValue("false");
@@ -111,6 +112,16 @@ namespace GraphicsOverhaulSelfTest
             yield return ClearWeather();
             if (ModTime.HasCycle) yield return SetTimeAndWait(90f);
             EnsureLightHooks();
+
+            ok(true);
+        }
+
+        private IEnumerator LightA()
+        {
+            Info("light-a: run A of the lighting plan (strategy.md T1 to T7), C# and built-in shaders only");
+            bool ready = false;
+            yield return LightSetup(r => ready = r);
+            if (!ready) yield break;
 
             var village = IslandSpots[0];
             yield return MoveTo(village.Stand);
@@ -162,6 +173,170 @@ namespace GraphicsOverhaulSelfTest
             yield return Frames(30);
             yield return Guard("T3 SetCustomShader and SetShaderMode at runtime", ShaderSlot(village));
             ResolutionOk("end");
+        }
+
+        /// <summary>Run A's second pass (mode light-a2): the checks the first run's "sea" view got wrong (in 1.2 it looks
+        /// over a hotel roof), on open water, and the rain's thinning with time for the snow's long-lived particles.</summary>
+        private IEnumerator LightA2()
+        {
+            Info("light-a2: run A's water checks on open sea, and the rain's thinning");
+            bool ready = false;
+            yield return LightSetup(r => ready = r);
+            if (!ready) yield break;
+            yield return Guard("T2 ambientProbe on forward water", ProbeWater());
+            yield return Guard("T4 forward water under a cookied sun", CookieWater());
+            yield return Guard("T6 the rain thinned by the mod", RainThinning());
+            ResolutionOk("end");
+        }
+
+        /// <summary>Pins the camera looking down at open sea off the paradise beach: the biggest WobblyWater renderer on the
+        /// Water layer, then 20 m steps south until nothing solid stands above the water there or around.</summary>
+        private IEnumerator SeaView(Action<bool> ok)
+        {
+            yield return MoveTo(new Vector3(528, 17, -1075));
+            var sea = UnityEngine.Object.FindObjectsOfType<Renderer>()
+                .Where(r => r && r.enabled && r.sharedMaterial && r.sharedMaterial.shader && r.sharedMaterial.shader.name == "WobblyLife/Custom/WobblyWater" && LayerMask.LayerToName(r.gameObject.layer) == "Water")
+                .OrderByDescending(r => r.bounds.size.x * r.bounds.size.z).FirstOrDefault();
+            if (!sea) { Check("light: the sea's renderer is found", false); ok(false); yield break; }
+            float y = sea.bounds.max.y;
+            bool Solid(Vector3 q) => Physics.Raycast(new Vector3(q.x, y + 200f, q.z), Vector3.down, out var hit, 400f, ~0, QueryTriggerInteraction.Ignore) && hit.point.y > y + 0.5f;
+            for (int i = 0; i < 60; i++)
+            {
+                var q = new Vector3(545f, y, -1150f - 20f * i);
+                if (Solid(q) || Solid(q + new Vector3(30, 0, 0)) || Solid(q + new Vector3(-30, 0, 0)) || Solid(q + new Vector3(0, 0, 40)) || Solid(q + new Vector3(0, 0, -40))) continue;
+                Info($"light: open sea at ({q.x:0},{q.y:0.0},{q.z:0}) on '{sea.name}' (bounds {sea.bounds.min} to {sea.bounds.max})");
+                yield return Pin(q + new Vector3(0, 25, 30), q + new Vector3(0, 0, -20));
+                yield return Frames(30);
+                ok(true);
+                yield break;
+            }
+            Check("light: open sea found south of the paradise beach", false, $"'{sea.name}' bounds {sea.bounds.min} to {sea.bounds.max}");
+            ok(false);
+        }
+
+        private static readonly Rect Full = new Rect(0, 0, 1, 1);
+        private const float SeaX0 = 0.15f, SeaX1 = 0.85f, SeaY0 = 0.05f, SeaY1 = 0.45f;
+
+        private IEnumerator ProbeWater()
+        {
+            bool ok = false;
+            yield return SeaView(r => ok = r);
+            if (!ok) yield break;
+            float Drop(Color a, Color b) => ((a.g - b.g) + (a.b - b.b)) / 2f;
+            Color w0 = default, w1 = default, wc = default;
+            yield return Shot("light-a2-sea");
+            yield return FrameRegion(Full, SeaX0, SeaX1, SeaY0, SeaY1, c => w0 = c);
+            // Control: a flat red ambient colour (the game's own kind of write). If it doesn't move the water either, the water's
+            // shader doesn't read the ambient and the probe result says nothing.
+            EnsureAmbientHooks(); _ambTarget = -1; _ambTrilight = false; _ambOn = true;
+            yield return Frames(15);
+            yield return FrameRegion(Full, SeaX0, SeaX1, SeaY0, SeaY1, c => wc = c);
+            yield return Shot("light-a2-sea-flat-red-ambient");
+            _ambOn = false; yield return Frames(15);
+            _probeMode = 2; _probeTarget = -1; yield return Frames(15);
+            yield return FrameRegion(Full, SeaX0, SeaX1, SeaY0, SeaY1, c => w1 = c);
+            yield return Shot("light-a2-sea-red-probe");
+            _probeMode = 0; yield return Frames(15);
+            Info($"T2 water: the sea {C(w0)}; flat red ambient colour {C(wc)} (drop {Drop(w0, wc):0.000}); red probe, Custom mode {C(w1)} (drop {Drop(w0, w1):0.000})");
+            if (Mathf.Abs(Drop(w0, wc)) > 0.01f) Check("T2: forward water takes the written ambientProbe", Drop(w0, w1) > 0.01f, $"drop {Drop(w0, w1):0.000}, the flat-colour control {Drop(w0, wc):0.000}");
+            else Info("T2 water: inconclusive: the flat-colour control doesn't move the water either, so its shader may not read the ambient");
+        }
+
+        private void EnsureCookie()
+        {
+            if (_cookie) return;
+            _checkerTex = new Texture2D(64, 64, TextureFormat.RGBA32, false, true) { hideFlags = HideFlags.HideAndDontSave, filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Repeat };
+            var px = new Color[64 * 64];
+            for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) px[y * 64 + x] = new Color(1, 1, 1, ((x / 8 + y / 8) % 2 == 0) ? 1f : 0.15f);
+            _checkerTex.SetPixels(px); _checkerTex.Apply(false);
+            _cookie = new RenderTexture(64, 64, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear) { name = "GO selftest cookie", hideFlags = HideFlags.HideAndDontSave, wrapMode = TextureWrapMode.Repeat, filterMode = FilterMode.Point };
+            _cookie.Create();
+            Graphics.Blit(_checkerTex, _cookie);
+        }
+
+        private IEnumerator CookieWater()
+        {
+            var sun = ModTime.Sun;
+            if (!sun) { Check("T4: the sun light exists", false); yield break; }
+            EnsureCookie();
+            Texture sunCookie0 = sun.cookie; float sunSize0 = sun.cookieSize; int sunMask0 = sun.cullingMask;
+            _restore.Add(() => { if (sun) { sun.cookie = sunCookie0; sun.cookieSize = sunSize0; sun.cullingMask = sunMask0; } });
+            bool ok = false;
+            yield return SeaView(r => ok = r);
+            if (!ok) yield break;
+            // Three looks at the sea: as is, with the sun cookied, with no sun at all.
+            Color w0 = default, w1 = default, w2 = default, w3 = default;
+            float sd0 = 0, sd1 = 0;
+            yield return FrameRegion(Full, SeaX0, SeaX1, SeaY0, SeaY1, c => w0 = c);
+            yield return FrameSpread(SeaX0, SeaX1, SeaY0, SeaY1, (m, sd) => sd0 = sd);
+            sun.cookie = _cookie; sun.cookieSize = 24f;
+            yield return Frames(20);
+            yield return FrameRegion(Full, SeaX0, SeaX1, SeaY0, SeaY1, c => w1 = c);
+            yield return FrameSpread(SeaX0, SeaX1, SeaY0, SeaY1, (m, sd) => sd1 = sd);
+            yield return Shot("light-a2-sea-sun-cookie");
+            sun.cookie = sunCookie0;
+            _sunScale = 0f;
+            yield return Frames(20);
+            yield return FrameRegion(Full, SeaX0, SeaX1, SeaY0, SeaY1, c => w2 = c);
+            yield return Shot("light-a2-sea-no-sun");
+            _sunScale = 1f;
+            yield return Frames(20);
+            float share = Rgb4(w0) - Rgb4(w2);
+            float lost = (Rgb4(w0) - Rgb4(w1)) / Mathf.Max(1e-4f, share);
+            Info($"T4 water: the sea as is {C(w0)}, sun cookied {C(w1)} (spread {sd0:0.000} -> {sd1:0.000}), no sun {C(w2)}: the sun's share {share:0.000}, the cookie takes {lost:0.00} of it " +
+                 "(about 1: the water lost its sun; about 0.5 with more spread: the checker shows on the water; about 0: unaffected)");
+            if (share < 0.02f) { Info("T4 water: inconclusive: the sun barely lights this water"); yield break; }
+            Check("T4 (expected to fail on the desk reading): forward water keeps its sun under a cookied sun", lost < 0.6f, $"the cookie takes {lost:0.00} of the sun's share");
+            if (lost < 0.6f) yield break;
+            // The fallback: the cookied sun leaves out the water's layers, an uncookied copy lights only them.
+            int waterMask = 0;
+            foreach (var r in UnityEngine.Object.FindObjectsOfType<Renderer>())
+                if (r && r.sharedMaterial && r.sharedMaterial.shader && r.sharedMaterial.shader.name.IndexOf("Water", StringComparison.OrdinalIgnoreCase) >= 0 && LayerMask.LayerToName(r.gameObject.layer) == "Water")
+                    waterMask |= 1 << r.gameObject.layer;
+            var go = new GameObject("GraphicsOverhaul selftest water sun");
+            _waterSun = go.AddComponent<Light>();
+            _waterSun.type = LightType.Directional; _waterSun.shadows = LightShadows.None; _waterSun.cullingMask = waterMask;
+            sun.cookie = _cookie; sun.cullingMask = sunMask0 & ~waterMask;
+            yield return Frames(20);
+            yield return FrameRegion(Full, SeaX0, SeaX1, SeaY0, SeaY1, c => w3 = c);
+            yield return Shot("light-a2-sea-cookie-plus-water-sun");
+            sun.cookie = sunCookie0; sun.cullingMask = sunMask0;
+            UnityEngine.Object.Destroy(go); _waterSun = null;
+            Info($"T4 fallback: the sea with the cookied sun masked off the Water layer and an uncookied copy on it: {C(w3)} (as is {C(w0)})");
+            Check("T4 fallback: the water keeps its sun through a second, uncookied directional on its layer", Dist(w3, w0) < 0.03f, $"off by {Dist(w3, w0):0.000}");
+        }
+
+        private IEnumerator RainThinning()
+        {
+            if (!UnitySingleton<WeatherSystem>.InstanceExists) { Info("T6: no weather system"); yield break; }
+            var ws = UnitySingleton<WeatherSystem>.Instance;
+            var village = IslandSpots[0];
+            yield return MoveTo(village.Stand);
+            yield return Pin(village.Eye, village.Look);
+            var all = ws.GetAllWeatherData() ?? new WeatherData[0];
+            int rain = Array.FindIndex(all, w => w?.data != null && w.data.rainState != WeatherIntensity.None && !w.data.bIsStorm);
+            if (rain < 0) { Info("T6: no rain weather in the list"); yield break; }
+            int was = Array.IndexOf(all, ws.GetCurrentWeatherData());
+            _restore.Add(() => { if (UnitySingleton<WeatherSystem>.InstanceExists && was >= 0) UnitySingleton<WeatherSystem>.Instance.ServerSetWeatherByIndex(was, true); });
+            ws.ServerSetWeatherByIndex(rain, true);
+            yield return Wait(20f);
+            var fx = UnityEngine.Object.FindObjectsOfType<GameplayCameraFX>().FirstOrDefault(f => f && f.currentFX);
+            var ps = fx ? fx.currentFX : null;
+            if (!ps) { Check("T6: the camera's rain particles are found", false); yield break; }
+            var systems = ps.GetComponentsInChildren<ParticleSystem>(true);
+            var rates0 = systems.Select(x => x.emission.rateOverTimeMultiplier).ToArray();
+            _restore.Add(() => { for (int i = 0; i < systems.Length; i++) if (systems[i]) { var e = systems[i].emission; e.rateOverTimeMultiplier = rates0[i]; } });
+            int n0 = systems.Sum(x => x.particleCount);
+            float life = systems.Max(x => x.main.startLifetime.constantMax);
+            Info($"T6: '{ps.name}' ({systems.Length} systems, rates {string.Join("/", rates0.Select(x => x.ToString("0.#")))}, lifetime up to {life:0.#} s), {n0} particles");
+            for (int i = 0; i < systems.Length; i++) { var e = systems[i].emission; e.rateOverTimeMultiplier = rates0[i] * 0.3f; }
+            yield return Wait(Mathf.Clamp(life * 1.5f, 6f, 30f));
+            int n1 = systems.Sum(x => x.particleCount);
+            yield return Shot("light-a2-rain-eased-30pc");
+            Check("T6: the rain thinned by the mod (emission at 30%) thins on screen", n1 < n0 * 0.6f, $"{n0} -> {n1} particles");
+            for (int i = 0; i < systems.Length; i++) if (systems[i]) { var e = systems[i].emission; e.rateOverTimeMultiplier = rates0[i]; }
+            ws.ServerSetWeatherByIndex(was >= 0 ? was : 0, true);
+            yield return Wait(12f);
         }
 
         // ================================================================== instruments
@@ -671,7 +846,8 @@ namespace GraphicsOverhaulSelfTest
                         bool mine = cams[i] == target;
                         right &= mine ? dl > 0.05f && Mathf.Abs(dr) < 0.03f : Mathf.Abs(dl) < 0.03f && Mathf.Abs(dr) < 0.03f;
                     }
-                    Check($"T1 split ({tag}): the add lands on the left half of that camera's view only", right, string.Join("; ", where));
+                    if (viewport) Info($"T1 split ({tag}): {(right ? "lands on that camera's left half" : "misses")}: {string.Join("; ", where)} (each camera's target is its own size from 0,0, so a viewport at its pixel rect is wrong for the second view)");
+                    else Check($"T1 split ({tag}): the add lands on the left half of that camera's view only", right, string.Join("; ", where));
                 }
             _op = ComposeOp.None; _opViewport = false;
             yield return Frames(30);
@@ -761,32 +937,14 @@ namespace GraphicsOverhaulSelfTest
             yield return Shot("light-t2-probe-up-red-down-blue");
             _probeMode = 0; yield return Frames(15);
             Info($"T2: ground {C(baseC)}; red probe, Flat mode {C(flat)}; red probe, Custom mode {C(custom)}; up red / down blue (L0+L1), the ground {C(upBase)} -> {C(up)}");
-            Check("T2: a written ambientProbe holds with the ambient mode left at the game's Flat", Drop(baseC, flat) > 0.03f, $"drop {Drop(baseC, flat):0.000}");
+            Info($"T2: a written ambientProbe with the ambient mode left at the game's Flat: drop {Drop(baseC, flat):0.000} ({(Drop(baseC, flat) > 0.03f ? "holds" : "doesn't hold: Unity rebuilds the probe from the flat colour, so the mode must be Custom")})");
             Check("T2: a written ambientProbe holds with the ambient mode set to Custom", Drop(baseC, custom) > 0.03f, $"drop {Drop(baseC, custom):0.000}");
             Check("T2: an L0+L1 probe lights by direction (the ground, facing up, goes red, not blue)", up.r - upBase.r > 0.02f && up.r - up.b > upBase.r - upBase.b + 0.02f,
                 $"ground {C(upBase)} -> {C(up)}");
             yield return BackToBaseline("T2");
 
             // Forward objects: the sea's water (WobblyWater, ForwardBase) under the written probe.
-            var sea = SkySpots[1];
-            yield return MoveTo(sea.Stand);
-            yield return Pin(sea.Eye, sea.Look);
-            yield return Frames(30);
-            Color w0 = default, w1 = default, wc = default;
-            yield return FrameRegion(new Rect(0, 0, 1, 1), 0.2f, 0.8f, 0.05f, 0.3f, c => w0 = c);
-            // Control: a flat red ambient colour (the game's own kind of write). If it doesn't move the water either, the water's
-            // shader doesn't read the ambient and the probe result below says nothing.
-            EnsureAmbientHooks(); _ambTarget = -1; _ambTrilight = false; _ambOn = true;
-            yield return Frames(15);
-            yield return FrameRegion(new Rect(0, 0, 1, 1), 0.2f, 0.8f, 0.05f, 0.3f, c => wc = c);
-            _ambOn = false; yield return Frames(15);
-            _probeMode = 2; yield return Frames(15);
-            yield return FrameRegion(new Rect(0, 0, 1, 1), 0.2f, 0.8f, 0.05f, 0.3f, c => w1 = c);
-            yield return Shot("light-t2-probe-red-sea");
-            _probeMode = 0; yield return Frames(15);
-            Info($"T2: the sea {C(w0)}; flat red ambient colour {C(wc)} (drop {Drop(w0, wc):0.000}); red probe, Custom mode {C(w1)} (drop {Drop(w0, w1):0.000})");
-            if (Drop(w0, wc) > 0.01f) Check("T2: forward water takes the written ambientProbe", Drop(w0, w1) > 0.01f, $"drop {Drop(w0, w1):0.000}, the flat-colour control {Drop(w0, wc):0.000}");
-            else Info("T2: inconclusive for the water: the flat-colour control doesn't move it either, so its shader may not read the ambient");
+            yield return ProbeWater();
             yield return MoveTo(s.Stand);
             yield return Pin(s.Eye, s.Look);
             yield return Frames(20);
@@ -820,13 +978,7 @@ namespace GraphicsOverhaulSelfTest
         {
             var sun = ModTime.Sun;
             if (!sun) { Check("T4: the sun light exists", false); yield break; }
-            _checkerTex = new Texture2D(64, 64, TextureFormat.RGBA32, false, true) { hideFlags = HideFlags.HideAndDontSave, filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Repeat };
-            var px = new Color[64 * 64];
-            for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) px[y * 64 + x] = new Color(1, 1, 1, ((x / 8 + y / 8) % 2 == 0) ? 1f : 0.15f);
-            _checkerTex.SetPixels(px); _checkerTex.Apply(false);
-            _cookie = new RenderTexture(64, 64, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear) { name = "GO selftest cookie", hideFlags = HideFlags.HideAndDontSave, wrapMode = TextureWrapMode.Repeat, filterMode = FilterMode.Point };
-            _cookie.Create();
-            Graphics.Blit(_checkerTex, _cookie);
+            EnsureCookie();
             var moon = ModTime.Moon;
             Texture sunCookie0 = sun.cookie; float sunSize0 = sun.cookieSize; var sunShadows0 = sun.shadows; int sunMask0 = sun.cullingMask;
             Texture moonCookie0 = moon ? moon.cookie : null; float moonSize0 = moon ? moon.cookieSize : 0f;
@@ -871,45 +1023,8 @@ namespace GraphicsOverhaulSelfTest
             Info($"T4: far ground (shadow distance {QualitySettings.shadowDistance}): mean/spread {fm0:0.000}/{fsd0:0.000} -> {fm1:0.000}/{fsd1:0.000}");
             Check("T4: the cookie applies past the shadow distance (far ground darker or patterned)", fm1 < fm0 - 0.01f || fsd1 > fsd0 * 1.3f, $"mean {fm0:0.000} -> {fm1:0.000}, spread {fsd0:0.000} -> {fsd1:0.000}");
 
-            // Forward water: does it keep its sun under a cookied sun? Three looks at the sea: as is, cookied, no sun at all.
-            var sea = SkySpots[1];
-            yield return MoveTo(sea.Stand);
-            yield return Pin(sea.Eye, sea.Look);
-            yield return Frames(30);
-            Color w0 = default, w1 = default, w2 = default, w3 = default;
-            yield return FrameRegion(new Rect(0, 0, 1, 1), 0.2f, 0.8f, 0.05f, 0.3f, c => w0 = c);
-            sun.cookie = _cookie;
-            yield return Frames(20);
-            yield return FrameRegion(new Rect(0, 0, 1, 1), 0.2f, 0.8f, 0.05f, 0.3f, c => w1 = c);
-            yield return Shot("light-t4-sea-sun-cookie");
-            sun.cookie = sunCookie0;
-            _sunScale = 0f;
-            yield return Frames(20);
-            yield return FrameRegion(new Rect(0, 0, 1, 1), 0.2f, 0.8f, 0.05f, 0.3f, c => w2 = c);
-            yield return Shot("light-t4-sea-no-sun");
-            _sunScale = 1f;
-            float lost = (Rgb4(w0) - Rgb4(w1)) / Mathf.Max(1e-4f, Rgb4(w0) - Rgb4(w2));
-            Info($"T4: the sea: as is {C(w0)}, sun cookied {C(w1)}, no sun {C(w2)}: the cookie takes {lost:0.00} of the sun's share " +
-                 "(about 1: the water lost its sun, as expected with no ForwardAdd pass; about 0.5: the checker shows on the water; about 0: unaffected)");
-            var water = UnityEngine.Object.FindObjectsOfType<Renderer>().Where(r => r && r.sharedMaterial && r.sharedMaterial.shader && r.sharedMaterial.shader.name.IndexOf("Water", StringComparison.OrdinalIgnoreCase) >= 0).ToList();
-            int waterMask = 0;
-            foreach (var r in water) waterMask |= 1 << r.gameObject.layer;
-            Info($"T4: water renderers {water.Count}: " + string.Join(", ", water.GroupBy(r => (r.sharedMaterial.shader.name, LayerMask.LayerToName(r.gameObject.layer))).Select(g => $"{g.Key.Item1} on '{g.Key.Item2}' x{g.Count()}")));
-            if (lost > 0.6f && waterMask != 0)
-            {
-                // The fallback: the cookied sun leaves out the water's layers, an uncookied copy lights only them.
-                var go = new GameObject("GraphicsOverhaul selftest water sun");
-                _waterSun = go.AddComponent<Light>();
-                _waterSun.type = LightType.Directional; _waterSun.shadows = LightShadows.None; _waterSun.cullingMask = waterMask;
-                sun.cookie = _cookie; sun.cullingMask = sunMask0 & ~waterMask;
-                yield return Frames(20);
-                yield return FrameRegion(new Rect(0, 0, 1, 1), 0.2f, 0.8f, 0.05f, 0.3f, c => w3 = c);
-                yield return Shot("light-t4-sea-cookie-plus-water-sun");
-                sun.cookie = sunCookie0; sun.cullingMask = sunMask0;
-                UnityEngine.Object.Destroy(go); _waterSun = null;
-                Info($"T4 fallback: the sea with the cookied sun masked off it and an uncookied copy on its layers: {C(w3)} (as is {C(w0)})");
-                Check("T4 fallback: the water keeps its sun through a second, uncookied directional on its layers", Dist(w3, w0) < 0.03f, $"off by {Dist(w3, w0):0.000}");
-            }
+            // Forward water: does it keep its sun under a cookied sun?
+            yield return CookieWater();
 
             // The moon at night.
             if (moon && ModTime.HasCycle)
@@ -1021,7 +1136,7 @@ namespace GraphicsOverhaulSelfTest
             int n1 = systems.Sum(x => x.particleCount);
             bool held = systems.Select((x, i) => Mathf.Abs(x.emission.rateOverTimeMultiplier - rates0[i] * 0.3f) < 0.01f).All(b => b);
             yield return Shot("light-t6-rain-eased-30pc");
-            Check("T6: the rain's emission eased by the mod holds and thins the rain", held && n1 < n0, $"{n0} -> {n1} particles, rates now {string.Join("/", systems.Select(x => x.emission.rateOverTimeMultiplier.ToString("0.#")))}");
+            Check("T6: the rain's emission eased by the mod holds", held, $"rates now {string.Join("/", systems.Select(x => x.emission.rateOverTimeMultiplier.ToString("0.#")))}; {n0} -> {n1} particles after 4 s (thinning: light-a2)");
             int clear = Array.FindIndex(all, w => w?.data != null && w.data.fogEndDistance > 500f && w.data.rainState == WeatherIntensity.None);
             if (clear >= 0)
             {
@@ -1100,7 +1215,8 @@ namespace GraphicsOverhaulSelfTest
                 GraphicsSettings.SetCustomShader(BuiltinShaderType.DeferredShading, custom0);
                 GraphicsSettings.SetShaderMode(BuiltinShaderType.DeferredShading, mode0);
                 Info($"T3: deferred shading as '{swap.name}': ground {C(g0)} -> {C(g1)}, sky {C(sky0)} -> {C(sky1)}");
-                Check($"T3: SetCustomShader(DeferredShading, {swap.name}) takes effect at runtime (the lit ground changes)", Dist(g1, g0) > 0.05f, $"ground off by {Dist(g1, g0):0.000}, sky by {Dist(sky1, sky0):0.000}");
+                if (swap == _blitShader) Info($"T3: deferred shading as BlitCopy changes the ground by {Dist(g1, g0):0.000} (Unity may refuse a shader without the lighting pass layout; the reflections-shader swap is the witness)");
+                else Check($"T3: SetCustomShader(DeferredShading, {swap.name}) takes effect at runtime (the lit ground changes)", Dist(g1, g0) > 0.05f, $"ground off by {Dist(g1, g0):0.000}, sky by {Dist(sky1, sky0):0.000}");
                 yield return BackToBaseline($"T3 ({swap.name}), put back");
             }
         }

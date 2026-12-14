@@ -6,6 +6,7 @@
 //   sky         the mod's sky: a neutral-brightness check, its copy of the game's sky against the game's, and the game's
 //               sky beside the overhaul's per view and time (Sky.cs).
 //   light-a     the lighting plan's run A: the hooks the lighting foundation rests on, at 1280x720 (Lighting.cs).
+//   light-a2    run A's water checks on open sea and the rain's thinning (Lighting.cs).
 // Every change it makes is undone in Restore (and the runner puts the copy's saves back).
 using System;
 using System.Collections;
@@ -79,6 +80,7 @@ namespace GraphicsOverhaulSelfTest
                 case "split": yield return Guard("split", SplitTest(), 600f); break;
                 case "console": yield return Guard("console", ConsoleTest(), 400f); break;
                 case "light-a": yield return Guard("light-a", LightA(), 1700f); break;
+                case "light-a2": yield return Guard("light-a2", LightA2(), 900f); break;
                 case "explore":   // the owner plays: no checks, nothing touched; the run ends when the game is closed
                     Info("explore: free play with the mod on; close the game when done; F9 logs the view and saves a shot, F10 moves the sky on to its next mood");
                     float labelUntil = 0f;
