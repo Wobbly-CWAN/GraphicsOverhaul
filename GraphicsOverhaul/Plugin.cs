@@ -138,6 +138,9 @@ namespace GraphicsOverhaul
             _wet = new WetnessFeature(this, Log, _sky, _lighting, _weather, _precip, _ao, _wetOn, _wetReflQuality);
             _snow = new SnowFeature(this, Log, _sky, _weather, _precip, _ao, _snowOn, _precipQuality);
             _precip.State = _wet.State = _snow.State = _state;   // one weather for the drops, the wet ground and the snow
+            // Rain and snow per texel: the passes run while their kind lies anywhere in view.
+            _snow.SnowNear = p => _occ.Near(p, Precip.Snow);
+            _wet.RainNear = p => _occ.Near(p, Precip.Rain);
             _wet.Snow = _snow;   // the snow owns the pixels it covers; the wetness leaves them alone
             PassOrder.Start(this);   // last, so its check runs after every feature recorded
             Log.LogInfo($"Graphics Overhaul {MyPluginInfo.PLUGIN_VERSION} on game {GameInfo.Version} ({GameInfo.Flavour}): sky {(_sky.Ready ? _skyMode.Value.ToString() : "off (no shaders)")}, " +

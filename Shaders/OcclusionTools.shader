@@ -5,7 +5,8 @@
 // 1 bodies, parked: every body's oriented box from above into the camera's dynamic layer: R its top, G minus its bottom.
 // 2 bodies, moving: the same, and into B and A as well, so the surface passes can leave a moving body's own pixels alone.
 // 3 compose: the field round a camera as one plain map (the self-test's: the old map's form, height + 20000, 0 nothing; G the
-//   meshes' top the same way; B the snow's share of what lies on the ground there, A whether anything does).
+//   meshes' top the same way; B the snow's share of what lies on the ground there, A whether anything falls there).
+// 4 kinds: a tile's kinds into the kind atlas, from the weather boxes near it, at the tile's top (Occlusion.cginc GO_KindAt).
 Shader "Hidden/GraphicsOverhaul/OcclusionTools"
 {
     CGINCLUDE
@@ -68,8 +69,19 @@ Shader "Hidden/GraphicsOverhaul/OcclusionTools"
     {
         float2 xz = _GOComposeBox.xy + i.uv * _GOComposeBox.z;
         float t = GO_TopPoint(xz);
-        float2 f = GO_FallAt(float3(xz.x, t < -9000 ? 0 : t + 0.3, xz.y), true);   // what lies on the ground there
-        return float4(t < -9000 ? 0 : t + 20000, GO_MeshTopPoint(xz) < -9000 ? 0 : GO_MeshTopPoint(xz) + 20000, f.x, f.y);
+        float3 k = GO_KindAt(xz);   // what the readers read
+        return float4(t < -9000 ? 0 : t + 20000, GO_MeshTopPoint(xz) < -9000 ? 0 : GO_MeshTopPoint(xz) + 20000, GO_SnowShare(k), k.z);
+    }
+
+    // ---- kinds
+    float4 _GOKindSlot;           // xy the slot's low corner in the atlas (uv), z a tile's side in the atlas (uv)
+    float4 fragKind(v2s i) : SV_Target
+    {
+        float2 xz = _GOTileBox.xy + i.uv * _GOTileBox.z;
+        float t = tex2Dlod(_GOOccAtlas, float4(_GOKindSlot.xy + i.uv * _GOKindSlot.z, 0, 0)).r - 20000;
+        float3 w = float3(xz.x, t < -9000 ? 0 : t + 0.3, xz.y);
+        float2 lies = GO_FallAt(w, true), air = GO_FallAt(w, false);
+        return float4(lies.x * lies.y, (1 - lies.x) * lies.y, air.y, 1);
     }
     ENDCG
 
@@ -121,6 +133,16 @@ Shader "Hidden/GraphicsOverhaul/OcclusionTools"
             CGPROGRAM
             #pragma vertex vertFull
             #pragma fragment fragCompose
+            #pragma target 4.5
+            ENDCG
+        }
+        Pass
+        {
+            Name "Kinds"
+            ZTest Always ZWrite Off Cull Off
+            CGPROGRAM
+            #pragma vertex vertFull
+            #pragma fragment fragKind
             #pragma target 4.5
             ENDCG
         }

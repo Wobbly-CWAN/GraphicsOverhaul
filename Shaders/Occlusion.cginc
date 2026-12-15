@@ -7,12 +7,16 @@
 // terrain (stamped from its heightmap). G: the meshes alone (the lamp guard: a tunnel's terrain isn't a lamp's roof).
 // Plus, per camera, a dynamic layer: every body's box from above, redrawn each frame (R top, G minus bottom; B and A the same
 // for bodies moving now). The static top leaves all bodies out, so a car driving through changes nothing under it.
-// Still to come here (W1b): the kind per texel and the sleet band; the accumulation map (W3a) pauses under the dynamic layer.
+// What falls where, per texel, in a second atlas on the same slots (filled when a tile is drawn, from the game's weather
+// volumes near the tile): R the snow lying there (0 to 1), G the rain lying there, B whether anything falls in the air there.
+// R and G cross over a sleet band at a volume's edge; a no-weather volume (an interior) clears B with a hard edge, not R or G.
+// Still to come here: the accumulation map (W3a) pauses under the dynamic layer.
 
 #ifndef GO_OCCLUSION_INCLUDED
 #define GO_OCCLUSION_INCLUDED
 
 sampler2D _GOOccAtlas;    // the tiles: R top + 20000 (terrain included), G the meshes' top + 20000; 0 nothing drawn
+sampler2D _GOOccKindAtlas; // the kinds per texel: R snow lying, G rain lying, B anything falling (the same slots)
 sampler2D _GOOccIndex;    // 128 x 64: x < 64 the fine tiles, x >= 64 the coarse; rgba (slot x, slot y, tile x, tile z), x < 0 empty
 float4 _GOOccAtlasSize;   // x the atlas's side (texels), y a tile's side (texels)
 float4 _GOOccLayer;       // x a fine tile's side (m), y a coarse tile's, z a fine texel (m), w a coarse texel
@@ -28,8 +32,9 @@ float4 _GOWxInfo;         // x how many boxes, y the scene's default kind, z the
 
 bool GO_HasMap() { return _GOOccOn.x > 0.5; }
 
-// One texel of a layer (0 fine, 1 coarse) by its index on the world's texel grid; ok when its tile is drawn.
-float2 GO_Fetch(int layer, int2 t, out bool ok)
+// Where one texel of a layer (0 fine, 1 coarse), by its index on the world's texel grid, sits in the atlases; ok when its
+// tile is drawn.
+float2 GO_AtlasUV(int layer, int2 t, out bool ok)
 {
     int n = (int)_GOOccAtlasSize.y;
     int2 tile = (int2)floor((float2)t / n);
@@ -37,7 +42,13 @@ float2 GO_Fetch(int layer, int2 t, out bool ok)
     int2 idx = tile - 64 * (int2)floor((float2)tile / 64.0);   // the wrapped place (no signed modulus)
     float4 e = tex2Dlod(_GOOccIndex, float4((idx.x + layer * 64 + 0.5) / 128.0, (idx.y + 0.5) / 64.0, 0, 0));
     ok = e.x >= 0 && all(abs(e.zw - (float2)tile) < 0.5);
-    float2 uv = (e.xy * n + loc + 0.5) / _GOOccAtlasSize.x;
+    return (e.xy * n + loc + 0.5) / _GOOccAtlasSize.x;
+}
+
+// One texel's tops (R with the terrain, G meshes alone); ok when its tile is drawn.
+float2 GO_Fetch(int layer, int2 t, out bool ok)
+{
+    float2 uv = GO_AtlasUV(layer, t, ok);
     return tex2Dlod(_GOOccAtlas, float4(uv, 0, 0)).rg - 20000;   // nothing drawn: -20000
 }
 
@@ -146,6 +157,30 @@ float GO_OnMover(float3 w)
     return d.b > -9000 && w.y <= d.b + 0.1 && w.y >= -d.a - 0.1 ? 1 : 0;
 }
 
+/// The scene's default as kinds (snow lying, rain lying, falling), for points past the field.
+float3 GO_KindDefault()
+{
+    float d = _GOWxInfo.y;
+    return float3(d > 1.5 ? 1 : 0, d > 0.5 && d < 1.5 ? 1 : 0, d > 0.5 ? 1 : 0);
+}
+
+/// What falls at a point, from its texel: x the snow lying there, y the rain lying there, z whether anything falls in the air
+/// (0 to 1). Past the field: the scene's default.
+float3 GO_KindAt(float2 xz)
+{
+    if (!GO_HasMap()) return GO_KindDefault();
+    [unroll] for (int layer = 0; layer < 2; layer++)
+    {
+        bool ok;
+        float2 uv = GO_AtlasUV(layer, (int2)floor(xz / GO_Texel(layer)), ok);
+        if (ok) return tex2Dlod(_GOOccKindAtlas, float4(uv, 0, 0)).rgb;
+    }
+    return GO_KindDefault();
+}
+
+/// The snow's share of what lies at a point (0 rain, 1 snow; 0 where nothing does).
+float GO_SnowShare(float3 k) { return k.x + k.y > 1e-3 ? k.x / (k.x + k.y) : 0; }
+
 /// How far outside a weather box a point is (m; negative inside).
 float GO_BoxDist(int i, float3 w)
 {
@@ -155,7 +190,8 @@ float GO_BoxDist(int i, float3 w)
     return max(a.x, max(a.y, a.z));
 }
 
-/// What falls at a point, as the game decides it for its own rain (the scene's default, then a weather volume within 0.5 m;
+/// What falls at a point from the boxes themselves (the kind atlas's fill; the readers use GO_KindAt): as the game decides it
+/// for its own rain (the scene's default, then a weather volume within 0.5 m;
 /// one that says nothing falls wins): x the snow's share (0 rain, 1 snow), y whether anything falls (0 to 1). Real rain and snow
 /// don't meet at a line: across a volume's edge the share changes over the sleet band (centred on the edge). With ground set,
 /// what lies on the ground: a no-weather volume (an interior, the temple, the mountain base) keeps the default there, since the
@@ -185,15 +221,15 @@ float2 GO_FallAt(float3 w, bool ground)
 /// What falls at a point: 0 nothing, 1 rain, 2 snow (the larger share).
 float GO_Kind(float3 w)
 {
-    float2 f = GO_FallAt(w, false);
-    return f.y < 0.5 ? 0 : f.x > 0.5 ? 2 : 1;
+    float3 k = GO_KindAt(w.xz);
+    return k.z < 0.5 ? 0 : k.x > k.y ? 2 : 1;
 }
 
 /// How much of a point is in the sleet band between rain and snow, 0 to 1 (1 halfway across).
 float GO_Sleet(float3 w)
 {
-    float2 f = GO_FallAt(w, false);
-    return f.y * (1 - abs(2 * f.x - 1));
+    float3 k = GO_KindAt(w.xz);
+    return k.z * (1 - abs(2 * GO_SnowShare(k) - 1));
 }
 
 #endif

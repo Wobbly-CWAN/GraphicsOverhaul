@@ -123,7 +123,7 @@ namespace GraphicsOverhaul
             _on = on;
             _before = ModCameras.OnBeforeRender(mod, "fresh snow", Before, -7);
             // Fresh cover and the textured snow both need to know what's under a roof.
-            _keep = c => _on.Value && (CoverOf(c) > 0.001f || ForceCover > 0f || (_weather != null && _weather.GroundAt(c.transform.position) == Precip.Snow));
+            _keep = c => _on.Value && (CoverOf(c) > 0.001f || ForceCover > 0f || SnowNearby(c.transform.position));
             _precip?.KeepMaps.Add(_keep);
         }
 
@@ -133,7 +133,13 @@ namespace GraphicsOverhaul
         public RenderTexture MaskOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.MaskA : null;
         public RenderTexture TracksOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.Tracks : null;
 
-        private float SnowfallAt(Vector3 p) => _weather == null ? 0f : State.SnowAt(p);
+        /// <summary>Whether snow lies anywhere in view of a point (the occlusion field's weather volumes; the plugin sets it). The
+        /// shader keeps the snow to where it lies, per texel; without it, the game's rule at the point.</summary>
+        public Func<Vector3, bool> SnowNear;
+        private bool SnowNearby(Vector3 p) => SnowNear != null ? SnowNear(p) : _weather != null && _weather.GroundAt(p) == Precip.Snow;
+
+        // How hard it snows in view (the cover grows with it; the shader keeps it to where snow lies).
+        private float SnowfallAt(Vector3 p) => _weather == null ? 0f : SnowNear != null ? (SnowNear(p) ? State.Amount : 0f) : State.SnowAt(p);   // indoors or in the jungle it still snows outside
 
         private WeatherState _state;
         /// <summary>The weather here (WeatherState.cs); the plugin sets it, else one over the game's weather.</summary>
@@ -207,7 +213,7 @@ namespace GraphicsOverhaul
             v.LastTime = now;
             var pos = cam.transform.position;
             float fall = SnowfallAt(pos);
-            bool snowyPlace = _weather != null && _weather.GroundAt(pos) == Precip.Snow;
+            bool snowyPlace = SnowNearby(pos);
             if (fall > 0.02f) v.Cover = Mathf.MoveTowards(v.Cover, 1f, dt * fall / CoverSeconds);
             else if (!snowyPlace) v.Cover = Mathf.MoveTowards(v.Cover, 0f, dt / MeltSeconds);
             float cover = ForceCover >= 0f ? ForceCover : v.Cover;

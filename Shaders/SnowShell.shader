@@ -31,7 +31,7 @@ Shader "Hidden/GraphicsOverhaul/SnowShell"
             float4 _GOShellLook;        // rgb albedo (gamma), a smoothness
             float4 _GOSHAr, _GOSHAg, _GOSHAb, _GOSHBr, _GOSHBg, _GOSHBb, _GOSHC;
 
-            float Open(float3 w, float ny) { return GO_Open(w, ny); }   // where the sky reaches (Occlusion.cginc)
+            float Open(float3 w, float ny) { return GO_Open(w, ny) * GO_KindAt(w.xz).x; }   // where the sky reaches and snow lies
             float3 SH(float3 n)
             {
                 float4 n4 = float4(n, 1);

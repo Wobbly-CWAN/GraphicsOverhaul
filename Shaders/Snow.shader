@@ -104,6 +104,7 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             float up = smoothstep(0.35, 0.75, n.y);
             if (up <= 0) return float4(g0.rgb, 0);
             float open = GO_Open(w, n.y) * (1 - GO_OnMover(w));   // where the sky reaches; a moving body keeps its own (W3b)
+            open *= GO_KindAt(w.xz).x;   // only where snow lies (the jungle's rain zone keeps none; a sleet band at its edge)
             float fresh = _GOSnowLevel.x * open * up;
             // Snow already in the textures: bright and nearly grey (RT0 is albedo x 0.78 for the gamma dielectric).
             float omr = 1 - max(g1.r, max(g1.g, g1.b));

@@ -100,6 +100,23 @@ namespace GraphicsOverhaulSelfTest
                     $"field snow share {share:0.00}, game {ground}; weather volumes {OccGet<int>("WxBoxes")} ({OccGet<string>("WxTypes")})");
             }
 
+            // No line where rain meets snow: across the square the snow's share changes by at most 0.06 between neighbouring
+            // texels (0.25 m; the sleet band is 20 m wide, 8-bit steps), where something lies on both.
+            {
+                var share = ReadChannel(hm.Map, 2);
+                float step = 0f, lo = 1f, hi = 0f;
+                for (int zz = 0; zz < res; zz++)
+                    for (int xx = 0; xx + 1 < res; xx++)
+                    {
+                        float a0 = share[zz * res + xx], a1 = share[zz * res + xx + 1];
+                        lo = Mathf.Min(lo, a0); hi = Mathf.Max(hi, a0);
+                        if (zz + 1 < res) step = Mathf.Max(step, Mathf.Abs(share[(zz + 1) * res + xx] - a0));
+                        step = Mathf.Max(step, Mathf.Abs(a1 - a0));
+                    }
+                Check($"wx-occ {spot.Name}: rain and snow meet without a line (the share changes 0.06 or less between neighbouring texels)",
+                    step <= 0.06f, $"largest step {step:0.000}; share over the square {lo:0.00} to {hi:0.00}");
+            }
+
             // Against the colliders.
             var c = cam.transform.position;
             int n = 0, close = 0, invisible = 0; float worst = 0f; string worstAt = "";

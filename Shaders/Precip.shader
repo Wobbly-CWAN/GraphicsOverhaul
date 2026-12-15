@@ -205,6 +205,12 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 // Under a roof, a bridge or a tree: nothing. Snow fades as it lands (the last 0.15 m).
                 float surface = SurfaceAt(p.xz);
                 if (p.y < surface) return Nothing();
+                // Only where this kind falls: across a rain zone's edge the flakes thin out over the sleet band (and drops
+                // stop at a no-weather volume, an interior's or the mountain base's).
+                float3 kd = GO_KindAt(p.xz);
+                float share = GO_SnowShare(kd);
+                edge *= kd.z * (snow ? share : 1 - share);
+                if (edge <= 0.01) return Nothing();
                 float landing = 1;   // flakes stay whole until they touch (the owner: they should hit the ground, not fade out)
                 float3 tail = p - back;
                 tail.y = max(tail.y, surface);
@@ -358,6 +364,8 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 float2 xz = _GOPrecipSplashBox.xz + frac((hc.xy * S - _GOPrecipSplashBox.xz) / S) * S;
                 float y = SurfaceAt(xz);
                 if (y < -1000) return NothingS();
+                float3 kd = GO_KindAt(xz);
+                if (kd.z * (1 - GO_SnowShare(kd)) < 0.5) return NothingS();   // splashes only where rain falls
                 // Only on up-facing open ground: the map's top a few cm from here all round (an edge, a wall's foot, a car's
                 // roof edge would send droplets into the air or through the surface).
                 if (abs(SurfaceAt(xz + float2(0.15, 0)) - y) > 0.06 || abs(SurfaceAt(xz + float2(0, 0.15)) - y) > 0.06

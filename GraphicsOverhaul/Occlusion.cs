@@ -100,7 +100,7 @@ namespace GraphicsOverhaul
         }
         private readonly Slot[] _slots = new Slot[AtlasTiles * AtlasTiles];
         private readonly Dictionary<Key, int> _where = new Dictionary<Key, int>();
-        private RenderTexture _atlas;
+        private RenderTexture _atlas, _kinds;
         private Texture2D _index;
         private Color[] _indexPx;
         private bool _indexDirty;
@@ -149,7 +149,8 @@ namespace GraphicsOverhaul
             IdTerrainPos = Shader.PropertyToID("_GOTerrainPos"), IdTerrainSize = Shader.PropertyToID("_GOTerrainSize"),
             IdTileBox = Shader.PropertyToID("_GOTileBox"), IdComposeBox = Shader.PropertyToID("_GOComposeBox"),
             IdWxBox = Shader.PropertyToID("_GOWxBox"), IdWxInfo = Shader.PropertyToID("_GOWxInfo");
-        private const int PassStamp = 0, PassParked = 1, PassMoving = 2, PassCompose = 3;
+        private const int PassStamp = 0, PassParked = 1, PassMoving = 2, PassCompose = 3, PassKinds = 4;
+        private static readonly int IdKindAtlas = Shader.PropertyToID("_GOOccKindAtlas"), IdKindSlot = Shader.PropertyToID("_GOKindSlot");
 
         public bool Failed => _failed;
 
@@ -223,6 +224,7 @@ namespace GraphicsOverhaul
             else
             {
                 Shader.SetGlobalTexture(IdAtlas, _atlas);
+                Shader.SetGlobalTexture(IdKindAtlas, _kinds);
                 Shader.SetGlobalTexture(IdIndex, _index);
                 Shader.SetGlobalVector(IdAtlasSize, new Vector4(_atlas.width, TileTexels, 0f, 0f));
                 Shader.SetGlobalVector(IdLayer, new Vector4(FineTile, CoarseTile, FineTile / TileTexels, CoarseTile / TileTexels));
@@ -236,8 +238,9 @@ namespace GraphicsOverhaul
             if (cam) BindWeather(cam.transform.position);
         }
 
-        // The nearest weather boxes (up to WxMax within WxReach) and the scene's default, for GO_FallAt.
-        private void BindWeather(Vector3 p)
+        // The nearest weather boxes (up to WxMax within WxReach) and the scene's default, for GO_FallAt; into a command buffer
+        // when one is given (the kind fill), else globally.
+        private void BindWeather(Vector3 p, CommandBuffer cb = null)
         {
             int n = 0;
             foreach (var b in _wx)
@@ -259,8 +262,31 @@ namespace GraphicsOverhaul
                 _wxArr[at * 4 + 2] = new Vector4(b.A1.x, b.A1.y, b.A1.z, b.H.y);
                 _wxArr[at * 4 + 3] = new Vector4(b.A2.x, b.A2.y, b.A2.z, b.H.z);
             }
-            Shader.SetGlobalVectorArray(IdWxBox, _wxArr);
-            Shader.SetGlobalVector(IdWxInfo, new Vector4(n, DefaultKind(), SleetBand, 0f));
+            var info = new Vector4(n, DefaultKind(), SleetBand, 0f);
+            if (cb != null) { cb.SetGlobalVectorArray(IdWxBox, _wxArr); cb.SetGlobalVector(IdWxInfo, info); }
+            else { Shader.SetGlobalVectorArray(IdWxBox, _wxArr); Shader.SetGlobalVector(IdWxInfo, info); }
+        }
+
+        /// <summary>Whether a kind lies anywhere within reach of a point (the snow and wet passes run for it): the scene's default
+        /// unless the whole reach is inside a volume that says otherwise, or a volume of that kind within reach.</summary>
+        public bool Near(Vector3 p, Precip kind, float reach = 300f)
+        {
+            float code = kind == Precip.Rain ? 1f : kind == Precip.Snow ? 2f : 0f;
+            bool byDefault = Mathf.Abs(DefaultKind() - code) < 0.5f;
+            foreach (var b in _wx)
+            {
+                float d = BoxDist(b, p);
+                if (Mathf.Abs(b.Kind - code) < 0.5f) { if (d < reach) return true; }
+                else if (b.Kind > 0.5f && byDefault && d < -reach) byDefault = false;   // deep inside another kind's volume
+            }
+            return byDefault;
+        }
+
+        private static float BoxDist(WxBox b, Vector3 p)
+        {
+            var d = p - b.C;
+            float x = Mathf.Abs(Vector3.Dot(d, b.A0)) - b.H.x, y = Mathf.Abs(Vector3.Dot(d, b.A1)) - b.H.y, z = Mathf.Abs(Vector3.Dot(d, b.A2)) - b.H.z;
+            return Mathf.Max(x, Mathf.Max(y, z));
         }
 
         private static float Code(WeatherRainingType t) => t == WeatherRainingType.Rain ? 1f : t == WeatherRainingType.Snow ? 2f : 0f;
@@ -318,6 +344,7 @@ namespace GraphicsOverhaul
         private void Globals(CommandBuffer cb, Camera cam)
         {
             cb.SetGlobalTexture(IdAtlas, _atlas);
+            cb.SetGlobalTexture(IdKindAtlas, _kinds);
             cb.SetGlobalTexture(IdIndex, _index);
             cb.SetGlobalVector(IdAtlasSize, new Vector4(_atlas.width, TileTexels, 0f, 0f));
             cb.SetGlobalVector(IdLayer, new Vector4(FineTile, CoarseTile, FineTile / TileTexels, CoarseTile / TileTexels));
@@ -382,6 +409,12 @@ namespace GraphicsOverhaul
                     hideFlags = HideFlags.HideAndDontSave,
                 };
                 _atlas.Create();
+                _kinds = new RenderTexture(side, side, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear)
+                {
+                    name = "GraphicsOverhaul occlusion kinds", filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp,
+                    hideFlags = HideFlags.HideAndDontSave,
+                };
+                _kinds.Create();
                 foreach (var s in _slots) s.Used = false;
                 _where.Clear();
             }
@@ -576,6 +609,7 @@ namespace GraphicsOverhaul
                 _hidden.Clear();
             }
             StampTerrains(k, side, sx, sy);
+            FillKinds(k, side, sx, sy);
 
             var s = _slots[si];
             if (s.Used && !s.Key.Equals(k)) Forget(si);
@@ -583,6 +617,23 @@ namespace GraphicsOverhaul
             _where[k] = si;
             SetIndex(k, sx, sy);
             if (k.Layer == 0) FineDrawn++; else CoarseDrawn++;
+        }
+
+        // A tile's kinds (what lies and falls there) from the weather boxes near it, read at the tile's top.
+        private void FillKinds(Key k, float side, int sx, int sy)
+        {
+            float x0 = k.X * side, z0 = k.Z * side;
+            _cb.Clear();
+            BindWeather(new Vector3(x0 + 0.5f * side, 0f, z0 + 0.5f * side), _cb);
+            _cb.SetGlobalTexture(IdAtlas, _atlas);
+            _cb.SetRenderTarget(_kinds);
+            _cb.SetViewport(new Rect(sx * TileTexels, sy * TileTexels, TileTexels, TileTexels));
+            _mpb.Clear();
+            _mpb.SetVector(IdTileBox, new Vector4(x0, z0, side, 0f));
+            _mpb.SetVector(IdKindSlot, new Vector4((float)sx / AtlasTiles, (float)sy / AtlasTiles, 1f / AtlasTiles, 0f));
+            _cb.DrawProcedural(Matrix4x4.identity, _tools, PassKinds, MeshTopology.Triangles, 3, 1, _mpb);
+            Graphics.ExecuteCommandBuffer(_cb);
+            _cb.Clear();
         }
 
         private void StampTerrains(Key k, float side, int sx, int sy)
@@ -743,6 +794,7 @@ namespace GraphicsOverhaul
             foreach (var v in _views.Values) Free(v);
             _views.Clear();
             if (_atlas) { _atlas.Release(); UnityEngine.Object.Destroy(_atlas); }
+            if (_kinds) { _kinds.Release(); UnityEngine.Object.Destroy(_kinds); }
             if (_compose) { _compose.Release(); UnityEngine.Object.Destroy(_compose); }
             if (_index) UnityEngine.Object.Destroy(_index);
             if (_tools) UnityEngine.Object.Destroy(_tools);

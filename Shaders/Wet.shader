@@ -309,6 +309,7 @@ Shader "Hidden/GraphicsOverhaul/Wet"
                 float topHere = Top(w.xz);
                 float topOut = Top(w.xz + n.xz * 0.6);
                 float openUp = GO_Open(w, n.y);   // each texel answers, then they blend (no leak under roof edges)
+                openUp *= GO_KindAt(w.xz).y;      // only where rain lies (not on the snow beside the jungle)
                 float openOut = saturate((w.y - topOut + 0.35) / 0.25);
                 open = lerp(openOut * 0.6, openUp, up);
                 // Standing water only on the surface the map sees from above (it leaves out cars and people, so their
