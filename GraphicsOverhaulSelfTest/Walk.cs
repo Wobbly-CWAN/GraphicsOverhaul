@@ -106,15 +106,40 @@ namespace GraphicsOverhaulSelfTest
             float labelUntil = 0f;
             void Say(string text, float secs = 5f) { _judgeLabel = text; labelUntil = Time.unscaledTime + secs; Info($"walk: {text}"); }
 
-            void SetWeather(string kind)
+            // Scenarios jump straight to their weather (instant); the weather page changes it the way the game does, over its
+            // own transition, unless "instant" is on (the owner saw a blizzard end at once: the menu was snapping it).
+            bool instantWeather = false;
+            void SetWeather(string kind, bool instant = true)
             {
                 int wi = FindWeather(kind);
                 if (ws == null || wi < 0) { Say($"no {kind} weather here"); return; }
-                ws.ServerSetWeatherByIndex(wi, true);
-                if (clouds != null) { Force(clouds, null); clouds.GetType().GetMethod("Snap")?.Invoke(clouds, null); }
+                ws.ServerSetWeatherByIndex(wi, instant);
+                if (clouds != null) { Force(clouds, null); if (instant) clouds.GetType().GetMethod("Snap")?.Invoke(clouds, null); }
+                Say(instant ? $"weather: {kind} (at once)" : $"weather: {kind} (changing gradually)");
             }
             void At(float t) { if (!frozen) { FreezeClock(); frozen = true; } var c = DayNightCycle.InstanceExists ? DayNightCycle.Instance : null; if (c) c.SetSpeed(0f); SetTime(t); }
-            void Go(Spot s) => StartCoroutine(MoveTo(s.Stand, ground: !s.Interior));
+            void Go(Spot s) => StartCoroutine(MoveTo(s.Interior ? Floor(s) : s.Stand, ground: !s.Interior));
+            // An interior's stand is where its ambient area is, which may be under the floor (the museum's put the player
+            // under the map). So look for a floor near it: rays down from heights above the stand, keeping the lowest hit
+            // with 2 m of headroom (a ray from above the roof lands on the roof, which has open sky above it, so also no roof
+            // within 30 m over it: that's inside).
+            Vector3 Floor(Spot s)
+            {
+                const int mask = ~((1 << 2) | (1 << 5));   // not Ignore Raycast, not UI
+                Vector3? best = null;
+                for (float h = 0.5f; h <= 30f; h += 1f)
+                {
+                    var from = new Vector3(s.Stand.x, s.Stand.y + h, s.Stand.z);
+                    if (!Physics.Raycast(from, Vector3.down, out var hit, h + 6f, mask, QueryTriggerInteraction.Ignore)) continue;
+                    if (hit.rigidbody && !hit.rigidbody.isKinematic) continue;
+                    var p = hit.point + Vector3.up * 0.1f;
+                    if (Physics.Raycast(p, Vector3.up, 2f, mask, QueryTriggerInteraction.Ignore)) continue;           // no headroom
+                    if (!Physics.Raycast(p + Vector3.up * 2f, Vector3.up, 30f, mask, QueryTriggerInteraction.Ignore)) continue;   // open sky: a roof
+                    if (best == null || p.y < best.Value.y) best = p;
+                }
+                if (best == null) { Say($"{s.Name}: no floor found near its stand"); return s.Stand; }
+                return best.Value + Vector3.up * 0.4f;
+            }
             string Cycle(string sec, string key)
             {
                 var e = Cfg(sec, key);
@@ -144,11 +169,12 @@ namespace GraphicsOverhaulSelfTest
             };
             List<WalkItem> Weathers() => new List<WalkItem>
             {
-                Pick("clear", () => SetWeather("clear")),
-                Pick("light fog", () => SetWeather("light fog")),
-                Pick("heavy fog", () => SetWeather("heavy fog")),
-                Pick(winter ? "light snow" : "light rain", () => SetWeather("light")),
-                Pick(winter ? "snow storm" : "storm", () => SetWeather("storm")),
+                Pick("clear", () => SetWeather("clear", instantWeather)),
+                Pick("light fog", () => SetWeather("light fog", instantWeather)),
+                Pick("heavy fog", () => SetWeather("heavy fog", instantWeather)),
+                Pick(winter ? "light snow" : "light rain", () => SetWeather("light", instantWeather)),
+                Pick(winter ? "snow storm" : "storm", () => SetWeather("storm", instantWeather)),
+                new WalkItem { Label = "change at once", State = () => instantWeather ? "on" : "off (gradual)", Do = () => instantWeather = !instantWeather },
             };
             List<WalkItem> Skies() => new[] { "clear", "fair-weather cumulus", "scattered cumulus", "towering cumulus", "mostly cloudy", "high overcast", "hazy overcast", "fog overcast" }
                 .Select(k => Pick($"sky: {k}", () => { if (clouds != null) { HoldKind(clouds, k); clouds.GetType().GetMethod("Snap")?.Invoke(clouds, null); } }))
