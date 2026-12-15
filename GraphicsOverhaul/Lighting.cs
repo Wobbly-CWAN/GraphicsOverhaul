@@ -380,7 +380,7 @@ namespace GraphicsOverhaul
             {
                 float dt = Mathf.Clamp(now - v.LastTime, 0f, 0.25f);
                 v.Outdoor = Mathf.Lerp(v.Outdoor, indoor ? 0f : 1f, dt * FadeRate);
-                if (Mathf.Abs(v.Outdoor - (indoor ? 0f : 1f)) < 0.002f) v.Outdoor = indoor ? 0f : 1f;
+                if (Mathf.Abs(v.Outdoor - (indoor ? 0f : 1f)) < 0.01f) v.Outdoor = indoor ? 0f : 1f;   // the ease's tail (run light1b-c on 1.1: 0.003 after 4 s)
             }
             v.LastTime = now;
             float w = v.Outdoor;
