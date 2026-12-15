@@ -87,6 +87,9 @@ namespace GraphicsOverhaul
         public Shader CompositeShader { get; private set; }
         public Shader PuffShader { get; private set; }
         public ComputeShader PuffTrace { get; private set; }
+        /// <summary>The lighting's shaders, from the same bundle (null when missing): XeGTAO and the compose pass.</summary>
+        public ComputeShader GtaoCompute { get; private set; }
+        public Shader ComposeShader { get; private set; }
 
         /// <summary>The game's own fog colour as it last set it for a camera, before the mod's fog: with the fog distance it
         /// tells the weathers apart.</summary>
@@ -147,9 +150,13 @@ namespace GraphicsOverhaul
                 else if (s.name == "Hidden/GraphicsOverhaul/SkyLut") _lutShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/CloudComposite") CompositeShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/Puffs") PuffShader = s;
+                else if (s.name == "Hidden/GraphicsOverhaul/AoCompose") ComposeShader = s;
             }
             foreach (var c in _bundle.LoadAllAssets<ComputeShader>())
+            {
                 if (c.name == "PuffTrace") PuffTrace = c;
+                else if (c.name == "Gtao") GtaoCompute = c;
+            }
             if (!Ready)
             {
                 _log.LogWarning($"Sky: shaders missing or unsupported (sky {(_sky ? _sky.isSupported.ToString() : "missing")}, " +

@@ -7,7 +7,7 @@
 set -eu
 repo=$(cd "$(dirname "$0")/.." && pwd)
 built="$repo/Shaders/Built"
-sums() { (cd "$repo/Shaders" && find . -maxdepth 1 -type f \( -name '*.shader' -o -name '*.compute' -o -name '*.cginc' \) | sort | xargs sha256sum); }
+sums() { (cd "$repo/Shaders" && find . -maxdepth 1 -type f \( -name '*.shader' -o -name '*.compute' -o -name '*.cginc' -o -name '*.h' -o -name '*.hlsli' \) | sort | xargs sha256sum); }
 if [ "${1:-}" = "--check" ]; then
   if diff <(sums) "$built/sources.sha256" >/dev/null; then echo "the built shaders match Shaders/"; exit 0; fi
   echo "Shaders/ changed since the bundle was built: run tools/build-shaders.sh" >&2; diff <(sums) "$built/sources.sha256" >&2 || true; exit 1

@@ -71,6 +71,9 @@ namespace GraphicsOverhaulSelfTest
             }, 100);
             _restore.Insert(0, () => { _probeHook?.Dispose(); _probeHook = null; });
 
+            // The game's own AO, as in the sheets the owner approved (GTAO is light-1c's).
+            var aoQ = ModConfig("Lighting", "AmbientOcclusion");
+            if (aoQ != null) { string aoWas = aoQ.GetSerializedValue(); _restore.Add(() => aoQ.SetSerializedValue(aoWas)); aoQ.SetSerializedValue("Game"); }
             cloudsOn.SetSerializedValue("true");
             yield return SetMode("Overhaul");
             lightOn.SetSerializedValue("false");

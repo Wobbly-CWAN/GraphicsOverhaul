@@ -1,0 +1,158 @@
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// Copyright (C) 2016-2021, Intel Corporation
+//
+// SPDX-License-Identifier: MIT
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+// XeGTAO, https://github.com/GameTechDev/XeGTAO. This file is vaGTAO.hlsl (the sample's glue) ported to Unity 2022.3's
+// built-in deferred pipeline on D3D11 for Graphics Overhaul:
+//  - fp32 throughout (no min16float);
+//  - the constants are loose uniforms Unity sets by name, put together into GTAOConstants per kernel;
+//  - normals come from the G-buffer (RT2, world space, ARGB2101010) through a world-to-XeGTAO-view matrix built in C#,
+//    which also carries the y flip if Unity's render textures run bottom-up;
+//  - the Hilbert noise is computed in place (no lookup texture);
+//  - no bent normals and no debug kernels (the self-test's light-c port has them).
+// The final AO term: R8_UINT, visibility x 255 (up to 1.5 x 255 before the clamp; decode min(1, v / 255)).
+// The licence: XeGTAO-LICENSE.txt (MIT).
+///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
+
+#pragma kernel CSPrefilterDepths16x16
+#pragma kernel CSGTAOLow
+#pragma kernel CSGTAOMedium
+#pragma kernel CSGTAOHigh
+#pragma kernel CSGTAOUltra
+#pragma kernel CSDenoisePass
+#pragma kernel CSDenoiseLastPass
+
+#define XE_GTAO_USE_HALF_FLOAT_PRECISION 0
+#define VA_SATURATE saturate                          // from the sample's vaShaderCore.h
+#define VA_PI       3.1415926535897932384626433832795   // (VA_PI is only used in a comment)
+#define XE_GTAO_USE_DEFAULT_CONSTANTS 1
+
+#include "XeGTAO.h"
+
+int2   _GTAOViewportSize;
+float2 _GTAOViewportPixelSize;
+float2 _GTAODepthUnpackConsts;
+float2 _GTAOCameraTanHalfFOV;
+float2 _GTAONDCToViewMul;
+float2 _GTAONDCToViewAdd;
+float2 _GTAONDCToViewMul_x_PixelSize;
+float  _GTAOEffectRadius;
+float  _GTAOEffectFalloffRange;
+float  _GTAORadiusMultiplier;
+float  _GTAOFinalValuePower;
+float  _GTAODenoiseBlurBeta;
+float  _GTAOSampleDistributionPower;
+float  _GTAOThinOccluderCompensation;
+float  _GTAODepthMIPSamplingOffset;
+int    _GTAONoiseIndex;
+float4x4 _GTAOWorldToView;      // world normal to XeGTAO's view space: x right, y up, z forward (y negated if rows run bottom-up)
+
+GTAOConstants Consts()
+{
+    GTAOConstants c;
+    c.ViewportSize              = _GTAOViewportSize;
+    c.ViewportPixelSize         = _GTAOViewportPixelSize;
+    c.DepthUnpackConsts         = _GTAODepthUnpackConsts;
+    c.CameraTanHalfFOV          = _GTAOCameraTanHalfFOV;
+    c.NDCToViewMul              = _GTAONDCToViewMul;
+    c.NDCToViewAdd              = _GTAONDCToViewAdd;
+    c.NDCToViewMul_x_PixelSize  = _GTAONDCToViewMul_x_PixelSize;
+    c.EffectRadius              = _GTAOEffectRadius;
+    c.EffectFalloffRange        = _GTAOEffectFalloffRange;
+    c.RadiusMultiplier          = _GTAORadiusMultiplier;
+    c.Padding0                  = 0;
+    c.FinalValuePower           = _GTAOFinalValuePower;
+    c.DenoiseBlurBeta           = _GTAODenoiseBlurBeta;
+    c.SampleDistributionPower   = _GTAOSampleDistributionPower;
+    c.ThinOccluderCompensation  = _GTAOThinOccluderCompensation;
+    c.DepthMIPSamplingOffset    = _GTAODepthMIPSamplingOffset;
+    c.NoiseIndex                = _GTAONoiseIndex;
+    return c;
+}
+
+#include "XeGTAO.hlsli"
+
+SamplerState                g_samplerPointClamp;        // Unity inline sampler: point filtering, clamp
+
+// first pass (XeGTAO_PrefilterDepths16x16)
+Texture2D<float>            g_srcRawDepth;              // the camera's depth (reversed Z on D3D11)
+RWTexture2D<lpfloat>        g_outWorkingDepthMIP0;      // the 5 mips of the working depth, each bound as its own UAV
+RWTexture2D<lpfloat>        g_outWorkingDepthMIP1;
+RWTexture2D<lpfloat>        g_outWorkingDepthMIP2;
+RWTexture2D<lpfloat>        g_outWorkingDepthMIP3;
+RWTexture2D<lpfloat>        g_outWorkingDepthMIP4;
+
+// second pass (XeGTAO_MainPass)
+Texture2D<lpfloat>          g_srcWorkingDepth;
+Texture2D<float4>           g_srcNormalmap;             // RT2: world normal * 0.5 + 0.5
+RWTexture2D<uint>           g_outWorkingAOTerm;
+RWTexture2D<unorm float>    g_outWorkingEdges;
+
+// third pass (XeGTAO_Denoise)
+Texture2D<uint>             g_srcWorkingAOTerm;
+Texture2D<lpfloat>          g_srcWorkingEdges;
+RWTexture2D<uint>           g_outFinalAOTerm;
+
+
+lpfloat3 LoadNormal( int2 pos )
+{
+    float3 normalWS = normalize( g_srcNormalmap.Load( int3( pos, 0 ) ).xyz * 2.0 - 1.0 );
+    return (lpfloat3)normalize( mul( (float3x3)_GTAOWorldToView, normalWS ) );
+}
+
+lpfloat2 SpatioTemporalNoise( uint2 pixCoord, uint temporalIndex )    // without TAA, temporalIndex is always 0
+{
+    uint index = HilbertIndex( pixCoord.x, pixCoord.y );
+    index += 288 * ( temporalIndex % 64 );
+    return lpfloat2( frac( 0.5 + index * float2( 0.75487766624669276005, 0.5698402909980532659114 ) ) );
+}
+
+[numthreads(8, 8, 1)]   // each thread does 2x2, so a group covers 16x16: dispatch (width + 15) / 16, (height + 15) / 16
+void CSPrefilterDepths16x16( uint2 dispatchThreadID : SV_DispatchThreadID, uint2 groupThreadID : SV_GroupThreadID )
+{
+    XeGTAO_PrefilterDepths16x16( dispatchThreadID, groupThreadID, Consts(), g_srcRawDepth, g_samplerPointClamp,
+        g_outWorkingDepthMIP0, g_outWorkingDepthMIP1, g_outWorkingDepthMIP2, g_outWorkingDepthMIP3, g_outWorkingDepthMIP4 );
+}
+
+[numthreads(XE_GTAO_NUMTHREADS_X, XE_GTAO_NUMTHREADS_Y, 1)]
+void CSGTAOLow( const uint2 pixCoord : SV_DispatchThreadID )
+{
+    const GTAOConstants c = Consts();
+    XeGTAO_MainPass( pixCoord, 1, 2, SpatioTemporalNoise( pixCoord, c.NoiseIndex ), LoadNormal( pixCoord ), c, g_srcWorkingDepth, g_samplerPointClamp, g_outWorkingAOTerm, g_outWorkingEdges );
+}
+
+[numthreads(XE_GTAO_NUMTHREADS_X, XE_GTAO_NUMTHREADS_Y, 1)]
+void CSGTAOMedium( const uint2 pixCoord : SV_DispatchThreadID )
+{
+    const GTAOConstants c = Consts();
+    XeGTAO_MainPass( pixCoord, 2, 2, SpatioTemporalNoise( pixCoord, c.NoiseIndex ), LoadNormal( pixCoord ), c, g_srcWorkingDepth, g_samplerPointClamp, g_outWorkingAOTerm, g_outWorkingEdges );
+}
+
+[numthreads(XE_GTAO_NUMTHREADS_X, XE_GTAO_NUMTHREADS_Y, 1)]
+void CSGTAOHigh( const uint2 pixCoord : SV_DispatchThreadID )
+{
+    const GTAOConstants c = Consts();
+    XeGTAO_MainPass( pixCoord, 3, 3, SpatioTemporalNoise( pixCoord, c.NoiseIndex ), LoadNormal( pixCoord ), c, g_srcWorkingDepth, g_samplerPointClamp, g_outWorkingAOTerm, g_outWorkingEdges );
+}
+
+[numthreads(XE_GTAO_NUMTHREADS_X, XE_GTAO_NUMTHREADS_Y, 1)]
+void CSGTAOUltra( const uint2 pixCoord : SV_DispatchThreadID )
+{
+    const GTAOConstants c = Consts();
+    XeGTAO_MainPass( pixCoord, 9, 3, SpatioTemporalNoise( pixCoord, c.NoiseIndex ), LoadNormal( pixCoord ), c, g_srcWorkingDepth, g_samplerPointClamp, g_outWorkingAOTerm, g_outWorkingEdges );
+}
+
+[numthreads(XE_GTAO_NUMTHREADS_X, XE_GTAO_NUMTHREADS_Y, 1)]
+void CSDenoisePass( const uint2 dispatchThreadID : SV_DispatchThreadID )
+{
+    const uint2 pixCoordBase = dispatchThreadID * uint2( 2, 1 );    // two horizontal pixels per thread
+    XeGTAO_Denoise( pixCoordBase, Consts(), g_srcWorkingAOTerm, g_srcWorkingEdges, g_samplerPointClamp, g_outFinalAOTerm, false );
+}
+
+[numthreads(XE_GTAO_NUMTHREADS_X, XE_GTAO_NUMTHREADS_Y, 1)]
+void CSDenoiseLastPass( const uint2 dispatchThreadID : SV_DispatchThreadID )
+{
+    const uint2 pixCoordBase = dispatchThreadID * uint2( 2, 1 );
+    XeGTAO_Denoise( pixCoordBase, Consts(), g_srcWorkingAOTerm, g_srcWorkingEdges, g_samplerPointClamp, g_outFinalAOTerm, true );
+}

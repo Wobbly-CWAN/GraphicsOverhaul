@@ -22,6 +22,8 @@ namespace GraphicsOverhaul
         private QualityPresets _quality;
         private ConfigEntry<bool> _lightingOn;
         private LightingFeature _lighting;
+        private ConfigEntry<AoQuality> _aoQuality;
+        private AmbientOcclusionFeature _ao;
 
         private void Awake()
         {
@@ -31,20 +33,26 @@ namespace GraphicsOverhaul
                 "3D clouds that follow the weather, over the Overhaul sky (instead of the game's flat ones).");
             _lightingOn = Config.Bind("Lighting", "Enabled", true,
                 "The world lit by the new sky: the sun, the moon and the sky's light take the sky's colours (warm at dusk, dark at night), and packed clouds soften the light.");
+            _aoQuality = Config.Bind("Lighting", "AmbientOcclusion", AoQuality.Medium,
+                "Soft contact shadows where things meet (XeGTAO), on the sky's light only, so lamps, windows and sunlit faces keep their brightness. Needs \"Lit by the sky\" on, and replaces the game's own outdoors. Game: the game's own (its option decides). Low (older cards, like a GTX 1050 Ti), Medium, High, Ultra.");
             _cloudQuality = Config.Bind("Clouds", "Quality", CloudQuality.Medium,
                 "Low: softer cloud edges, about half the cost (older graphics cards, like a GTX 1050 Ti). Medium: sharp edges (cards like an RTX 3060 Ti). High: the clouds at full resolution everywhere (the fastest cards). To save more, turn Enabled off: the new sky stays, with the game's own clouds.");
             // Granular quality settings under one preset (D66). Each costly part adds its setting here; the cost marks come from
             // measurements (clouds, RTX 3060 Ti at 3440x1440: about 0.5 ms at Low, 1 ms at Medium, 3-4 ms at High).
             _quality = new QualityPresets(Config, Log);
             _quality.Add(_cloudQuality, heavy: true, low: CloudQuality.Low, medium: CloudQuality.Medium, high: CloudQuality.High, ultra: CloudQuality.High);
+            // XeGTAO's published costs: High 0.56 ms at 1080p on an RTX 2060, Medium 1.5 ms on a GTX 1050 (its README).
+            _quality.Add(_aoQuality, heavy: true, low: AoQuality.Low, medium: AoQuality.Medium, high: AoQuality.High, ultra: AoQuality.Ultra);
             _quality.Reconcile();
             ModSettings.AddPage(this, "Graphics Overhaul", BuildPage);
 
             _sky = new SkyFeature(this, Log, _skyMode);
             _clouds = new CloudsFeature(this, Log, _sky, _cloudsOn, _cloudQuality);
             _lighting = new LightingFeature(this, Log, _sky, _lightingOn);
+            _ao = new AmbientOcclusionFeature(this, Log, _sky, _lighting, _aoQuality);
             Log.LogInfo($"Graphics Overhaul {MyPluginInfo.PLUGIN_VERSION} on game {GameInfo.Version} ({GameInfo.Flavour}): sky {(_sky.Ready ? _skyMode.Value.ToString() : "off (no shaders)")}, " +
-                        $"clouds {(_clouds.Ready ? (_cloudsOn.Value ? _cloudQuality.Value + " quality" : "off") : "off (no shaders)")}; preset {_quality.Preset.Value}");
+                        $"clouds {(_clouds.Ready ? (_cloudsOn.Value ? _cloudQuality.Value + " quality" : "off") : "off (no shaders)")}; lighting {(_lightingOn.Value ? "on" : "off")}, " +
+                        $"ambient occlusion {(_sky.GtaoCompute && _sky.ComposeShader ? _aoQuality.Value.ToString() : "off (no shaders)")}; preset {_quality.Preset.Value}");
         }
 
         /// <summary>The mod's page in the toolkit's Mods window (main menu, "All worlds"). Plain ASCII labels: the game's font.</summary>
@@ -58,6 +66,9 @@ namespace GraphicsOverhaul
             page.Choice("Sky", _skyMode, new[] { SkyMode.Overhaul, SkyMode.Game }, m => m == SkyMode.Overhaul ? "New sky" : m == SkyMode.Game ? "Game's sky" : m.ToString());
             page.Header("Lighting");
             page.Toggle("Lit by the sky", _lightingOn);
+            page.Choice(_quality.Label(_aoQuality, "Ambient occlusion"), _aoQuality, new[] { AoQuality.Game, AoQuality.Low, AoQuality.Medium, AoQuality.High, AoQuality.Ultra },
+                q => q == AoQuality.Game ? "Game's own" : q.ToString());
+            page.Note("Ambient occlusion works with \"Lit by the sky\" on; indoors and with it off, the game's own is used.");
             page.Header("Clouds");
             page.Toggle("3D clouds", _cloudsOn);
             page.Choice(_quality.Label(_cloudQuality, "Cloud quality"), _cloudQuality, new[] { CloudQuality.Low, CloudQuality.Medium, CloudQuality.High });
@@ -67,11 +78,13 @@ namespace GraphicsOverhaul
         {
             _clouds?.Update();   // first: the clouds set the sky's storminess
             _sky?.Update();
-            _lighting?.Update(); // last: it reads the sky's lookup and state
+            _lighting?.Update(); // it reads the sky's lookup and state
+            _ao?.Update();
         }
 
         private void OnDestroy()
         {
+            _ao?.Dispose();
             _lighting?.Dispose();
             _clouds?.Dispose();
             _sky?.Dispose();

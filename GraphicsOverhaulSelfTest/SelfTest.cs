@@ -99,6 +99,7 @@ namespace GraphicsOverhaulSelfTest
                 case "light-d": yield return Guard("light-d", LightD(), 1500f); break;
                 case "light-t7": yield return Guard("light-t7", LightT7(), 1200f); break;
                 case "light-1b": yield return Guard("light-1b", Light1b(), 1500f); break;
+                case "light-1c": yield return Guard("light-1c", Light1c(), 2400f); break;
                 case "light-t10": yield return Guard("light-t10", LightT10(), 1500f); break;
                 case "explore":   // the owner plays: no checks, nothing touched; the run ends when the game is closed
                     Info("explore: free play with the mod on; close the game when done; F9 logs the view and saves a shot, F10 moves the sky on to its next mood");
