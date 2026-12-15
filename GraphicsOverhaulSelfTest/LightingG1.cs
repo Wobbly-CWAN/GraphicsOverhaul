@@ -396,12 +396,25 @@ namespace GraphicsOverhaulSelfTest
             Check("light-g1 split: a second local player joins", joined.Ok);
             if (!joined.Ok) yield break;
             AoForce(1f);
+            GameObject focus2 = null;
+            PlayerController p2 = null;
             try
             {
                 yield return Pin(s.Eye, s.Look);
+                // Player 2's camera held too, a little to the side, so its view doesn't move between the shots.
+                p2 = UnitySingleton<GameInstance>.Instance.GetPlayerControllers().FirstOrDefault(p => p && p.IsLocal() && p.GetLocalPlayerid() == 1);
+                if (p2)
+                {
+                    focus2 = new GameObject("GraphicsOverhaulSelfTest camera focus 2");
+                    var f2 = focus2.AddComponent<CameraFocusLookAt>();
+                    var eye2 = s.Eye + new Vector3(15f, 0f, 0f);
+                    focus2.transform.SetPositionAndRotation(eye2, Quaternion.LookRotation(s.Look - eye2, Vector3.up));
+                    p2.SetOwnerCameraFocus(f2);
+                    p2.SetAllUIVisible(false);
+                }
                 yield return Frames(40);
                 var cams = ModCameras.All.Where(c => c.Camera && c.Camera.isActiveAndEnabled).Select(c => c.Camera).ToList();
-                // The same gap between each pair (snow falls in 1.2, and player 2 isn't pinned).
+                // The same gap between each pair (snow falls in 1.2).
                 Texture2D a = null, b = null, c2 = null;
                 yield return Capture(t => a = t);
                 yield return Frames(12);
@@ -430,7 +443,12 @@ namespace GraphicsOverhaulSelfTest
                 yield return Frames(20);
                 yield return Shot("g1-split-sea-noon-a-gamma");
             }
-            finally { AoForce(-1f); LightSet("Linear", false); LightSet("LinearIdentity", false); Unpin(); }
+            finally
+            {
+                AoForce(-1f); LightSet("Linear", false); LightSet("LinearIdentity", false); Unpin();
+                if (p2) { p2.SetOwnerCameraFocusPlayer(); p2.SetAllUIVisible(true); }
+                if (focus2) UnityEngine.Object.Destroy(focus2);
+            }
             var dropped = new Outcome();
             yield return DropSecondPlayer(dropped);
             Check("light-g1 split: the second player drops out", dropped.Ok);
