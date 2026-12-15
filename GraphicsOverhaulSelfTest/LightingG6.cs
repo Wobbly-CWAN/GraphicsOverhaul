@@ -149,9 +149,21 @@ namespace GraphicsOverhaulSelfTest
                       $"ambient up today {C(a.Up)}, forced {C(b.Up)}; the sun's share today {C(a.Sun)}, forced {C(b.Sun)}"); 
                 Check("light-g6: outside the camera's render the exposure is the time of day's (the sky capture's)",
                       Near(global, now, 1e-4f) && Near(scaleNow, 1f, 1e-5f), $"global {global:0.####}, the time of day's {now:0.####}, the lights' ratio {scaleNow:0.####}");
+
+                // The first meter's way (a material Blit, pass 1, _MainTex declared now) against today's on the same card.
+                yield return Frames(15);
+                G5Read p0 = null, p1 = null;
+                yield return G5Fresh(cam, r => p0 = r);
+                G6SetBlit(true);
+                yield return Frames(15);
+                yield return G5Fresh(cam, r => p1 = r);
+                G6SetBlit(false);
+                Info($"light-g6 card, the meter's two ways: procedural {p0}; material Blit {p1}; the card's x / k {a.X / (a.R != null ? a.R.KSurf : float.NaN):0.####}");
             }
-            finally { G6Force(G1Cam(), null); LightSet("LinearDebug", 0); LightSet("SurfaceExposure", surfWas); G3Teardown(); }
+            finally { G6SetBlit(false); G6Force(G1Cam(), null); LightSet("LinearDebug", 0); LightSet("SurfaceExposure", surfWas); G3Teardown(); }
         }
+
+        private void G6SetBlit(bool on) => _g5Meter?.GetType().GetField("UseBlit").SetValue(_g5Meter, on);
 
         private static float MaxDiff(Color p, Color q) => Mathf.Max(Mathf.Abs(p.r - q.r), Mathf.Abs(p.g - q.g), Mathf.Abs(p.b - q.b));
 
@@ -228,7 +240,17 @@ namespace GraphicsOverhaulSelfTest
             {
                 var a = new G5Read[2];
                 var b = new G5Read[2];
-                for (int i = 0; i < 2; i++) { int k = i; yield return G5Fresh(cams[k], r => a[k] = r); }
+                // The baseline once both views have settled after the join: two readings in a row within 1% (up to 6 s).
+                float t0 = Time.realtimeSinceStartup;
+                var prev = new G5Read[2];
+                while (true)
+                {
+                    for (int i = 0; i < 2; i++) { int k = i; yield return G5Fresh(cams[k], r => a[k] = r); }
+                    bool settled = Enumerable.Range(0, 2).All(i => prev[i] != null && a[i] != null && prev[i].Valid && a[i].Valid && Near(prev[i].All, a[i].All, 0.01f));
+                    if (settled || Time.realtimeSinceStartup - t0 > 6f) { Info($"light-g6 split baseline: {(settled ? "settled" : "not settled in 6 s")} after {Time.realtimeSinceStartup - t0:0.#} s: {a[0]}; {a[1]}"); break; }
+                    prev[0] = a[0]; prev[1] = a[1];
+                    yield return Frames(10);
+                }
                 Texture2D s0 = null, s1 = null;
                 yield return Capture(t => s0 = t);
                 G6Force(cams[0], 1f);
@@ -318,12 +340,28 @@ namespace GraphicsOverhaulSelfTest
                 bool ok = a.All(r => r != null && r.Valid) && b.All(r => r != null && r.Valid);
                 Check("light-g6 split: the forced view's reading holds (3%) with its exposures doubled",
                       ok && Near(a[0].All, b[0].All, 0.03f) && Near(b[0].KSky, 2f * a[0].KSky, 0.005f) && Near(b[0].KSurf, 2f * a[0].KSurf, 0.005f), text);
-                // 10%: the other view isn't pinned (its player idles); a leak of the forced exposure would double it.
-                Check("light-g6 split: the other view's exposures are unchanged (0.5%) and its reading too (10%)",
-                      ok && Near(a[1].All, b[1].All, 0.1f) && Near(b[1].KSky, a[1].KSky, 0.005f) && Near(b[1].KSurf, a[1].KSurf, 0.005f), text);
+                Check("light-g6 split: the other view's exposures are unchanged (0.5%) and its reading too (3%)",
+                      ok && Near(a[1].All, b[1].All, 0.03f) && Near(b[1].KSky, a[1].KSky, 0.005f) && Near(b[1].KSurf, a[1].KSurf, 0.005f), text);
+
+                // The first meter's way in split screen: does a material Blit with _MainTex declared still read the other view?
+                {
+                    var c = new G5Read[2];
+                    var d = new G5Read[2];
+                    G6SetBlit(true);
+                    yield return Frames(15);
+                    for (int i = 0; i < 2; i++) { int k = i; yield return G5Fresh(cams[k], r => c[k] = r); }
+                    G6Force(cams[0], 1f);
+                    yield return Frames(15);
+                    for (int i = 0; i < 2; i++) { int k = i; yield return G5Fresh(cams[k], r => d[k] = r); }
+                    G6Force(cams[0], null);
+                    G6SetBlit(false);
+                    string R(int i) => c[i] != null && d[i] != null ? $"{c[i].Geo:0.####} -> {d[i].Geo:0.####} (x{d[i].Geo / c[i].Geo:0.###})" : "none";
+                    Info($"light-g6 split, material Blit (_MainTex declared): surfaces, first {R(0)} (its k x2), second {R(1)}");
+                }
             }
             finally
             {
+                G6SetBlit(false);
                 meterTrace?.SetValue(_g5Meter, null);
                 G6Force(cams[0], null);
                 _g5Meter.GetType().GetField("Dumping").SetValue(_g5Meter, false);

@@ -231,7 +231,26 @@ namespace GraphicsOverhaulSelfTest
         // Every game weather (the clouds snapped to it) x the sky's times and midnight x the village and the jungle: one line
         // each, "g5sweep" then key=value pairs, with the model's own line (its sun, sky and curve). Nothing is checked but that
         // the readings arrive.
-        private IEnumerator LightG5Sweep()
+        /// <summary>The median (by the reading over all) of three readings from three fresh frames, and their spread.</summary>
+        private IEnumerator G5Median(Camera cam, Action<G5Read, string> done)
+        {
+            var rs = new List<G5Read>();
+            for (int i = 0; i < 3; i++)
+            {
+                G5Read r = null;
+                yield return G5Fresh(cam, rr => r = rr);
+                if (r != null && r.Valid) rs.Add(r);
+                yield return Frames(4);
+            }
+            rs.Sort((a, b) => a.All.CompareTo(b.All));
+            done(rs.Count == 0 ? null : rs[rs.Count / 2], string.Join(" ", rs.Select(x => x.All.ToString("0.######"))));
+        }
+
+        // late: light-g5-late, a few points read twice on the same frozen frames, with the meter at AfterSkybox (before the
+        // fog, the water and transparent objects) and at AfterForwardAlpha (after them), to see whether the first meter's
+        // higher readings in fog and storms came from reading a late frame (an undeclared _MainTex falls back to the global
+        // the game's post-processing sets on every blit, RuntimeUtilities.cs:391).
+        private IEnumerator LightG5Sweep(bool late = false)
         {
             _withLook = false;
             float startTime = ModTime.TimeOfDay;
@@ -266,10 +285,12 @@ namespace GraphicsOverhaulSelfTest
             if (aoQ.GetSerializedValue() == "Game") aoQ.SetSerializedValue("Medium");
             LightSet("Linear", true);
             Force(clouds, null);
-            var times = SkyTimes.Concat(new[] { 270f }).ToArray();
+            var times = late ? new[] { 6f, 90f } : SkyTimes.Concat(new[] { 270f }).ToArray();
             var views = new (string Name, Spot S)[] { ("village", IslandSpots[0]), ("jungle", IslandSpots[3]) };
+            var atField = _g5Meter.GetType().GetField("At");
+            if (late) _restore.Insert(0, () => atField.SetValue(_g5Meter, CameraEvent.AfterSkybox));
             int got = 0, wanted = 0;
-            foreach (var wName in new[] { "Clear", "LightFog", "HeavyFog", "Rain", "Storm" })
+            foreach (var wName in late ? new[] { "Clear", "Storm" } : new[] { "Clear", "LightFog", "HeavyFog", "Rain", "Storm" })
             {
                 int pick = Array.FindIndex(all, w => Expected(WeatherName(w)) == wName);
                 if (pick < 0) { Info($"light-g5-sweep: no '{wName}' weather here"); continue; }
@@ -288,13 +309,20 @@ namespace GraphicsOverhaulSelfTest
                         var cam = G1Cam();
                         wanted++;
                         G5Read r = null;
+                        string spread = "";
                         bool on = cam && G1On(cam);
-                        if (cam) yield return G5Fresh(cam, rr => r = rr);
-                        if (r != null && r.Valid) got++;
                         var sun = ModTime.Sun;
                         float elev = sun ? Mathf.Asin(Mathf.Clamp(-sun.transform.forward.y, -1f, 1f)) * Mathf.Rad2Deg : float.NaN;
                         string raw = (string)_light1d.GetType().GetProperty("Raw").GetValue(_light1d);
-                        Info($"g5sweep weather={wName} view={view.Name} time={t:0} elev={elev:0.0} linear={on} all={r?.All:0.######} geo={r?.Geo:0.######} sky={r?.Sky:0.######} cov={r?.Coverage:0.###} ksurf={r?.KSurf:0.####} ksky={r?.KSky:0.####} | {raw}");
+                        foreach (var at in late ? new[] { CameraEvent.AfterSkybox, CameraEvent.AfterForwardAlpha } : new[] { CameraEvent.AfterSkybox })
+                        {
+                            atField.SetValue(_g5Meter, at);
+                            r = null;
+                            if (cam) yield return G5Median(cam, (rr, sp) => { r = rr; spread = sp; });
+                            if (at == CameraEvent.AfterSkybox) { wanted++; if (r != null && r.Valid) got++; }
+                            Info($"{(late ? "g5late" : "g5sweep")} weather={wName} view={view.Name} time={t:0} elev={elev:0.0} linear={on} {(late ? $"at={at} " : "")}all={r?.All:0.######} geo={r?.Geo:0.######} sky={r?.Sky:0.######} cov={r?.Coverage:0.###} ksurf={r?.KSurf:0.####} ksky={r?.KSky:0.####} three=[{spread}] | {raw}");
+                        }
+                        atField.SetValue(_g5Meter, CameraEvent.AfterSkybox);
                     }
                 }
             }

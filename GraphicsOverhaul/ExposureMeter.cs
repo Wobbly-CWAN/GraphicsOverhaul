@@ -38,6 +38,7 @@ namespace GraphicsOverhaul
             public CommandBuffer Cb;
             public RenderTexture Rt;
             public bool Attached;   // on the camera for this render only (onPreRender to onPostRender)
+            public CameraEvent AttachedAt;
             public float KSurf, KSky;
             public RenderTexture Dump;   // the self-test's: what the meter copied, the last time Dumping was on
             public int Want = -1;    // the frame Before recorded the buffer for
@@ -59,6 +60,12 @@ namespace GraphicsOverhaul
         public bool Enabled = true;   // the self-test's: off, to check the frame is the same without it
         /// <summary>The self-test's: while on, each camera's copy also goes into its view's Dump (DumpOf).</summary>
         public bool Dumping = false;
+        /// <summary>The self-test's: draw through the shader's pass 1, the first meter's material Blit (now with _MainTex
+        /// declared), to settle why that one read another view's image.</summary>
+        public bool UseBlit = false;
+        /// <summary>The self-test's: where in the frame the meter copies it. AfterSkybox (the default) is before the fog
+        /// (the game's post-processing draws it for deferred cameras), the water and transparent objects.</summary>
+        public CameraEvent At = CameraEvent.AfterSkybox;
         public RenderTexture DumpOf(Camera cam) => cam && _views.TryGetValue(cam, out var v) ? v.Dump : null;
         private readonly Dictionary<Camera, float> _forced = new Dictionary<Camera, float>();
 
@@ -130,7 +137,8 @@ namespace GraphicsOverhaul
             if (v.Pending >= 4) return;   // at most a few readbacks in flight per camera
             Record(v, cam);
             v.Pending++;
-            cam.AddCommandBuffer(CameraEvent.AfterSkybox, v.Cb);
+            v.AttachedAt = At;
+            cam.AddCommandBuffer(v.AttachedAt, v.Cb);
             v.Attached = true;
         }
 
@@ -149,9 +157,13 @@ namespace GraphicsOverhaul
                 if (!v.Dump) { v.Dump = new RenderTexture(cam.pixelWidth, cam.pixelHeight, 0, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear) { name = "GraphicsOverhaul meter dump" }; v.Dump.Create(); }
                 v.Cb.Blit(IdTmp, v.Dump);
             }
-            v.Cb.SetGlobalTexture(IdSrc, IdTmp);
-            v.Cb.SetRenderTarget(v.Rt);
-            v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 0, MeshTopology.Triangles, 3);
+            if (UseBlit) v.Cb.Blit(IdTmp, v.Rt, _mat, 1);
+            else
+            {
+                v.Cb.SetGlobalTexture(IdSrc, IdTmp);
+                v.Cb.SetRenderTarget(v.Rt);
+                v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 0, MeshTopology.Triangles, 3);
+            }
             v.Cb.ReleaseTemporaryRT(IdTmp);
             v.Cb.GenerateMips(v.Rt);
             v.Cb.SetRenderTarget(BuiltinRenderTextureType.CameraTarget, BuiltinRenderTextureType.CameraTarget);   // the rest of the frame draws there
@@ -166,7 +178,7 @@ namespace GraphicsOverhaul
         private static void Detach(View v)
         {
             if (!v.Attached) return;
-            if (v.Cam && v.Cb != null) v.Cam.RemoveCommandBuffer(CameraEvent.AfterSkybox, v.Cb);
+            if (v.Cam && v.Cb != null) v.Cam.RemoveCommandBuffer(v.AttachedAt, v.Cb);
             v.Attached = false;
         }
 
