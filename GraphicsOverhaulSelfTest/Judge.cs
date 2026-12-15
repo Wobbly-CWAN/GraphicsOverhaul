@@ -25,6 +25,7 @@ namespace GraphicsOverhaulSelfTest
 
         private void OnGUI()
         {
+            WalkGui();
             if (string.IsNullOrEmpty(_judgeLabel)) return;
             if (_judgeStyle == null)
                 _judgeStyle = new GUIStyle(GUI.skin.label) { fontSize = 42, fontStyle = FontStyle.Bold, normal = { textColor = Color.white } };
