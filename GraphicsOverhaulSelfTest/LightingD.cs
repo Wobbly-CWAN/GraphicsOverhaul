@@ -36,6 +36,7 @@ namespace GraphicsOverhaulSelfTest
         private IEnumerator LightD()
         {
             Info("light-d: run C's second part (strategy.md T18's other slots, T19, T15) and the T4 fallback on deferred ground");
+            Info($"light-d: colour space {QualitySettings.activeColorSpace}, game {Application.version}");
             if (!LoadLightBundle() || !LoadLightD()) yield break;
             bool ready = false;
             yield return LightSetup(r => ready = r);
@@ -255,7 +256,8 @@ namespace GraphicsOverhaulSelfTest
             }
             Shader.SetGlobalFloat(IdRefGate, 0f);
             yield return Shot("light-d-t18-reflections-after");
-            Check("T18 reflections: the test shader's reflection reaches the frame (the ground turns magenta)", Magenta01(gm) - Magenta01(g0) > 0.05f, $"magenta {Magenta01(g0):0.000} -> {Magenta01(gm):0.000}, {how}");
+            // Known (strategy.md, run C): the slot ignores a runtime custom shader. An Info line, so RESULT FAIL means a regression.
+            Info($"T18 reflections: the test shader's reflection {(Magenta01(gm) - Magenta01(g0) > 0.05f ? "reaches" : "doesn't reach")} the frame: magenta {Magenta01(g0):0.000} -> {Magenta01(gm):0.000}, {how}");
 
             Put();
             yield return BackToBaseline("T18 reflections, put back");
@@ -462,6 +464,7 @@ namespace GraphicsOverhaulSelfTest
             var g1 = new RenderTexture(w, h, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear) { name = "GO selftest RT1 copy", hideFlags = HideFlags.HideAndDontSave };
             g0.Create(); g2.Create(); g1.Create();
             float scale = 0.5f;
+            int target = 0;   // 0: write RT0 from its copy; 1: write RT1 (specular colour; smoothness, in alpha, kept by ColorMask RGB)
             var cb = new CommandBuffer { name = "GO selftest G-buffer copies" };
             bool write = false;
             void Record()
@@ -472,9 +475,9 @@ namespace GraphicsOverhaulSelfTest
                 cb.Blit(BuiltinRenderTextureType.GBuffer1, g1);
                 if (write)
                 {
-                    cb.SetGlobalTexture(IdGbufCopy, g0);
+                    cb.SetGlobalTexture(IdGbufCopy, target == 1 ? g1 : g0);
                     cb.SetGlobalFloat(IdGbufScale, scale);
-                    cb.SetRenderTarget(BuiltinRenderTextureType.GBuffer0);
+                    cb.SetRenderTarget(target == 1 ? BuiltinRenderTextureType.GBuffer1 : BuiltinRenderTextureType.GBuffer0);
                     cb.DrawMesh(_triMesh, Matrix4x4.identity, _probeMat, 0, 1);
                 }
             }
@@ -534,6 +537,25 @@ namespace GraphicsOverhaulSelfTest
             Check("T15: writing RT0 from its copy at x1 changes nothing (kept 0.9 to 1.1)", kept[1f].median > 0.9f && kept[1f].median < 1.1f, KeptText(kept[1f]));
             Check("T15: a pass at BeforeReflections writing RT0 from its copy reaches the lighting (x0.5 keeps less than x1, x0 less than x0.5)", kept[0.5f].median < kept[1f].median - 0.15f && kept[0f].median < kept[0.5f].median - 0.15f, $"x1 {kept[1f].median:0.00}, x0.5 {kept[0.5f].median:0.00}, x0 {kept[0f].median:0.00}");
             Info($"T15: if the part of the sun's share that doesn't scale with albedo is s, x0.5 should keep (1 + s) / 2: x0 kept {kept[0f].median:0.00} predicts {(1f + kept[0f].median) / 2f:0.00} at x0.5, measured {kept[0.5f].median:0.00}");
+            {
+                int unclipped = 0; for (int i = 0; i < a.Length; i++) if (a[i] < 0.97f) unclipped++;
+                Info($"T15: the kept shares come from {unclipped} unclipped samples of {a.Length}");
+            }
+
+            // RT1's colour at x0: no specular from anything. Both frames (sun and no sun) with RT1 zeroed, since reflections
+            // read RT1 too. If the part that doesn't scale with albedo is the sun's specular, the sun keeps 1 - s here.
+            target = 1; scale = 0f; write = true; Record();
+            yield return Frames(15);
+            float[] a1 = null, z1 = null;
+            yield return SunShare(x => a1 = x, x => z1 = x);
+            yield return Shot("light-d-t15-specular-x0");
+            write = false; target = 0; Record();
+            yield return Frames(5);
+            var m1 = new float[a.Length];
+            for (int i = 0; i < a.Length; i++) m1[i] = a1[i] - z1[i] + z[i];
+            var ks = KeptUnclipped(a, z, m1);
+            Info($"T15: RT1's colour zeroed (frames with and without the sun both zeroed): the sun's share keeps {KeptText(ks)}; RT0 x0 kept {kept[0f].median:0.00}, so a specular reading predicts {1f - kept[0f].median:0.00}");
+            Check("T15: the part of the sun that doesn't scale with albedo is its specular (RT1 zeroed keeps 1 - s, within 0.1)", ks.n > 100 && Mathf.Abs(ks.median - (1f - kept[0f].median)) < 0.1f, $"RT1 zeroed kept {ks.median:0.00}, predicted {1f - kept[0f].median:0.00}");
             Remove();
             yield return BackToBaseline("T15");
         }
