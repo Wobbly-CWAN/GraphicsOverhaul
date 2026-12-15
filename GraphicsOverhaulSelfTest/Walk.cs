@@ -1,7 +1,8 @@
 // Graphics Overhaul self-test, mode walk: the owner plays at their own pace and picks scenarios from a menu ("making like a
 // menu (cheapest renderer you can get, like imgui) where i press F9 to open menu, then 1-9 to select scenarios would be great
 // so i can test other scenarios we tested earlier too, like lighting scenarios etc."). No checks, no camera pins.
-// Keys: F9 opens and closes the menu; in it 1 to 9 pick, 0 or Backspace go back; F8 saves a marked picture (the view,
+// Keys: F9 opens and closes the menu; in it 1 to 9 pick, 0 or Backspace go back (the weather sliders page takes the arrow
+// keys: WalkSliders.cs); F8 saves a marked picture (the view,
 // weather, mood and time go to the log, so a frame can be rebuilt). Picks that change the view (a time, a weather, a sky, a
 // place, a scenario) close the menu; settings stay open so they can be flipped back and forth. The run ends when the game
 // is closed.
@@ -32,6 +33,7 @@ namespace GraphicsOverhaulSelfTest
         /// <summary>Drawn from OnGUI (Judge.cs): the menu, when open.</summary>
         private void WalkGui()
         {
+            if (_walkOpen && _sliders) { SlidersGui(); return; }
             if (!_walkOpen || _walkPage == null) return;
             if (_walkStyle == null)
             {
@@ -95,6 +97,8 @@ namespace GraphicsOverhaulSelfTest
             float? wetForced = null, coverForced = null;
             _restore.Add(() =>
             {
+                CloseSliders();
+                ModField("_state")?.GetType().GetMethod("Release")?.Invoke(ModField("_state"), null);   // the sliders' pins
                 if (_light1d != null) { LightSet("Physical", false); LightSet("Linear", false); }
                 if (clouds != null) { Force(clouds, null); HoldKind(clouds, "auto"); }
                 if (wet != null) wet.GetType().GetField("ForceLevel")?.SetValue(wet, 0f);
@@ -230,6 +234,7 @@ namespace GraphicsOverhaulSelfTest
                 new WalkItem { Label = "lighting", Sub = Lightings },
                 new WalkItem { Label = "rain, snow, wet ground, clouds", Sub = WeatherFx },
                 new WalkItem { Label = "clock", Sub = Clock },
+                new WalkItem { Label = "weather sliders (arrow keys)", Do = () => { if (!OpenSliders()) Say("no weather state in the mod"); } },
             };
             void Open(string title, List<WalkItem> page) { _walkTitle = title; _walkPage = page; _walkOpen = true; }
 
@@ -241,11 +246,12 @@ namespace GraphicsOverhaulSelfTest
                 if (_judgeLabel != null && Time.unscaledTime > labelUntil) _judgeLabel = null;
                 if (Input.GetKeyDown(KeyCode.F9))
                 {
-                    if (_walkOpen) { _walkOpen = false; _walkBack.Clear(); }
+                    if (_walkOpen) { _walkOpen = false; _walkBack.Clear(); CloseSliders(); }
                     else Open("Graphics Overhaul test menu", main);
                     continue;
                 }
-                if (_walkOpen)
+                if (_walkOpen && _sliders) SliderKeys();
+                else if (_walkOpen)
                 {
                     int pick = -1;
                     for (int k = 0; k <= 9; k++)

@@ -347,9 +347,11 @@ namespace GraphicsOverhaul
             CloudChange = ClockMs - s.ChangeMs < 3.0 * 75_000.0 && s.Previous != s.Current ? s.CloudChange : 0f;
             Weather = (SkyWeather)s.Current;
             var row = s.Row;
-            if (!ReferenceEquals(row, _moodRow) || _moodPins != PinCount())
+            bool held = s.HeldRow != null;
+            if (!ReferenceEquals(row, _moodRow) || _moodPins != PinCount() || held != _moodHeld)
             {
                 _moodRow = row;
+                _moodHeld = held;
                 _moodPins = PinCount();
                 Mood = row.Name + (s.HeldRow != null ? " (held)" : "") + (_moodPins > 0 ? ", values pinned" : "");
             }
@@ -358,6 +360,7 @@ namespace GraphicsOverhaul
 
         private WeatherTable.Row _moodRow;
         private int _moodPins;
+        private bool _moodHeld;
 
         private int PinCount() { int n = 0; for (int i = 0; i < WeatherSim.Count; i++) if (_sim.Pinned(i) != null) n++; return n; }
 
@@ -407,7 +410,7 @@ namespace GraphicsOverhaul
 
         /// <summary>The sliders as shown: cover as the share of sky covered (0-1), direction 0-360 degrees, the rest as stepped.</summary>
         public static readonly float[] BarMin = { 0f, 0.3f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f };
-        public static readonly float[] BarMax = { 1f, 2f, 3f, 1f, 1f, 1f, 40f, 360f, 1f, 1f, 35f, 40f, 1f, 10f };
+        public static readonly float[] BarMax = { 1f, 2f, 3f, 1f, 1f, 1f, 60f, 360f, 1f, 1f, 35f, 40f, 1f, 10f };
 
         /// <summary>Filled every frame while on (the self-test's sliders page): value, goal, sweet spot, pin (NaN: none).</summary>
         public bool BarsOn = false;
