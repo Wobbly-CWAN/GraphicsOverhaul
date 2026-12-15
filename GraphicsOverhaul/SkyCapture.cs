@@ -21,7 +21,8 @@ namespace GraphicsOverhaul
         private static readonly int IdCapFace = Shader.PropertyToID("_GOCapFace");
         private static readonly int IdCapAtlas = Shader.PropertyToID("_GOCapAtlas");
         private static readonly int IdCloudsOn = Shader.PropertyToID("_GOCloudsOn");
-        private const int PassCapture = 1, PassScreen = 2;   // Sky.shader
+        private const int PassCapture = 0, PassScreen = 1;   // SkyCapture.shader
+        private const int Down = 3;   // the -Y face: below the horizon, where no cloud is
 
         /// <summary>A face's size in pixels.</summary>
         public const int Size = 32;
@@ -37,6 +38,7 @@ namespace GraphicsOverhaul
         private readonly CloudsFeature _clouds;
         private readonly CommandBuffer _cb = new CommandBuffer { name = "GraphicsOverhaul sky capture" };
         private RenderTexture _atlas, _cloudTarget, _cube;
+        private Material _mat;
         private int _face;
         private bool _readPending;
         private Vector3[] _dirs;
@@ -45,6 +47,8 @@ namespace GraphicsOverhaul
 
         /// <summary>Faces drawn per frame: 1 renews the capture every six frames.</summary>
         public int FacesPerFrame = 1;
+        /// <summary>For the self-test: no capture work at all (the cube and SH keep their last values).</summary>
+        public bool Paused = false;   // set by reflection
         /// <summary>For the self-test: the sky alone, without the mod's clouds or the game's cloud cubemap.</summary>
         public bool SkyOnly = false;   // set by reflection
         /// <summary>For the self-test: called with a buffer run just before (true) and just after (false) a frame's capture
@@ -83,20 +87,29 @@ namespace GraphicsOverhaul
         public void Update(bool wanted)
         {
             CpuMs = 0f;
-            var mat = _sky.Swapped;
-            if (!wanted || !mat || !_sky.Overhaul) return;
-            if (mat.shader.passCount <= PassScreen)
+            var sky = _sky.Swapped;
+            if (!wanted || Paused || !sky || !_sky.Overhaul) return;
+            if (!_mat)
             {
-                if (!_warned) _log.LogWarning("Sky capture: the sky shader has no capture pass; the light keeps the sky lookup's ambient.");
-                _warned = true;
-                return;
+                var shader = _sky.CaptureShader;
+                if (!shader || !shader.isSupported)
+                {
+                    if (!_warned) _log.LogWarning("Sky capture: its shader is missing or unsupported; the light keeps the sky lookup's ambient.");
+                    _warned = true;
+                    return;
+                }
+                _mat = new Material(shader) { name = "GraphicsOverhaul sky capture", hideFlags = HideFlags.HideAndDontSave };
             }
+            var mat = _mat;
             var viewer = CloudsFeature.Viewer();
             if (!viewer) return;
             var sw = System.Diagnostics.Stopwatch.StartNew();
             Targets();
             var eye = viewer.transform.position;
-            float cloudsWas = mat.GetFloat(IdCloudsOn);
+            mat.CopyPropertiesFromMaterial(sky);   // the day-night cycle's and the mod's values, this frame's
+            bool modClouds = !SkyOnly && _clouds != null && _clouds.CanCapture;
+            // The sky behind the mod's clouds, as the screen shows it (no game cloud cubemap under them).
+            if (modClouds || SkyOnly) mat.SetFloat(IdCloudsOn, 1f);
             Timing(true);
             for (int n = 0; n < Mathf.Clamp(FacesPerFrame, 1, 6); n++)
             {
@@ -104,9 +117,9 @@ namespace GraphicsOverhaul
                 _cb.Clear();
                 _cb.SetGlobalFloat(IdCapture, 1f);
                 var view = CloudView.Face(eye, FaceRight[f], FaceForward[f], FaceUp[f]);
-                bool clouds = !SkyOnly && _clouds != null && _clouds.RecordCapture(_cb, view, _cloudTarget);
+                bool clouds = modClouds && f != Down && _clouds.RecordCapture(_cb, view, _cloudTarget);
                 if (f == 0) _cloudsThisCycle = clouds;
-                else _cloudsThisCycle &= clouds;
+                else if (f != Down) _cloudsThisCycle &= clouds;
                 _cb.SetRenderTarget(_atlas);
                 _cb.SetViewport(new Rect(f * Size, 0, Size, Size));
                 _cb.SetGlobalVector(IdCapFwd, FaceForward[f]);
@@ -116,9 +129,7 @@ namespace GraphicsOverhaul
                 _cb.SetGlobalFloat(IdCapCloudsOn, clouds ? 1f : 0f);
                 _cb.DrawProcedural(Matrix4x4.identity, mat, PassCapture, MeshTopology.Triangles, 3);
                 _cb.SetGlobalFloat(IdCapture, 0f);
-                mat.SetFloat(IdCloudsOn, clouds || SkyOnly ? 1f : cloudsWas);   // the sky behind the mod's clouds, as the screen shows it
                 Graphics.ExecuteCommandBuffer(_cb);
-                mat.SetFloat(IdCloudsOn, cloudsWas);
                 _face = (f + 1) % 6;
                 if (_face == 0) Finish(mat);
             }
@@ -235,6 +246,8 @@ namespace GraphicsOverhaul
             foreach (var rt in new[] { _atlas, _cloudTarget, _cube })
                 if (rt) { rt.Release(); UnityEngine.Object.Destroy(rt); }
             _atlas = _cloudTarget = _cube = null;
+            if (_mat) UnityEngine.Object.Destroy(_mat);
+            _mat = null;
         }
     }
 }

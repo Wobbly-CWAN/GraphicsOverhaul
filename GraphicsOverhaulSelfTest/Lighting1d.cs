@@ -2,12 +2,16 @@
 // capture passes). Checks, in order:
 //   1. It runs: the capture renews (its version climbs), with the clouds in it.
 //   2. Its faces point the right way: its reflection cube (the screen's colours) against Unity's own cube capture of the same
-//      sky (Camera.RenderToCubemap), with the mod's clouds off so the game's cloud cubemap gives both the same shapes; the
-//      same compare with each face flipped shows the test can tell.
+//      sky (Camera.RenderToCubemap), with the mod's clouds off so the game's cloud cubemap gives both the same shapes; each
+//      face also against its mirrors, transpose and half-turn (a mirror is the likely mistake), and each mirror must be
+//      visible on some face, or the test couldn't have told.
 //   3. The SH against the light model's own sky (the lookup) on a cloudless sky (SkyOnly), at noon and dusk: the same
 //      light in every direction, give or take the horizon's haze.
-//   4. Per mood and time, the model's sky ("a") against the capture's ("b"): the cards (the light from above must stay the
-//      model's) and a shot each.
+//   4. Per mood and time, the approved look without the capture ("a": the model's sky, the game's reflection) against the
+//      capture's ("b"): the cards (the light from above must stay the model's; the light on walls, four ways, is logged) and
+//      a shot each.
+//   4b. The screen with the capture running against paused (the capture borrows the screen's cloud renderer): the pixels
+//      and the whole frame's time.
 //   5. The reflection: the capture's cube per camera outdoors, fading to none indoors (hospital, museum), the game's
 //      settings back after each camera.
 //   6. Its GPU time per frame (T7's D3D11 timer around the capture's own buffers), one face a frame and all six.
@@ -30,11 +34,13 @@ namespace GraphicsOverhaulSelfTest
         private ModCameraHook _reflHook;
         private readonly Dictionary<Camera, (DefaultReflectionMode Mode, Texture Tex, float Intensity, int Frame)> _refl1d =
             new Dictionary<Camera, (DefaultReflectionMode, Texture, float, int)>();
+        private readonly Dictionary<Camera, SphericalHarmonicsL2> _probe1d = new Dictionary<Camera, SphericalHarmonicsL2>();
 
         private T CapGet<T>(string name) => (T)_cap1d.GetType().GetProperty(name).GetValue(_cap1d);
         private void CapSet(string field, object v) => _cap1d.GetType().GetField(field).SetValue(_cap1d, v);
         private void LightSet(string field, object v) => _light1d.GetType().GetField(field).SetValue(_light1d, v);
         private T LightGet<T>(string name) => (T)_light1d.GetType().GetProperty(name).GetValue(_light1d);
+        private float Outdoor1d(Camera cam) => cam ? (float)_light1d.GetType().GetMethod("OutdoorOf").Invoke(_light1d, new object[] { cam }) : -1f;
 
         private IEnumerator Light1d()
         {
@@ -54,14 +60,16 @@ namespace GraphicsOverhaulSelfTest
             string modeWas = _skyMode.GetSerializedValue(), cloudsWas = cloudsOn.GetSerializedValue(), lightWas = lightOn.GetSerializedValue();
             _restore.Add(() =>
             {
-                CapSet("SkyOnly", false); CapSet("FacesPerFrame", 1); CapSet("TimingHook", null);
+                CapSet("SkyOnly", false); CapSet("FacesPerFrame", 1); CapSet("TimingHook", null); CapSet("Paused", false);
                 LightSet("UseCapture", true); LightSet("UseCaptureReflection", true);
                 _skyMode.SetSerializedValue(modeWas); cloudsOn.SetSerializedValue(cloudsWas); lightOn.SetSerializedValue(lightWas);
                 Force(clouds, null);
             });
             _reflHook = ModCameras.OnBeforeRender(this, "light-1d reflection probe", c =>
             {
-                if (c.Camera) _refl1d[c.Camera] = (RenderSettings.defaultReflectionMode, RenderSettings.customReflectionTexture, RenderSettings.reflectionIntensity, Time.frameCount);
+                if (!c.Camera) return;
+                _refl1d[c.Camera] = (RenderSettings.defaultReflectionMode, RenderSettings.customReflectionTexture, RenderSettings.reflectionIntensity, Time.frameCount);
+                _probe1d[c.Camera] = RenderSettings.ambientProbe;
             }, 100);
             _restore.Insert(0, () => { _reflHook?.Dispose(); _reflHook = null; });
             cloudsOn.SetSerializedValue("true");
@@ -74,8 +82,9 @@ namespace GraphicsOverhaulSelfTest
 
             yield return Guard("light-1d runs", CapRuns(clouds, village, cloudy), 120f);
             yield return Guard("light-1d orientation", CapOrientation(cloudsOn, village), 180f);
-            yield return Guard("light-1d SH", CapSh(village), 180f);
+            yield return Guard("light-1d SH", CapSh(clouds, village), 180f);
             yield return Guard("light-1d moods", CapMoods(clouds, village, sea), 600f);
+            yield return Guard("light-1d screen", CapScreen(clouds, village, cloudy), 240f);
             yield return Guard("light-1d reflection", CapReflection(clouds, cloudy), 300f);
             yield return Guard("light-1d cost", CapCost(clouds, village, cloudy), 300f);
             yield return Guard("light-1d split", CapSplit(clouds, sea, cloudy), 300f);
@@ -91,13 +100,15 @@ namespace GraphicsOverhaulSelfTest
             yield return Pin(s.Eye, s.Look);
             Force(clouds, mood);
             yield return Wait(2f);
-            int v0 = CapGet<int>("Version");
+            int v0 = CapGet<int>("Version"), f0 = Time.frameCount;
             yield return Wait(1f);
-            int v1 = CapGet<int>("Version");
+            int v1 = CapGet<int>("Version"), frames = Time.frameCount - f0;
             var atlas = CapGet<RenderTexture>("Atlas");
             var cube = CapGet<RenderTexture>("Cube");
             Info($"light-1d runs: version {v0} -> {v1} in 1 s, clouds in it {CapGet<bool>("HadClouds")}, main-thread {CapGet<float>("CpuMs"):0.###} ms this frame; {Prop(_light1d, "Raw")}");
-            Check("light-1d runs: the capture renews (at least five times a second at one face a frame)", v1 - v0 >= 5 && atlas && cube, $"{v1 - v0} new captures; atlas {(atlas ? $"{atlas.width}x{atlas.height}" : "none")}, cube {(cube ? $"{cube.width}" : "none")}");
+            // One face a frame: a capture every 6 frames; a readback still in flight skips one, so at least a third of that.
+            Check("light-1d runs: the capture renews (at least a third of one per six frames)", v1 - v0 >= Mathf.Max(1, frames / 18) && atlas && cube,
+                $"{v1 - v0} new captures in {frames} frames; atlas {(atlas ? $"{atlas.width}x{atlas.height}" : "none")}, cube {(cube ? $"{cube.width}" : "none")}");
             Check("light-1d runs: the clouds are in it and the lighting uses it", CapGet<bool>("HadClouds") && LightGet<bool>("CaptureUsed"),
                 $"clouds {CapGet<bool>("HadClouds")}, used {LightGet<bool>("CaptureUsed")}");
             if (atlas) yield return SaveAtlas(atlas, "capture-atlas-cloudy-noon", true);
@@ -166,26 +177,38 @@ namespace GraphicsOverhaulSelfTest
                         mine[f] = a; refs[f] = b;
                     }
                     var sheet = new Color32[n * 6 * n * 2];
-                    int good = 0, structured = 0;
+                    int good = 0;
+                    var alts = new (string Name, Func<int, int, int> Idx)[]
+                    {
+                        ("mirrored across", (x, y) => y * n + (n - 1 - x)),
+                        ("mirrored up", (x, y) => (n - 1 - y) * n + x),
+                        ("transposed", (x, y) => x * n + y),
+                        ("half-turned", (x, y) => (n - 1 - y) * n + (n - 1 - x)),
+                    };
+                    var told = new int[alts.Length];
                     var detail = new System.Text.StringBuilder();
                     for (int f = 0; f < 6; f++)
                     {
                         if (mine[f] == null || refs[f] == null) continue;
-                        float Med(Func<int, int, int> idx)
+                        float Mean(Func<int, int, int> idx)
                         {
-                            var diffs = new List<float>(n * n);
+                            double sum = 0;
                             for (int y = 0; y < n; y++)
                             for (int x = 0; x < n; x++)
-                                diffs.Add(Mathf.Abs(Lum(mine[f][idx(x, y)]) - Lum(refs[f][y * n + x])));
-                            diffs.Sort();
-                            return diffs[diffs.Count / 2];
+                                sum += Mathf.Abs(Lum(Clamp01(mine[f][idx(x, y)])) - Lum(Clamp01(refs[f][y * n + x])));
+                            return (float)(sum / (n * n));
                         }
-                        float direct = Med((x, y) => y * n + x), flipU = Med((x, y) => y * n + (n - 1 - x)), flipV = Med((x, y) => (n - 1 - y) * n + x);
-                        bool hasShape = Mathf.Min(flipU, flipV) > 0.02f;
-                        bool faceOk = direct < 0.03f && (!hasShape || direct < 0.5f * Mathf.Min(flipU, flipV));
+                        float direct = Mean((x, y) => y * n + x);
+                        bool faceOk = direct < 0.03f;
+                        detail.Append($"[face {f}: {direct:0.###} (");
+                        for (int a = 0; a < alts.Length; a++)
+                        {
+                            float d = Mean(alts[a].Idx);
+                            if (d > 0.02f) { told[a]++; if (!(direct < 0.5f * d)) faceOk = false; }
+                            detail.Append($"{(a > 0 ? ", " : "")}{alts[a].Name} {d:0.###}");
+                        }
+                        detail.Append(")] ");
                         if (faceOk) good++;
-                        if (hasShape) structured++;
-                        detail.Append($"[face {f}: {direct:0.###} (flipped {flipU:0.###}, {flipV:0.###})] ");
                         for (int y = 0; y < n; y++)
                         for (int x = 0; x < n; x++)
                         {
@@ -194,9 +217,10 @@ namespace GraphicsOverhaulSelfTest
                         }
                     }
                     SavePng("capture-orientation-mine-over-unity", n * 6, n * 2, sheet);
-                    Info($"light-1d orientation: Unity's cube capture ran {ok}; median luminance difference per face, and with the capture's face flipped across and up: {detail}");
-                    Check("light-1d orientation: every face of the capture's cube matches Unity's own capture of the sky (and not its flips)", good == 6 && structured >= 3,
-                        $"{good} of 6 faces match, {structured} with shape enough to tell a flip; {detail}");
+                    string toldText = string.Join(", ", alts.Select((a, k) => $"{a.Name} on {told[k]}"));
+                    Info($"light-1d orientation: Unity's cube capture ran {ok}; mean luminance difference per face, and against the face's mirrors, transpose and half-turn: {detail}; faces that could tell each: {toldText}");
+                    Check("light-1d orientation: every face of the capture's cube matches Unity's own capture of the sky, and not its mirrors (each mirror visible on two faces or more)",
+                        good == 6 && told[0] >= 2 && told[1] >= 2, $"{good} of 6 faces match; faces that could tell: {toldText}; {detail}");
                 }
                 finally
                 {
@@ -220,8 +244,9 @@ namespace GraphicsOverhaulSelfTest
 
         // ---- 3. the SH against the model's own sky, cloudless ----
 
-        private IEnumerator CapSh(Spot s)
+        private IEnumerator CapSh(object clouds, Spot s)
         {
+            Force(clouds, CloudMoods.First(m => m.Name == "fair").Mood);
             yield return MoveTo(s.Stand);
             yield return Pin(s.Eye, s.Look);
             CapSet("SkyOnly", true);
@@ -249,12 +274,13 @@ namespace GraphicsOverhaulSelfTest
                     for (int i = 0; i < dirs.Length; i++)
                     {
                         float r = Lum(em[i]) > 1e-6f ? Lum(ec[i]) / Lum(em[i]) : float.NaN;
-                        worst = Mathf.Max(worst, Mathf.Abs(Mathf.Log(r)));
+                        float off = r > 0f ? Mathf.Abs(Mathf.Log(r)) : float.PositiveInfinity;   // NaN and negatives fail
+                        if (!(off <= worst)) worst = off;
                         detail.Append($"[{names[i]}: model {Fmt3(em[i])}, capture {Fmt3(ec[i])}, ratio {r:0.##}] ");
                     }
                     Info($"light-1d SH at {t:0} (cloudless): {detail}; {Prop(_light1d, "Raw")}");
                     Check($"light-1d SH at {t:0}: the cloudless capture lights every direction within 30% of the model's sky",
-                        LightGet<bool>("CaptureUsed") && worst < Mathf.Log(1.3f), $"worst ratio {Mathf.Exp(worst):0.##}; {detail}");
+                        LightGet<bool>("CaptureUsed") && worst < Mathf.Log(1.3f), $"worst ratio off by a factor {Mathf.Exp(worst):0.##}; {detail}");
                 }
             }
             finally { CapSet("SkyOnly", false); }
@@ -284,22 +310,120 @@ namespace GraphicsOverhaulSelfTest
                 yield return Pin(cs.Where.Eye, cs.Where.Look);
                 Force(clouds, CloudMoods.First(m => m.Name == cs.Mood).Mood);
                 var cards = new Color[2, 3];
+                var walls = new float[2][];
                 for (int ab = 0; ab < 2; ab++)
                 {
                     LightSet("UseCapture", ab == 1);
+                    LightSet("UseCaptureReflection", ab == 1);
                     yield return Wait(2.5f);
                     NeutralLuts();
                     cards[ab, 0] = (Color)Prop(_light1d, "AmbientUpCard");
                     cards[ab, 1] = (Color)Prop(_light1d, "AmbientDownCard");
                     cards[ab, 2] = (Color)Prop(_light1d, "SunCard");
+                    var cam = Cam1();
+                    if (cam && _probe1d.TryGetValue(cam, out var probe))
+                    {
+                        var dirs = new[] { Vector3.forward, Vector3.right, Vector3.back, Vector3.left };
+                        var sides = new Color[4];
+                        probe.Evaluate(dirs, sides);
+                        walls[ab] = sides.Select(Lum).ToArray();
+                    }
                     Info($"light-1d {cs.Name} {(ab == 0 ? "a model" : "b capture")}: up {Fmt3(cards[ab, 0])}, down {Fmt3(cards[ab, 1])}, sun {Fmt3(cards[ab, 2])}; {Prop(_light1d, "Raw")}");
                     yield return Hold($"1D {cs.Name.ToUpper()}: {(ab == 0 ? "THE MODEL'S SKY" : "THE CAPTURE'S")}");
                     yield return Shot($"l1d{k:00}-{cs.Name}-{(ab == 0 ? "a-model" : "b-capture")}");
                 }
                 LightSet("UseCapture", true);
+                LightSet("UseCaptureReflection", true);
+                if (walls[0] != null && walls[1] != null)
+                    Info($"light-1d {cs.Name}: the ambient on walls facing north, east, south, west (the camera's probe): model " +
+                         $"{string.Join(" ", walls[0].Select(v => v.ToString("0.###")))}, capture {string.Join(" ", walls[1].Select(v => v.ToString("0.###")))}, " +
+                         $"ratio {string.Join(" ", walls[0].Zip(walls[1], (a, b) => a > 1e-6f ? (b / a).ToString("0.##") : "-"))}");
                 float upDiff = Mathf.Abs(Lum(cards[0, 0]) - Lum(cards[1, 0]));
                 Check($"light-1d {cs.Name}: the capture changes the ambient's colour and direction, not its light from above", upDiff < 0.02f,
                     $"up card luminance {Lum(cards[0, 0]):0.###} against {Lum(cards[1, 0]):0.###}");
+            }
+        }
+
+        // ---- 4b. the screen, capture running against paused ----
+
+        private IEnumerator CapScreen(object clouds, Spot s, float[] mood)
+        {
+            if (ModTime.HasCycle) yield return SetTimeAndWait(90f);
+            yield return MoveTo(s.Stand);
+            yield return Pin(s.Eye, s.Look);
+            Force(clouds, mood);
+            // Neither result in use, so running and paused can differ only by what the capture does to the screen's work.
+            LightSet("UseCapture", false);
+            LightSet("UseCaptureReflection", false);
+            int vs0 = QualitySettings.vSyncCount, fps0 = Application.targetFrameRate;
+            try
+            {
+                yield return Wait(2f);
+                NeutralLuts();
+                // Pixels: paused, running, paused, on three frames in a row. The clouds move a little each frame, so the
+                // running frame may differ from the first paused one by no more than the second paused one does.
+                var worst = new System.Text.StringBuilder();
+                bool pixelsOk = true;
+                for (int rep = 0; rep < 3; rep++)
+                {
+                    Texture2D p1 = null, r = null, p2 = null;
+                    CapSet("Paused", true);
+                    yield return Frames(3);
+                    yield return Capture(t => p1 = t);
+                    CapSet("Paused", false);
+                    yield return null;
+                    yield return Capture(t => r = t);
+                    CapSet("Paused", true);
+                    yield return null;
+                    yield return Capture(t => p2 = t);
+                    CapSet("Paused", false);
+                    if (!p1 || !r || !p2) { pixelsOk = false; worst.Append("[a grab failed] "); }
+                    else
+                    {
+                        var a = p1.GetPixels32(); var b = r.GetPixels32(); var c = p2.GetPixels32();
+                        double dr = 0, dp = 0, drSky = 0, dpSky = 0;
+                        int w = p1.width, h = p1.height, skyN = 0;
+                        for (int i = 0; i < a.Length; i++)
+                        {
+                            float er = (Mathf.Abs(a[i].r - b[i].r) + Mathf.Abs(a[i].g - b[i].g) + Mathf.Abs(a[i].b - b[i].b)) / 765f;
+                            float ep = (Mathf.Abs(a[i].r - c[i].r) + Mathf.Abs(a[i].g - c[i].g) + Mathf.Abs(a[i].b - c[i].b)) / 765f;
+                            dr += er; dp += ep;
+                            if (i / w >= h * 2 / 3) { drSky += er; dpSky += ep; skyN++; }   // rows start at the bottom: the top third
+                        }
+                        dr /= a.Length; dp /= a.Length; drSky /= Math.Max(1, skyN); dpSky /= Math.Max(1, skyN);
+                        bool ok = dr <= dp + 0.003 && drSky <= dpSky + 0.003;
+                        pixelsOk &= ok;
+                        worst.Append($"[running {dr:0.0000} (top third {drSky:0.0000}) against paused-to-paused {dp:0.0000} ({dpSky:0.0000})] ");
+                    }
+                    foreach (var t in new[] { p1, r, p2 }) if (t) UnityEngine.Object.Destroy(t);
+                }
+                Info($"light-1d screen: mean pixel difference from the first paused frame: {worst}");
+                Check("light-1d screen: the capture running leaves the screen as it is paused (within one frame's cloud motion)", pixelsOk, worst.ToString());
+
+                // The whole frame's time: blocks of 120 frames, paused and running in turn, vSync off.
+                QualitySettings.vSyncCount = 0; Application.targetFrameRate = -1;
+                var paused = new List<float>(); var running = new List<float>();
+                for (int block = 0; block < 6; block++)
+                {
+                    bool run = block % 2 == 1;
+                    CapSet("Paused", !run);
+                    yield return Frames(20);
+                    var dts = new List<float>();
+                    for (int i = 0; i < 120; i++) { yield return null; dts.Add(Time.unscaledDeltaTime * 1000f); }
+                    dts.Sort();
+                    (run ? running : paused).Add(dts[dts.Count / 2]);
+                }
+                CapSet("Paused", false);
+                float mp = paused.Average(), mr = running.Average();
+                Info($"light-1d screen: whole frame, median per block: paused {string.Join(" ", paused.Select(v => v.ToString("0.00")))} ms, running {string.Join(" ", running.Select(v => v.ToString("0.00")))} ms; the capture adds {mr - mp:0.00} ms");
+                Check("light-1d screen: the capture adds under 0.75 ms to the whole frame", mr - mp < 0.75f, $"paused {mp:0.00} ms, running {mr:0.00} ms");
+            }
+            finally
+            {
+                QualitySettings.vSyncCount = vs0; Application.targetFrameRate = fps0;
+                CapSet("Paused", false);
+                LightSet("UseCapture", true);
+                LightSet("UseCaptureReflection", true);
             }
         }
 
@@ -324,14 +448,17 @@ namespace GraphicsOverhaulSelfTest
                     while (!SceneLoaded(sp.Scene) && Time.realtimeSinceStartup - t0 < 30f) yield return null;
                 }
                 yield return Pin(sp.Eye, sp.Look);
-                yield return Wait(4f);
+                yield return Wait(2f);
                 var cam = Cam1();
+                bool outdoors = sp.Name.Contains("outdoors");
+                float tw = Time.realtimeSinceStartup;
+                while (Time.realtimeSinceStartup - tw < 8f && Outdoor1d(cam) != (outdoors ? 1f : 0f)) yield return null;
+                Info($"light-1d reflection {sp.Name}: the lighting's outdoor weight {Outdoor1d(cam):0.###} after {2f + Time.realtimeSinceStartup - tw:0.#} s");
                 var cube = CapGet<RenderTexture>("Cube");
                 float gameIntensity = RenderSettings.reflectionIntensity;   // between cameras: the game's
                 var gameMode = RenderSettings.defaultReflectionMode;
                 (DefaultReflectionMode Mode, Texture Tex, float Intensity, int Frame) r = default;
                 bool seen = cam && _refl1d.TryGetValue(cam, out r) && Time.frameCount - r.Frame < 5;
-                bool outdoors = sp.Name.Contains("outdoors");
                 Info($"light-1d reflection {sp.Name}: in the camera's render mode {r.Mode}, cube {(r.Tex == cube ? "the capture's" : r.Tex ? r.Tex.name : "none")}, intensity {r.Intensity:0.###}; between cameras mode {gameMode}, intensity {gameIntensity:0.###}");
                 Check($"light-1d reflection {sp.Name}: {(outdoors ? "the capture's cube at the game's intensity" : "the sky reflection faded out")}, and the game's settings back between cameras",
                     seen && r.Mode == DefaultReflectionMode.Custom && r.Tex == cube && gameMode != DefaultReflectionMode.Custom &&

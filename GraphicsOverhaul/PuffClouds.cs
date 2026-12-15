@@ -272,7 +272,9 @@ namespace GraphicsOverhaul
         public void Record(CommandBuffer cb, Camera cam, Vector3 eye, RenderTargetIdentifier output, int w, int h) =>
             Record(cb, CloudView.Of(cam, eye), output, w, h);
 
-        public void Record(CommandBuffer cb, CloudView view, RenderTargetIdentifier output, int w, int h)
+        /// <summary>maxLevel: the finest detail generated (2 the screen's; the sky capture's small faces use 0, the big
+        /// spheres only).</summary>
+        public void Record(CommandBuffer cb, CloudView view, RenderTargetIdentifier output, int w, int h, int maxLevel = 2)
         {
             var eye = view.Eye;
             // Half size on a small screen steps the edges where clouds cross (they get no anti-aliasing); a budget keeps
@@ -329,8 +331,8 @@ namespace GraphicsOverhaul
             cb.SetComputeBufferParam(cs, _kGen, IdInfo, _info);
             cb.SetComputeBufferParam(cs, _kGen, IdRect, _rect);
             Slots = 0;
-            Ring(cb, ci, cj, nN, -1, 2);
-            Ring(cb, ci, cj, nM, nN, 1);
+            Ring(cb, ci, cj, nN, -1, Mathf.Min(2, maxLevel));
+            Ring(cb, ci, cj, nM, nN, Mathf.Min(1, maxLevel));
             Ring(cb, ci, cj, nF, nM, 0);
             cb.SetComputeBufferParam(cs, _kCoarse, IdCount, _count);
             cb.SetComputeBufferParam(cs, _kCoarse, IdRect, _rect);

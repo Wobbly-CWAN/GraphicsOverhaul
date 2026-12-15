@@ -90,6 +90,8 @@ namespace GraphicsOverhaul
         /// <summary>The lighting's shaders, from the same bundle (null when missing): XeGTAO and the compose pass.</summary>
         public ComputeShader GtaoCompute { get; private set; }
         public Shader ComposeShader { get; private set; }
+        /// <summary>The sky capture's passes (SkyCapture.shader), kept out of the sky's own material.</summary>
+        public Shader CaptureShader { get; private set; }
 
         /// <summary>The game's own fog colour as it last set it for a camera, before the mod's fog: with the fog distance it
         /// tells the weathers apart.</summary>
@@ -151,6 +153,7 @@ namespace GraphicsOverhaul
                 else if (s.name == "Hidden/GraphicsOverhaul/CloudComposite") CompositeShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/Puffs") PuffShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/AoCompose") ComposeShader = s;
+                else if (s.name == "Hidden/GraphicsOverhaul/SkyCapture") CaptureShader = s;
             }
             foreach (var c in _bundle.LoadAllAssets<ComputeShader>())
             {

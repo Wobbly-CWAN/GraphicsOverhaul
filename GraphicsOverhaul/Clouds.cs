@@ -195,11 +195,14 @@ namespace GraphicsOverhaul
         /// <summary>The clouds for one face of the sky capture (SkyCapture.cs), into target, with the screen's renderer and
         /// mood. Recorded into cb, which the capture runs from Update, before any camera draws: the renderer's buffers and
         /// globals are rebuilt by each camera's own record after it. False when the clouds aren't drawn.</summary>
+        /// <summary>The mod draws the clouds, so the capture can record them.</summary>
+        internal bool CanCapture => _active && _puffs != null;
+
         internal bool RecordCapture(CommandBuffer cb, CloudView view, RenderTexture target)
         {
-            if (!_active || _puffs == null) return false;
+            if (!CanCapture) return false;
             int slots = _puffs.Slots;
-            _puffs.Record(cb, view, target, target.width, target.height);
+            _puffs.Record(cb, view, target, target.width, target.height, 0);   // the coarsest spheres: a texel spans about 3 degrees
             _puffs.Slots = slots;   // the count the console shows stays the screen's
             return true;
         }

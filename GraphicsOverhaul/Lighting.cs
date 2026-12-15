@@ -420,13 +420,14 @@ namespace GraphicsOverhaul
             else
             {
                 float dt = Mathf.Clamp(now - v.LastTime, 0f, 0.25f);
-                v.Outdoor = Mathf.Lerp(v.Outdoor, indoor ? 0f : 1f, dt * FadeRate);
+                v.Outdoor = Mathf.Lerp(v.Outdoor, indoor ? 0f : 1f, 1f - Mathf.Exp(-dt * FadeRate));   // the same ease at any frame rate (run light1d-a: 0.012 left after 4 s)
                 if (Mathf.Abs(v.Outdoor - (indoor ? 0f : 1f)) < 0.01f) v.Outdoor = indoor ? 0f : 1f;   // the ease's tail (run light1b-c on 1.1: 0.003 after 4 s)
             }
             v.LastTime = now;
             float w = v.Outdoor;
             // The sky reflection: the capture's cube outdoors, fading out indoors, where the game still reflected the sky.
-            if (UseCaptureReflection && Capture != null && Capture.Version > 0 && Capture.Cube)
+            // Only while the capture renews: where it stops (another sky, Space, the arcade) its cube is another place's sky.
+            if (UseCaptureReflection && Capture != null && Capture.Version > 0 && Capture.Cube && Time.unscaledTime - Capture.ResultTime < CaptureMaxAge)
             {
                 v.ReflSaved = true;
                 v.ReflMode = RenderSettings.defaultReflectionMode;
