@@ -1,10 +1,10 @@
 // Lighting step 1f: the visual weather state and its sounds (scratch/graphics-overhaul/lighting/weather-1f.md).
 //   wx-probe   facts 1f rests on: the FMOD weather parameters and who uses them, the strike's sound and particle, the camera's
 //              rain and snow loop and particles, the raining type per place, and one change of weather logged second by second.
-//   wx-sound   piece 1's checks: the rain, snow and storm sounds and the rain particles held to the drawn sky through a change
-//              of weather; thunder only for strikes in view (ahead heard, behind and indoors muted, either view in split
-//              screen); the game's own timing with the feature or the clouds off; the samples playing, for thunder that
-//              comes without a strike.
+//   wx-sound   piece 1's checks: the rain, snow and storm sounds and the rain particles held to the weather state through a
+//              change of weather (W2a: the mod's own rain and snow loops, the game's held at 0); thunder only for strikes in
+//              view (ahead heard, behind and indoors muted, either view in split screen); the game's own timing with the
+//              feature off; the samples playing, for thunder that comes without a strike.
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -490,7 +490,7 @@ namespace GraphicsOverhaulSelfTest
             Check("wx: the weather feature is running", !(bool)w.GetType().GetField("_broken", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(w), (string)w.GetType().GetField("_brokenWhy", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(w));
             WxMeterInit();
 
-            // A change of weather, clear to the storm, at the village, with the clouds easing three times faster than in play.
+            // A change of weather, clear to the storm, at the village, with the weather state's clock 1.5 times faster than in play.
             var spot = IslandSpots.First(s => s.Name == "village");
             yield return MoveTo(spot.Stand);
             yield return Pin(spot.Eye, spot.Look);
@@ -498,10 +498,11 @@ namespace GraphicsOverhaulSelfTest
             ws.ServerSetWeatherByIndex(clearIdx, true);
             yield return Wait(6f);
             var clouds = ModField("_clouds");
-            var moods = clouds?.GetType().GetField("_moods", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(clouds);
-            var easeF = moods?.GetType().GetField("Ease");
-            if (easeF != null) { float e0 = (float)easeF.GetValue(moods); easeF.SetValue(moods, 20f); _restore.Add(() => easeF.SetValue(moods, e0)); }
-            clouds?.GetType().GetMethod("Snap")?.Invoke(clouds, null);
+            var state = ModField("_state");
+            var testClock = state?.GetType().GetMethod("TestClock");
+            if (testClock != null) { testClock.Invoke(state, new object[] { 1.5 }); _restore.Add(() => testClock.Invoke(state, new object[] { null })); }
+            state?.GetType().GetMethod("Snap")?.Invoke(state, null);
+            bool discreteStorm = (bool)w.GetType().GetField("_discreteStorm", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(w);
             yield return Wait(2f);
             Info($"wx: clear at the village: {WxState()}; mood {Prop(clouds, "Mood")}; IsStorm {WxParam("IsStorm"):0.##}, WeatherIntensity {WxParam("WeatherIntensity"):0.##}");
             var rates = (System.Collections.IDictionary)w.GetType().GetField("_rates", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(w);
@@ -514,7 +515,8 @@ namespace GraphicsOverhaulSelfTest
                 if (!baseRates.TryGetValue(ps, out float b)) return -1f;
                 return b > 0f ? ps.emission.rateOverTimeMultiplier / b : -1f;
             }
-            float LoopVolume() { if (!fx || !fx.rainEventInstance.isValid()) return -1f; fx.rainEventInstance.getVolume(out float v); return v; }
+            float LoopVolume() { if (!fx || !fx.rainEventInstance.isValid()) return -1f; fx.rainEventInstance.getVolume(out float v); return v; }   // the game's
+            float OwnLoop() => Mathf.Max(WxGet<float>("RainLoop"), WxGet<float>("SnowLoop"));   // the mod's
 
             _wxStarts.Clear(); _wxT0 = Time.time; _wxWatching = true;
             StartCoroutine(WxWatchSamples());
@@ -528,27 +530,27 @@ namespace GraphicsOverhaulSelfTest
             float tc = Time.time;
             _wxT0 = tc;
             ws.ServerSetWeatherByIndex(stormIdx);
-            var rows = new List<(float t, float sg, float pg, float st, float wi, float vol, float rate, bool moved)>();
+            var rows = new List<(float t, float sg, float pg, float st, float wi, float vol, float rate, bool moved, float own)>();
             for (int s = 2; s <= 56; s += 2)
             {
                 while (Time.time - tc < s) yield return null;
-                var row = (t: (float)s, sg: WxGet<float>("StormGate"), pg: WxGet<float>("PrecipGate"), st: WxParam("IsStorm"), wi: WxParam("WeatherIntensity"), vol: LoopVolume(), rate: RateShare(), moved: ws.HasMovedToWeather());
+                var row = (t: (float)s, sg: WxGet<float>("StormGate"), pg: WxGet<float>("PrecipGate"), st: WxParam("IsStorm"), wi: WxParam("WeatherIntensity"), vol: LoopVolume(), rate: RateShare(), moved: ws.HasMovedToWeather(), own: OwnLoop());
                 rows.Add(row);
-                Info($"wx: t {s} s: game moved {row.moved}, gates storm {row.sg:0.00} precipitation {row.pg:0.00}; IsStorm {row.st:0.00}, WeatherIntensity {row.wi:0.00}, loop volume {row.vol:0.00}, particles' rate {row.rate:0.00}, mood {Prop(clouds, "Mood")}");
+                Info($"wx: t {s} s: game moved {row.moved}, gates storm {row.sg:0.00} precipitation {row.pg:0.00}; IsStorm {row.st:0.00}, WeatherIntensity {row.wi:0.00}, the game's loop {row.vol:0.00}, the mod's {row.own:0.00}, particles' rate {row.rate:0.00}, mood {Prop(clouds, "Mood")}, R {(state == null ? -1f : (float)Prop(state, "Rate")):0.0} mm/h");
                 if (s == 12 || s == 30 || s == 56) yield return Shot($"wx-sound-t{s}");
             }
             var r12 = rows.First(r => r.t >= 12f);
-            Check("wx: 12 s into the storm (the game's rain and storm sounds full) the mod holds them to the sky", r12.moved && r12.st <= 0.2f && r12.wi <= 0.4f && r12.vol >= 0f && r12.vol <= 0.3f && r12.rate >= 0f && r12.rate <= 0.3f,
-                  $"IsStorm {r12.st:0.00}, WeatherIntensity {r12.wi:0.00}, loop volume {r12.vol:0.00}, particles' rate {r12.rate:0.00} (the game: 1, 2, 1, 1)");
+            Check("wx: 12 s into the storm (the game's rain and storm sounds full) the mod holds them to the weather state, the game's loop at 0", r12.moved && r12.st <= 0.2f && r12.wi <= 1f && r12.vol >= 0f && r12.vol <= 0.01f,
+                  $"IsStorm {r12.st:0.00}, WeatherIntensity {r12.wi:0.00}, the game's loop {r12.vol:0.00} (the game: 1, 2, 1); the mod's loop {r12.own:0.00}, particles' rate {r12.rate:0.00}");
             var rEnd = rows.Last();
-            Check("wx: once the sky is a storm the sounds and particles are the game's", rEnd.st >= 0.95f && rEnd.wi >= 1.9f && rEnd.vol >= 0.95f && rEnd.rate >= 0.95f,
-                  $"at {rEnd.t:0} s: gates {rEnd.sg:0.00}/{rEnd.pg:0.00}, IsStorm {rEnd.st:0.00}, WeatherIntensity {rEnd.wi:0.00}, loop volume {rEnd.vol:0.00}, particles' rate {rEnd.rate:0.00}");
-            // What's put out only rises (the precipitation gate itself restarts at each step of the sky's kind).
-            bool rising = rows.Zip(rows.Skip(1), (a, b) => b.sg >= a.sg - 0.02f && b.wi >= a.wi - 0.02f && b.st >= a.st - 0.02f && (a.vol < 0f || b.vol >= a.vol - 0.02f) && (a.rate < 0f || b.rate >= a.rate - 0.02f)).All(x => x);
+            Check("wx: once the storm has built the sounds and particles are full (the mod's loop playing)", rEnd.st >= 0.95f && rEnd.wi >= 1.9f && rEnd.own >= 0.4f && rEnd.rate >= 0.95f,
+                  $"at {rEnd.t:0} s: gates {rEnd.sg:0.00}/{rEnd.pg:0.00}, IsStorm {rEnd.st:0.00}, WeatherIntensity {rEnd.wi:0.00}, the mod's loop {rEnd.own:0.00} (the game's {rEnd.vol:0.00}), particles' rate {rEnd.rate:0.00}");
+            // What's put out only rises (the loops' volume swings with the gusts, so it isn't in this).
+            bool rising = rows.Zip(rows.Skip(1), (a, b) => b.sg >= a.sg - 0.02f && b.wi >= a.wi - 0.02f && b.st >= a.st - 0.02f && (a.rate < 0f || b.rate >= a.rate - 0.02f)).All(x => x);
             Check("wx: the held sounds only rise through the change", rising,
-                  string.Join("; ", rows.Where(r => r.t <= 10f).Select(r => $"{r.t:0} s: {r.st:0.00}/{r.wi:0.00}/{r.vol:0.00}")));
+                  string.Join("; ", rows.Select(r => $"{r.t:0} s: {r.st:0.00}/{r.wi:0.00}/{r.rate:0.00}")));
             var firstOpen = rows.FirstOrDefault(r => r.st >= 0.5f);
-            Info($"wx: the storm sound half open at {(firstOpen.t > 0 ? firstOpen.t.ToString("0") : "-")} s, the rain at {rows.FirstOrDefault(r => r.wi >= 1f).t:0} s (clouds easing at 20 s here, 60 s in play)");
+            Info($"wx: the storm sound half open at {(firstOpen.t > 0 ? firstOpen.t.ToString("0") : "-")} s, the rain at {rows.FirstOrDefault(r => r.wi >= 1f).t:0} s (the state's clock at 1.5 times)");
 
             // Thunder: a test strike ahead in view is heard, one behind is muted.
             var camT = ModCameras.All.First(c => c.LocalPlayerId == 0).Camera.transform;
@@ -579,8 +581,9 @@ namespace GraphicsOverhaulSelfTest
             yield return Wait(3f);
             ws.ServerSetWeatherByIndex(stormIdx);
             yield return Wait(13f);
-            Check("wx: with the clouds off the game's sounds come at once (the picture is the game's)", !WxGet<bool>("Gating") && WxParam("IsStorm") >= 0.99f && WxParam("WeatherIntensity") >= 1.99f && LoopVolume() >= 0.99f,
-                  $"{WxState()}; IsStorm {WxParam("IsStorm"):0.00}, WeatherIntensity {WxParam("WeatherIntensity"):0.00}, loop volume {LoopVolume():0.00}");
+            // W2a: the weather state drives the drops whatever the clouds, so the sounds follow it with the clouds off too.
+            Check("wx: with the clouds off the sounds still follow the weather state", WxGet<bool>("Gating") && LoopVolume() <= 0.01f,
+                  $"{WxState()}; IsStorm {WxParam("IsStorm"):0.00}, WeatherIntensity {WxParam("WeatherIntensity"):0.00}, the game's loop {LoopVolume():0.00}, the mod's {OwnLoop():0.00}");
             yield return WxStrike(ws, strikePath, behind, (a, p, d) => { heard = a; detail = d; });
             Check("wx: with the clouds off a strike out of view is still muted", !heard, detail);
             ModConfig("Clouds", "Enabled").BoxedValue = true;
@@ -588,10 +591,11 @@ namespace GraphicsOverhaulSelfTest
             yield return Wait(2f);
             Check("wx: with the lighting off the feature still holds to the sky", WxGet<bool>("Gating"), WxState());
             ModConfig("Lighting", "Enabled").BoxedValue = true;
-            // Out of the storm: the game's values at once (only attenuated, never held up).
+            // Out of the storm: the storm sound eases off with the state (F13: nothing stops at once).
             ws.ServerSetWeatherByIndex(clearIdx);
             yield return Wait(2f);
-            Check("wx: out of the storm the storm sound stops when the game stops it", WxParam("IsStorm") <= 0.01f, $"IsStorm {WxParam("IsStorm"):0.00}; {WxState()}");
+            float wantStorm = discreteStorm ? Mathf.Round(WxGet<float>("StormGate")) : WxGet<float>("StormGate");
+            Check("wx: out of the storm the storm sound follows the state's storm", WxGet<bool>("Gating") && Mathf.Abs(WxParam("IsStorm") - wantStorm) <= 0.1f, $"IsStorm {WxParam("IsStorm"):0.00} (the state's {wantStorm:0.00}); {WxState()}");
 
             // Indoors: a strike outside the museum while the camera is in it.
             var museum = InteriorSpots.First(s => s.Name == "museum");

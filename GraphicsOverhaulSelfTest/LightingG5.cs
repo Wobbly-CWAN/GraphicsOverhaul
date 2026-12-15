@@ -292,30 +292,34 @@ namespace GraphicsOverhaulSelfTest
             var views = new (string Name, Spot S)[] { ("village", IslandSpots[0]), ("jungle", IslandSpots[3]) };
             var atField = _g5Meter.GetType().GetField("At");
             _restore.Insert(0, () => atField.SetValue(_g5Meter, CameraEvent.AfterSkybox));
-            // The pins (private fields; a session's own seeds and clock are put back after).
+            // The pins (the weather state's seed and test clock, the puffs' seed; a session's own are put back after).
             const BindingFlags inst = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
             var ct = clouds.GetType();
-            var moods = ct.GetField("_moods", inst)?.GetValue(clouds);
+            var moods = ct.GetField("_moods", inst)?.GetValue(clouds);   // the weather state
             var puffs = ct.GetField("_puffs", inst)?.GetValue(clouds);
-            var clock0F = ct.GetField("_clock0", inst);
-            var moodSeedF = moods?.GetType().GetField("Seed");
+            var mt = moods?.GetType();
+            var moodSeedP = mt?.GetProperty("Seed");
+            var testClock = mt?.GetMethod("TestClock");
+            var testStep = mt?.GetMethod("TestStep");
+            var clockP = mt?.GetProperty("ClockMs");
             var puffSeedF = puffs?.GetType().GetField("Seed");
             var setClock = puffs?.GetType().GetMethod("SetClock");
-            bool pinned = moods != null && puffs != null && clock0F != null && moodSeedF != null && puffSeedF != null && setClock != null;
+            bool pinned = moods != null && puffs != null && moodSeedP != null && testClock != null && testStep != null && clockP != null && puffSeedF != null && setClock != null;
             Check("light-g5-sweep: the clouds can be pinned (seeds and clocks)", pinned);
             if (pinned)
             {
-                object c0 = clock0F.GetValue(clouds), ms = moodSeedF.GetValue(moods), ps = puffSeedF.GetValue(puffs);
-                _restore.Insert(0, () => { clock0F.SetValue(clouds, c0); moodSeedF.SetValue(moods, ms); puffSeedF.SetValue(puffs, ps); });
-                moodSeedF.SetValue(moods, 777u);
+                object ms = moodSeedP.GetValue(moods), ps = puffSeedF.GetValue(puffs);
+                _restore.Insert(0, () => { testClock.Invoke(moods, new object[] { null }); moodSeedP.SetValue(moods, ms); puffSeedF.SetValue(puffs, ps); });
+                moodSeedP.SetValue(moods, 777u);
                 puffSeedF.SetValue(puffs, 4242u);
+                testClock.Invoke(moods, new object[] { 0.0 });   // the weather's clock held still
             }
             int got = 0, wanted = 0;
             foreach (var wName in quick ? new[] { "Clear", "Storm" } : new[] { "Clear", "LightFog", "HeavyFog", "Rain", "Storm" })
             {
                 int pick = Array.FindIndex(all, w => Expected(WeatherName(w)) == wName);
                 if (pick < 0) { Info($"light-g5-sweep: no '{wName}' weather here"); continue; }
-                if (pinned) clock0F.SetValue(clouds, 49700.0 - Time.unscaledTimeAsDouble);   // the same mood slot for this weather in every run (12 min from 49680)
+                if (pinned) testStep.Invoke(moods, new object[] { (49_700_000.0 - (double)clockP.GetValue(moods)) / 1000.0 });   // the same mood slot in every run
                 ws.ServerSetWeatherByIndex(pick, true);
                 yield return Wait(6f);
                 clouds.GetType().GetMethod("Snap")?.Invoke(clouds, null);
