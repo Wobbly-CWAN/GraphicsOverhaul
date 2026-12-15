@@ -25,6 +25,26 @@ namespace GraphicsOverhaul
         private readonly PrecipFeature _precip;
         private readonly AmbientOcclusionFeature _ao;
         private readonly ConfigEntry<bool> _on;
+        private readonly ConfigEntry<PrecipQuality> _quality;
+
+        // The shells (SnowShell.shader): snow built up as geometry on every nearby opaque mesh. Depth at full cover (m), the lip
+        // (share of the depth the sides lean out at the bottom), the cover snowy places show without snowfall (1.2's island is
+        // white already), the snow's albedo and smoothness. Reach (m) and the most renderers drawn, by the rain-and-snow level
+        // (Game, Low, Medium, High, Ultra; Low draws none, for the 1050 Ti; Game uses Medium's).
+        public float ShellDepth = 0.12f, ShellLip = 0.35f, ShellSnowyBase = 0.5f;
+        public float[] ShellReach = { 45f, 0f, 45f, 70f, 100f };
+        public int[] ShellMax = { 500, 0, 500, 1000, 2000 };
+        public float ShellListEvery = 3f;
+        private readonly List<Renderer> _shellCands = new List<Renderer>();
+        private readonly List<(float D, Renderer R)> _shellNear = new List<(float, Renderer)>();
+        private readonly Plane[] _planes = new Plane[6];
+        private float _shellListed = -100f;
+        private Material _shellMat;
+        private static readonly string[] ShellSkipLayers = { "Player", "Ragdoll", "Character", "UI", "Water", "Ignore Raycast", "TransparentFX" };
+        /// <summary>The self-test's: renderers in the list, drawn last frame (per the last camera), ms the list took.</summary>
+        public int ShellCandidates => _shellCands.Count;
+        public int ShellsDrawn { get; private set; }
+        public float ShellListMs { get; private set; }
         private readonly IDisposable _before;
         private Material _mat;
         private bool _failed;
@@ -46,7 +66,7 @@ namespace GraphicsOverhaul
 
         private sealed class View
         {
-            public CommandBuffer Cb;
+            public CommandBuffer Cb, ShellCb;
             public RenderTexture MaskA, MaskB, Tracks, TracksOld;
             public Vector2 Center;
             public bool TracksReady;
@@ -76,7 +96,7 @@ namespace GraphicsOverhaul
 
         private static readonly int IdMaskA = Shader.PropertyToID("_GOSnowMaskA"), IdMaskB = Shader.PropertyToID("_GOSnowMaskB"),
             IdDepth = Shader.PropertyToID("_GOSnowDepth"), IdHeight = Shader.PropertyToID("_GOSnowHeight"), IdTracks = Shader.PropertyToID("_GOSnowTracks"),
-            IdMap = Shader.PropertyToID("_GOSnowMap"), IdMapTexel = Shader.PropertyToID("_GOSnowMapTexel"), IdTrackBox = Shader.PropertyToID("_GOSnowTrackBox"), IdCam = Shader.PropertyToID("_GOSnowCam"),
+            IdMap = Shader.PropertyToID("_GOSnowMap"), IdShell = Shader.PropertyToID("_GOShell"), IdShellLook = Shader.PropertyToID("_GOShellLook"), IdMapTexel = Shader.PropertyToID("_GOSnowMapTexel"), IdTrackBox = Shader.PropertyToID("_GOSnowTrackBox"), IdCam = Shader.PropertyToID("_GOSnowCam"),
             IdRight = Shader.PropertyToID("_GOSnowRight"), IdUp = Shader.PropertyToID("_GOSnowUp"), IdFwd = Shader.PropertyToID("_GOSnowFwd"),
             IdClip = Shader.PropertyToID("_GOSnowClip"), IdRow0 = Shader.PropertyToID("_GOSnowRow0Up"), IdLevel = Shader.PropertyToID("_GOSnowLevel"),
             IdLook = Shader.PropertyToID("_GOSnowLook"), IdRefill = Shader.PropertyToID("_GOSnowRefill"), IdOld = Shader.PropertyToID("_GOSnowOld"),
@@ -89,8 +109,9 @@ namespace GraphicsOverhaul
         };
 
         public SnowFeature(BaseUnityPlugin mod, ManualLogSource log, SkyFeature sky, WeatherFeature weather, PrecipFeature precip,
-                           AmbientOcclusionFeature ao, ConfigEntry<bool> on)
+                           AmbientOcclusionFeature ao, ConfigEntry<bool> on, ConfigEntry<PrecipQuality> quality)
         {
+            _quality = quality;
             _log = log;
             _sky = sky;
             _weather = weather;
@@ -193,21 +214,106 @@ namespace GraphicsOverhaul
                         && cam.allowHDR && (cover > 0.001f || snowyPlace || ForceCover >= 0f);
             if (!want)
             {
-                if (v.Running) { v.Cb?.Clear(); v.Running = false; }
+                if (v.Running) { v.Cb?.Clear(); v.ShellCb?.Clear(); v.Running = false; }
                 return;
             }
             try
             {
                 Record(cam, v, cover, fall, dt);
+                RecordShells(cam, v, ForceCover >= 0f ? ForceCover : Mathf.Max(v.Cover, snowyPlace ? ShellSnowyBase : 0f));
                 v.Running = true;
             }
             catch (Exception e)
             {
                 _failed = true;
                 _log.LogWarning($"Fresh snow: {e.Message}; off");
-                foreach (var x in _views.Values) x.Cb?.Clear();
+                foreach (var x in _views.Values) { x.Cb?.Clear(); x.ShellCb?.Clear(); }
             }
         }
+
+        private void ListShells()
+        {
+            _shellListed = Time.unscaledTime;
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            _shellCands.Clear();
+            int skip = 0;
+            foreach (var name in ShellSkipLayers) { int l = LayerMask.NameToLayer(name); if (l >= 0) skip |= 1 << l; }
+            foreach (var r in UnityEngine.Object.FindObjectsOfType<MeshRenderer>())
+            {
+                if (!r.enabled || (skip & (1 << r.gameObject.layer)) != 0) continue;
+                var mf = r.GetComponent<MeshFilter>();
+                if (!mf || !mf.sharedMesh) continue;
+                var mats = r.sharedMaterials;
+                bool opaque = false;
+                foreach (var m in mats) if (m && m.renderQueue < 2450) { opaque = true; break; }
+                if (opaque) _shellCands.Add(r);
+            }
+            ShellListMs = (float)sw.Elapsed.TotalMilliseconds;
+        }
+
+        /// <summary>The shells for this camera at AfterGBuffer: the nearest visible opaque renderers in reach, drawn through
+        /// SnowShell.shader into the G-buffer.</summary>
+        private void RecordShells(Camera cam, View v, float cover)
+        {
+            int q = Mathf.Clamp((int)_quality.Value, 0, ShellReach.Length - 1);
+            float reach = ShellReach[q];
+            int max = ShellMax[q];
+            if (v.ShellCb == null)
+            {
+                v.ShellCb = new CommandBuffer { name = "GraphicsOverhaul snow buildup" };
+                cam.AddCommandBuffer(CameraEvent.AfterGBuffer, v.ShellCb);
+            }
+            var cb = v.ShellCb;
+            cb.Clear();
+            ShellsDrawn = 0;
+            if (!_sky.SnowShellShader || reach <= 0f || max <= 0 || cover < 0.02f) return;
+            if (!_shellMat) _shellMat = new Material(_sky.SnowShellShader) { hideFlags = HideFlags.HideAndDontSave, name = "GraphicsOverhaul snow buildup" };
+            if (Time.unscaledTime - _shellListed > ShellListEvery) ListShells();
+            if (_precip == null || !_precip.MapOf(cam, out var map, out var mbox)) return;   // no map, no shells: nothing would know the roofs
+
+            var pos = cam.transform.position;
+            GeometryUtility.CalculateFrustumPlanes(cam, _planes);
+            _shellNear.Clear();
+            float r2 = reach * reach;
+            foreach (var r in _shellCands)
+            {
+                if (!r || !r.isVisible) continue;
+                var b = r.bounds;
+                float d = b.SqrDistance(pos);
+                if (d > r2 || !GeometryUtility.TestPlanesAABB(_planes, b)) continue;
+                _shellNear.Add((d, r));
+            }
+            if (_shellNear.Count > max) _shellNear.Sort((x, y) => x.D.CompareTo(y.D));
+
+            cb.SetGlobalTexture(IdHeight, map);
+            cb.SetGlobalVector(IdMap, mbox);
+            cb.SetGlobalFloat(IdMapTexel, mbox.z / Mathf.Max(1, map.width));
+            cb.SetGlobalVector(IdShell, new Vector4(ShellDepth, cover, reach, ShellLip));
+            cb.SetGlobalVector(IdShellLook, new Vector4(SnowAlbedo.r, SnowAlbedo.g, SnowAlbedo.b, SnowSmooth));
+            var sh = RenderSettings.ambientProbe;
+            for (int c = 0; c < 3; c++)
+            {
+                cb.SetGlobalVector(IdSH[c], new Vector4(sh[c, 3], sh[c, 1], sh[c, 2], sh[c, 0] - sh[c, 6]));
+                cb.SetGlobalVector(IdSH[3 + c], new Vector4(sh[c, 4], sh[c, 5], sh[c, 6] * 3f, sh[c, 7]));
+            }
+            cb.SetGlobalVector(IdSH[6], new Vector4(sh[0, 8], sh[1, 8], sh[2, 8], 1f));
+            cb.SetRenderTarget(ShellTargets, BuiltinRenderTextureType.CameraTarget);
+            int n = Mathf.Min(max, _shellNear.Count);
+            for (int i = 0; i < n; i++)
+            {
+                var r = _shellNear[i].R;
+                var mats = r.sharedMaterials;
+                int subs = r.GetComponent<MeshFilter>().sharedMesh.subMeshCount;
+                for (int s = 0; s < mats.Length && s < subs; s++)
+                    if (mats[s] && mats[s].renderQueue < 2450) cb.DrawRenderer(r, _shellMat, s, 0);
+            }
+            ShellsDrawn = n;
+        }
+
+        private static readonly RenderTargetIdentifier[] ShellTargets =
+        {
+            BuiltinRenderTextureType.GBuffer0, BuiltinRenderTextureType.GBuffer1, BuiltinRenderTextureType.GBuffer2, BuiltinRenderTextureType.CameraTarget,
+        };
 
         private static RenderTexture Rt(int w, int h, RenderTextureFormat f, string name)
         {
@@ -339,6 +445,7 @@ namespace GraphicsOverhaul
         private static void Free(View v)
         {
             v.Cb?.Release();
+            v.ShellCb?.Release();
             foreach (var rt in new[] { v.MaskA, v.MaskB, v.Tracks, v.TracksOld })
                 if (rt) { rt.Release(); UnityEngine.Object.Destroy(rt); }
         }
@@ -350,10 +457,12 @@ namespace GraphicsOverhaul
             foreach (var kv in _views)
             {
                 if (kv.Key && kv.Value.Cb != null) kv.Key.RemoveCommandBuffer(CameraEvent.BeforeReflections, kv.Value.Cb);
+                if (kv.Key && kv.Value.ShellCb != null) kv.Key.RemoveCommandBuffer(CameraEvent.AfterGBuffer, kv.Value.ShellCb);
                 Free(kv.Value);
             }
             _views.Clear();
             if (_mat) UnityEngine.Object.Destroy(_mat);
+            if (_shellMat) UnityEngine.Object.Destroy(_shellMat);
         }
     }
 }

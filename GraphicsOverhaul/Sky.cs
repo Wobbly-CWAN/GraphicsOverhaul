@@ -106,6 +106,7 @@ namespace GraphicsOverhaul
         public Shader PrecipHeightShader { get; private set; }
         public Shader WetShader { get; private set; }
         public Shader SnowShader { get; private set; }
+        public Shader SnowShellShader { get; private set; }
         /// <summary>The cloud shadows' map (CloudShadow.compute).</summary>
         public ComputeShader ShadowCompute { get; private set; }
 
@@ -190,6 +191,7 @@ namespace GraphicsOverhaul
                 else if (s.name == "Hidden/GraphicsOverhaul/PrecipHeight") PrecipHeightShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/Wet") WetShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/Snow") SnowShader = s;
+                else if (s.name == "Hidden/GraphicsOverhaul/SnowShell") SnowShellShader = s;
             }
             foreach (var c in _bundle.LoadAllAssets<ComputeShader>())
             {

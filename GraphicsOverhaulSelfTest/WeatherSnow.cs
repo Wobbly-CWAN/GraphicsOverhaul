@@ -86,6 +86,53 @@ namespace GraphicsOverhaulSelfTest
             SetOn(false); yield return Wait(0.3f); yield return Shot("wxs-cover-off");
             SetOn(true); yield return Wait(0.3f); yield return Shot("wxs-cover-on");
 
+            // (2b) The buildup: snow as geometry on nearby meshes (roofs, fences, sidewalks), against no buildup, in the
+            // village and on the street; and its frame time per rain-and-snow level (Low draws none).
+            var quality = ModConfig("Weather", "Precipitation");
+            string qWas = quality?.GetSerializedValue();
+            float depthWas = (float)S.GetField("ShellDepth").GetValue(snow);
+            _restore.Add(() => { S.GetField("ShellDepth").SetValue(snow, depthWas); if (quality != null) quality.SetSerializedValue(qWas); });
+            void Depth(float d) => S.GetField("ShellDepth").SetValue(snow, d);
+            if (quality != null) quality.SetSerializedValue("Medium");
+            yield return Wait(4f);   // the renderer list (every 3 s)
+            Info($"wx-snow buildup: {S.GetProperty("ShellCandidates").GetValue(snow)} renderers listed in {(float)S.GetProperty("ShellListMs").GetValue(snow):0.0} ms, {S.GetProperty("ShellsDrawn").GetValue(snow)} drawn");
+            Check("wx-snow: the buildup draws nearby renderers", (int)S.GetProperty("ShellsDrawn").GetValue(snow) > 0, $"{S.GetProperty("ShellsDrawn").GetValue(snow)}");
+            yield return FramePair(() => Depth(0f), () => Depth(depthWas), r => pc = r);
+            Info($"wx-snow buildup, village: {pc.Changed:P2} of the pixels change");
+            Check("wx-snow: the buildup changes the village (over 0.3% of the pixels)", pc.Changed > 0.003f, $"{pc.Changed:P2}");
+            Depth(0f); yield return Wait(0.3f); yield return Shot("wxs-buildup-off");
+            Depth(depthWas); yield return Wait(0.3f); yield return Shot("wxs-buildup-on");
+            Depth(depthWas * 2f); yield return Wait(0.3f); yield return Shot("wxs-buildup-deep");
+            Depth(depthWas);
+            if (quality != null)
+                foreach (var q in new[] { "Low", "Medium", "High", "Ultra" })
+                {
+                    quality.SetSerializedValue(q);
+                    yield return Wait(1f);
+                    float tOff = 0f, tOn = 0f;
+                    Depth(0f); yield return G13Frame($"wx-snow buildup {q} off", t => tOff = t);
+                    Depth(depthWas); yield return G13Frame($"wx-snow buildup {q} on", t => tOn = t);
+                    Info($"wx-snow buildup frame time, {q}: {tOff:0.00} ms without, {tOn:0.00} ms with, {S.GetProperty("ShellsDrawn").GetValue(snow)} drawn");
+                }
+            if (quality != null) quality.SetSerializedValue("Medium");
+            var street = IslandSpots[1];
+            Unpin();
+            yield return MoveTo(street.Stand);
+            yield return Pin(street.Eye, street.Look);
+            yield return Wait(4f);
+            yield return FramePair(() => Depth(0f), () => Depth(depthWas), r => pc = r);
+            Info($"wx-snow buildup, street: {pc.Changed:P2} of the pixels change, {S.GetProperty("ShellsDrawn").GetValue(snow)} drawn");
+            Depth(0f); yield return Wait(0.3f); yield return Shot("wxs-buildup-street-off");
+            Depth(depthWas); yield return Wait(0.3f); yield return Shot("wxs-buildup-street-on");
+            yield return SetTimeAndWait(210f);
+            yield return Wait(1f);
+            yield return Shot("wxs-buildup-street-night");
+            yield return SetTimeAndWait(90f);
+            Unpin();
+            yield return MoveTo(view.Stand);
+            yield return Pin(view.Eye, view.Look);
+            yield return Wait(2f);
+
             // (3) 1.2 without fresh cover: the snow in the textures gets its bumps.
             if (winter)
             {
