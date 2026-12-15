@@ -78,6 +78,8 @@ namespace GraphicsOverhaulSelfTest
             bool all = parts == null;
             if (all) yield return Guard("light-g1 identity", G1Identity(), 240f);
             yield return Guard("light-g1 cards", G1Cards(), 900f);
+            yield return Guard("light-g1 cloud cards", G1CloudCards(), 600f);
+            yield return Guard("light-g1 surfaces", G1Surfaces(), 400f);
             if (parts == "cards") yield break;
             if (all) yield return Guard("light-g1 views", G1Views(), 600f);
             yield return Guard("light-g1 shore", G1Shore(), 300f);
@@ -210,7 +212,16 @@ namespace GraphicsOverhaulSelfTest
 
             var sh = LightGet<SphericalHarmonicsL2>("ShLin");
             var lit = LightGet<Color>(night ? "MoonLin" : "SunLin");
-            Info($"light-g1 cards {label}: {LightGet<string>("Raw")}; Kx {LightGet<float>("Kx"):0.#####}, {(night ? "moon" : "sun")} x {C(lit)}, sky up x {C(G1Eval(sh, Vector3.up))}, light elevation {Mathf.Asin(Mathf.Clamp(l.y, -1f, 1f)) * Mathf.Rad2Deg:0.#} deg");
+            string mapNote = "";
+            if (_g1MapT >= 0f)
+            {
+                // A flat debug map T with the average put in the light: per pixel the shader takes lerp(1, T / avg, pattern).
+                float pattern = ShGet<float>("Pattern");
+                float f = Mathf.Lerp(1f, _g1MapT / _g1MapAvg, pattern);
+                lit = new Color(lit.r * f, lit.g * f, lit.b * f, lit.a);
+                mapNote = $"cloud shadows: flat map {_g1MapT} against the average {_g1MapAvg}, pattern {pattern:0.###}, sun x {f:0.###}; ";
+            }
+            Info($"light-g1 cards {label}: {mapNote} {LightGet<string>("Raw")}; Kx {LightGet<float>("Kx"):0.#####}, {(night ? "moon" : "sun")} x {C(lit)}, sky up x {C(G1Eval(sh, Vector3.up))}, light elevation {Mathf.Asin(Mathf.Clamp(l.y, -1f, 1f)) * Mathf.Rad2Deg:0.#} deg");
             bool allOk = true;
             var text = new System.Text.StringBuilder();
             string text1b;
@@ -353,6 +364,266 @@ namespace GraphicsOverhaulSelfTest
                 }
             }
             finally { LightSet("Linear", false); LightSet("ForwardBoost", 1f); Unpin(); }
+        }
+
+        // ---- 2b. the cards under a known cloud shadow ----
+
+        private float _g1MapT = -1f, _g1MapAvg = 1f;
+
+        private IEnumerator G1CloudCards()
+        {
+            var shader = Shader.Find("WobblyLife/Default/WobblyDiffuseTexture");
+            var shQ = ModConfig("Lighting", "CloudShadows");
+            var clouds = ModField("_clouds");
+            _sh1e = ModField("_shadows");
+            if (!shader || shQ == null || clouds == null || _sh1e == null) { Check("light-g1 cloud cards: the shader, the cloud shadows and the clouds are there", false); yield break; }
+            string was = shQ.GetSerializedValue();
+            var map = new Texture2D(4, 4, TextureFormat.RFloat, false, true) { filterMode = FilterMode.Bilinear, wrapMode = TextureWrapMode.Clamp };
+            map.SetPixelData(Enumerable.Repeat(0.3f, 16).ToArray(), 0);
+            map.Apply();
+            AoForce(1f);
+            try
+            {
+                shQ.SetSerializedValue("Medium");
+                Force(clouds, CloudMoods.First(m => m.Name == "cloudy").Mood);
+                foreach (var (label, time) in new[] { ("noon", 90f), ("low-sun", 22f) })
+                {
+                    yield return SetTimeAndWait(time);
+                    yield return WaitMap(ShGet<int>("Version"), 30f);
+                    yield return WaitMap(ShGet<int>("Version"), 30f);
+                    bool ready = ShGet<bool>("Ready") && ShGet<bool>("Active");
+                    Check($"light-g1 cloud cards {label}: the cloud shadows run, with a map", ready);
+                    if (!ready) continue;
+                    ShSet("DebugMap", map); ShSet("DebugAvg", 0.6f);
+                    _g1MapT = 0.3f; _g1MapAvg = 0.6f;
+                    yield return G1CardsAt(shader, label + "-cloud-shadow", time);
+                    _g1MapT = -1f;
+                    ShSet("DebugMap", null); ShSet("DebugAvg", -1f);
+                }
+            }
+            finally
+            {
+                _g1MapT = -1f;
+                ShSet("DebugMap", null); ShSet("DebugAvg", -1f);
+                shQ.SetSerializedValue(was);
+                Force(clouds, G1Clear);
+                AoForce(-1f); LightSet("Linear", false); LightSet("LinearDebug", 0); G1Teardown(); Unpin();
+                UnityEngine.Object.Destroy(map);
+            }
+        }
+
+        // ---- 2c. the game's other surface shaders, and what the world writes to the G-buffer ----
+
+        private static readonly string[] G1Shaders =
+        {
+            "WobblyLife/Default/WobblyDiffuseTexture", "WobblyLife/Default/WobblyDiffuseCutout", "WobblyLife/Default/WobblyDiffuseCutoutEmissive",
+            "WobblyLife/Custom/WobblyWindDoubleSidedDiffuseCutoutTexture", "WobblyLife/Custom/WobblyMeshDisplacement", "WobblyLife/Player/WobblyClothes", "Standard",
+        };
+
+        /// <summary>A material of the shader with every colour white (emission black), every texture white (normal and
+        /// emission maps none), cut-offs at 0; the rest at the shader's defaults.</summary>
+        private static Material G1WhiteMaterial(Shader shader, Texture2D white)
+        {
+            var mat = new Material(shader);
+            for (int i = 0; i < shader.GetPropertyCount(); i++)
+            {
+                string n = shader.GetPropertyName(i);
+                string ln = n.ToLowerInvariant();
+                bool emissive = ln.Contains("emiss");
+                switch (shader.GetPropertyType(i))
+                {
+                    case UnityEngine.Rendering.ShaderPropertyType.Color:
+                        mat.SetColor(n, emissive ? Color.black : Color.white); break;
+                    case UnityEngine.Rendering.ShaderPropertyType.Texture:
+                        if (shader.GetPropertyTextureDimension(i) == TextureDimension.Tex2D)
+                            mat.SetTexture(n, emissive || ln.Contains("normal") || ln.Contains("bump") || ln.Contains("detail") ? null : white);
+                        break;
+                    case UnityEngine.Rendering.ShaderPropertyType.Float:
+                    case UnityEngine.Rendering.ShaderPropertyType.Range:
+                        if (ln.Contains("cutoff")) mat.SetFloat(n, 0f);
+                        if (emissive) mat.SetFloat(n, 0f);
+                        break;
+                }
+            }
+            mat.DisableKeyword("_EMISSION");
+            return mat;
+        }
+
+        private RenderTexture _g1Rt0, _g1Rt1, _g1Rt2;
+        private CommandBuffer _g1Grab;
+        private Camera _g1GrabCam;
+
+        /// <summary>GBuffer0, 1 and 2 of player 1's camera, copied at BeforeReflections and read back from one frame.</summary>
+        private IEnumerator G1ReadGBuffer(Camera cam, Action<Color[][]> done)
+        {
+            int w = cam.pixelWidth, h = cam.pixelHeight;
+            G0Rt(ref _g1Rt0, w, h, RenderTextureFormat.ARGBFloat, "GO g1 rt0");
+            G0Rt(ref _g1Rt1, w, h, RenderTextureFormat.ARGBFloat, "GO g1 rt1");
+            G0Rt(ref _g1Rt2, w, h, RenderTextureFormat.ARGBFloat, "GO g1 rt2");
+            if (_g1Grab == null) _g1Grab = new CommandBuffer { name = "GO light-g1 G-buffer grab" };
+            _g1Grab.Clear();
+            _g1Grab.Blit(BuiltinRenderTextureType.GBuffer0, _g1Rt0);
+            _g1Grab.Blit(BuiltinRenderTextureType.GBuffer1, _g1Rt1);
+            _g1Grab.Blit(BuiltinRenderTextureType.GBuffer2, _g1Rt2);
+            if (_g1GrabCam != cam)
+            {
+                if (_g1GrabCam) _g1GrabCam.RemoveCommandBuffer(CameraEvent.BeforeReflections, _g1Grab);
+                _g1GrabCam = cam;
+                cam.AddCommandBuffer(CameraEvent.BeforeReflections, _g1Grab);
+            }
+            yield return Frames(3);
+            Color[][] got = null;
+            yield return G0ReadAll(new[] { (_g1Rt0, TextureFormat.RGBAFloat), (_g1Rt1, TextureFormat.RGBAFloat), (_g1Rt2, TextureFormat.RGBAFloat) }, r => got = r);
+            _g1GrabCam.RemoveCommandBuffer(CameraEvent.BeforeReflections, _g1Grab);
+            _g1GrabCam = null;
+            done(got);
+        }
+
+        private void G1GrabTeardown()
+        {
+            if (_g1GrabCam && _g1Grab != null) _g1GrabCam.RemoveCommandBuffer(CameraEvent.BeforeReflections, _g1Grab);
+            _g1GrabCam = null;
+            _g1Grab?.Release(); _g1Grab = null;
+            foreach (var rt in new[] { _g1Rt0, _g1Rt1, _g1Rt2 }) if (rt) { rt.Release(); UnityEngine.Object.Destroy(rt); }
+            _g1Rt0 = _g1Rt1 = _g1Rt2 = null;
+        }
+
+        private static Color G1At(Color[] px, int w, int h, Vector2 p, int half)
+        {
+            Color sum = new Color(0, 0, 0, 0); int n = 0;
+            for (int y = (int)p.y - half; y <= (int)p.y + half; y++)
+                for (int x = (int)p.x - half; x <= (int)p.x + half; x++)
+                {
+                    if (x < 0 || y < 0 || x >= w || y >= h) continue;
+                    sum += px[y * w + x]; n++;
+                }
+            return n > 0 ? sum / n : sum;
+        }
+
+        private static float G1FromSrgb(float c) { c = Mathf.Clamp01(c); return c <= 0.04045f ? c / 12.92f : Mathf.Pow((c + 0.055f) / 1.055f, 2.4f); }
+
+        private IEnumerator G1Surfaces()
+        {
+            yield return SetTimeAndWait(90f);
+            var sun = ModTime.Sun;
+            if (!sun) { Check("light-g1 surfaces: the sun light exists", false); yield break; }
+            var l = -sun.transform.forward;
+            var white = new Texture2D(4, 4, TextureFormat.RGBA32, false);
+            white.SetPixels(Enumerable.Repeat(Color.white, 16).ToArray());
+            white.Apply();
+            AoForce(1f);
+            try
+            {
+                // (a) A white card per shader, facing up in the sun at noon; the G-buffer read at each and the linear frame
+                // checked against the prediction from what the shader wrote (F0 from RT1) and a true albedo of 1.
+                var stand = IslandSpots[0].Stand;
+                var eye = stand + Vector3.up * 30f;
+                var away = new Vector3(-l.x, 0f, -l.z);
+                if (away.sqrMagnitude < 1e-4f) away = Vector3.forward;
+                away.Normalize();
+                yield return MoveTo(stand);
+                yield return Pin(eye, eye + (away * Mathf.Cos(20f * Mathf.Deg2Rad) + Vector3.down * Mathf.Sin(20f * Mathf.Deg2Rad)) * 10f);
+                yield return Frames(20);
+                var cam = G1Cam();
+                var tr = cam.transform;
+                var cards = new List<(string Name, GameObject Go, Vector3 Pos)>();
+                for (int i = 0; i < G1Shaders.Length; i++)
+                {
+                    var sh = Shader.Find(G1Shaders[i]);
+                    if (!sh) { Info($"light-g1 surfaces: '{G1Shaders[i]}' isn't loaded"); continue; }
+                    var pos = tr.position + tr.forward * 6f + tr.right * (-4.2f + 1.4f * i) + tr.up * -0.5f;
+                    var go = GameObject.CreatePrimitive(PrimitiveType.Quad);
+                    go.name = "GraphicsOverhaulSelfTest surface " + G1Shaders[i];
+                    UnityEngine.Object.Destroy(go.GetComponent<Collider>());
+                    go.transform.position = pos;
+                    go.transform.rotation = Quaternion.LookRotation(Vector3.down);
+                    go.transform.localScale = Vector3.one * 1.1f;
+                    var mr = go.GetComponent<MeshRenderer>();
+                    mr.sharedMaterial = G1WhiteMaterial(sh, white);
+                    mr.shadowCastingMode = ShadowCastingMode.Off;
+                    _g1Objects.Add(go);
+                    cards.Add((G1Shaders[i], go, pos));
+                }
+                LightSet("Linear", true); LightSet("LinearDebug", 1);
+                yield return Frames(30);
+                Color[][] gb = null;
+                yield return G1ReadGBuffer(cam, r => gb = r);
+                Texture2D shot = null;
+                yield return Capture(t => shot = t);
+                yield return Shot("g1-surfaces-noon");
+                var shLin = LightGet<SphericalHarmonicsL2>("ShLin");
+                var sunLin = LightGet<Color>("SunLin");
+                if (gb == null || !shot) { Check("light-g1 surfaces: the G-buffer and the frame are read", false); yield break; }
+                int w = cam.pixelWidth, h = cam.pixelHeight;
+                var sky = G1Eval(shLin, Vector3.up);
+                float nl = Mathf.Max(0f, l.y);
+                var text = new System.Text.StringBuilder();
+                bool allOk = true;
+                foreach (var c in cards)
+                {
+                    var sp = cam.WorldToScreenPoint(c.Pos);
+                    var p = new Vector2(sp.x, sp.y);
+                    Color r0 = G1At(gb[0], w, h, p, 2), r1 = G1At(gb[1], w, h, p, 2);
+                    float spec = Mathf.Max(r1.r, Mathf.Max(r1.g, r1.b));
+                    var rec = new Color(r0.r / Mathf.Max(1e-4f, 1f - spec), r0.g / Mathf.Max(1e-4f, 1f - spec), r0.b / Mathf.Max(1e-4f, 1f - spec), 1f);
+                    float f0 = G1FromSrgb(spec);
+                    var want = new Color(0, 0, 0, 1);
+                    for (int k = 0; k < 3; k++)
+                    {
+                        float x = (1f - f0) * r0.a * (Mathf.Max(0f, sky[k]) + sunLin[k] * nl);
+                        want[k] = Mathf.Pow(1f - Mathf.Exp(-x), 1f / 2.2f);
+                    }
+                    var got = BoxMean(shot, p, 6);
+                    bool recOk = Mathf.Abs(Mathf.Max(rec.r, Mathf.Max(rec.g, rec.b)) - 1f) <= 0.03f;
+                    bool litOk = true;
+                    for (int k = 0; k < 3; k++) litOk &= Mathf.Abs(got[k] - want[k]) <= 0.02f * want[k] + 2f / 255f;
+                    allOk &= recOk && litOk;
+                    text.Append($"[{c.Name}: RT0 {C(r0)}, RT1 {C(r1)}, albedo back {C(rec)}{(recOk ? "" : " OFF")}, F0 {f0:0.###}; expected {C(want)}, linear {C(got)}{(litOk ? "" : " OFF")}] ");
+                }
+                UnityEngine.Object.Destroy(shot);
+                Info($"light-g1 surfaces cards: {text}");
+                Check("light-g1 surfaces: each of the game's surface shaders gives back a white albedo (RT0 / (1 - max RT1) within 3%) and lights as predicted (within 2%)", allOk, text.ToString());
+                LightSet("Linear", false); LightSet("LinearDebug", 0);
+                G1Teardown();
+
+                // (b) What the world writes: the village and the sea, every geometry pixel's RT1 and recovered albedo.
+                foreach (var spot in new[] { IslandSpots[0], SkySpots[1] })
+                {
+                    yield return MoveTo(spot.Stand);
+                    yield return Pin(spot.Eye, spot.Look);
+                    yield return Frames(30);
+                    cam = G1Cam();
+                    Color[][] g = null;
+                    yield return G1ReadGBuffer(cam, r => g = r);
+                    if (g == null) { Check($"light-g1 surfaces {spot.Name}: the G-buffer is read", false); continue; }
+                    int n = 0, none = 0, diel = 0, other = 0, over = 0, occLow = 0;
+                    var others = new Dictionary<int, int>();
+                    for (int i = 0; i < g[0].Length; i++)
+                    {
+                        var n2 = g[2][i];
+                        if (n2.r == 0f && n2.g == 0f && n2.b == 0f) continue;   // background
+                        n++;
+                        var a = g[0][i]; var b = g[1][i];
+                        float sp = Mathf.Max(b.r, Mathf.Max(b.g, b.b));
+                        if (sp < 2f / 255f) none++;
+                        else if (Mathf.Abs(sp - 56f / 255f) <= 3f / 255f) diel++;
+                        else { other++; int key = Mathf.RoundToInt(sp * 255f); others[key] = others.TryGetValue(key, out var v) ? v + 1 : 1; }
+                        float rec = Mathf.Max(a.r, Mathf.Max(a.g, a.b)) / Mathf.Max(1e-4f, 1f - sp);
+                        if (rec > 1.02f) over++;
+                        if (a.a < 0.98f) occLow++;
+                    }
+                    string top = string.Join(", ", others.OrderByDescending(kv => kv.Value).Take(6).Select(kv => $"{kv.Key}/255 x {kv.Value}"));
+                    string line = $"{n} geometry pixels: RT1 none {none * 100f / Mathf.Max(1, n):0.#}%, 56/255 (a dielectric) {diel * 100f / Mathf.Max(1, n):0.#}%, other {other * 100f / Mathf.Max(1, n):0.#}% ({top}); " +
+                                  $"albedo back over 1.02 {over * 100f / Mathf.Max(1, n):0.##}%; occlusion (RT0.a) under 0.98 {occLow * 100f / Mathf.Max(1, n):0.#}%";
+                    Info($"light-g1 surfaces {spot.Name}: {line}");
+                    Check($"light-g1 surfaces {spot.Name}: under 1% of the world's pixels give back an albedo over 1 (a shader without the energy split)", over <= 0.01f * n, line);
+                }
+            }
+            finally
+            {
+                AoForce(-1f); LightSet("Linear", false); LightSet("LinearDebug", 0); G1Teardown(); G1GrabTeardown(); Unpin();
+                UnityEngine.Object.Destroy(white);
+            }
         }
 
         // ---- 3b. the shore: sand and water in one view ----
