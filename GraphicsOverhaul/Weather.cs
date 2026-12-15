@@ -482,7 +482,9 @@ namespace GraphicsOverhaul
         // WL_Amb_LightningStrike_*). D69: lightning sounds only with lightning in view; so each channel in the loops playing
         // one is muted the frame it's first seen.
         internal static readonly string[] RumbleSamples = { "WL_Amb_Thunder", "WL_Amb_LightningSky" };
-        private readonly Dictionary<IntPtr, bool> _isRumble = new Dictionary<IntPtr, bool>();   // per sound
+        // Per sound, with its length: streams make a new sound per play, and a freed sound's handle comes back as another one
+        // (run merge1-wx-sound-1.1: a rumble right after the second player left reused a handle cached as not a rumble).
+        private readonly Dictionary<IntPtr, (uint Len, bool R)> _isRumble = new Dictionary<IntPtr, (uint Len, bool R)>();
         private readonly Dictionary<IntPtr, FMOD.Channel> _rumbles = new Dictionary<IntPtr, FMOD.Channel>();
         private readonly HashSet<IntPtr> _rumblesNow = new HashSet<IntPtr>();
         private readonly List<IntPtr> _gone = new List<IntPtr>();
@@ -523,12 +525,14 @@ namespace GraphicsOverhaul
 
         private bool IsRumble(FMOD.Sound snd)
         {
-            if (_isRumble.TryGetValue(snd.handle, out bool r)) return r;
+            if (snd.getLength(out uint len, FMOD.TIMEUNIT.PCM) != FMOD.RESULT.OK) len = 0;
+            if (_isRumble.TryGetValue(snd.handle, out var c) && c.Len == len) return c.R;
             if (_isRumble.Count > 1024) _isRumble.Clear();   // streams make a sound per play
-            r = false;
+            bool r = false;
             if (snd.getName(out string n, 64) == FMOD.RESULT.OK && n != null)
                 foreach (var pre in RumbleSamples) r |= n.StartsWith(pre, StringComparison.Ordinal);
-            return _isRumble[snd.handle] = r;
+            _isRumble[snd.handle] = (len, r);
+            return r;
         }
 
         private void UnmuteRumbles()

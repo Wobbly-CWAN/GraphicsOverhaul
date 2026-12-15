@@ -453,7 +453,9 @@ namespace GraphicsOverhaulSelfTest
                 {
                     d.getInstanceList(out var list);
                     var fresh = (list ?? new Studio.EventInstance[0]).Where(i => !old.Contains(i.handle)).ToList();
-                    alive = fresh.Any(i => i.getPlaybackState(out var st) == FMOD.RESULT.OK && st != Studio.PLAYBACK_STATE.STOPPED);
+                    // STOPPING is a stop being applied (FMOD applies an IMMEDIATE stop on its next update; run merge2-wx-sound-1.2
+                    // caught one there, its peak 0.063 against heard strikes' 0.55 to 0.62), so it counts as muted.
+                    alive = fresh.Any(i => i.getPlaybackState(out var st) == FMOD.RESULT.OK && st != Studio.PLAYBACK_STATE.STOPPED && st != Studio.PLAYBACK_STATE.STOPPING);
                     inst = string.Join("; ", fresh.Select(i => { i.getPlaybackState(out var st); return st.ToString(); }));
                 }
                 yield return null;
