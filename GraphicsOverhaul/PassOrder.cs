@@ -64,6 +64,9 @@ namespace GraphicsOverhaul
 
         private static readonly ConditionalWeakTable<Camera, State> Cams = new ConditionalWeakTable<Camera, State>();
         private static int _seq;
+        /// <summary>How many times an event's buffers were put back in order (the self-test's: it stays still once settled, unless
+        /// the camera hands back new wrappers for the same buffers, which would make every frame a reorder).</summary>
+        public static int Fixes { get; private set; }
         private static ModCameraHook _hook;
 
         /// <summary>Starts the per-frame check (a late BeforeRender hook) and the clean-up when a camera is removed.</summary>
@@ -137,6 +140,7 @@ namespace GraphicsOverhaul
                 else if (first >= 0 && !Exempt(cur[i])) ok = false;   // after ours: one of ours out of rank order, or a foreign buffer
             }
             if (ok && next == list.Count) return;
+            Fixes++;
             foreach (var en in list) cam.RemoveCommandBuffer(e, en.Cb);
             foreach (var en in list) cam.AddCommandBuffer(e, en.Cb);
         }

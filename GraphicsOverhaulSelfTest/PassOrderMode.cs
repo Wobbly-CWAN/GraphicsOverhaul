@@ -92,6 +92,13 @@ namespace GraphicsOverhaulSelfTest
             yield return SetTimeAndWait(90f);
             yield return Wait(3f);
             PassOrderCheck("all on");
+            {
+                var fixes = Type.GetType("GraphicsOverhaul.PassOrder, GraphicsOverhaul")?.GetProperty("Fixes");
+                int f0 = (int)(fixes?.GetValue(null) ?? -1);
+                yield return Frames(120);
+                int f1 = (int)(fixes?.GetValue(null) ?? -1);
+                Check("pass-order: once settled, nothing is reordered (no fixes in 120 frames)", fixes != null && f1 == f0, $"{f1 - f0} fixes");
+            }
 
             refl.SetSerializedValue("Off");
             yield return Wait(1f);
