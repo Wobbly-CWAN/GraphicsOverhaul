@@ -26,7 +26,7 @@ namespace GraphicsOverhaulSelfTest
         private readonly List<GameObject> _g1Objects = new List<GameObject>();
         private static readonly float[] G1Clear = { 0f, 1f, 1f, 0f, 0f };   // no clouds: no cloud shadows on the cards
 
-        /// <summary>parts: null for every section; "recheck" for the cards, the shore and split-screen.</summary>
+        /// <summary>parts: null for every section; "recheck" for the cards, the shore and split-screen; "cards" for the cards.</summary>
         private IEnumerator LightG1(string parts = null)
         {
             _withLook = false;
@@ -78,6 +78,7 @@ namespace GraphicsOverhaulSelfTest
             bool all = parts == null;
             if (all) yield return Guard("light-g1 identity", G1Identity(), 240f);
             yield return Guard("light-g1 cards", G1Cards(), 900f);
+            if (parts == "cards") yield break;
             if (all) yield return Guard("light-g1 views", G1Views(), 600f);
             yield return Guard("light-g1 shore", G1Shore(), 300f);
             if (!all) { yield return Guard("light-g1 split", G1Split(), 300f); yield break; }
@@ -176,11 +177,12 @@ namespace GraphicsOverhaulSelfTest
             // shadow runs along the light's direction, so it can't reach a card beside it. (Deferred ignores receiveShadows.)
             var cards = new List<G1Card>
             {
-                new G1Card { Name = "white to the camera, shadowed", Pos = At(-3.2f, -0.5f), N = -tr.forward, Albedo = 1f, Shadowed = true },
-                new G1Card { Name = "white up", Pos = At(-1.6f, -0.5f), N = Vector3.up, Albedo = 1f },
-                new G1Card { Name = "white to the light", Pos = At(0f, -0.5f), N = l, Albedo = 1f },
-                new G1Card { Name = "grey to the camera", Pos = At(1.6f, -0.5f), N = -tr.forward, Albedo = 0.5f },
-                new G1Card { Name = "grey to the camera, shadowed", Pos = At(3.2f, -0.5f), N = -tr.forward, Albedo = 0.5f, Shadowed = true },
+                new G1Card { Name = "white up, shadowed", Pos = At(-4f, -0.5f), N = Vector3.up, Albedo = 1f, Shadowed = true },
+                new G1Card { Name = "white to the camera, shadowed", Pos = At(-2.4f, -0.5f), N = -tr.forward, Albedo = 1f, Shadowed = true },
+                new G1Card { Name = "white up", Pos = At(-0.8f, -0.5f), N = Vector3.up, Albedo = 1f },
+                new G1Card { Name = "white to the light", Pos = At(0.8f, -0.5f), N = l, Albedo = 1f },
+                new G1Card { Name = "grey to the camera", Pos = At(2.4f, -0.5f), N = -tr.forward, Albedo = 0.5f },
+                new G1Card { Name = "grey to the camera, shadowed", Pos = At(4f, -0.5f), N = -tr.forward, Albedo = 0.5f, Shadowed = true },
             };
             foreach (var c in cards) c.Go = G1MakeCard(shader, c, l);
             yield return Frames(30);
@@ -211,6 +213,22 @@ namespace GraphicsOverhaulSelfTest
             Info($"light-g1 cards {label}: {LightGet<string>("Raw")}; Kx {LightGet<float>("Kx"):0.#####}, {(night ? "moon" : "sun")} x {C(lit)}, sky up x {C(G1Eval(sh, Vector3.up))}, light elevation {Mathf.Asin(Mathf.Clamp(l.y, -1f, 1f)) * Mathf.Rad2Deg:0.#} deg");
             bool allOk = true;
             var text = new System.Text.StringBuilder();
+            string text1b;
+            // Against 1b's own number: a white card facing up in shade is 1b's shade card, Curve(sky up). In linear light
+            // its x is Kx x sky up x (1 - F0) (plus the ground's ringing at up), so compare the luminance of the decoded x.
+            {
+                var m = measured["white up, shadowed"];
+                float kx = LightGet<float>("Kx"), up = LightGet<float>("SkyUpLum");
+                float f0 = Mathf.Pow((56f / 255f + 0.055f) / 1.055f, 2.4f);
+                float Xof(float v) => -Mathf.Log(Mathf.Max(1e-6f, 1f - Mathf.Pow(Mathf.Clamp(v, 0f, 0.999f), 2.2f)));
+                float xLin = Lum(new Color(Xof(m[1].r), Xof(m[1].g), Xof(m[1].b)));
+                float xWant = kx * up * (1f - f0);
+                float shade1b = Mathf.Pow(1f - Mathf.Exp(-kx * up), 1f / 2.2f);
+                bool ok1b = xWant > 1e-6f && Mathf.Abs(xLin / xWant - 1f) <= 0.02f;
+                allOk &= ok1b;
+                text1b = $"white up in shade: linear x {xLin:0.####} against 1b's Kx x sky up x (1 - F0) {xWant:0.####} (ratio {(xWant > 1e-6f ? xLin / xWant : 0f):0.###}); " +
+                         $"1b's shade card {shade1b:0.###}, gamma path's card measured {Lum(m[0]):0.###} (luminance)";
+            }
             foreach (var c in cards)
             {
                 var want = G1Expect(sh, lit, l, c);
@@ -221,8 +239,8 @@ namespace GraphicsOverhaulSelfTest
                 float g = Lum(m[0]), d = Lum(m[1]), s = Lum(m[2]);
                 text.Append($"[{c.Name}: expected {C(want)}, linear {C(m[1])}{(ok ? "" : " OFF")}, with specular {C(m[2])} (+{(d > 1e-4f ? (s - d) / d : 0f):P1}), gamma {C(m[0])} (linear / gamma {(g > 1e-4f ? d / g : 0f):0.###})] ");
             }
-            Info($"light-g1 cards {label}: {text}");
-            Check($"light-g1 cards {label}: every card under linear light is within 2% of the curve's prediction from the mod's values", allOk, text.ToString());
+            Info($"light-g1 cards {label}: {text1b}; {text}");
+            Check($"light-g1 cards {label}: every card under linear light is within 2% of the curve's prediction from the mod's values, and the shaded white card facing up of 1b's", allOk, $"{text1b}; {text}");
             G1Teardown();
             Unpin();
         }

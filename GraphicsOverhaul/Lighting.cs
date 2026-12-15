@@ -72,6 +72,8 @@ namespace GraphicsOverhaul
         public Color MoonLin { get; private set; }
         /// <summary>The curve's scale: x = E x Kx for a white card under irradiance E (the lookup's units).</summary>
         public float Kx { get; private set; }
+        /// <summary>The sky's irradiance on a card facing up, in the model's units (1b's shade card is Curve of it).</summary>
+        public float SkyUpLum { get; private set; }
         /// <summary>Whether this camera's frame takes the linear path.</summary>
         public bool LinearOn(Camera c) => c && _views.TryGetValue(c, out var v) && v.LinearFrame == Time.frameCount;
         /// <summary>For the self-test (a coroutine runs a frame after the render): whether it took the linear path lately.</summary>
@@ -343,6 +345,7 @@ namespace GraphicsOverhaul
             // x = Kx x skyUp (its screen value 1b's shade, (1 - exp(-x))^(1/2.2)); the sun's x at normal incidence is Kx x sunE.
             float kx = exposure * SurfaceExposure / Mathf.PI;
             Kx = kx;
+            SkyUpLum = skyUpLum;
             float sLin = Ratio(kx * skyUpLum, Lum(Eval(sky, Vector3.up)));
             ShLin = Add(Scaled(sky, Gray(sLin)), Scaled(ground, Gray(sLin)));
             SunLin = sunE * (kx * SunScale * through);
