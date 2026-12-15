@@ -13,6 +13,10 @@
 //  - no bent normals and no debug kernels (the self-test's light-c port has them).
 // The final AO term: R8_UINT, visibility x 255 (up to 1.5 x 255 before the clamp; decode min(1, v / 255)).
 // The licence: XeGTAO-LICENSE.txt (MIT).
+// Added for Graphics Overhaul (not XeGTAO's): CSTemporal, the accumulation XeGTAO leaves to TAA (the game has none). The
+// noise turns every frame (NoiseIndex = frame % 64) and each pixel blends into its history, reprojected by the camera's
+// motion (view position -> the last frame's view position), rejected where the depth there doesn't match (disocclusion) and
+// held to the current neighbourhood's range (moving objects).
 ///////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
 #pragma kernel CSPrefilterDepths16x16
@@ -22,6 +26,7 @@
 #pragma kernel CSGTAOUltra
 #pragma kernel CSDenoisePass
 #pragma kernel CSDenoiseLastPass
+#pragma kernel CSTemporal
 
 #define XE_GTAO_USE_HALF_FLOAT_PRECISION 0
 #define VA_SATURATE saturate                          // from the sample's vaShaderCore.h
@@ -155,4 +160,52 @@ void CSDenoiseLastPass( const uint2 dispatchThreadID : SV_DispatchThreadID )
 {
     const uint2 pixCoordBase = dispatchThreadID * uint2( 2, 1 );
     XeGTAO_Denoise( pixCoordBase, Consts(), g_srcWorkingAOTerm, g_srcWorkingEdges, g_samplerPointClamp, g_outFinalAOTerm, true );
+}
+
+// ---- Graphics Overhaul: temporal accumulation ----
+Texture2D<uint>             g_srcSpatialAO;             // this frame's term after the spatial denoise (visibility x 255)
+Texture2D<float2>           g_srcHistory;               // the last frame's: (visibility, XeGTAO view depth)
+RWTexture2D<float2>         g_outHistory;
+RWTexture2D<uint>           g_outTemporalAO;
+SamplerState                g_samplerLinearClamp;       // Unity inline sampler: bilinear, clamp
+float4x4 _GTAOReproj;       // this frame's XeGTAO view position -> the last frame's
+float  _GTAOTemporalBlend;  // the share of this frame (1: no history)
+int    _GTAOHistoryValid;
+
+[numthreads(8, 8, 1)]
+void CSTemporal( const uint2 pix : SV_DispatchThreadID )
+{
+    if (any(pix >= (uint2)_GTAOViewportSize)) return;
+    float z = g_srcWorkingDepth.Load( int3( pix, 0 ) );
+    float cur = min( 1.0, g_srcSpatialAO.Load( int3( pix, 0 ) ) / 255.0 );
+    float lo = cur, hi = cur;
+    [unroll] for (int dy = -1; dy <= 1; dy++)
+        [unroll] for (int dx = -1; dx <= 1; dx++)
+        {
+            int2 q = clamp( int2( pix ) + int2( dx, dy ), 0, _GTAOViewportSize - 1 );
+            float v = min( 1.0, g_srcSpatialAO.Load( int3( q, 0 ) ) / 255.0 );
+            lo = min( lo, v ); hi = max( hi, v );
+        }
+    float result = cur;
+    if (_GTAOHistoryValid != 0 && _GTAOTemporalBlend < 0.999)
+    {
+        float2 uv = ( pix + 0.5 ) * _GTAOViewportPixelSize;
+        float3 pos = float3( ( _GTAONDCToViewMul * uv + _GTAONDCToViewAdd ) * z, z );
+        float3 pv = mul( _GTAOReproj, float4( pos, 1 ) ).xyz;
+        if (pv.z > 1e-3)
+        {
+            float2 puv = ( pv.xy / pv.z - _GTAONDCToViewAdd ) / _GTAONDCToViewMul;
+            if (all( puv > 0 ) && all( puv < 1 ))
+            {
+                float2 h = g_srcHistory.SampleLevel( g_samplerLinearClamp, puv, 0 );
+                if (abs( h.y - pv.z ) < 0.03 * pv.z + 0.05)
+                {
+                    float held = clamp( h.x, lo - 0.08, hi + 0.08 );
+                    result = lerp( held, cur, _GTAOTemporalBlend );
+                }
+            }
+        }
+    }
+    g_outHistory[pix] = float2( result, z );
+    g_outTemporalAO[pix] = (uint)( saturate( result ) * 255.0 + 0.5 );
 }

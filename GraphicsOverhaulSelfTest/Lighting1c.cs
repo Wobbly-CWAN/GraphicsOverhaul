@@ -26,7 +26,7 @@ namespace GraphicsOverhaulSelfTest
         private ConfigEntryBase _aoQ1c;
         private float _msvoGame = -1f;   // the game's MSVO intensity on player 1's camera, read with AO set to Game
 
-        private sealed class AoStats { public bool Ok; public int W, H; public float Mean, Min, Max, Below07, Below05; }
+        private sealed class AoStats { public bool Ok; public int W, H; public float Mean, Min, Max, Below07, Below05; public float[] V; }
 
         private bool AoRunning(Camera cam) => cam && (bool)_ao1c.GetType().GetMethod("RunningOn").Invoke(_ao1c, new object[] { cam });
         private float AoShare(Camera cam) => cam ? (float)_ao1c.GetType().GetMethod("ShareOn").Invoke(_ao1c, new object[] { cam }) : 0f;
@@ -218,7 +218,7 @@ namespace GraphicsOverhaulSelfTest
                     byte g = (byte)Mathf.RoundToInt(v * 255f);
                     px[y * w + x] = new Color32(g, g, g, 255);   // drawn into a render texture: rows as the residual's (which come out upright)
                 }
-            st.Mean = (float)(sum / n); st.Below07 = b7 / (float)n; st.Below05 = b5 / (float)n;
+            st.Mean = (float)(sum / n); st.Below07 = b7 / (float)n; st.Below05 = b5 / (float)n; st.V = data;
             SavePng(file, w, h, px);
             done(st);
         }

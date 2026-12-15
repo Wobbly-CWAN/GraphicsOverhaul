@@ -31,6 +31,8 @@ namespace GraphicsOverhaul
         public float FinalPower = 2.2f;      // XeGTAO's FinalValuePower: the visibility's contrast (it sits inside the gamma encode)
         public float Strength = 1f;          // 0 to 1, a lerp from no occlusion
         public float ForceAo = -1f;          // the self-test's: at 0 or more, the compose pass uses this AO everywhere
+        public float Temporal = 0.1f;        // the share of each frame in the temporal accumulation (1: off, the noise then stays still).
+                                             // The owner: "the AO we have looks a bit dirty, it's not a smooth texture but it has splotches"
         /// <summary>Step 1g's linear lighting: on the frames the lighting gives it a camera, its compose replaces the gamma
         /// one here, and its encode runs at AfterLighting.</summary>
         public LinearLighting Linear;
@@ -52,7 +54,11 @@ namespace GraphicsOverhaul
             public Camera Cam;
             public int W, H;
             public CommandBuffer Cb, Encode;
-            public RenderTexture Depth, Edges, Ao, AoPong, Final;
+            public RenderTexture Depth, Edges, Ao, AoPong, Spatial, Final;
+            public RenderTexture[] Hist = new RenderTexture[2];
+            public int HistIdx, Frame;
+            public bool HistValid;
+            public Matrix4x4 PrevWorldToCam;
             public bool Running;
             public float Share;
         }
@@ -112,7 +118,7 @@ namespace GraphicsOverhaul
             _noMsvo?.SetWeight(c, want ? share : 0f);
             if (!want)
             {
-                if (_cams.TryGetValue(cam, out var off) && off.Running) { off.Cb.Clear(); off.Encode.Clear(); off.Running = false; }
+                if (_cams.TryGetValue(cam, out var off) && off.Running) { off.Cb.Clear(); off.Encode.Clear(); off.Running = false; off.HistValid = false; }
                 if (_quality.Value != AoQuality.Game && (!kernels || !_sky.ComposeShader) && !_warned)
                 {
                     _warned = true;
@@ -146,6 +152,9 @@ namespace GraphicsOverhaul
             p.Ao = Uav(w, h, GraphicsFormat.R8_UInt, "GO gtao term");
             p.AoPong = Uav(w, h, GraphicsFormat.R8_UInt, "GO gtao term pong");
             p.Final = Uav(w, h, GraphicsFormat.R8_UInt, "GO gtao final");
+            p.Spatial = Uav(w, h, GraphicsFormat.R8_UInt, "GO gtao spatial");
+            p.Hist[0] = Uav(w, h, GraphicsFormat.R16G16_SFloat, "GO gtao history 0");
+            p.Hist[1] = Uav(w, h, GraphicsFormat.R16G16_SFloat, "GO gtao history 1");
             cam.AddCommandBuffer(CameraEvent.BeforeReflections, p.Cb);
             cam.AddCommandBuffer(CameraEvent.AfterLighting, p.Encode);
             _cams[cam] = p;
@@ -190,7 +199,8 @@ namespace GraphicsOverhaul
             cb.SetComputeFloatParam(cs, "_GTAOSampleDistributionPower", 2f);
             cb.SetComputeFloatParam(cs, "_GTAOThinOccluderCompensation", 0f);
             cb.SetComputeFloatParam(cs, "_GTAODepthMIPSamplingOffset", 3.3f);
-            cb.SetComputeIntParam(cs, "_GTAONoiseIndex", 0);
+            bool temporal = Temporal < 0.999f;
+            cb.SetComputeIntParam(cs, "_GTAONoiseIndex", temporal ? p.Frame++ % 64 : 0);
             // RT2's world normals into XeGTAO's view space, y flipped (T21: the mean dot with the depth normals 0.948 flipped).
             cb.SetComputeMatrixParam(cs, "_GTAOWorldToView", Matrix4x4.Scale(new Vector3(1, -1, -1)) * cam.worldToCameraMatrix);
 
@@ -224,8 +234,32 @@ namespace GraphicsOverhaul
             }
             cb.SetComputeTextureParam(cs, kLast, "g_srcWorkingAOTerm", src);
             cb.SetComputeTextureParam(cs, kLast, "g_srcWorkingEdges", p.Edges);
-            cb.SetComputeTextureParam(cs, kLast, "g_outFinalAOTerm", p.Final);
+            cb.SetComputeTextureParam(cs, kLast, "g_outFinalAOTerm", temporal ? p.Spatial : p.Final);
             cb.DispatchCompute(cs, kLast, (w + 15) / 16, (h + 7) / 8, 1);
+
+            // Temporal: this frame's view position into the last frame's (XeGTAO view: x right, y as the rows run, z forward;
+            // Unity's camera space has z backward and y up, hence the flips on both sides).
+            var w2c = cam.worldToCameraMatrix;
+            if (temporal)
+            {
+                var flip = Matrix4x4.Scale(new Vector3(1, -1, -1));
+                var reproj = flip * p.PrevWorldToCam * cam.cameraToWorldMatrix * flip;
+                int kT = cs.FindKernel("CSTemporal");
+                var src0 = p.Hist[p.HistIdx]; var dst0 = p.Hist[1 - p.HistIdx];
+                cb.SetComputeMatrixParam(cs, "_GTAOReproj", reproj);
+                cb.SetComputeFloatParam(cs, "_GTAOTemporalBlend", Mathf.Clamp(Temporal, 0.02f, 1f));
+                cb.SetComputeIntParam(cs, "_GTAOHistoryValid", p.HistValid ? 1 : 0);
+                cb.SetComputeTextureParam(cs, kT, "g_srcWorkingDepth", p.Depth);
+                cb.SetComputeTextureParam(cs, kT, "g_srcSpatialAO", p.Spatial);
+                cb.SetComputeTextureParam(cs, kT, "g_srcHistory", src0);
+                cb.SetComputeTextureParam(cs, kT, "g_outHistory", dst0);
+                cb.SetComputeTextureParam(cs, kT, "g_outTemporalAO", p.Final);
+                cb.DispatchCompute(cs, kT, (w + 7) / 8, (h + 7) / 8, 1);
+                p.HistIdx = 1 - p.HistIdx;
+                p.HistValid = true;
+            }
+            else p.HistValid = false;
+            p.PrevWorldToCam = w2c;
 
             // The compose pass: the SH this camera's G-buffer pass saw (the lighting's, set by its hook just before this one).
             var sh = RenderSettings.ambientProbe;
@@ -258,7 +292,7 @@ namespace GraphicsOverhaul
             if (p.Cam && p.Encode != null) p.Cam.RemoveCommandBuffer(CameraEvent.AfterLighting, p.Encode);
             p.Cb?.Release();
             p.Encode?.Release();
-            foreach (var rt in new[] { p.Depth, p.Edges, p.Ao, p.AoPong, p.Final })
+            foreach (var rt in new[] { p.Depth, p.Edges, p.Ao, p.AoPong, p.Spatial, p.Final, p.Hist[0], p.Hist[1] })
                 if (rt) { rt.Release(); UnityEngine.Object.Destroy(rt); }
         }
 
