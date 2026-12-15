@@ -130,7 +130,7 @@ namespace GraphicsOverhaul
             _lighting.CameraScale = _meter.Scale;
             _weather = new WeatherFeature(this, Log, _clouds, _state, _weatherSounds);
             _state.Places = _weather;
-            _air = new WeatherAir(this, _state, () => _sky.Overhaul);   // the Air group's fog on each camera
+            _air = new WeatherAir(this, _state, () => _sky != null && _sky.Overhaul);   // the Air group's fog on each camera
             // Snow round the camera (the bounce off the ground): the field's kinds near it, else the game's rule at the point.
             _lighting.SnowAt = p => _occ != null ? _occ.Near(p, Precip.Snow, 60f) : _weather.GroundAt(p) == Precip.Snow;
             _lampShadows = new LampShadows(this, Log, _lighting, _lampShadowQuality);
