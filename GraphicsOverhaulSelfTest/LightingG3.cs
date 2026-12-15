@@ -106,23 +106,43 @@ namespace GraphicsOverhaulSelfTest
             _g3GrabCam = null;
         }
 
-        /// <summary>The camera target as floats at an event (BeforeForwardOpaque: the deferred surfaces lit, before anything
-        /// forward; BeforeReflections: what the G-buffer pass wrote, ambient and emission).</summary>
+        /// <summary>The camera target as floats at an event (AfterLighting with the raw bit: the deferred surfaces' linear light,
+        /// the encode passing it through, so the order against the mod's encode doesn't matter; BeforeReflections: what the
+        /// G-buffer pass wrote, ambient and emission). BeforeForwardOpaque only fires with a forward opaque object in view (runs
+        /// light-g3 a to d: views without one read nothing). The target is cleared to -1 first, so a read that didn't run shows.</summary>
         private IEnumerator G3Grab(Camera cam, CameraEvent at, Action<Color[]> done)
         {
             G0Rt(ref _g3Rt, cam.pixelWidth, cam.pixelHeight, RenderTextureFormat.ARGBFloat, "GO g3 grab");
             if (_g3Grab == null) _g3Grab = new CommandBuffer { name = "GO light-g3 grab" };
+            var was = RenderTexture.active;
+            RenderTexture.active = _g3Rt;
+            GL.Clear(false, true, new Color(-1f, -1f, -1f, -1f));
+            RenderTexture.active = was;
             _g3Grab.Clear();
             _g3Grab.Blit(BuiltinRenderTextureType.CameraTarget, _g3Rt);
             _g3Grab.SetRenderTarget(BuiltinRenderTextureType.CameraTarget, BuiltinRenderTextureType.CameraTarget);
             G3Ungrab();
             _g3GrabCam = cam; _g3GrabAt = at;
             cam.AddCommandBuffer(at, _g3Grab);
-            yield return Frames(4);
             Color[][] got = null;
-            yield return G0ReadAll(new[] { (_g3Rt, TextureFormat.RGBAFloat) }, r => got = r);
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                yield return Frames(attempt == 0 ? 4 : 15);
+                got = null;
+                yield return G0ReadAll(new[] { (_g3Rt, TextureFormat.RGBAFloat) }, r => got = r);
+                if (got != null && !got[0].All(c => c.a == -1f && c.r == -1f)) break;
+                Info($"light-g3 grab at {at} on {cam.name} ({cam.pixelWidth}x{cam.pixelHeight}): {(got == null ? "the read failed" : "the buffer didn't run")}, attempt {attempt + 1}");
+                if (got != null) got = null;
+            }
             G3Ungrab();
             done(got?[0]);
+        }
+
+        private bool G3Runs(Camera cam, string what)
+        {
+            bool on = cam && G1On(cam);
+            if (!on) Check($"light-g3 {what}: the linear path runs at this view", false, cam ? G1Why(cam) : "no camera");
+            return on;
         }
 
         private static IEnumerator G3Wait(float seconds)
@@ -219,8 +239,9 @@ namespace GraphicsOverhaulSelfTest
             {
                 LightSet("Linear", true); LightSet("LinearDebug", G3Raw | G3NoSpec);
                 yield return Frames(20);
+                if (!G3Runs(cam, "raw")) yield break;
                 Color[] px = null;
-                yield return G3Grab(cam, CameraEvent.BeforeForwardOpaque, r => px = r);
+                yield return G3Grab(cam, CameraEvent.AfterLighting, r => px = r);
                 if (px == null) { Check("light-g3 raw: the camera target is read", false); yield break; }
                 var sp = cam.WorldToScreenPoint(card.Pos);
                 var x = G1At(px, cam.pixelWidth, cam.pixelHeight, new Vector2(sp.x, sp.y), 3);
@@ -285,18 +306,18 @@ namespace GraphicsOverhaulSelfTest
             var forms = new Color[3][];
             LightSet("LinearDebug", G3Raw | G3NoSpec | G3Probe);
             lamp.enabled = false; yield return Frames(5);
-            yield return G3Grab(cam, CameraEvent.BeforeForwardOpaque, r => pOff = Read(r));
+            yield return G3Grab(cam, CameraEvent.AfterLighting, r => pOff = Read(r));
             lamp.enabled = true; yield return Frames(5);
-            yield return G3Grab(cam, CameraEvent.BeforeForwardOpaque, r => pOn = Read(r));
+            yield return G3Grab(cam, CameraEvent.AfterLighting, r => pOn = Read(r));
             LightSet("LinearDebug", G3Raw | G3NoSpec);
             lamp.enabled = false; yield return Frames(5);
-            yield return G3Grab(cam, CameraEvent.BeforeForwardOpaque, r => xOff = Read(r));
+            yield return G3Grab(cam, CameraEvent.AfterLighting, r => xOff = Read(r));
             lamp.enabled = true;
             for (int m = 0; m < 3; m++)
             {
                 LightSet("LampFalloff", m); yield return Frames(5);
                 int mm = m;
-                yield return G3Grab(cam, CameraEvent.BeforeForwardOpaque, r => forms[mm] = Read(r));
+                yield return G3Grab(cam, CameraEvent.AfterLighting, r => forms[mm] = Read(r));
             }
             // The screen with the lamp on: the gamma frame, then each form (no debug).
             LightSet("LinearDebug", 0);
@@ -392,7 +413,7 @@ namespace GraphicsOverhaulSelfTest
                         else { moon.cullingMask = maskWas; b.enabled = second; }
                         yield return Frames(5);
                         int jj = j;
-                        yield return G3Grab(cam, CameraEvent.BeforeForwardOpaque, r => f[jj] = Read(r));
+                        yield return G3Grab(cam, CameraEvent.AfterLighting, r => f[jj] = Read(r));
                     }
                     moon.cullingMask = maskWas; a.enabled = b.enabled = false;
                     if (f.Any(x => x == null)) { Check($"light-g3 additivity, {pair}: every frame is read", false); continue; }
@@ -420,16 +441,27 @@ namespace GraphicsOverhaulSelfTest
 
         private IEnumerator G3Emission()
         {
+            // A material the game really draws glowing (a Standard variant without _EMISSION is stripped from the build): the
+            // LampPosts' night material first, then any with an emissive shader. Its textures stay; each card's twin (the same
+            // material at emission 0) takes the ambient out.
             var mats = Resources.FindObjectsOfTypeAll<Material>();
-            var src = mats.FirstOrDefault(m => m && m.shader && m.shader.name == "WobblyLife/Default/WobblyDiffuseCutoutEmissive");
-            bool wobbly = src != null;
-            if (!src)
+            var emissive = mats.Where(m => m && m.shader && (m.HasProperty("_EmissiveColour") || m.IsKeywordEnabled("_EMISSION")))
+                               .GroupBy(m => m.shader.name).Select(g => $"{g.Key} {g.Count()}");
+            Info($"light-g3 emission: emissive materials loaded by shader: {string.Join(", ", emissive)}");
+            var std = mats.FirstOrDefault(m => m && m.shader && m.shader.name == "Standard" && m.IsKeywordEnabled("_EMISSION"));
+            var wob = mats.FirstOrDefault(m => m && m.shader && m.shader.name.StartsWith("WobblyLife/") && m.HasProperty("_EmissiveColour"));
+            foreach (var (src, label) in new[] { (std, "Standard"), (wob, "the game's emissive shader") })
             {
-                var std = Shader.Find("Standard");
-                if (std) { src = new Material(std); src.EnableKeyword("_EMISSION"); src.globalIlluminationFlags = MaterialGlobalIlluminationFlags.None; }
+                Check($"light-g3 emission, {label}: a material to clone", src,
+                      src ? $"{src.name} ({src.shader.name}), keywords {string.Join(" ", src.shaderKeywords)}" : "none loaded");
+                if (src) yield return G3EmissionWith(src, label);
             }
-            Check("light-g3 emission: an emissive material to clone", src != null, src ? $"{src.name} ({src.shader.name})" : "none found");
-            if (!src) yield break;
+        }
+
+        private IEnumerator G3EmissionWith(Material src, string label)
+        {
+            bool wobbly = src.HasProperty("_EmissiveColour");
+            string tag = wobbly ? "wobbly" : "standard";
             try
             {
                 yield return SetTimeAndWait(270f);
@@ -454,11 +486,10 @@ namespace GraphicsOverhaulSelfTest
                 };
                 for (int i = 0; i < list.Count; i++)
                     list[i].Pos = tr.position + tr.forward * 8f + tr.right * ((i % 5) * 1.6f - 3.2f) + tr.up * (i < 5 ? 0.9f : -0.9f);
-                var black = G3Tex(Color.black);
                 foreach (var e in list)
                 {
-                    e.Card = G3EmissiveCard(src, wobbly, e.Pos, -tr.forward, e.Colour, e.Strength, black);
-                    e.Twin = G3EmissiveCard(src, wobbly, e.Pos - tr.up * 0.55f, -tr.forward, Color.black, 0f, black);
+                    e.Card = G3EmissiveCard(src, wobbly, e.Pos, -tr.forward, e.Colour, e.Strength);
+                    e.Twin = G3EmissiveCard(src, wobbly, e.Pos - tr.up * 0.55f, -tr.forward, Color.black, 0f);
                 }
                 yield return Frames(20);
                 int w = cam.pixelWidth, h = cam.pixelHeight;
@@ -466,27 +497,20 @@ namespace GraphicsOverhaulSelfTest
                 Color[] Diff(Color[] px) => px == null ? null : list.Select(e => G1At(px, w, h, Px(e.Pos), 2) - G1At(px, w, h, Px(e.Pos - tr.up * 0.55f), 2)).ToArray();
 
                 Color[] eRef = null, x = null;
-                for (int attempt = 0; attempt < 2; attempt++)
-                {
-                    LightSet("Linear", false); LightSet("LinearDebug", 0);
-                    yield return Frames(10);
-                    yield return G3Grab(cam, CameraEvent.BeforeReflections, r => eRef = Diff(r));
-                    if (eRef == null || attempt == 1 || eRef.Max(v => v.maxColorComponent) > 0.01f) break;
-                    // The emissive shader may multiply the emission by its texture: white albedo (the twins subtract its ambient).
-                    var white = G3Tex(Color.white);
-                    foreach (var e in list) foreach (var go in new[] { e.Card, e.Twin }) go.GetComponent<MeshRenderer>().sharedMaterial.SetTexture(wobbly ? "_MainTexture" : "_MainTex", white);
-                    Info("light-g3 emission: nothing glows with a black texture; the cards take a white one");
-                }
+                LightSet("Linear", false); LightSet("LinearDebug", 0);
+                yield return Frames(10);
+                yield return G3Grab(cam, CameraEvent.BeforeReflections, r => eRef = Diff(r));
                 LightSet("Linear", true); LightSet("LinearDebug", G3Raw | G3NoSpec);
                 yield return Frames(10);
-                yield return G3Grab(cam, CameraEvent.BeforeForwardOpaque, r => x = Diff(r));
+                if (!G3Runs(cam, $"emission, {label}")) yield break;
+                yield return G3Grab(cam, CameraEvent.AfterLighting, r => x = Diff(r));
                 LightSet("LinearDebug", 0);
                 yield return Frames(10);
-                yield return Shot("g3-emission-linear");
+                yield return Shot($"g3-emission-{tag}-linear");
                 LightSet("Linear", false);
                 yield return Frames(10);
-                yield return Shot("g3-emission-gamma");
-                if (eRef == null || x == null) { Check("light-g3 emission: both frames are read", false); yield break; }
+                yield return Shot($"g3-emission-{tag}-gamma");
+                if (eRef == null || x == null) { Check($"light-g3 emission, {label}: both frames are read", false); yield break; }
 
                 float Inv(float v) => -Mathf.Log(1f - Mathf.Pow(Mathf.Min(v, 0.98f), 2.2f));
                 float Enc(float v) => Mathf.Pow(1f - Mathf.Exp(-Mathf.Max(0f, v)), 1f / 2.2f);
@@ -517,23 +541,15 @@ namespace GraphicsOverhaulSelfTest
                     hdrOk &= ok;
                     text.Append($"[{list[i].Name}: game {C(eRef[i])}, linear x {C(x[i])}, hue {C(hue)}, x / x1 {grow:0.###} against {want:0.###}{(ok ? "" : " OFF")}] ");
                 }
-                Info($"light-g3 emission ({src.shader.name}): {text}");
-                Check("light-g3 emission: the test cards glow in the game's frame", shows, text.ToString());
-                Check("light-g3 emission: below white, the linear buffer encodes back to the game's colour (within 1/255)", ldrOk && shows, text.ToString());
-                Check("light-g3 emission: above white, the hue in the buffer stays as the multiplier grows, and the light grows as the multiplier", hdrOk && shows, text.ToString());
+                Info($"light-g3 emission, {label} ({src.shader.name}): {text}");
+                Check($"light-g3 emission, {label}: the test cards glow in the game's frame", shows, text.ToString());
+                Check($"light-g3 emission, {label}: below white, the linear buffer encodes back to the game's colour (within 1/255)", ldrOk && shows, text.ToString());
+                Check($"light-g3 emission, {label}: above white, the hue in the buffer stays as the multiplier grows, and the light grows as the multiplier", hdrOk && shows, text.ToString());
             }
             finally { LightSet("Linear", false); LightSet("LinearDebug", 0); G3Teardown(); }
         }
 
-        private static Texture2D G3Tex(Color c)
-        {
-            var t = new Texture2D(4, 4, TextureFormat.RGBA32, false);
-            t.SetPixels(Enumerable.Repeat(c, 16).ToArray());
-            t.Apply();
-            return t;
-        }
-
-        private GameObject G3EmissiveCard(Material src, bool wobbly, Vector3 pos, Vector3 n, Color colour, float strength, Texture2D tex)
+        private GameObject G3EmissiveCard(Material src, bool wobbly, Vector3 pos, Vector3 n, Color colour, float strength)
         {
             var go = GameObject.CreatePrimitive(PrimitiveType.Quad);
             go.name = "GraphicsOverhaulSelfTest g3 emitter";
@@ -542,16 +558,15 @@ namespace GraphicsOverhaulSelfTest
             go.transform.rotation = Quaternion.LookRotation(-n);
             go.transform.localScale = new Vector3(1.2f, 0.45f, 1f);
             var mat = new Material(src);
+            var white = Texture2D.whiteTexture;
+            foreach (var t in new[] { "_MainTexture", "_MainTex", "_EmissionMap" }) if (mat.HasProperty(t)) mat.SetTexture(t, white);
             if (wobbly)
             {
-                mat.SetTexture("_MainTexture", tex);
-                mat.SetColor("_EmissiveColour", colour);
-                mat.SetFloat("_EmmissionStrength", strength);
+                if (mat.HasProperty("_EmmissionStrength")) { mat.SetColor("_EmissiveColour", colour); mat.SetFloat("_EmmissionStrength", strength); }
+                else mat.SetColor("_EmissiveColour", colour * strength);
             }
             else
             {
-                mat.SetTexture("_MainTex", tex);
-                mat.SetColor("_Color", Color.white);
                 mat.SetColor("_EmissionColor", colour * strength);
             }
             var mr = go.GetComponent<MeshRenderer>();
@@ -589,6 +604,7 @@ namespace GraphicsOverhaulSelfTest
             if (ground.Count < 3) { Check("light-g3 lamp post: the ground under it is found", false, $"{ground.Count} points"); yield break; }
             float height = lp.y - ground[0].P.y;
             var mid = ground[ground.Count / 2].P;
+            float lampI = lamp.intensity;
             try
             {
                 yield return Pin(mid + side * 9f + Vector3.up * 8f - dir * 2f, mid - dir * 1.5f);
@@ -598,16 +614,19 @@ namespace GraphicsOverhaulSelfTest
                 Vector2 Px(Vector3 p) { var s = cam.WorldToScreenPoint(p); return new Vector2(s.x, s.y); }
                 // Raw: the lamp's own light per form (on minus off), no specular.
                 LightSet("Linear", true); LightSet("LinearDebug", G3Raw | G3NoSpec);
+                yield return Frames(10);
+                if (!G3Runs(cam, "lamp post")) yield break;
                 Color[] off = null;
                 var forms = new Color[3][];
-                lamp.enabled = false; yield return Frames(5);
-                yield return G3Grab(cam, CameraEvent.BeforeForwardOpaque, r => off = r == null ? null : ground.Select(g => G1At(r, w, h, Px(g.P), 1)).ToArray());
-                lamp.enabled = true;
+                lamp.intensity = 0f; yield return Frames(5);
+                Info($"light-g3 lamp post: intensity now {lamp.intensity} (0 set), enabled {lamp.enabled}, active {lamp.isActiveAndEnabled}");   // the game's DynamicLight manager sets enabled itself, and a culling mask doesn't take a spot out
+                yield return G3Grab(cam, CameraEvent.AfterLighting, r => off = r == null ? null : ground.Select(g => G1At(r, w, h, Px(g.P), 1)).ToArray());
+                lamp.intensity = lampI;
                 for (int m = 0; m < 3; m++)
                 {
                     LightSet("LampFalloff", m); yield return Frames(5);
                     int mm = m;
-                    yield return G3Grab(cam, CameraEvent.BeforeForwardOpaque, r => forms[mm] = r == null ? null : ground.Select(g => G1At(r, w, h, Px(g.P), 1)).ToArray());
+                    yield return G3Grab(cam, CameraEvent.AfterLighting, r => forms[mm] = r == null ? null : ground.Select(g => G1At(r, w, h, Px(g.P), 1)).ToArray());
                 }
                 LightSet("LinearDebug", 0);
                 var screen = new float[4][];
@@ -630,12 +649,14 @@ namespace GraphicsOverhaulSelfTest
                     var g = ground[i];
                     var toL = lp - g.P;
                     float nl = Mathf.Max(0f, toL.normalized.y);   // against straight up: the ground's own normal isn't known here
-                    text.Append($"[rho {g.Rho} m, d {toL.magnitude:0.#} m, n.l(up) {nl:0.##}: lamp x unity {Lum(forms[0][i] - off[i]):0.####}, game {Lum(forms[1][i] - off[i]):0.####}, " +
+                    text.Append($"[rho {g.Rho} m, raw off {C(off[i])}, on {C(forms[0][i])}, d {toL.magnitude:0.#} m, n.l(up) {nl:0.##}: lamp x unity {Lum(forms[0][i] - off[i]):0.####}, game {Lum(forms[1][i] - off[i]):0.####}, " +
                                 $"smooth {Lum(forms[2][i] - off[i]):0.####}; screen gamma {screen[0][i]:0.###}, unity {screen[1][i]:0.###}, game {screen[2][i]:0.###}, smooth {screen[3][i]:0.###}] ");
                     for (int m = 0; m < 3; m++) finite &= !float.IsNaN(forms[m][i].r) && forms[m][i].maxColorComponent < 60000f;
                 }
                 Info($"light-g3 lamp post: {lamp.type} light '{lamp.name}' at {lp}, {height:0.##} m over the ground, colour {C(lamp.color)} x {lamp.intensity:0.##}, range {lamp.range:0.#} m, " +
                      $"shadows {lamp.shadows}, cookie {(lamp.cookie ? lamp.cookie.name : "none")}; {text}");
+                bool lit = read && Enumerable.Range(0, ground.Count).Any(i => Lum(forms[0][i] - off[i]) > 1e-3f);
+                Check("light-g3 lamp post: its light shows on the ground (it could be switched off)", lit, text.ToString());
                 Check("light-g3 lamp post: its pool is read in every form, finite", finite, text.ToString());
 
                 // The village at night, each way.
@@ -647,7 +668,7 @@ namespace GraphicsOverhaulSelfTest
                     yield return Shot($"g3-village-night-{(m < 0 ? "gamma" : G3Forms[m])}");
                 }
             }
-            finally { if (lamp) lamp.enabled = true; LightSet("Linear", false); LightSet("LinearDebug", 0); LightSet("LampFalloff", 0); G3Teardown(); }
+            finally { if (lamp) lamp.intensity = lampI; LightSet("Linear", false); LightSet("LinearDebug", 0); LightSet("LampFalloff", 0); G3Teardown(); }
         }
     }
 }
