@@ -84,6 +84,14 @@ namespace GraphicsOverhaul
         public float PhysStormTransmit = 0.08f;      // a storm deck lets 8% of the clear light through as sky light (physical-values.md 3)
         public float PhysSunUnderOvercast = 0f;      // a full overcast lets no direct sun through (the cloud shadows' holes do)
         public float PhysGroundAlbedo = 0.2f;
+        public float PhysSnowAlbedo = 0.8f;      // fresh snow on the ground (physical-values.md 4), where the weather says snow lies
+        public float SnowSeconds = 3f;           // the ground's change eases over about this (into the snow mountain's volume)
+        /// <summary>Whether snow lies on the ground at a point (the weather's per-place raining type; null: never).</summary>
+        public Func<Vector3, bool> SnowAt;
+        /// <summary>The self-test's: the snow cover forced for every camera (0 to 1), or -1 for the weather's.</summary>
+        public float ForceSnow = -1f;
+        /// <summary>A camera's snow cover now (0 to 1, eased; -1 before its first frame outdoors).</summary>
+        public float SnowOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.Snow : -1f;
         public float LampLux = 20f;      // a street lamp's pool centre (lux): Portland's residential lamps measured 23.7 (physical-values.md 6)
         public float LampRef = 0.0427f;  // the median village lamp's value at its pool centre in the shader's units (falloff mode 0; light-g8 a:
                                          // 16 lit lamps 8.4 m up, two kinds: 0.478 at intensity 1, 0.023 to 0.043 at 0.25 to 0.33)
@@ -117,7 +125,7 @@ namespace GraphicsOverhaul
         /// <summary>The light on level ground (lux): the sky, and the sun and moon through the clouds. The physical model's when
         /// it's on, else today's model's in the lookup's units x 6,400 (today's night is far brighter than a real one).</summary>
         public float GroundLux => Physical && _p.Valid ? _p.GroundLux : _groundLux;
-        private float _groundLux;        // grass, roads and roofs (physical-values.md 4; snow is 0.8, with the weather's place)
+        private float _groundLux;        // the light falling on level ground (lux; what it reflects is PhysGroundAlbedo, or PhysSnowAlbedo on snow)
         /// <summary>The physical model's white card facing up under the clear sky now (lux; 0 when the physical model is off):
         /// the meter's reference for what a clear day or night at this hour would show.</summary>
         public float ClearCardLux => Physical && _p.Valid ? _p.Card : 0f;
@@ -201,6 +209,7 @@ namespace GraphicsOverhaul
         private sealed class View
         {
             public float Outdoor = -1f;   // 1 outdoors, 0 indoors, eased; -1 until the first frame
+            public float Snow = -1f;      // the ground's snow cover where it stands, 0 to 1, eased; -1 until the first frame
             public int LinearFrame = -1;  // the last frame it took the linear path
             public float LastTime;
             public bool Indoors;
@@ -417,20 +426,23 @@ namespace GraphicsOverhaul
             public bool Valid;
         }
         private ModelState _m;
-        private float _shade, _sunlit, _moonlit, _scale = 1f;
+        private float _shade, _sunlit, _moonlit, _scale = 1f, _groundNow = 1f;
 
         /// <summary>The camera's exposure as a ratio to the time of day's (the exposure control's; null or 1: the time of day's).</summary>
         public Func<Camera, float> CameraScale;
         /// <summary>The ratio the lights are set to now (1 between cameras).</summary>
         public float ScaleNow => _scale;
+        /// <summary>The physical model's ground bounce now, as a ratio to its grass (1 between cameras; 4 on snow).</summary>
+        public float GroundScaleNow => _groundNow;
 
         /// <summary>The curve's part of the model, at the time of day's exposure x r: the forward lights and probe (1b's
         /// curve on the totals), and the linear path's values (x Kx). Run on the model's clock at r 1, and per camera when its
         /// exposure differs.</summary>
-        private void Expose(float r)
+        private void Expose(float r, float g = 1f)
         {
             if (!_m.Valid) return;
             _scale = r;
+            _groundNow = g;
             float exposure = _m.Exposure * r;
             var sky = _m.Sky;
             var ground = _m.Ground;
@@ -458,7 +470,7 @@ namespace GraphicsOverhaul
                 float kxp = _p.Kx * r;
                 Kx = kxp;
                 float sp = kxp * _p.SkyUpLum / Mathf.Max(1e-30f, Lum(Eval(_p.Sky, Vector3.up)));
-                ShLin = Add(Scaled(_p.Sky, Gray(sp)), Scaled(_p.Ground, Gray(sp)));
+                ShLin = Add(Scaled(_p.Sky, Gray(sp)), Scaled(_p.Ground, Gray(sp * g)));   // g: the camera's snow on the ground
                 SunLin = _p.SunE * (kxp * SunScale * _p.Through);
                 MoonLin = _p.MoonE * (kxp * MoonScale * _p.Through);
             }
@@ -684,6 +696,14 @@ namespace GraphicsOverhaul
                 v.Outdoor = Mathf.Lerp(v.Outdoor, indoor ? 0f : 1f, 1f - Mathf.Exp(-dt * FadeRate));   // the same ease at any frame rate (run light1d-a: 0.012 left after 4 s)
                 if (Mathf.Abs(v.Outdoor - (indoor ? 0f : 1f)) < 0.01f) v.Outdoor = indoor ? 0f : 1f;   // the ease's tail (run light1b-c on 1.1: 0.003 after 4 s)
             }
+            // The snow on the ground where the camera stands, eased (the physical model's bounce).
+            float snowTarget = ForceSnow >= 0f ? Mathf.Clamp01(ForceSnow) : SnowAt != null && SnowAt(cam.transform.position) ? 1f : 0f;
+            if (v.Snow < 0f || ForceSnow >= 0f) v.Snow = snowTarget;
+            else
+            {
+                float dt = Mathf.Clamp(now - v.LastTime, 0f, 0.25f);
+                v.Snow = Mathf.MoveTowards(v.Snow, snowTarget, dt / Mathf.Max(0.01f, SnowSeconds));
+            }
             v.LastTime = now;
             float w = v.Outdoor;
             // The sky reflection: the capture's cube outdoors, fading out indoors, where the game still reflected the sky.
@@ -704,7 +724,8 @@ namespace GraphicsOverhaul
             // and the sky's. Put back in After.
             float r = CameraScale != null ? CameraScale(cam) : 1f;
             if (float.IsNaN(r) || float.IsInfinity(r) || r <= 0f) r = 1f;
-            if (Mathf.Abs(r - _scale) > 1e-5f) Expose(r);   // against what's set, not 1: a camera whose After didn't run leaves its ratio
+            float g = Physical && _p.Valid ? Mathf.Lerp(1f, PhysSnowAlbedo / Mathf.Max(1e-3f, PhysGroundAlbedo), v.Snow) : 1f;
+            if (Mathf.Abs(r - _scale) > 1e-5f || Mathf.Abs(g - _groundNow) > 1e-5f) Expose(r, g);   // against what's set, not 1: a camera whose After didn't run leaves its ratio
             _sky.SetCameraScale(r);
 
             v.Saved = true;
@@ -749,7 +770,7 @@ namespace GraphicsOverhaul
 
         private void After(ModCamera c)
         {
-            if (_scale != 1f) Expose(1f);
+            if (_scale != 1f || _groundNow != 1f) Expose(1f);
             _sky.SetCameraScale(1f);
             CloudShadows.Unbind();
             LinearLighting.Shut();

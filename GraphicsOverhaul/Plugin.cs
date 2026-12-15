@@ -95,6 +95,7 @@ namespace GraphicsOverhaul
             _meter = new ExposureMeter(this, Log, _sky, _lighting);
             _lighting.CameraScale = _meter.Scale;
             _weather = new WeatherFeature(this, Log, _clouds, _weatherSounds);
+            _lighting.SnowAt = p => _weather.GroundAt(p) == Precip.Snow;
             _lampShadows = new LampShadows(this, Log, _lighting, _lampShadowQuality);
             Log.LogInfo($"Graphics Overhaul {MyPluginInfo.PLUGIN_VERSION} on game {GameInfo.Version} ({GameInfo.Flavour}): sky {(_sky.Ready ? _skyMode.Value.ToString() : "off (no shaders)")}, " +
                         $"clouds {(_clouds.Ready ? (_cloudsOn.Value ? _cloudQuality.Value + " quality" : "off") : "off (no shaders)")}; lighting {(_lightingOn.Value ? "on" : "off")}, " +

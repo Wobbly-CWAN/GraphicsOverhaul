@@ -266,6 +266,25 @@ namespace GraphicsOverhaul
             return t;
         }
 
+        /// <summary>What lies on the ground at a point: what falls there (At), except that a no-weather volume (an interior, the
+        /// temple, the mountain base) keeps the scene's default, since the game marks them so no rain falls in them, not for
+        /// what's outside. So 1.2's island is snow everywhere but the jungle's rain zone, and 1.1's only on the snow
+        /// mountain.</summary>
+        public Precip GroundAt(Vector3 p)
+        {
+            if (_broken) return Precip.None;
+            try
+            {
+                var t = AtGame(p);
+                return t != Precip.None ? t : DefaultGame();
+            }
+            catch (Exception e) { Fail("the weather areas", e); return Precip.None; }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static Precip DefaultGame() =>
+            UnitySingleton<WeatherSystem>.InstanceExists ? ToPrecip(UnitySingleton<WeatherSystem>.Instance.GetDefaultRainingType()) : Precip.None;
+
         /// <summary>What falls on a strike's point, as the game decides whether lightning may strike there
         /// (WeatherSystem.cs:330-338): a weather area hit straight down from 450 m, else the scene's default.</summary>
         public Precip AtStrike(Vector3 p)
