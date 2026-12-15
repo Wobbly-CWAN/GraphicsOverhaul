@@ -9,14 +9,24 @@ using UnityEngine.Rendering;
 
 namespace GraphicsOverhaul
 {
+    /// <summary>The wet reflections' setting: the lit world (lamps, headlights, lit windows) reflected in standing water and
+    /// smooth wet surfaces, traced on screen. Off: the sky's reflection only (the wet look stays). Low and Medium trace at half
+    /// size, High and Ultra at full size; each further and finer.</summary>
+    public enum WetReflectionQuality { Off, Low, Medium, High, Ultra }
+
     /// <summary>
-    /// Ground wetness in rain (Shaders/Wet.shader; lighting plan step 4, brought forward by the owner: "what really sells it is
-    /// the ground wetness and ground hitting effect"). Per camera, a level that rises while it rains where the camera is
-    /// (WetSeconds to soak at full rain, slower in light rain) and dries after (DrySeconds); at BeforeReflections, before the
-    /// AO compose, the G-buffer's surfaces darken (porous ones), get glossier and grow puddles on flat open ground, so the
-    /// reflections pass and every light see them; the ambient already in RT3 follows. Where rain reaches comes from the
+    /// Ground wetness in rain (Shaders/Wet.shader; the owner: "what really sells it is the ground wetness and ground hitting
+    /// effect", then "try to make the wetness look like actual pbr wet with displacement and everything"). Per camera, a level
+    /// that rises while it rains where the camera is (WetSeconds to soak at full rain, slower in light rain) and dries after
+    /// (DrySeconds). At BeforeReflections, before the AO compose, the G-buffer's surfaces get wet after Lagarde's model: porous
+    /// ones darken and gain only a little smoothness, standing water (flat open ground, filling a micro-height field from its
+    /// low parts) is a near mirror with water's F0 and rain rings, walls get drips; the ambient already in RT3 follows. At
+    /// AfterLighting, before the linear encode, the lit frame is traced for reflections in the smooth wet parts (the setting
+    /// WetReflectionQuality), replacing that share of the probes' reflection. Where rain reaches comes from the
     /// precipitation's height map round the camera. Needs the lighting to own the ambient and HDR (as the AO does); snow
     /// doesn't wet.
+    /// The shading takes its inputs as plain values per camera (the level, the standing water's fill, the rain now), so a
+    /// weather model of rain rates and a persistent water map can drive it later; today the fill follows the level.
     /// </summary>
     internal sealed class WetnessFeature : IDisposable
     {
@@ -27,6 +37,7 @@ namespace GraphicsOverhaul
         private readonly PrecipFeature _precip;
         private readonly AmbientOcclusionFeature _ao;
         private readonly ConfigEntry<bool> _on;
+        private readonly ConfigEntry<WetReflectionQuality> _reflQuality;
         private readonly IDisposable _before;
         private Material _mat;
         private bool _failed;
@@ -34,29 +45,63 @@ namespace GraphicsOverhaul
 
         // Seconds to soak at full rain (light rain, 0.35 of it, takes about three times as long) and to dry from soaked.
         public float WetSeconds = 45f, DrySeconds = 240f;
-        // The look: a porous surface's albedo at full wetness (linear factor), the wet smoothness, the puddles' smoothness; the
-        // level puddles start at, their noise's scale (1/m), the share of flat open ground they cover when soaked.
-        public float PorousFactor = 0.4f, WetSmooth = 0.75f, PuddleSmooth = 0.95f, PuddleStart = 0.5f, PuddleScale = 0.35f, PuddleCover = 0.45f;
+        // Damp (Lagarde's porous model; the owner, on a soaked untextured hill: "this shiny hill looks unrealistic"): a porous
+        // surface's albedo factor soaked (linear) and its wet smoothness, which stays low (rock, ground and grass darken with
+        // a faint sheen); a sealed surface (smooth to begin with) goes to WetSmoothSealed. Every game material reads porous
+        // (smoothness about 0), so the shine comes from standing water.
+        public float PorousFactor = 0.4f, WetSmoothPorous = 0.3f, WetSmoothSealed = 0.8f;
+        // Standing water, on flat open ground only: its smoothness, the albedo's factor under it, the level its fill starts at
+        // (the fill reaches 1 when soaked), the depressions' noise scale (1/m), the share of flat ground it covers at full fill
+        // and the share heavy rain adds (a running film, gone when the rain stops).
+        public float WaterSmooth = 0.97f, WaterFactor = 0.8f, PuddleStart = 0.5f, PuddleScale = 0.35f, PuddleCover = 0.45f, FilmCover = 0.4f;
+        // The micro-height field's slope per octave (RMS; six octaves from 1 m to 4 mm make about 3.5 degrees in all:
+        // millimetre paving bumps, enough to break a sheen up, never swells), the depressions standing water gathers in (m
+        // deep), the rain rings' strength (their steepest slope), the drips' strength (0 to 1).
+        public float BumpSlope = 0.025f, DepressionDepth = 0.02f, RippleStrength = 0.12f, DripStrength = 0.6f;
+        // Specular anti-aliasing (Kaplanyan's) on the G-buffer's own normal: the screen variance and the cap on the
+        // roughness squared it adds (HDRP's defaults are 0.1 and 0.2).
+        public float SaaVariance = 0.15f, SaaCap = 0.18f;
+        // The reflections by WetReflectionQuality (Off, Low, Medium, High, Ultra): the trace's steps, its scale (2: half size),
+        // the longest ray (m), the streak's taps a side per pass (two passes: taps squared samples) and its longest reach
+        // (trace pixels). They start at smoothness SsrFrom and are full at SsrFull (standing water, wet asphalt and paint;
+        // damp porous ones, 0.4 at most, keep the probes'); a hit counts when the ray is behind the depth by less than
+        // SsrThickness of it plus 0.15 m.
+        public int[] SsrSteps = { 0, 12, 20, 24, 40 };
+        public int[] SsrScale = { 2, 2, 2, 1, 1 };
+        public float[] SsrReach = { 0f, 40f, 60f, 80f, 120f };
+        public int[] SsrTaps = { 0, 3, 4, 5, 6 };
+        public float[] SsrBlur = { 0f, 24f, 48f, 96f, 128f };
+        public float SsrFrom = 0.45f, SsrFull = 0.75f, SsrThickness = 0.03f;
+        /// <summary>The self-test's: take the probes' reflection out where a ray hits (else the hit adds on top).</summary>
+        public bool SsrReplace = true;
         /// <summary>1: row 0 of the camera's targets is the top of the view; -1 the bottom (the self-test's wx-wet checks it).</summary>
         public float Row0Up = -1f;
-        /// <summary>The self-test's: the level forced (0 to 1), or -1; the debug mask (frac of the world x and y, no writes).</summary>
-        public float ForceLevel = -1f;
+        /// <summary>The self-test's: the level, the standing water's fill, the rain now and the cover forced (or -1); the debug
+        /// mask (frac of the world x and y, no writes).</summary>
+        public float ForceLevel = -1f, ForceFill = -1f, ForceRain = -1f, ForceCover = -1f;
         public bool Debug = false;
+
+        /// <summary>The fresh snow, which owns the pixels it covers (set by the plugin; null without it).</summary>
+        public SnowFeature Snow;
 
         private sealed class View
         {
-            public CommandBuffer Cb;
-            public RenderTexture Mask;
+            public CommandBuffer Cb, Ssr;
+            public RenderTexture Mask, MaskB, Trace, Blur;
             public float Level, LastTime = -1f;
-            public bool Running;
+            public bool Running, SsrRunning, AfterSnow;
         }
         private readonly Dictionary<Camera, View> _views = new Dictionary<Camera, View>();
 
-        private static readonly int IdMask = Shader.PropertyToID("_GOWetMask"), IdDepth = Shader.PropertyToID("_GOWetDepth"),
+        private static readonly int IdMask = Shader.PropertyToID("_GOWetMask"), IdMaskB = Shader.PropertyToID("_GOWetMaskB"), IdDepth = Shader.PropertyToID("_GOWetDepth"),
             IdHeight = Shader.PropertyToID("_GOWetHeight"), IdMap = Shader.PropertyToID("_GOWetMap"), IdMapTexel = Shader.PropertyToID("_GOWetMapTexel"), IdCam = Shader.PropertyToID("_GOWetCam"),
             IdRight = Shader.PropertyToID("_GOWetRight"), IdUp = Shader.PropertyToID("_GOWetUp"), IdFwd = Shader.PropertyToID("_GOWetFwd"),
             IdClip = Shader.PropertyToID("_GOWetClip"), IdLevel = Shader.PropertyToID("_GOWetLevel"), IdPuddle = Shader.PropertyToID("_GOWetPuddle"),
+            IdLook = Shader.PropertyToID("_GOWetLook"), IdRain = Shader.PropertyToID("_GOWetRain"), IdDebug = Shader.PropertyToID("_GOWetDebug"),
+            IdShape = Shader.PropertyToID("_GOWetShape"), IdSnowMask = Shader.PropertyToID("_GOWetSnowMask"), IdStreakStep = Shader.PropertyToID("_GOWetStreakStep"),
             IdRow0 = Shader.PropertyToID("_GOWetRow0Up"),
+            IdSsr = Shader.PropertyToID("_GOWetSsr"), IdSsr2 = Shader.PropertyToID("_GOWetSsr2"), IdTrace = Shader.PropertyToID("_GOWetTrace"),
+            IdColor = Shader.PropertyToID("_GOWetColor"), IdTraceTex = Shader.PropertyToID("_GOWetTraceTex"), IdBlurTex = Shader.PropertyToID("_GOWetBlurTex"),
             IdG0 = Shader.PropertyToID("_GOGBuf0"), IdG1 = Shader.PropertyToID("_GOGBuf1"), IdG2 = Shader.PropertyToID("_GOGBuf2");
         private static readonly int[] IdSH =
         {
@@ -65,7 +110,7 @@ namespace GraphicsOverhaul
         };
 
         public WetnessFeature(BaseUnityPlugin mod, ManualLogSource log, SkyFeature sky, LightingFeature lighting, WeatherFeature weather,
-                              PrecipFeature precip, AmbientOcclusionFeature ao, ConfigEntry<bool> on)
+                              PrecipFeature precip, AmbientOcclusionFeature ao, ConfigEntry<bool> on, ConfigEntry<WetReflectionQuality> reflQuality)
         {
             _log = log;
             _sky = sky;
@@ -74,7 +119,9 @@ namespace GraphicsOverhaul
             _precip = precip;
             _ao = ao;
             _on = on;
-            // After the lighting's hook (-10, which sets the SH the G-buffer pass sees), before the AO's (-5).
+            _reflQuality = reflQuality;
+            // After the lighting's hook (-10, which sets the SH the G-buffer pass sees and whether the camera is linear), before
+            // the AO's (-5).
             _before = ModCameras.OnBeforeRender(mod, "wetness", Before, -7);
             _keep = c => LevelOf(c) > 0.001f || ForceLevel > 0f;   // the map stays current while it dries
             _precip?.KeepMaps.Add(_keep);
@@ -86,7 +133,10 @@ namespace GraphicsOverhaul
         /// <summary>Whether the pass ran on this camera's last frame (the self-test's).</summary>
         public bool RunningOn(Camera c) => c && _views.TryGetValue(c, out var v) && v.Running;
 
-        /// <summary>The camera's mask (the self-test's).</summary>
+        /// <summary>Whether the reflections ran on this camera's last frame (the self-test's).</summary>
+        public bool ReflectingOn(Camera c) => c && _views.TryGetValue(c, out var v) && v.Running && v.SsrRunning;
+
+        /// <summary>The camera's mask A (the self-test's).</summary>
         public RenderTexture MaskOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.Mask : null;
 
         /// <summary>How hard it rains where the camera is, 0 to 1 (light rain 0.35); indoors too (it rains outside).</summary>
@@ -108,55 +158,98 @@ namespace GraphicsOverhaul
             float rain = RainAt(cam.transform.position);
             v.Level = rain > 0.02f ? Mathf.MoveTowards(v.Level, 1f, dt * rain / WetSeconds) : Mathf.MoveTowards(v.Level, 0f, dt / DrySeconds);
             float level = ForceLevel >= 0f ? ForceLevel : v.Level;
+            float rainNow = ForceRain >= 0f ? Mathf.Clamp01(ForceRain) : rain;
+            // Today's stand-in for a water map: the standing water fills as the level passes PuddleStart.
+            float fill = ForceFill >= 0f ? Mathf.Clamp01(ForceFill) : Mathf.Clamp01((level - PuddleStart) / Mathf.Max(1e-3f, 1f - PuddleStart));
 
             bool want = !_failed && _on.Value && _sky.WetShader && _sky.LightOwned && RenderSettings.ambientMode == AmbientMode.Custom && cam.allowHDR && (level > 0.001f || Debug);
             if (!want)
             {
-                if (v.Running) { v.Cb?.Clear(); v.Running = false; }
+                if (v.Running) { v.Cb?.Clear(); v.Ssr?.Clear(); v.Running = false; v.SsrRunning = false; }
                 return;
             }
             try
             {
-                Record(cam, v, level);
+                Record(cam, v, level, fill, rainNow);
+                RecordSsr(cam, v);
                 v.Running = true;
             }
             catch (Exception e)
             {
                 _failed = true;
                 _log.LogWarning($"Wetness: {e.Message}; off");
-                foreach (var x in _views.Values) x.Cb?.Clear();
+                foreach (var x in _views.Values) { x.Cb?.Clear(); x.Ssr?.Clear(); }
             }
         }
 
-        private void Record(Camera cam, View v, float level)
+        private static RenderTexture Rt(int w, int h, RenderTextureFormat f, string name)
+        {
+            var rt = new RenderTexture(w, h, 0, f, RenderTextureReadWrite.Linear)
+            {
+                name = name, filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.HideAndDontSave,
+            };
+            rt.Create();
+            return rt;
+        }
+
+        private static void Drop(ref RenderTexture rt)
+        {
+            if (rt) { rt.Release(); UnityEngine.Object.Destroy(rt); }
+            rt = null;
+        }
+
+        /// <summary>The camera's place and axes, for rebuilding world positions from the depth (both buffers set them: another
+        /// camera may render between).</summary>
+        private void SetView(CommandBuffer cb, Camera cam, int w, int h)
+        {
+            var tr = cam.transform;
+            var P = cam.projectionMatrix;
+            var pos = tr.position;
+            cb.SetGlobalTexture(IdDepth, BuiltinRenderTextureType.ResolvedDepth);
+            cb.SetGlobalTexture(IdG0, BuiltinRenderTextureType.GBuffer0);
+            cb.SetGlobalTexture(IdG1, BuiltinRenderTextureType.GBuffer1);
+            cb.SetGlobalTexture(IdG2, BuiltinRenderTextureType.GBuffer2);
+            cb.SetGlobalVector(IdCam, new Vector4(pos.x, pos.y, pos.z, SystemInfo.usesReversedZBuffer ? 1f : 0f));
+            var r = tr.right; var u = tr.up; var f = tr.forward;
+            cb.SetGlobalVector(IdRight, new Vector4(r.x, r.y, r.z, 1f / P.m00));
+            cb.SetGlobalVector(IdUp, new Vector4(u.x, u.y, u.z, 1f / P.m11));
+            cb.SetGlobalVector(IdFwd, new Vector4(f.x, f.y, f.z, 0f));
+            cb.SetGlobalVector(IdClip, new Vector4(cam.nearClipPlane, cam.farClipPlane, w, h));
+            cb.SetGlobalFloat(IdRow0, Row0Up);
+        }
+
+        private void Record(Camera cam, View v, float level, float fill, float rain)
         {
             if (!_mat) _mat = new Material(_sky.WetShader) { hideFlags = HideFlags.HideAndDontSave, name = "GraphicsOverhaul wetness" };
             int w = cam.pixelWidth, h = cam.pixelHeight;
             if (!v.Mask || v.Mask.width != w || v.Mask.height != h)
             {
-                if (v.Mask) { v.Mask.Release(); UnityEngine.Object.Destroy(v.Mask); }
-                v.Mask = new RenderTexture(w, h, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear)
-                {
-                    name = "GraphicsOverhaul wetness mask", filterMode = FilterMode.Point, hideFlags = HideFlags.HideAndDontSave,
-                };
-                v.Mask.Create();
+                Drop(ref v.Mask);
+                Drop(ref v.MaskB);
+                v.Mask = Rt(w, h, RenderTextureFormat.ARGB32, "GraphicsOverhaul wetness mask");
+                v.MaskB = Rt(w, h, RenderTextureFormat.ARGBHalf, "GraphicsOverhaul wetness mask B");
             }
             if (v.Cb == null)
             {
                 v.Cb = new CommandBuffer { name = "GraphicsOverhaul wetness" };
                 cam.AddCommandBuffer(CameraEvent.BeforeReflections, v.Cb);
-                _ao?.MoveAfter(cam);   // the AO compose reads the wet albedo: its buffer runs after this one
+                _ao?.MoveAfter(cam);   // the AO compose reads the wet surface: its buffer runs after this one
+            }
+            // The snow owns the pixels it covers: once it runs on this camera, this buffer goes after its, to read its mask
+            // and leave those pixels alone (one pass owns a pixel's normal).
+            bool snow = Snow != null && Snow.RunningOn(cam) && Snow.MaskOf(cam);
+            if (snow && !v.AfterSnow)
+            {
+                cam.RemoveCommandBuffer(CameraEvent.BeforeReflections, v.Cb);
+                cam.AddCommandBuffer(CameraEvent.BeforeReflections, v.Cb);
+                _ao?.MoveAfter(cam);
+                v.AfterSnow = true;
             }
             var cb = v.Cb;
             cb.Clear();
 
-            var tr = cam.transform;
-            var P = cam.projectionMatrix;
-            float tanX = 1f / P.m00, tanY = 1f / P.m11;
-            cb.SetGlobalTexture(IdDepth, BuiltinRenderTextureType.ResolvedDepth);
-            cb.SetGlobalTexture(IdG0, BuiltinRenderTextureType.GBuffer0);
-            cb.SetGlobalTexture(IdG1, BuiltinRenderTextureType.GBuffer1);
-            cb.SetGlobalTexture(IdG2, BuiltinRenderTextureType.GBuffer2);
+            SetView(cb, cam, w, h);
+            cb.SetGlobalTexture(IdSnowMask, snow ? (Texture)Snow.MaskOf(cam) : Texture2D.blackTexture);
             if (_precip != null && _precip.MapOf(cam, out var map, out var box))
             {
                 cb.SetGlobalTexture(IdHeight, map);
@@ -168,16 +261,14 @@ namespace GraphicsOverhaul
                 cb.SetGlobalTexture(IdHeight, Texture2D.blackTexture);
                 cb.SetGlobalVector(IdMap, Vector4.zero);
             }
-            var pos = tr.position;
-            cb.SetGlobalVector(IdCam, new Vector4(pos.x, pos.y, pos.z, SystemInfo.usesReversedZBuffer ? 1f : 0f));
-            var r = tr.right; var u = tr.up; var f = tr.forward;
-            cb.SetGlobalVector(IdRight, new Vector4(r.x, r.y, r.z, tanX));
-            cb.SetGlobalVector(IdUp, new Vector4(u.x, u.y, u.z, tanY));
-            cb.SetGlobalVector(IdFwd, new Vector4(f.x, f.y, f.z, 0f));
-            cb.SetGlobalVector(IdClip, new Vector4(cam.nearClipPlane, cam.farClipPlane, w, h));
-            cb.SetGlobalFloat(IdRow0, Row0Up);
-            cb.SetGlobalVector(IdLevel, new Vector4(level, PorousFactor, WetSmooth, PuddleSmooth));
-            cb.SetGlobalVector(IdPuddle, new Vector4(PuddleStart, PuddleScale, PuddleCover, Debug ? 1f : 0f));
+            float cover = ForceCover >= 0f ? ForceCover : PuddleCover;
+            float film = ForceCover >= 0f ? 0f : FilmCover;
+            cb.SetGlobalVector(IdLevel, new Vector4(level, PorousFactor, WetSmoothSealed, WaterSmooth));
+            cb.SetGlobalVector(IdPuddle, new Vector4(fill, PuddleScale, cover, film));
+            cb.SetGlobalVector(IdLook, new Vector4(WetSmoothPorous, BumpSlope, WaterFactor, Mathf.LinearToGammaSpace(0.02f)));
+            cb.SetGlobalVector(IdShape, new Vector4(DepressionDepth, SaaVariance, SaaCap, snow ? 1f : 0f));
+            cb.SetGlobalVector(IdRain, new Vector4(rain, Time.time % 960f, RippleStrength, DripStrength));   // 960 s: the rings' 0.8 s period divides it
+            cb.SetGlobalFloat(IdDebug, Debug ? 1f : 0f);
             // The SH the G-buffer pass saw (the lighting's, set by its hook before this one), packed as the AO packs it.
             var sh = RenderSettings.ambientProbe;
             for (int c = 0; c < 3; c++)
@@ -191,18 +282,88 @@ namespace GraphicsOverhaul
             cb.DrawProcedural(Matrix4x4.identity, _mat, 0, MeshTopology.Triangles, 3);
             if (!Debug)
             {
-                cb.SetGlobalTexture(IdMask, v.Mask);
-                cb.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
+                cb.SetRenderTarget(v.MaskB);
                 cb.DrawProcedural(Matrix4x4.identity, _mat, 1, MeshTopology.Triangles, 3);
-                cb.SetRenderTarget(BuiltinRenderTextureType.GBuffer0);
+                cb.SetGlobalTexture(IdMask, v.Mask);
+                cb.SetGlobalTexture(IdMaskB, v.MaskB);
+                cb.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
                 cb.DrawProcedural(Matrix4x4.identity, _mat, 2, MeshTopology.Triangles, 3);
-                cb.SetRenderTarget(BuiltinRenderTextureType.GBuffer1);
+                cb.SetRenderTarget(BuiltinRenderTextureType.GBuffer0);
                 cb.DrawProcedural(Matrix4x4.identity, _mat, 3, MeshTopology.Triangles, 3);
-                cb.SetRenderTarget(BuiltinRenderTextureType.GBuffer2);
+                cb.SetRenderTarget(BuiltinRenderTextureType.GBuffer1);
                 cb.DrawProcedural(Matrix4x4.identity, _mat, 4, MeshTopology.Triangles, 3);
+                cb.DrawProcedural(Matrix4x4.identity, _mat, 5, MeshTopology.Triangles, 3);
+                cb.SetRenderTarget(BuiltinRenderTextureType.GBuffer2);
+                cb.DrawProcedural(Matrix4x4.identity, _mat, 6, MeshTopology.Triangles, 3);
             }
             // Leave the camera target bound, as Unity left it.
             cb.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
+        }
+
+        /// <summary>The reflections, at AfterLighting (the frame lit, in the light the path works in), before the linear encode.
+        /// Why our own pass and not the game's PPv2 ScreenSpaceReflections (shipped, and a volume could switch it on): PPv2 runs
+        /// it in its opaque-only stack at BeforeImageEffectsOpaque, after the linear encode, so on the linear path it would add
+        /// display values and take the probes' reflection out of an encoded frame (the wrong space); it traces every pixel into
+        /// a square power-of-two target (1024 at 1440 rows: squeezed on a wide screen), blurs rough reflections into round
+        /// blobs (no streaks), and needs motion vectors. This one runs only on the smooth wet pixels, in the frame's own light
+        /// on both paths, with the streak along the screen's vertical.</summary>
+        private void RecordSsr(Camera cam, View v)
+        {
+            int q = Mathf.Clamp((int)_reflQuality.Value, 0, SsrSteps.Length - 1);
+            if (Debug || q <= 0 || SsrSteps[q] <= 0)
+            {
+                v.Ssr?.Clear();
+                v.SsrRunning = false;
+                return;
+            }
+            if (v.Ssr == null)
+            {
+                v.Ssr = new CommandBuffer { name = "GraphicsOverhaul wet reflections" };
+                cam.AddCommandBuffer(CameraEvent.AfterLighting, v.Ssr);
+                _ao?.MoveAfter(cam);   // the linear encode, at the same event, runs after this one
+            }
+            int w = cam.pixelWidth, h = cam.pixelHeight, s = Mathf.Max(1, SsrScale[q]);
+            int tw = (w + s - 1) / s, th = (h + s - 1) / s;
+            if (!v.Trace || v.Trace.width != tw || v.Trace.height != th)
+            {
+                Drop(ref v.Trace);
+                Drop(ref v.Blur);
+                v.Trace = Rt(tw, th, RenderTextureFormat.ARGBHalf, "GraphicsOverhaul wet reflections trace");
+                v.Blur = Rt(tw, th, RenderTextureFormat.ARGBHalf, "GraphicsOverhaul wet reflections streak");
+            }
+            var cb = v.Ssr;
+            cb.Clear();
+            SetView(cb, cam, w, h);
+            bool linear = _lighting != null && _lighting.LinearOn(cam);
+            // Unity's reflections pass leaves what it added in _CameraReflectionsTexture, unless the pass is switched off.
+            bool probes = SsrReplace && GraphicsSettings.GetShaderMode(BuiltinShaderType.DeferredReflections) != BuiltinShaderMode.Disabled;
+            cb.SetGlobalVector(IdSsr, new Vector4(SsrSteps[q], SsrReach[q], SsrThickness, linear ? 1f : 0f));
+            cb.SetGlobalVector(IdSsr2, new Vector4(SsrFrom, SsrFull, SsrTaps[q], SsrBlur[q]));
+            cb.SetGlobalVector(IdTrace, new Vector4(tw, th, s, probes ? 1f : 0f));
+            cb.SetGlobalTexture(IdMask, v.Mask);
+            // The lit frame at the trace's size (a plain copy of the camera target: its own view in split-screen too).
+            cb.GetTemporaryRT(IdColor, tw, th, 0, FilterMode.Point, RenderTextureFormat.ARGBHalf);
+            cb.Blit(BuiltinRenderTextureType.CameraTarget, IdColor);
+            cb.SetRenderTarget(v.Trace);
+            cb.DrawProcedural(Matrix4x4.identity, _mat, 7, MeshTopology.Triangles, 3);
+            // The streak in two passes, fine steps then coarse, so taps a side make taps squared samples along it; the trace
+            // texture holds the result.
+            int taps = Mathf.Max(1, SsrTaps[q]);
+            cb.SetGlobalTexture(IdTraceTex, v.Trace);
+            cb.SetGlobalFloat(IdStreakStep, 1f / (taps * taps));
+            cb.SetRenderTarget(v.Blur);
+            cb.DrawProcedural(Matrix4x4.identity, _mat, 8, MeshTopology.Triangles, 3);
+            cb.SetGlobalTexture(IdTraceTex, v.Blur);
+            cb.SetGlobalFloat(IdStreakStep, 1f / taps);
+            cb.SetRenderTarget(v.Trace);
+            cb.DrawProcedural(Matrix4x4.identity, _mat, 8, MeshTopology.Triangles, 3);
+            cb.SetGlobalTexture(IdBlurTex, v.Trace);
+            cb.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
+            cb.DrawProcedural(Matrix4x4.identity, _mat, 9, MeshTopology.Triangles, 3);
+            cb.ReleaseTemporaryRT(IdColor);
+            // Leave the camera target bound with its depth, as the encode does.
+            cb.SetRenderTarget(BuiltinRenderTextureType.CameraTarget, BuiltinRenderTextureType.CameraTarget);
+            v.SsrRunning = true;
         }
 
         public void Update()
@@ -215,7 +376,11 @@ namespace GraphicsOverhaul
         private static void Free(View v)
         {
             v.Cb?.Release();
-            if (v.Mask) { v.Mask.Release(); UnityEngine.Object.Destroy(v.Mask); }
+            v.Ssr?.Release();
+            Drop(ref v.Mask);
+            Drop(ref v.MaskB);
+            Drop(ref v.Trace);
+            Drop(ref v.Blur);
         }
 
         public void Dispose()
@@ -225,6 +390,7 @@ namespace GraphicsOverhaul
             foreach (var kv in _views)
             {
                 if (kv.Key && kv.Value.Cb != null) kv.Key.RemoveCommandBuffer(CameraEvent.BeforeReflections, kv.Value.Cb);
+                if (kv.Key && kv.Value.Ssr != null) kv.Key.RemoveCommandBuffer(CameraEvent.AfterLighting, kv.Value.Ssr);
                 Free(kv.Value);
             }
             _views.Clear();

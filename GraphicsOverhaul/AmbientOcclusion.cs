@@ -133,12 +133,15 @@ namespace GraphicsOverhaul
             p.Running = true;
         }
 
-        /// <summary>Puts this camera's buffers after any added since (the wetness changes the G-buffer the compose reads).</summary>
+        /// <summary>Puts this camera's buffers after any added since: the wetness and the snow change the G-buffer the compose
+        /// reads, and the wet reflections add to the linear light before the encode.</summary>
         public void MoveAfter(Camera cam)
         {
             if (!cam || !_cams.TryGetValue(cam, out var p)) return;
             cam.RemoveCommandBuffer(CameraEvent.BeforeReflections, p.Cb);
             cam.AddCommandBuffer(CameraEvent.BeforeReflections, p.Cb);
+            cam.RemoveCommandBuffer(CameraEvent.AfterLighting, p.Encode);
+            cam.AddCommandBuffer(CameraEvent.AfterLighting, p.Encode);
         }
 
         /// <summary>Puts this camera's linear encode after any AfterLighting buffer added since (the screen-space GI adds

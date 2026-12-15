@@ -36,6 +36,7 @@ namespace GraphicsOverhaul
         private ConfigEntry<PrecipQuality> _precipQuality;
         private PrecipFeature _precip;
         private ConfigEntry<bool> _wetOn;
+        private ConfigEntry<WetReflectionQuality> _wetReflQuality;
         private WetnessFeature _wet;
         private ConfigEntry<bool> _snowOn;
         private SnowFeature _snow;
@@ -57,7 +58,10 @@ namespace GraphicsOverhaul
             _precipQuality = Config.Bind("Weather", "Precipitation", PrecipQuality.Medium,
                 "Rain and snow drawn by the mod, with wind, filling the view to the fog (a blizzard closes the fog in). Game: the game's own particles. Low, Medium, High, Ultra: how many drops.");
             _wetOn = Config.Bind("Weather", "Wetness", true,
-                "Rain wets the ground where it reaches it: surfaces darken and shine, puddles grow on flat ground in a long rain, and it all dries after. Needs \"Lit by the sky\" on.");
+                "Rain wets the ground where it reaches it: rough surfaces darken with a faint sheen, flat ground gathers standing water that rain ripples, walls get drips, and it all dries after. Needs \"Lit by the sky\" on.");
+            _wetReflQuality = Config.Bind("Weather", "WetReflections", WetReflectionQuality.Medium,
+                "Standing water and smooth wet surfaces reflect the lit world (lamps, headlights, lit windows, cars) as long, streaky reflections, traced on screen. Needs \"Wet ground in rain\" on. " +
+                "Off: the sky's reflection only. Low (older cards, like a GTX 1050 Ti) and Medium at half size, High and Ultra at full size, each further and finer.");
             _snowOn = Config.Bind("Weather", "FreshSnow", true,
                 "Snow settles where it falls: fresh snow covers open ground, snowy ground gets soft drifts, and cars and footsteps leave tracks that falling snow fills in. Needs \"Lit by the sky\" on.");
             _lightingOn = Config.Bind("Lighting", "Enabled", true,
@@ -98,6 +102,10 @@ namespace GraphicsOverhaul
             _quality.Add(_lampShadowQuality, heavy: true, low: LampShadowQuality.Low, medium: LampShadowQuality.Medium, high: LampShadowQuality.High, ultra: LampShadowQuality.Ultra);
             // The screen-space GI isn't under the presets yet (Off by default while it's built): it joins them once timed in
             // game, likely heavy, Off at Low (the 1050 Ti's budget), and Medium, High and Ultra from there.
+            // Heavy, from the estimate until wx-wet times it (RTX 3060 Ti, 3440x1440, a wet street): a ray march over the smooth
+            // wet pixels, about 0.4 to 0.6 ms at Medium (half size, 20 steps) and 1 to 2 ms at High and Ultra (full size), only
+            // while the ground is wet.
+            _quality.Add(_wetReflQuality, heavy: true, low: WetReflectionQuality.Low, medium: WetReflectionQuality.Medium, high: WetReflectionQuality.High, ultra: WetReflectionQuality.Ultra);
             _quality.Reconcile();
             ModSettings.AddPage(this, "Graphics Overhaul", BuildPage);
 
@@ -122,8 +130,9 @@ namespace GraphicsOverhaul
             _ssgi = new SsgiFeature(this, Log, _sky, _lighting, _ao, _ssgiQuality);
             _precip = new PrecipFeature(this, Log, _sky, _clouds, _weather, _lighting, _precipQuality);
             if (_lampShadows != null) _lampShadows.Precip = _precip;
-            _wet = new WetnessFeature(this, Log, _sky, _lighting, _weather, _precip, _ao, _wetOn);
+            _wet = new WetnessFeature(this, Log, _sky, _lighting, _weather, _precip, _ao, _wetOn, _wetReflQuality);
             _snow = new SnowFeature(this, Log, _sky, _weather, _precip, _ao, _snowOn, _precipQuality);
+            _wet.Snow = _snow;   // the snow owns the pixels it covers; the wetness leaves them alone
             Log.LogInfo($"Graphics Overhaul {MyPluginInfo.PLUGIN_VERSION} on game {GameInfo.Version} ({GameInfo.Flavour}): sky {(_sky.Ready ? _skyMode.Value.ToString() : "off (no shaders)")}, " +
                         $"clouds {(_clouds.Ready ? (_cloudsOn.Value ? _cloudQuality.Value + " quality" : "off") : "off (no shaders)")}; lighting {(_lightingOn.Value ? "on" : "off")}, " +
                         $"ambient occlusion {(_sky.GtaoCompute && _sky.ComposeShader ? _aoQuality.Value.ToString() : "off (no shaders)")}, sky capture {(_sky.CaptureShader ? _captureQuality.Value.ToString() : "off (no shader)")}, cloud shadows {(_sky.DeferredShader && _sky.ShadowCompute ? _shadowQuality.Value.ToString() : "off (no shaders)")}; preset {_quality.Preset.Value}");
@@ -153,6 +162,8 @@ namespace GraphicsOverhaul
             page.Choice(_quality.Label(_precipQuality, "Rain and snow"), _precipQuality, new[] { PrecipQuality.Game, PrecipQuality.Low, PrecipQuality.Medium, PrecipQuality.High, PrecipQuality.Ultra },
                 q => q == PrecipQuality.Game ? "Game's own" : q.ToString());
             page.Toggle("Wet ground in rain", _wetOn);
+            page.Choice(_quality.Label(_wetReflQuality, "Wet reflections"), _wetReflQuality,
+                new[] { WetReflectionQuality.Off, WetReflectionQuality.Low, WetReflectionQuality.Medium, WetReflectionQuality.High, WetReflectionQuality.Ultra });
             page.Toggle("Fresh snow and tracks", _snowOn);
         }
 
