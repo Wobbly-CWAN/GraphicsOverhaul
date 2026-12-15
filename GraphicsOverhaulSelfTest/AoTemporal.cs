@@ -49,6 +49,13 @@ namespace GraphicsOverhaulSelfTest
             Camera Cam() => ModCameras.All.FirstOrDefault(c => c.LocalPlayerId == 0)?.Camera;
             Check("ao-t: GTAO runs in the village", AoRunning(Cam()));
 
+            // The reference: the accumulation at its slowest (2% a frame) for 8 s, so the turning noise has averaged out. The
+            // error of each setting against it is the noise; real AO (grass tufts, contact shadows) is in both and cancels.
+            T.SetValue(_ao1c, 0.02f);
+            yield return Wait(8f);
+            AoStats refAo = null;
+            yield return ReadAoTerm(Cam(), "aot-ref", r => refAo = r);
+            if (refAo == null || refAo.V == null) { Check("ao-t: the settled reference reads back", false); yield break; }
             var res = new (float Grain, float Splotch, float Flicker, float Mean)[2];
             for (int k = 0; k < 2; k++)
             {
@@ -59,13 +66,15 @@ namespace GraphicsOverhaulSelfTest
                 yield return ReadAoTerm(Cam(), $"aot-{(on ? "on" : "off")}-a", r => a = r);
                 yield return Frames(5);
                 yield return ReadAoTerm(Cam(), $"aot-{(on ? "on" : "off")}-b", r => b = r);
-                if (a == null || b == null || a.V == null || b.V == null) { Check($"ao-t: the AO term reads back ({(on ? "on" : "off")})", false); yield break; }
-                var (grain, splotch) = AoNoise(a.V, a.W, a.H);
+                if (a == null || b == null || a.V == null || b.V == null || a.V.Length != refAo.V.Length) { Check($"ao-t: the AO term reads back ({(on ? "on" : "off")})", false); yield break; }
+                var err = new float[a.V.Length];
+                for (int i = 0; i < err.Length; i++) err[i] = Mathf.Clamp01(a.V[i]) - Mathf.Clamp01(refAo.V[i]);
+                var (grain, splotch) = ErrNoise(err, a.W, a.H);
                 float flick = 0f;
                 for (int i = 0; i < a.V.Length; i++) flick += Mathf.Abs(Mathf.Clamp01(a.V[i]) - Mathf.Clamp01(b.V[i]));
                 flick /= a.V.Length;
                 res[k] = (grain, splotch, flick, a.Mean);
-                Info($"ao-t {(on ? "with" : "without")} the accumulation: grain {grain:0.0000}, splotches {splotch:0.0000}, frame-to-frame {flick:0.0000}, mean {a.Mean:0.000}");
+                Info($"ao-t {(on ? "with" : "without")} the accumulation, against the settled reference: grain {grain:0.0000}, splotches {splotch:0.0000}, frame-to-frame {flick:0.0000}, mean {a.Mean:0.000} (reference {refAo.Mean:0.000})");
                 yield return Shot($"aot-village-{(on ? "on" : "off")}");
             }
             Check("ao-t: the accumulation cuts the grain by a third or more", res[1].Grain < 0.67f * res[0].Grain, $"{res[0].Grain:0.0000} to {res[1].Grain:0.0000}");
@@ -99,14 +108,14 @@ namespace GraphicsOverhaulSelfTest
             Unpin();
         }
 
-        /// <summary>The AO term's grain (mean |v - its 5x5 mean|) and splotches (mean |5x5 mean - 21x21 mean|).</summary>
-        private static (float Grain, float Splotch) AoNoise(float[] v, int w, int h)
+        /// <summary>An error image's grain (mean |e - its 5x5 mean|) and splotches (mean |its 5x5 mean|, the blotches a blur leaves).</summary>
+        private static (float Grain, float Splotch) ErrNoise(float[] v, int w, int h)
         {
             var I = new double[(w + 1) * (h + 1)];
             for (int y = 0; y < h; y++)
             {
                 double row = 0;
-                for (int x = 0; x < w; x++) { row += Mathf.Clamp01(v[y * w + x]); I[(y + 1) * (w + 1) + x + 1] = I[y * (w + 1) + x + 1] + row; }
+                for (int x = 0; x < w; x++) { row += v[y * w + x]; I[(y + 1) * (w + 1) + x + 1] = I[y * (w + 1) + x + 1] + row; }
             }
             double Box(int x, int y, int r)
             {
@@ -118,8 +127,8 @@ namespace GraphicsOverhaulSelfTest
                 for (int x = 10; x < w - 10; x += 2)
                 {
                     double b5 = Box(x, y, 2);
-                    g += Math.Abs(Mathf.Clamp01(v[y * w + x]) - b5);
-                    s += Math.Abs(b5 - Box(x, y, 10));
+                    g += Math.Abs(v[y * w + x] - b5);
+                    s += Math.Abs(b5);
                     n++;
                 }
             return ((float)(g / n), (float)(s / n));
