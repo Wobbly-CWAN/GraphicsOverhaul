@@ -1,0 +1,355 @@
+using System;
+using System.Collections.Generic;
+using BepInEx;
+using BepInEx.Configuration;
+using BepInEx.Logging;
+using ModdingToolkit;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace GraphicsOverhaul
+{
+    /// <summary>
+    /// Fresh snow and tracks (Shaders/Snow.shader; the owner: "for snow, i would put a 'fresh snow' shader instead of wetness
+    /// which is affected by vehicles to leave streaks and by steps. Fresh snow should affect bump map too, not only the
+    /// color"). Per camera: a cover level that builds while it snows where the camera is and melts only outside the snowy
+    /// places; a track map round the camera (top-down, 0.125 m a texel) that grounded wheels and players' feet press grooves
+    /// into, refilled while it snows; and at BeforeReflections, ahead of the AO compose, the G-buffer's snow (fresh cover and
+    /// the snow already in the textures) gets drifted bumps in its normals and the grooves; fresh cover turns it white.
+    /// </summary>
+    internal sealed class SnowFeature : IDisposable
+    {
+        private readonly ManualLogSource _log;
+        private readonly SkyFeature _sky;
+        private readonly WeatherFeature _weather;
+        private readonly PrecipFeature _precip;
+        private readonly AmbientOcclusionFeature _ao;
+        private readonly ConfigEntry<bool> _on;
+        private readonly IDisposable _before;
+        private Material _mat;
+        private bool _failed;
+        private readonly Func<Camera, bool> _keep;
+
+        // Seconds to cover at full snowfall and to melt from covered (outside the snowy places); tracks refill in FillSeconds of
+        // full snowfall.
+        public float CoverSeconds = 120f, MeltSeconds = 900f, FillSeconds = 90f;
+        // The look: bumps' and grooves' strength, packed snow's albedo factor, fresh snow's albedo (gamma) and smoothness.
+        public float BumpStrength = 0.35f, GrooveStrength = 0.6f, PackedFactor = 0.82f, SnowSmooth = 0.3f;
+        public Color SnowAlbedo = new Color(0.93f, 0.95f, 1f);
+        // The track map: its side (m), texel (m), the snap its centre moves by (m); stamps: feet and wheels.
+        public float TrackSize = 64f, TrackTexel = 0.125f, TrackSnap = 8f, StampReach = 80f;
+        public float FootRadius = 0.13f, FootDepth = 0.6f, WheelDepth = 1f, WheelMinWidth = 0.18f;
+        /// <summary>As the wetness's (the self-test checks it).</summary>
+        public float Row0Up = -1f;
+        /// <summary>The self-test's: the cover forced (0 to 1), or -1.</summary>
+        public float ForceCover = -1f;
+
+        private sealed class View
+        {
+            public CommandBuffer Cb;
+            public RenderTexture MaskA, MaskB, Tracks, TracksOld;
+            public Vector2 Center;
+            public bool TracksReady;
+            public float Cover, LastTime = -1f;
+            public bool Running;
+        }
+        private readonly Dictionary<Camera, View> _views = new Dictionary<Camera, View>();
+
+        // The stamps of this frame (capsules), gathered once in Update for every camera.
+        private readonly List<Vector4> _stampA = new List<Vector4>(), _stampB = new List<Vector4>();
+        private readonly List<RagdollFoot> _feet = new List<RagdollFoot>();   // TOOLKIT-GAP: the game's foot component, read only
+        private readonly List<WheelCollider> _wheels = new List<WheelCollider>();
+        private readonly Dictionary<Component, Vector3> _last = new Dictionary<Component, Vector3>();
+        private readonly HashSet<Component> _touching = new HashSet<Component>();
+        private readonly RaycastHit[] _hits = new RaycastHit[8];
+        private float _listed = -100f;
+        private readonly Vector4[] _arrA = new Vector4[64], _arrB = new Vector4[64];
+        /// <summary>The stamps last frame (the self-test's), and the wheels and feet it watches.</summary>
+        public int StampsNow { get; private set; }
+        public int WheelsKnown => _wheels.Count;
+        public int FeetKnown => _feet.Count;
+        private readonly List<(Vector4 A, Vector4 B)> _extra = new List<(Vector4, Vector4)>();
+
+        /// <summary>The self-test's: a track from a to b (radius m, depth 0 to 1), stamped next frame.</summary>
+        public void AddStamp(Vector3 a, Vector3 b, float radius, float depth) =>
+            _extra.Add((new Vector4(a.x, a.y, a.z, radius), new Vector4(b.x, b.y, b.z, depth)));
+
+        private static readonly int IdMaskA = Shader.PropertyToID("_GOSnowMaskA"), IdMaskB = Shader.PropertyToID("_GOSnowMaskB"),
+            IdDepth = Shader.PropertyToID("_GOSnowDepth"), IdHeight = Shader.PropertyToID("_GOSnowHeight"), IdTracks = Shader.PropertyToID("_GOSnowTracks"),
+            IdMap = Shader.PropertyToID("_GOSnowMap"), IdTrackBox = Shader.PropertyToID("_GOSnowTrackBox"), IdCam = Shader.PropertyToID("_GOSnowCam"),
+            IdRight = Shader.PropertyToID("_GOSnowRight"), IdUp = Shader.PropertyToID("_GOSnowUp"), IdFwd = Shader.PropertyToID("_GOSnowFwd"),
+            IdClip = Shader.PropertyToID("_GOSnowClip"), IdRow0 = Shader.PropertyToID("_GOSnowRow0Up"), IdLevel = Shader.PropertyToID("_GOSnowLevel"),
+            IdLook = Shader.PropertyToID("_GOSnowLook"), IdRefill = Shader.PropertyToID("_GOSnowRefill"), IdOld = Shader.PropertyToID("_GOSnowOld"),
+            IdOldBox = Shader.PropertyToID("_GOSnowOldBox"), IdStampA = Shader.PropertyToID("_GOStampA"), IdStampB = Shader.PropertyToID("_GOStampB"),
+            IdG0 = Shader.PropertyToID("_GOGBuf0"), IdG1 = Shader.PropertyToID("_GOGBuf1"), IdG2 = Shader.PropertyToID("_GOGBuf2");
+        private static readonly int[] IdSH =
+        {
+            Shader.PropertyToID("_GOSHAr"), Shader.PropertyToID("_GOSHAg"), Shader.PropertyToID("_GOSHAb"),
+            Shader.PropertyToID("_GOSHBr"), Shader.PropertyToID("_GOSHBg"), Shader.PropertyToID("_GOSHBb"), Shader.PropertyToID("_GOSHC"),
+        };
+
+        public SnowFeature(BaseUnityPlugin mod, ManualLogSource log, SkyFeature sky, WeatherFeature weather, PrecipFeature precip,
+                           AmbientOcclusionFeature ao, ConfigEntry<bool> on)
+        {
+            _log = log;
+            _sky = sky;
+            _weather = weather;
+            _precip = precip;
+            _ao = ao;
+            _on = on;
+            _before = ModCameras.OnBeforeRender(mod, "fresh snow", Before, -7);
+            // Fresh cover and the textured snow both need to know what's under a roof.
+            _keep = c => _on.Value && (CoverOf(c) > 0.001f || ForceCover > 0f || (_weather != null && _weather.GroundAt(c.transform.position) == Precip.Snow));
+            _precip?.KeepMaps.Add(_keep);
+        }
+
+        /// <summary>The camera's fresh cover now (0 to 1).</summary>
+        public float CoverOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.Cover : 0f;
+        public bool RunningOn(Camera c) => c && _views.TryGetValue(c, out var v) && v.Running;
+        public RenderTexture MaskOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.MaskA : null;
+        public RenderTexture TracksOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.Tracks : null;
+
+        private float SnowfallAt(Vector3 p)
+        {
+            if (_weather == null || _weather.At(p) != Precip.Snow) return 0f;
+            float i = _weather.Intensity;
+            return i <= 1f ? 0.35f * i : Mathf.Lerp(0.35f, 1f, i - 1f);
+        }
+
+        /// <summary>Every frame: the stamps of grounded wheels and feet near any camera.</summary>
+        public void Update()
+        {
+            List<Camera> gone = null;
+            foreach (var kv in _views) if (!kv.Key) (gone ??= new List<Camera>()).Add(kv.Key);
+            if (gone != null) foreach (var c in gone) { Free(_views[c]); _views.Remove(c); }
+            _stampA.Clear(); _stampB.Clear();
+            StampsNow = 0;
+            if (_failed || !_on.Value || _views.Count == 0) return;
+            if (Time.unscaledTime - _listed > 1f)
+            {
+                _listed = Time.unscaledTime;
+                _feet.Clear(); _feet.AddRange(UnityEngine.Object.FindObjectsOfType<RagdollFoot>());
+                _wheels.Clear(); _wheels.AddRange(UnityEngine.Object.FindObjectsOfType<WheelCollider>());
+            }
+            _touching.Clear();
+            foreach (var w in _wheels)
+            {
+                if (!w || !w.enabled || !w.gameObject.activeInHierarchy || !Near(w.transform.position)) continue;
+                if (!w.GetGroundHit(out var hit)) continue;
+                Stamp(w, hit.point, Mathf.Max(WheelMinWidth, 0.6f * w.radius), WheelDepth, 2f);
+            }
+            foreach (var f in _feet)
+            {
+                if (!f || !f.isActiveAndEnabled || !Near(f.transform.position)) continue;
+                var root = f.transform.root;
+                int n = Physics.RaycastNonAlloc(f.transform.position + Vector3.up * 0.05f, Vector3.down, _hits, 0.3f, ~0, QueryTriggerInteraction.Ignore);
+                float best = float.MaxValue; Vector3 at = default;
+                for (int i = 0; i < n; i++)
+                    if (_hits[i].collider && _hits[i].collider.transform.root != root && _hits[i].distance < best) { best = _hits[i].distance; at = _hits[i].point; }
+                if (best < float.MaxValue) Stamp(f, at, FootRadius, FootDepth, 0.4f);
+            }
+            // Sources that lifted off start a new track next time they touch.
+            foreach (var e in _extra) { _stampA.Add(e.A); _stampB.Add(e.B); }
+            _extra.Clear();
+            List<Component> lifted = null;
+            foreach (var k in _last.Keys) if (!_touching.Contains(k)) (lifted ??= new List<Component>()).Add(k);
+            if (lifted != null) foreach (var k in lifted) _last.Remove(k);
+            StampsNow = _stampA.Count;
+        }
+
+        private bool Near(Vector3 p)
+        {
+            foreach (var mc in ModCameras.All)
+                if (mc.Camera && (mc.Camera.transform.position - p).sqrMagnitude < StampReach * StampReach) return true;
+            return false;
+        }
+
+        private void Stamp(Component src, Vector3 at, float radius, float depth, float join)
+        {
+            _touching.Add(src);
+            var from = _last.TryGetValue(src, out var l) && (l - at).sqrMagnitude < join * join ? l : at;
+            _last[src] = at;
+            if (_stampA.Count >= 256) return;
+            _stampA.Add(new Vector4(from.x, from.y, from.z, radius));
+            _stampB.Add(new Vector4(at.x, at.y, at.z, depth));
+        }
+
+        private void Before(ModCamera c)
+        {
+            var cam = c.Camera;
+            if (!cam) return;
+            if (!_views.TryGetValue(cam, out var v)) _views[cam] = v = new View();
+            float now = Time.time;
+            float dt = v.LastTime < 0f ? 0f : Mathf.Clamp(now - v.LastTime, 0f, 0.5f);
+            v.LastTime = now;
+            var pos = cam.transform.position;
+            float fall = SnowfallAt(pos);
+            bool snowyPlace = _weather != null && _weather.GroundAt(pos) == Precip.Snow;
+            if (fall > 0.02f) v.Cover = Mathf.MoveTowards(v.Cover, 1f, dt * fall / CoverSeconds);
+            else if (!snowyPlace) v.Cover = Mathf.MoveTowards(v.Cover, 0f, dt / MeltSeconds);
+            float cover = ForceCover >= 0f ? ForceCover : v.Cover;
+
+            bool want = !_failed && _on.Value && _sky.SnowShader && _sky.LightOwned && RenderSettings.ambientMode == AmbientMode.Custom
+                        && cam.allowHDR && (cover > 0.001f || snowyPlace || ForceCover >= 0f);
+            if (!want)
+            {
+                if (v.Running) { v.Cb?.Clear(); v.Running = false; }
+                return;
+            }
+            try
+            {
+                Record(cam, v, cover, fall, dt);
+                v.Running = true;
+            }
+            catch (Exception e)
+            {
+                _failed = true;
+                _log.LogWarning($"Fresh snow: {e.Message}; off");
+                foreach (var x in _views.Values) x.Cb?.Clear();
+            }
+        }
+
+        private static RenderTexture Rt(int w, int h, RenderTextureFormat f, string name)
+        {
+            var rt = new RenderTexture(w, h, 0, f, RenderTextureReadWrite.Linear) { name = name, filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.HideAndDontSave };
+            rt.Create();
+            return rt;
+        }
+
+        private void Record(Camera cam, View v, float cover, float fall, float dt)
+        {
+            if (!_mat) _mat = new Material(_sky.SnowShader) { hideFlags = HideFlags.HideAndDontSave, name = "GraphicsOverhaul fresh snow" };
+            int w = cam.pixelWidth, h = cam.pixelHeight;
+            if (!v.MaskA || v.MaskA.width != w || v.MaskA.height != h)
+            {
+                if (v.MaskA) { v.MaskA.Release(); UnityEngine.Object.Destroy(v.MaskA); }
+                if (v.MaskB) { v.MaskB.Release(); UnityEngine.Object.Destroy(v.MaskB); }
+                v.MaskA = Rt(w, h, RenderTextureFormat.ARGB32, "GraphicsOverhaul snow mask A");
+                v.MaskB = Rt(w, h, RenderTextureFormat.ARGB32, "GraphicsOverhaul snow mask B");
+            }
+            int res = Mathf.ClosestPowerOfTwo(Mathf.RoundToInt(TrackSize / TrackTexel));
+            float size = res * TrackTexel;
+            if (!v.Tracks || v.Tracks.width != res)
+            {
+                if (v.Tracks) { v.Tracks.Release(); UnityEngine.Object.Destroy(v.Tracks); }
+                if (v.TracksOld) { v.TracksOld.Release(); UnityEngine.Object.Destroy(v.TracksOld); }
+                v.Tracks = Rt(res, res, RenderTextureFormat.RGFloat, "GraphicsOverhaul snow tracks");
+                v.TracksOld = Rt(res, res, RenderTextureFormat.RGFloat, "GraphicsOverhaul snow tracks (old)");
+                v.Tracks.filterMode = FilterMode.Bilinear;
+                v.TracksOld.filterMode = FilterMode.Bilinear;
+                v.TracksReady = false;
+            }
+            if (v.Cb == null)
+            {
+                v.Cb = new CommandBuffer { name = "GraphicsOverhaul fresh snow" };
+                cam.AddCommandBuffer(CameraEvent.BeforeReflections, v.Cb);
+                _ao?.MoveAfter(cam);
+            }
+            var cb = v.Cb;
+            cb.Clear();
+            var pos = cam.transform.position;
+
+            // The track map: re-centred when the camera's snapped place moves (the old map copied across), then this frame's
+            // stamps, then the refill while it snows.
+            var center = new Vector2(Mathf.Round(pos.x / TrackSnap) * TrackSnap, Mathf.Round(pos.z / TrackSnap) * TrackSnap);
+            var box = new Vector4(center.x - 0.5f * size, center.y - 0.5f * size, size, TrackTexel);
+            if (!v.TracksReady || center != v.Center)
+            {
+                var oldBox = new Vector4(v.Center.x - 0.5f * size, v.Center.y - 0.5f * size, size, TrackTexel);
+                (v.Tracks, v.TracksOld) = (v.TracksOld, v.Tracks);
+                cb.SetGlobalVector(IdTrackBox, box);
+                cb.SetRenderTarget(v.Tracks);
+                if (v.TracksReady)
+                {
+                    cb.SetGlobalTexture(IdOld, v.TracksOld);
+                    cb.SetGlobalVector(IdOldBox, oldBox);
+                    cb.DrawProcedural(Matrix4x4.identity, _mat, 8, MeshTopology.Triangles, 3);
+                }
+                else cb.ClearRenderTarget(false, true, Color.clear);
+                v.Center = center;
+                v.TracksReady = true;
+            }
+            cb.SetGlobalVector(IdTrackBox, box);
+            cb.SetRenderTarget(v.Tracks);
+            for (int i = 0; i < _stampA.Count; i += 64)
+            {
+                int n = Mathf.Min(64, _stampA.Count - i);
+                for (int k = 0; k < 64; k++)
+                {
+                    _arrA[k] = k < n ? _stampA[i + k] : new Vector4(0, -1e4f, 0, 0.01f);
+                    _arrB[k] = k < n ? _stampB[i + k] : new Vector4(0, -1e4f, 0, 0f);
+                }
+                cb.SetGlobalVectorArray(IdStampA, _arrA);
+                cb.SetGlobalVectorArray(IdStampB, _arrB);
+                cb.DrawProcedural(Matrix4x4.identity, _mat, 6, MeshTopology.Triangles, n * 6);
+            }
+            if (fall > 0.02f && dt > 0f)
+            {
+                cb.SetGlobalFloat(IdRefill, Mathf.Clamp01(1f - dt * fall / FillSeconds));
+                cb.DrawProcedural(Matrix4x4.identity, _mat, 7, MeshTopology.Triangles, 3);
+            }
+
+            // The surface.
+            var tr = cam.transform;
+            var P = cam.projectionMatrix;
+            cb.SetGlobalTexture(IdDepth, BuiltinRenderTextureType.ResolvedDepth);
+            cb.SetGlobalTexture(IdG0, BuiltinRenderTextureType.GBuffer0);
+            cb.SetGlobalTexture(IdG1, BuiltinRenderTextureType.GBuffer1);
+            cb.SetGlobalTexture(IdG2, BuiltinRenderTextureType.GBuffer2);
+            cb.SetGlobalTexture(IdTracks, v.Tracks);
+            if (_precip != null && _precip.MapOf(cam, out var map, out var mbox)) { cb.SetGlobalTexture(IdHeight, map); cb.SetGlobalVector(IdMap, mbox); }
+            else { cb.SetGlobalTexture(IdHeight, Texture2D.blackTexture); cb.SetGlobalVector(IdMap, Vector4.zero); }
+            cb.SetGlobalVector(IdCam, new Vector4(pos.x, pos.y, pos.z, SystemInfo.usesReversedZBuffer ? 1f : 0f));
+            var r = tr.right; var u = tr.up; var f = tr.forward;
+            cb.SetGlobalVector(IdRight, new Vector4(r.x, r.y, r.z, 1f / P.m00));
+            cb.SetGlobalVector(IdUp, new Vector4(u.x, u.y, u.z, 1f / P.m11));
+            cb.SetGlobalVector(IdFwd, new Vector4(f.x, f.y, f.z, 0f));
+            cb.SetGlobalVector(IdClip, new Vector4(cam.nearClipPlane, cam.farClipPlane, w, h));
+            cb.SetGlobalFloat(IdRow0, Row0Up);
+            cb.SetGlobalVector(IdLevel, new Vector4(cover, BumpStrength, GrooveStrength, PackedFactor));
+            cb.SetGlobalVector(IdLook, new Vector4(SnowAlbedo.r, SnowAlbedo.g, SnowAlbedo.b, SnowSmooth));
+            var sh = RenderSettings.ambientProbe;
+            for (int c = 0; c < 3; c++)
+            {
+                cb.SetGlobalVector(IdSH[c], new Vector4(sh[c, 3], sh[c, 1], sh[c, 2], sh[c, 0] - sh[c, 6]));
+                cb.SetGlobalVector(IdSH[3 + c], new Vector4(sh[c, 4], sh[c, 5], sh[c, 6] * 3f, sh[c, 7]));
+            }
+            cb.SetGlobalVector(IdSH[6], new Vector4(sh[0, 8], sh[1, 8], sh[2, 8], 1f));
+            cb.SetRenderTarget(v.MaskA);
+            cb.DrawProcedural(Matrix4x4.identity, _mat, 0, MeshTopology.Triangles, 3);
+            cb.SetRenderTarget(v.MaskB);
+            cb.DrawProcedural(Matrix4x4.identity, _mat, 1, MeshTopology.Triangles, 3);
+            cb.SetGlobalTexture(IdMaskA, v.MaskA);
+            cb.SetGlobalTexture(IdMaskB, v.MaskB);
+            cb.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
+            cb.DrawProcedural(Matrix4x4.identity, _mat, 2, MeshTopology.Triangles, 3);
+            cb.SetRenderTarget(BuiltinRenderTextureType.GBuffer0);
+            cb.DrawProcedural(Matrix4x4.identity, _mat, 3, MeshTopology.Triangles, 3);
+            cb.SetRenderTarget(BuiltinRenderTextureType.GBuffer1);
+            cb.DrawProcedural(Matrix4x4.identity, _mat, 4, MeshTopology.Triangles, 3);
+            cb.SetRenderTarget(BuiltinRenderTextureType.GBuffer2);
+            cb.DrawProcedural(Matrix4x4.identity, _mat, 5, MeshTopology.Triangles, 3);
+            cb.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
+        }
+
+        private static void Free(View v)
+        {
+            v.Cb?.Release();
+            foreach (var rt in new[] { v.MaskA, v.MaskB, v.Tracks, v.TracksOld })
+                if (rt) { rt.Release(); UnityEngine.Object.Destroy(rt); }
+        }
+
+        public void Dispose()
+        {
+            _before?.Dispose();
+            _precip?.KeepMaps.Remove(_keep);
+            foreach (var kv in _views)
+            {
+                if (kv.Key && kv.Value.Cb != null) kv.Key.RemoveCommandBuffer(CameraEvent.BeforeReflections, kv.Value.Cb);
+                Free(kv.Value);
+            }
+            _views.Clear();
+            if (_mat) UnityEngine.Object.Destroy(_mat);
+        }
+    }
+}

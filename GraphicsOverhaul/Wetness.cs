@@ -30,6 +30,7 @@ namespace GraphicsOverhaul
         private readonly IDisposable _before;
         private Material _mat;
         private bool _failed;
+        private readonly Func<Camera, bool> _keep;
 
         // Seconds to soak at full rain (light rain, 0.35 of it, takes about three times as long) and to dry from soaked.
         public float WetSeconds = 45f, DrySeconds = 240f;
@@ -75,7 +76,8 @@ namespace GraphicsOverhaul
             _on = on;
             // After the lighting's hook (-10, which sets the SH the G-buffer pass sees), before the AO's (-5).
             _before = ModCameras.OnBeforeRender(mod, "wetness", Before, -7);
-            if (_precip != null) _precip.KeepMap = c => LevelOf(c) > 0.001f || ForceLevel > 0f;   // the map stays current while it dries
+            _keep = c => LevelOf(c) > 0.001f || ForceLevel > 0f;   // the map stays current while it dries
+            _precip?.KeepMaps.Add(_keep);
         }
 
         /// <summary>The camera's wetness now (0 to 1), or 0.</summary>
@@ -218,7 +220,7 @@ namespace GraphicsOverhaul
         public void Dispose()
         {
             _before?.Dispose();
-            if (_precip != null) _precip.KeepMap = null;
+            _precip?.KeepMaps.Remove(_keep);
             foreach (var kv in _views)
             {
                 if (kv.Key && kv.Value.Cb != null) kv.Key.RemoveCommandBuffer(CameraEvent.BeforeReflections, kv.Value.Cb);

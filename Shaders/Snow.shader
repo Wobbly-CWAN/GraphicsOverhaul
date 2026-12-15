@@ -1,0 +1,317 @@
+// Fresh snow (Snow.cs; the owner: "for snow, i would put a 'fresh snow' shader instead of wetness which is affected by vehicles
+// to leave streaks and by steps. Fresh snow should affect bump map too, not only the color"). At BeforeReflections, ahead of
+// the AO compose (as the wetness), so the reflections pass and every light see it; per camera, full-screen triangles.
+//   Snow here is either fresh cover (a level that builds while it snows, on open up-facing ground: the precipitation's height
+//   map) or the snow already in the textures (1.2's island, the snow mountain: bright, grey-white, facing up). On both: a
+//   drifted noise in the normals (lit bumps) and the track map's grooves (wheels and feet, Snow.cs), packed snow a little
+//   darker. Fresh cover also turns the albedo white.
+//   Pass 0: mask A, the new RT0 (rgb) and a flag (a). Pass 1: mask B, the new normal (rgb, x 0.5 + 0.5) and smoothness (a).
+//   Pass 2, RT3: += new diffuse x matOcc x G(SH(new n)) - old x matOcc x G(SH(old n)): the ambient the G-buffer pass wrote
+//   becomes the one for the new surface, so the AO and linear composes (which read the new RT0 and RT2) stay exact.
+//   Passes 3 to 5: RT0, RT1's smoothness, RT2 replaced where flagged (others discarded).
+//   The track map (RGFloat, top-down round the camera: r the groove's depth 0 to 1, g the ground's height + 1000):
+//   pass 6 stamps (capsules, max blend), pass 7 refills (r x a factor) while it snows, pass 8 copies the old map re-centred.
+Shader "Hidden/GraphicsOverhaul/Snow"
+{
+    SubShader
+    {
+        ZTest Always ZWrite Off Cull Off
+
+        CGINCLUDE
+        #include "UnityCG.cginc"
+        Texture2D<float4> _GOSnowMaskA, _GOSnowMaskB;
+        Texture2D<float> _GOSnowDepth;
+        Texture2D<float4> _GOGBuf0, _GOGBuf1, _GOGBuf2;
+        sampler2D _GOSnowHeight;          // the precipitation's height map (height + 20000)
+        sampler2D _GOSnowTracks;          // the track map
+        float4 _GOSnowMap;                // the height map's box: xy low corner (x, z), z size, w 1 when there is one
+        float4 _GOSnowTrackBox;           // the track map's box: xy low corner, z size, w its texel (m)
+        float4 _GOSnowCam;                // xyz the camera, w 1 reversed Z
+        float4 _GOSnowRight, _GOSnowUp, _GOSnowFwd;   // the camera's axes; w of right tan(half fov x), of up tan(half fov y)
+        float4 _GOSnowClip;               // x near, y far, z width, w height (pixels)
+        float _GOSnowRow0Up;              // as the wetness's Row0Up
+        float4 _GOSnowLevel;              // x the fresh cover (0 to 1), y the bumps' strength, z the grooves' strength, w packed snow's albedo factor
+        float4 _GOSnowLook;               // rgb fresh snow's albedo (gamma), a its smoothness
+
+        struct v2f { float4 pos : SV_POSITION; };
+        v2f vert(uint id : SV_VertexID)
+        {
+            v2f o;
+            float2 uv = float2((id << 1) & 2, id & 2);
+            o.pos = float4(uv * 2 - 1, 0.5, 1);
+            return o;
+        }
+
+        float Hash(float2 p) { return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453); }
+        float Noise(float2 p)
+        {
+            float2 i = floor(p), f = frac(p);
+            f = f * f * (3 - 2 * f);
+            return lerp(lerp(Hash(i), Hash(i + float2(1, 0)), f.x), lerp(Hash(i + float2(0, 1)), Hash(i + float2(1, 1)), f.x), f.y);
+        }
+        float Drift(float2 xz)   // soft drifts: elongated along x a little, two octaves
+        {
+            return 0.65 * Noise(xz * float2(1.3, 2.1)) + 0.35 * Noise(xz * float2(4.1, 5.3) + 7.7);
+        }
+        float Top(float2 xz)
+        {
+            float2 uv = (xz - _GOSnowMap.xy) / _GOSnowMap.z;
+            if (_GOSnowMap.w < 0.5 || any(uv <= 0) || any(uv >= 1)) return -1e4;
+            return tex2Dlod(_GOSnowHeight, float4(uv, 0, 0)).r - 20000;
+        }
+        bool InMap(float2 xz)
+        {
+            float2 uv = (xz - _GOSnowMap.xy) / _GOSnowMap.z;
+            return _GOSnowMap.w > 0.5 && all(uv > 0) && all(uv < 1);
+        }
+        float2 Track(float2 xz)   // (depth, ground height)
+        {
+            float2 uv = (xz - _GOSnowTrackBox.xy) / _GOSnowTrackBox.z;
+            if (any(uv <= 0) || any(uv >= 1)) return float2(0, -1e4);
+            float2 t = tex2Dlod(_GOSnowTracks, float4(uv, 0, 0)).rg;
+            return float2(t.r, t.g - 1000);
+        }
+        float3 SH(float3 n, float4 ar, float4 ag, float4 ab, float4 br, float4 bg, float4 bb, float4 c)
+        {
+            float4 n4 = float4(n, 1);
+            float3 r = float3(dot(ar, n4), dot(ag, n4), dot(ab, n4));
+            float4 vB = n.xyzz * n.yzzx;
+            r += float3(dot(br, vB), dot(bg, vB), dot(bb, vB));
+            r += c.rgb * (n.x * n.x - n.y * n.y);
+            return r;
+        }
+        float3 G(float3 x) { return max(1.055 * pow(max(x, 0), 0.416666667) - 0.055, 0); }
+
+        // The surface after the snow: rgb the new RT0, a flag; n the new normal, s the new smoothness.
+        float4 Surface(int2 p, out float3 nNew, out float sNew)
+        {
+            float4 g0 = _GOGBuf0.Load(int3(p, 0));
+            float4 g1 = _GOGBuf1.Load(int3(p, 0));
+            float3 n = normalize(_GOGBuf2.Load(int3(p, 0)).xyz * 2 - 1);
+            nNew = n; sNew = g1.a;
+            float raw = _GOSnowDepth.Load(int3(p, 0));
+            bool rev = _GOSnowCam.w > 0.5;
+            if (rev ? raw <= 0 : raw >= 1) return float4(g0.rgb, 0);
+            float zn = _GOSnowClip.x, zf = _GOSnowClip.y;
+            float z = rev ? zn * zf / (raw * (zf - zn) + zn) : zn * zf / (zf - raw * (zf - zn));
+            float vx = (2 * (p.x + 0.5) / _GOSnowClip.z - 1) * _GOSnowRight.w;
+            float vy = _GOSnowRow0Up * (1 - 2 * (p.y + 0.5) / _GOSnowClip.w) * _GOSnowUp.w;
+            float3 w = _GOSnowCam.xyz + z * (_GOSnowFwd.xyz + vx * _GOSnowRight.xyz + vy * _GOSnowUp.xyz);
+
+            float up = smoothstep(0.35, 0.75, n.y);
+            if (up <= 0) return float4(g0.rgb, 0);
+            float open = InMap(w.xz) ? saturate((w.y - Top(w.xz) + 0.35) / 0.25) : (_GOSnowMap.w > 0.5 ? 1 : 0);   // no map: no fresh cover (safe)
+            float fresh = _GOSnowLevel.x * open * up;
+            // Snow already in the textures: bright and nearly grey (RT0 is albedo x 0.78 for the gamma dielectric).
+            float omr = 1 - max(g1.r, max(g1.g, g1.b));
+            float3 alb = omr > 0.02 ? g0.rgb / omr : 0;
+            float lum = dot(alb, float3(0.2126, 0.7152, 0.0722));
+            float chroma = max(alb.r, max(alb.g, alb.b)) - min(alb.r, min(alb.g, alb.b));
+            float textured = up * open * smoothstep(0.6, 0.75, lum) * (1 - smoothstep(0.08, 0.16, chroma));   // open: not a pale floor indoors
+            float snow = max(fresh, textured);
+            if (snow < 0.01) return float4(g0.rgb, 0);
+
+            // Bumps: the drift noise's slope.
+            float e = 0.05;
+            float d0 = Drift(w.xz), dx = Drift(w.xz + float2(e, 0)), dz = Drift(w.xz + float2(0, e));
+            float3 bump = float3(-(dx - d0) / e, 0, -(dz - d0) / e) * _GOSnowLevel.y;
+            // Grooves: the track map's slope, where its ground is this surface (not an overpass above a track).
+            float2 t0 = Track(w.xz);
+            float tw = _GOSnowTrackBox.w;
+            float match = 1 - saturate((abs(w.y - t0.y) - 0.4) / 0.3);
+            float tx = Track(w.xz + float2(tw, 0)).x, tz = Track(w.xz + float2(0, tw)).x;
+            float depth = t0.x * match;
+            float3 groove = float3((tx - t0.x) / tw, 0, (tz - t0.x) / tw) * match * _GOSnowLevel.z;   // a groove's walls face inward
+            nNew = normalize(n + snow * (bump + groove));
+            // Fresh cover: toward the snow's own albedo; packed snow a little darker.
+            float3 target = _GOSnowLook.rgb * omr;
+            float3 rgb = lerp(g0.rgb, target, fresh) * lerp(1, _GOSnowLevel.w, depth * snow);
+            sNew = lerp(g1.a, _GOSnowLook.a, fresh);
+            return float4(rgb, 1);
+        }
+        ENDCG
+
+        // 0: mask A (the new RT0, the flag)
+        Pass
+        {
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma target 5.0
+            float4 frag(v2f i) : SV_Target
+            {
+                float3 n; float s;
+                return Surface(int2(i.pos.xy), n, s);
+            }
+            ENDCG
+        }
+
+        // 1: mask B (the new normal and smoothness)
+        Pass
+        {
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma target 5.0
+            float4 frag(v2f i) : SV_Target
+            {
+                float3 n; float s;
+                Surface(int2(i.pos.xy), n, s);
+                return float4(n * 0.5 + 0.5, s);
+            }
+            ENDCG
+        }
+
+        // 2: RT3's ambient for the new surface
+        Pass
+        {
+            Blend One One
+            ColorMask RGB
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma target 5.0
+            float4 _GOSHAr, _GOSHAg, _GOSHAb, _GOSHBr, _GOSHBg, _GOSHBb, _GOSHC;
+            float4 frag(v2f i) : SV_Target
+            {
+                int2 p = int2(i.pos.xy);
+                float4 a = _GOSnowMaskA.Load(int3(p, 0));
+                if (a.a < 0.5) return 0;
+                float4 b = _GOSnowMaskB.Load(int3(p, 0));
+                float4 g0 = _GOGBuf0.Load(int3(p, 0));
+                float3 nOld = _GOGBuf2.Load(int3(p, 0)).xyz * 2 - 1;   // un-normalised, as the composes evaluate it
+                float3 nNew = b.rgb * 2 - 1;
+                float3 shOld = G(max(0, SH(nOld, _GOSHAr, _GOSHAg, _GOSHAb, _GOSHBr, _GOSHBg, _GOSHBb, _GOSHC)));
+                float3 shNew = G(max(0, SH(nNew, _GOSHAr, _GOSHAg, _GOSHAb, _GOSHBr, _GOSHBg, _GOSHBb, _GOSHC)));
+                return float4(g0.a * (a.rgb * shNew - g0.rgb * shOld), 0);
+            }
+            ENDCG
+        }
+
+        // 3: RT0
+        Pass
+        {
+            ColorMask RGB
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma target 5.0
+            float4 frag(v2f i) : SV_Target
+            {
+                float4 a = _GOSnowMaskA.Load(int3(int2(i.pos.xy), 0));
+                clip(a.a - 0.5);
+                return float4(a.rgb, 1);
+            }
+            ENDCG
+        }
+
+        // 4: RT1's smoothness
+        Pass
+        {
+            ColorMask A
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma target 5.0
+            float4 frag(v2f i) : SV_Target
+            {
+                int2 p = int2(i.pos.xy);
+                clip(_GOSnowMaskA.Load(int3(p, 0)).a - 0.5);
+                return float4(0, 0, 0, _GOSnowMaskB.Load(int3(p, 0)).a);
+            }
+            ENDCG
+        }
+
+        // 5: RT2's normal
+        Pass
+        {
+            ColorMask RGB
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma target 5.0
+            float4 frag(v2f i) : SV_Target
+            {
+                int2 p = int2(i.pos.xy);
+                clip(_GOSnowMaskA.Load(int3(p, 0)).a - 0.5);
+                return float4(_GOSnowMaskB.Load(int3(p, 0)).rgb, 1);
+            }
+            ENDCG
+        }
+
+        // 6: stamps into the track map: capsules from a to b, radius r, depth d (max blend).
+        Pass
+        {
+            BlendOp Max
+            Blend One One
+            CGPROGRAM
+            #pragma vertex vertStamp
+            #pragma fragment fragStamp
+            #pragma target 4.5
+            #define GO_SNOW_STAMPS 64
+            float4 _GOStampA[GO_SNOW_STAMPS];   // xyz from, w radius (m)
+            float4 _GOStampB[GO_SNOW_STAMPS];   // xyz to, w depth (0 to 1)
+            struct v2t { float4 pos : SV_POSITION; float2 w : TEXCOORD0; nointerpolation float4 a : TEXCOORD1; nointerpolation float4 b : TEXCOORD2; };
+            v2t vertStamp(uint vid : SV_VertexID)
+            {
+                uint s = vid / 6u, corner = vid % 6u;
+                float4 A = _GOStampA[s], B = _GOStampB[s];
+                float2 lo = min(A.xz, B.xz) - A.w, hi = max(A.xz, B.xz) + A.w;
+                uint cid = corner < 3u ? corner : corner == 3u ? 0u : corner == 4u ? 2u : 3u;
+                float2 q = float2(cid == 2u || cid == 3u ? hi.x : lo.x, cid == 1u || cid == 2u ? hi.y : lo.y);
+                v2t o;
+                float2 uv = (q - _GOSnowTrackBox.xy) / _GOSnowTrackBox.z;
+                o.pos = float4(uv * 2 - 1, 0.5, 1);
+                #if UNITY_UV_STARTS_AT_TOP
+                o.pos.y = -o.pos.y;
+                #endif
+                o.w = q; o.a = A; o.b = B;
+                return o;
+            }
+            float4 fragStamp(v2t i) : SV_Target
+            {
+                float2 ab = i.b.xz - i.a.xz;
+                float h = saturate(dot(i.w - i.a.xz, ab) / max(1e-6, dot(ab, ab)));
+                float d = length(i.w - (i.a.xz + h * ab));
+                float k = 1 - smoothstep(0.55, 1.0, d / i.a.w);   // a flat bottom, soft walls
+                clip(k - 0.01);
+                float y = lerp(i.a.y, i.b.y, h);
+                return float4(i.b.w * k, y + 1000, 0, 0);
+            }
+            ENDCG
+        }
+
+        // 7: refill while it snows: r x the factor
+        Pass
+        {
+            Blend DstColor Zero
+            ColorMask R
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            float _GOSnowRefill;
+            float4 frag(v2f i) : SV_Target { return float4(_GOSnowRefill, 1, 1, 1); }
+            ENDCG
+        }
+
+        // 8: the old map, re-centred: _GOSnowOld at the new texel's world place, nothing outside it
+        Pass
+        {
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            sampler2D _GOSnowOld;
+            float4 _GOSnowOldBox;   // the old map's box (xy low corner, z size)
+            float4 frag(v2f i) : SV_Target
+            {
+                // A pixel's row and the texture's row agree on both APIs (row 0 is the first in memory and v = 0).
+                float2 uvNew = i.pos.xy / (_GOSnowTrackBox.z / _GOSnowTrackBox.w);
+                float2 w = _GOSnowTrackBox.xy + uvNew * _GOSnowTrackBox.z;
+                float2 uv = (w - _GOSnowOldBox.xy) / _GOSnowOldBox.z;
+                if (any(uv <= 0) || any(uv >= 1)) return float4(0, 0, 0, 0);
+                return tex2Dlod(_GOSnowOld, float4(uv, 0, 0));
+            }
+            ENDCG
+        }
+    }
+}

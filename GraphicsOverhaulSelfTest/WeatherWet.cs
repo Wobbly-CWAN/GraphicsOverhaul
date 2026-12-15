@@ -62,29 +62,9 @@ namespace GraphicsOverhaulSelfTest
             yield return Wait(2f);
             hide.SetValue(_precip, true);
 
-            // (1) The rebuilt position against raycasts, both row orientations; the readback is tried both ways too.
-            W.GetField("Debug").SetValue(wet, true);
-            float best = -1f, bestRow = -1f; bool bestFlip = false;
-            foreach (float row in new[] { -1f, 1f })
-            {
-                W.GetField("Row0Up").SetValue(wet, row);
-                yield return null; yield return null; yield return null;
-                var mask = (RenderTexture)W.GetMethod("MaskOf").Invoke(wet, new object[] { Cam() });
-                if (!mask) { Info($"wx-wet: no mask (running {Running()})"); continue; }
-                var px = ReadRgba(mask);
-                foreach (bool flip in new[] { false, true })
-                {
-                    var r = Reconstruct(Cam(), px, mask.width, mask.height, flip);
-                    Info($"wx-wet rebuilt position, row 0 {(row > 0 ? "top" : "bottom")}, readback {(flip ? "flipped" : "direct")}: {r.Close} of {r.Count} within 6 cm ({r.Worst})");
-                    float share = r.Count > 0 ? (float)r.Close / r.Count : 0f;
-                    if (r.Count >= 12 && share > best) { best = share; bestRow = row; bestFlip = flip; }
-                }
-            }
-            W.GetField("Debug").SetValue(wet, false);
-            Check("wx-wet: the shader rebuilds world positions from the depth (70% of ground points within 6 cm of the raycasts)", best >= 0.7f,
-                  $"best {best:P0} with row 0 {(bestRow > 0 ? "top" : "bottom")}, readback {(bestFlip ? "flipped" : "direct")}");
-            W.GetField("Row0Up").SetValue(wet, bestRow);
-            Info($"wx-wet: Row0Up {bestRow}");
+            // (1) The rebuilt position against raycasts, both row orientations (the snow uses the same).
+            float bestRow = -1f;
+            yield return FindRow0(wet, Cam, r => bestRow = r);
 
             // (2) Forced 1 against 0: the pass runs, the open ground darkens.
             float dryMean = 0f, wetMean = 0f, changed = 0f;
@@ -149,6 +129,37 @@ namespace GraphicsOverhaulSelfTest
                 Check("wx-wet: after the rain it dries (the level falls)", d1 < d0, $"{d0:0.###} to {d1:0.###}");
             }
             Unpin();
+        }
+
+        /// <summary>The wetness's debug mask (frac of the world x and y as the shader rebuilds them) against raycasts, for both
+        /// row orientations and both readbacks; checks the best and sets the wetness's Row0Up to it.</summary>
+        private IEnumerator FindRow0(object wet, Func<Camera> Cam, Action<float> done)
+        {
+            var W = wet.GetType();
+            bool Running() => (bool)W.GetMethod("RunningOn").Invoke(wet, new object[] { Cam() });
+            W.GetField("Debug").SetValue(wet, true);
+            float best = -1f, bestRow = -1f; bool bestFlip = false;
+            foreach (float row in new[] { -1f, 1f })
+            {
+                W.GetField("Row0Up").SetValue(wet, row);
+                yield return null; yield return null; yield return null;
+                var mask = (RenderTexture)W.GetMethod("MaskOf").Invoke(wet, new object[] { Cam() });
+                if (!mask) { Info($"rows: no mask (running {Running()})"); continue; }
+                var px = ReadRgba(mask);
+                foreach (bool flip in new[] { false, true })
+                {
+                    var r = Reconstruct(Cam(), px, mask.width, mask.height, flip);
+                    Info($"rows: rebuilt position, row 0 {(row > 0 ? "top" : "bottom")}, readback {(flip ? "flipped" : "direct")}: {r.Close} of {r.Count} within 6 cm ({r.Worst})");
+                    float share = r.Count > 0 ? (float)r.Close / r.Count : 0f;
+                    if (r.Count >= 12 && share > best) { best = share; bestRow = row; bestFlip = flip; }
+                }
+            }
+            W.GetField("Debug").SetValue(wet, false);
+            Check("rows: the shader rebuilds world positions from the depth (70% of ground points within 6 cm of the raycasts)", best >= 0.7f,
+                  $"best {best:P0} with row 0 {(bestRow > 0 ? "top" : "bottom")}, readback {(bestFlip ? "flipped" : "direct")}");
+            W.GetField("Row0Up").SetValue(wet, bestRow);
+            Info($"rows: Row0Up {bestRow}");
+            done(bestRow);
         }
 
         /// <summary>Frames at forced levels 0 and 1 (time stopped): the lower third's mean brightness each, and the share of

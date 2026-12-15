@@ -93,7 +93,7 @@ Shader "Hidden/GraphicsOverhaul/Wet"
                     float openOut = saturate((w.y - topOut + 0.35) / 0.25);
                     open = lerp(openOut * 0.6, openUp, up);
                 }
-                else open = lerp(0.6, 1, up);
+                else open = _GOWetMap.w > 0.5 ? lerp(0.6, 1, up) : 0;   // past the map: outdoors; no map at all: nothing (safe)
                 float wet = _GOWetLevel.x * open * saturate(nrm.y + 1.2);   // undersides stay dry
                 // Puddles: flat open ground, a slow noise above a threshold that falls as the level rises.
                 float flat = saturate((nrm.y - 0.95) / 0.03);

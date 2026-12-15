@@ -53,8 +53,10 @@ namespace GraphicsOverhaul
         public bool PointLamps = false;
         public static int LampCount(PrecipQuality q) => q == PrecipQuality.Low ? 4 : q == PrecipQuality.Medium ? 8 : q == PrecipQuality.High ? 12 : q == PrecipQuality.Ultra ? 16 : 0;
         // Layers: the box's size (m) and its drops at Medium in heavy rain; the amount and the quality scale the count.
-        public float[] LayerBox = { 14f, 40f, 110f };
-        public int[] LayerDrops = { 6000, 9000, 9000 };
+        // Wider and denser after the owner's "still not enough particles, generator needs to be wider" (was 14, 40, 110 m with
+        // 6000, 9000, 9000): about five times the drops, the mid layer three times as dense.
+        public float[] LayerBox = { 16f, 50f, 160f };
+        public int[] LayerDrops = { 16000, 50000, 60000 };
         // The wind's eddies (Precip.shader's Eddies): their reach (m) in calm air, a rain storm and a blizzard, and their rate.
         // A blizzard's wind is gusty and swirls (the owner: "wind strength and direction isn't constant, they change a lot, and
         // you often get the effect of swirls"): the eddies move drops several metres off their line, and the wind's direction
@@ -142,20 +144,21 @@ namespace GraphicsOverhaul
             _after = ModCameras.OnAfterRender(mod, "precipitation", After, 5);
         }
 
-        public static float QualityScale(PrecipQuality q) => q == PrecipQuality.Low ? 0.35f : q == PrecipQuality.Medium ? 1f : q == PrecipQuality.High ? 1.6f : q == PrecipQuality.Ultra ? 2.5f : 0f;
+        public static float QualityScale(PrecipQuality q) => q == PrecipQuality.Low ? 0.35f : q == PrecipQuality.Medium ? 1f : q == PrecipQuality.High ? 1.5f : q == PrecipQuality.Ultra ? 2f : 0f;
 
         /// <summary>A camera's height map now (the self-test's): its box (x, z of the low corner, size, 1 when made) and texture.</summary>
         public (Vector4 Box, RenderTexture Map, int Splashes) HeightOf(Camera c) =>
             c && _views.TryGetValue(c, out var v) ? (v.MapReady ? v.MapBox : Vector4.zero, v.Height, v.Splashes) : (Vector4.zero, null, 0);
 
-        /// <summary>Whether a camera's height map should stay current even with nothing falling (the wetness, while it dries).</summary>
-        public Func<Camera, bool> KeepMap;
+        /// <summary>Who needs a camera's height map kept current even with nothing falling (the wetness while it dries, the
+        /// snow while it lies); any of them asking is enough.</summary>
+        public readonly List<Func<Camera, bool>> KeepMaps = new List<Func<Camera, bool>>();
 
         /// <summary>A camera's height map and its box (x, z of the low corner, size, 1), if it has one.</summary>
         internal bool MapOf(Camera c, out Texture map, out Vector4 box)
         {
             map = null; box = Vector4.zero;
-            if (!Active || _heightFailed || !c || !_views.TryGetValue(c, out var v) || !v.MapReady || !v.Height) return false;
+            if (_heightFailed || !c || !_views.TryGetValue(c, out var v) || !v.MapReady || !v.Height) return false;
             map = v.Height; box = v.MapBox;
             return true;
         }
@@ -174,13 +177,19 @@ namespace GraphicsOverhaul
             List<Camera> gone = null;
             foreach (var kv in _views) if (!kv.Key) (gone ??= new List<Camera>()).Add(kv.Key);
             if (gone != null) foreach (var c in gone) { Free(_views[c]); _views.Remove(c); }
-            if (!Active || !_sky.PrecipHeightShader) return;
-            // The height maps, outside any camera's render: for each camera where something falls or is about to.
+            if (_failed || _weather.Broken || !_sky.PrecipHeightShader) return;
+            // The height maps, outside any camera's render: for each camera where something falls or is about to, or where
+            // the wetness or the snow needs one (even with the drops at the game's own).
             foreach (var mc in ModCameras.All)
             {
                 var cam = mc.Camera;
-                if (!cam || !_views.TryGetValue(cam, out var v)) continue;
-                if (v.Amount <= 0f && v.Target <= 0f && !(KeepMap?.Invoke(cam) ?? false)) continue;
+                if (!cam) continue;
+                bool keep = false;
+                foreach (var k in KeepMaps) if (k(cam)) { keep = true; break; }
+                _views.TryGetValue(cam, out var v);
+                bool falling = Active && v != null && (v.Amount > 0f || v.Target > 0f);
+                if (!falling && !keep) continue;
+                if (v == null) _views[cam] = v = new View();   // a map only; the drops' buffer comes with the first draw
                 try { RenderHeight(cam, v); }
                 catch (Exception e)
                 {
@@ -289,9 +298,11 @@ namespace GraphicsOverhaul
         private void Draw(ModCamera c, Camera cam)
         {
             if (!_mat) _mat = new Material(_sky.PrecipShader) { hideFlags = HideFlags.HideAndDontSave };
-            if (!_views.TryGetValue(cam, out var v))
+            if (!_views.TryGetValue(cam, out var v)) _views[cam] = v = new View();
+            if (v.Cb == null)
             {
-                _views[cam] = v = new View { Cb = new CommandBuffer { name = "GraphicsOverhaul precipitation" }, Props = new MaterialPropertyBlock[3] };
+                v.Cb = new CommandBuffer { name = "GraphicsOverhaul precipitation" };
+                v.Props = new MaterialPropertyBlock[3];
                 for (int i = 0; i < 3; i++) v.Props[i] = new MaterialPropertyBlock();
                 cam.AddCommandBuffer(CameraEvent.AfterForwardAlpha, v.Cb);
             }
@@ -500,7 +511,7 @@ namespace GraphicsOverhaul
             _weather.GameShare = 1f;
             foreach (var kv in _views)
             {
-                if (kv.Key) kv.Key.RemoveCommandBuffer(CameraEvent.AfterForwardAlpha, kv.Value.Cb);
+                if (kv.Key && kv.Value.Cb != null) kv.Key.RemoveCommandBuffer(CameraEvent.AfterForwardAlpha, kv.Value.Cb);
                 Free(kv.Value);
             }
             _views.Clear();

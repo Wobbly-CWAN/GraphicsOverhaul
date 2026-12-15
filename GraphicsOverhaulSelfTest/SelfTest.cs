@@ -123,6 +123,7 @@ namespace GraphicsOverhaulSelfTest
                 case "light-g14": yield return Guard("light-g14", LightG14(), 400f); break;
                 case "wx-precip": yield return Guard("wx-precip", WxPrecip(), 900f); break;
                 case "wx-wet": yield return Guard("wx-wet", WxWet(), 700f); break;
+                case "wx-snow": yield return Guard("wx-snow", WxSnow(), 700f); break;
                 case "light-g6": yield return Guard("light-g6", LightG6(), 2400f); break;
                 case "light-t10": yield return Guard("light-t10", LightT10(), 1500f); break;
                 case "wx-probe": yield return Guard("wx-probe", WxProbe(), 600f); break;
