@@ -190,7 +190,7 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 float3 q = h * S + _GOPrecipDisp[g].xyz;
                 float T = _GOPrecipVel.w;
                 float3 moved = q + Eddies(q, _Time.y, S);
-                float3 back = vel * T + moved - (q - vel * T + Eddies(q - vel * T, _Time.y - T, S));
+                float3 back = moved - (q - vel * T + Eddies(q - vel * T, _Time.y - T, S));   // where it is, less where it was T ago
                 float3 p = _GOPrecipBox.xyz + frac((moved - _GOPrecipBox.xyz) / S) * S;
                 if (snow)
                 {

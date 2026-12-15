@@ -35,6 +35,7 @@ namespace GraphicsOverhaul
         private ConfigEntry<bool> _weatherSounds;
         private ConfigEntry<PrecipQuality> _precipQuality;
         private PrecipFeature _precip;
+        private OcclusionFeature _occ;
         private ConfigEntry<bool> _wetOn;
         private ConfigEntry<WetReflectionQuality> _wetReflQuality;
         private WetnessFeature _wet;
@@ -128,7 +129,8 @@ namespace GraphicsOverhaul
             _lampShadows = new LampShadows(this, Log, _lighting, _lampShadowQuality);
             _reach = new LightReach(this, Log, _lighting);
             _ssgi = new SsgiFeature(this, Log, _sky, _lighting, _ao, _ssgiQuality);
-            _precip = new PrecipFeature(this, Log, _sky, _clouds, _weather, _lighting, _precipQuality);
+            _occ = new OcclusionFeature(Log, _sky, _precipQuality);
+            _precip = new PrecipFeature(this, Log, _sky, _clouds, _weather, _lighting, _precipQuality, _occ);
             if (_lampShadows != null) _lampShadows.Precip = _precip;
             _wet = new WetnessFeature(this, Log, _sky, _lighting, _weather, _precip, _ao, _wetOn, _wetReflQuality);
             _snow = new SnowFeature(this, Log, _sky, _weather, _precip, _ao, _snowOn, _precipQuality);
@@ -181,6 +183,7 @@ namespace GraphicsOverhaul
             _meter?.Update();
             _lampShadows?.Update();
             _precip?.Update();
+            _occ?.Update();      // the height maps, for whoever asked (the drops, the wetness, the snow, the lamp guard)
             _wet?.Update();
             _snow?.Update();
         }
@@ -194,6 +197,7 @@ namespace GraphicsOverhaul
             _snow?.Dispose();
             _wet?.Dispose();
             _precip?.Dispose();
+            _occ?.Dispose();
             _bloom?.Dispose();
             _ssgi?.Dispose();
             _linear?.Dispose();

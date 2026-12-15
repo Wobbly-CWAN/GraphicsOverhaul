@@ -47,7 +47,9 @@ namespace GraphicsOverhaul
         public float RainOverHaze = 1.15f, SnowOverHaze = 1.3f;
         // The soft fade against what's behind (m): small for snow, so flakes near the ground don't fade before they land.
         public float RainSoft = 0.3f, SnowSoft = 0.05f;
-        public float StreakTime = 1f / 45f;                    // s: rain's shutter (the owner: "little streaks"; 1/30 drew 0.3 to 0.5 m lines)
+        // s: rain's shutter. Until 2026-12-16 the shader drew every streak at twice its shutter (an extra vel x T), so the look
+        // the owner approved as "little streaks" was 2/45 s; these keep it until W2b sets the shutter from physics.
+        public float StreakTime = 2f / 45f;
         public float RainAlpha = 0.6f, SnowAlpha = 0.9f;
         public float SnowFlutter = 0.12f;                      // m: the circle a flake flutters round its path
         public float WindCalm = 1.5f, WindLight = 3f, WindHeavy = 6f, WindStorm = 12f, WindBlizzard = 18f;   // m/s at the surface
@@ -90,24 +92,9 @@ namespace GraphicsOverhaul
         /// <summary>The snow's burst now (0 to 1) on the last camera drawn (the self-test's).</summary>
         public float BurstNow { get; private set; }
         public float StormVeer = 0.6f, StormGust = 0.45f;
-        // The top-down height map round each camera (roofs, bridges, trees keep the drops out; splashes land on it).
-        // Per level (Low to Ultra): the map's side (m) at a quarter metre a texel. Drops past it aren't kept out.
-        public float[] MapSizes = { 48f, 64f, 96f, 128f };
-        public float MapSnap = 4f, MapEvery = 0.5f, MapTexel = 0.25f;
-        // What the map leaves out: anything that has moved since it was first seen (cars being driven, knocked props) and the
-        // characters. The owner, on the dry rectangle under a moving police car: "it should only affect static cars that are
-        // not driving, not cars that are driving on the street". A body parked since the scene loaded keeps the ground under it
-        // dry (and snow-free); one that has moved never does, so no dry patch pops in when a car stops.
-        public bool MapSkipMovers = true;
-        public float MoverSpeed = 0.3f, MoverListEvery = 3f;
-        private readonly List<Rigidbody> _bodies = new List<Rigidbody>();
-        private readonly HashSet<Rigidbody> _moved = new HashSet<Rigidbody>();
-        private readonly Dictionary<Rigidbody, Renderer[]> _bodyRenderers = new Dictionary<Rigidbody, Renderer[]>();
-        private readonly List<Renderer> _hidden = new List<Renderer>();
-        private float _bodiesAt = -100f;
-        private int _charMask = -1;
-        /// <summary>The self-test's: the renderers the last map left out.</summary>
-        public int MapSkipped { get; private set; }
+        // The top-down height map is OcclusionFeature's (Occlusion.cs); these forward to it for the self-tests.
+        public int MapSkipped => _occ.MapSkipped;
+        public bool MapSkipMovers { get => _occ.MapSkipMovers; set => _occ.MapSkipMovers = value; }
         // Depth of field on the drops, as a lens focused on the player (the owner's snow reference: near flakes are soft discs):
         // the focus (m), the blur circle's diameter (pixels at 1 m, at 1080 rows), the least alpha share a blurred drop keeps,
         // the largest blur (pixels at 1080 rows).
@@ -115,7 +102,7 @@ namespace GraphicsOverhaul
         // Snowflakes (the owner: "a bit of randomness instead of perfect rectangles or squares"): the size spread (a factor of
         // 2^spread either way), the share of clumps and how much bigger, the outline's irregularity; and snow's own shutter,
         // shorter than rain's so flakes read as flakes, not streaks.
-        public float FlakeSpread = 0.8f, FlakeClumps = 0.06f, FlakeClumpSize = 2.5f, FlakeIrregular = 1f, SnowStreakTime = 1f / 200f;
+        public float FlakeSpread = 0.8f, FlakeClumps = 0.06f, FlakeClumpSize = 2.5f, FlakeIrregular = 1f, SnowStreakTime = 2f / 200f;
         // Rain's splashes: slots in a box round the camera (at Medium; x amount x the level), each showing for SplashLife.
         // An impact shows for SplashLife: a crown of sheets (CrownRadius, CrownHeight m, CrownLife s: real ones are 1 to 3 cm and
         // 10 to 20 ms, drawn bigger and slower to read), droplets thrown out at DropSpeedMin to DropSpeedMax m/s (30 to 70 degrees
@@ -150,15 +137,8 @@ namespace GraphicsOverhaul
             public bool FogSaved;
             public float FogStartWas, FogEndWas;
             public float Target;
-            public RenderTexture Height;
-            public Vector2 MapCenter;
-            public float MapAt = -100f;
-            public bool MapReady;
-            public Vector4 MapBox;
             public int Splashes;
         }
-        private Camera _heightCam;
-        private int _waterLayer = -2;
         private readonly Dictionary<Camera, View> _views = new Dictionary<Camera, View>();
         private readonly Vector3[] _dirs = { Vector3.up, new Vector3(1, 0, 0), new Vector3(-1, 0, 0), new Vector3(0, 0, 1), new Vector3(0, 0, -1) };
         private readonly Color[] _shOut = new Color[5];
@@ -173,9 +153,16 @@ namespace GraphicsOverhaul
 
         private readonly LightingFeature _lighting;
 
-        public PrecipFeature(BaseUnityPlugin mod, ManualLogSource log, SkyFeature sky, CloudsFeature clouds, WeatherFeature weather, LightingFeature lighting, ConfigEntry<PrecipQuality> quality)
+        private readonly OcclusionFeature _occ;
+        private readonly Func<Camera, bool> _keep;
+
+        public PrecipFeature(BaseUnityPlugin mod, ManualLogSource log, SkyFeature sky, CloudsFeature clouds, WeatherFeature weather, LightingFeature lighting, ConfigEntry<PrecipQuality> quality, OcclusionFeature occ)
         {
             _log = log;
+            _occ = occ;
+            // A map while something falls here or is about to (the drops' own buffer comes with the first draw).
+            _keep = c => Active && _views.TryGetValue(c, out var v) && (v.Amount > 0f || v.Target > 0f);
+            _occ.KeepMaps.Add(_keep);
             _lighting = lighting;
             _sky = sky;
             _clouds = clouds;
@@ -188,21 +175,18 @@ namespace GraphicsOverhaul
         public static float QualityScale(PrecipQuality q) => q == PrecipQuality.Low ? 0.35f : q == PrecipQuality.Medium ? 1f : q == PrecipQuality.High ? 1.5f : q == PrecipQuality.Ultra ? 2f : 0f;
 
         /// <summary>A camera's height map now (the self-test's): its box (x, z of the low corner, size, 1 when made) and texture.</summary>
-        public (Vector4 Box, RenderTexture Map, int Splashes) HeightOf(Camera c) =>
-            c && _views.TryGetValue(c, out var v) ? (v.MapReady ? v.MapBox : Vector4.zero, v.Height, v.Splashes) : (Vector4.zero, null, 0);
+        public (Vector4 Box, RenderTexture Map, int Splashes) HeightOf(Camera c)
+        {
+            var (box, map) = _occ.HeightOf(c);
+            return (box, map, c && _views.TryGetValue(c, out var v) ? v.Splashes : 0);
+        }
 
         /// <summary>Who needs a camera's height map kept current even with nothing falling (the wetness while it dries, the
         /// snow while it lies); any of them asking is enough.</summary>
-        public readonly List<Func<Camera, bool>> KeepMaps = new List<Func<Camera, bool>>();
+        public List<Func<Camera, bool>> KeepMaps => _occ.KeepMaps;
 
         /// <summary>A camera's height map and its box (x, z of the low corner, size, 1), if it has one.</summary>
-        internal bool MapOf(Camera c, out Texture map, out Vector4 box)
-        {
-            map = null; box = Vector4.zero;
-            if (_heightFailed || !c || !_views.TryGetValue(c, out var v) || !v.MapReady || !v.Height) return false;
-            map = v.Height; box = v.MapBox;
-            return true;
-        }
+        internal bool MapOf(Camera c, out Texture map, out Vector4 box) => _occ.MapOf(c, out map, out box);
 
         /// <summary>The amount a camera is heading for (the self-test's).</summary>
         public float TargetOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.Target : -1f;
@@ -218,145 +202,11 @@ namespace GraphicsOverhaul
             List<Camera> gone = null;
             foreach (var kv in _views) if (!kv.Key) (gone ??= new List<Camera>()).Add(kv.Key);
             if (gone != null) foreach (var c in gone) { Free(_views[c]); _views.Remove(c); }
-            if (_failed || _weather.Broken || !_sky.PrecipHeightShader) return;
-            // The height maps, outside any camera's render: for each camera where something falls or is about to, or where
-            // the wetness or the snow needs one (even with the drops at the game's own).
-            foreach (var mc in ModCameras.All)
-            {
-                var cam = mc.Camera;
-                if (!cam) continue;
-                bool keep = false;
-                foreach (var k in KeepMaps) if (k(cam)) { keep = true; break; }
-                _views.TryGetValue(cam, out var v);
-                bool falling = Active && v != null && (v.Amount > 0f || v.Target > 0f);
-                if (!falling && !keep) continue;
-                if (v == null) _views[cam] = v = new View();   // a map only; the drops' buffer comes with the first draw
-                try { RenderHeight(cam, v); }
-                catch (Exception e)
-                {
-                    _log.LogWarning($"Precipitation: the height map failed ({e.Message}); drops fall everywhere");
-                    v.MapReady = false;
-                    _heightFailed = true;
-                }
-            }
         }
-
-        private bool _heightFailed;
 
         private static void Free(View v)
         {
             v.Cb?.Release();
-            if (v.Height) { v.Height.Release(); UnityEngine.Object.Destroy(v.Height); }
-        }
-
-        /// <summary>Renders the opaque scene's heights from above round the camera (snapped, so the map doesn't swim), then
-        /// the Water layer's surfaces. Every MapEvery seconds, or when the snapped centre moves.</summary>
-        private void RenderHeight(Camera cam, View v)
-        {
-            if (_heightFailed) return;
-            var pos = cam.transform.position;
-            var center = new Vector2(Mathf.Round(pos.x / MapSnap) * MapSnap, Mathf.Round(pos.z / MapSnap) * MapSnap);
-            float now = Time.unscaledTime;
-            if (v.MapReady && center == v.MapCenter && now - v.MapAt < MapEvery) return;
-            float size = MapSizes[Mathf.Clamp((int)_quality.Value - 1, 0, MapSizes.Length - 1)];
-            int res = Mathf.ClosestPowerOfTwo(Mathf.RoundToInt(size / MapTexel));
-            size = res * MapTexel;
-            if (!v.Height || v.Height.width != res)
-            {
-                if (v.Height) { v.Height.Release(); UnityEngine.Object.Destroy(v.Height); }
-                v.Height = new RenderTexture(res, res, 16, RenderTextureFormat.RFloat)
-                {
-                    name = "GraphicsOverhaul precipitation height", filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp,
-                    hideFlags = HideFlags.HideAndDontSave,
-                };
-                v.Height.Create();
-            }
-            if (!_heightCam)
-            {
-                var go = new GameObject("GraphicsOverhaul precipitation height") { hideFlags = HideFlags.HideAndDontSave };
-                _heightCam = go.AddComponent<Camera>();
-                _heightCam.enabled = false;
-                _heightCam.orthographic = true;
-                _heightCam.aspect = 1f;
-                _heightCam.renderingPath = RenderingPath.Forward;
-                _heightCam.allowHDR = false;
-                _heightCam.allowMSAA = false;
-                _heightCam.useOcclusionCulling = false;
-                _heightCam.depthTextureMode = DepthTextureMode.None;
-            }
-            if (_waterLayer == -2) _waterLayer = LayerMask.NameToLayer("Water");
-            var hc = _heightCam;
-            hc.orthographicSize = 0.5f * size;
-            hc.transform.SetPositionAndRotation(new Vector3(center.x, pos.y + 300f, center.y), Quaternion.Euler(90f, 0f, 0f));
-            hc.nearClipPlane = 0.5f;
-            hc.farClipPlane = 1500f;
-            hc.clearFlags = CameraClearFlags.SolidColor;
-            hc.backgroundColor = Color.clear;   // 0: nothing there (the map stores height + 20000)
-            hc.cullingMask = cam.cullingMask;
-            hc.targetTexture = v.Height;
-            if (_charMask == -1)
-            {
-                _charMask = 0;
-                foreach (var ln in new[] { "Player", "Ragdoll", "Character" }) { int l = LayerMask.NameToLayer(ln); if (l >= 0) _charMask |= 1 << l; }
-            }
-            if (MapSkipMovers) hc.cullingMask &= ~_charMask;
-            float sd = QualitySettings.shadowDistance;
-            QualitySettings.shadowDistance = 0f;   // no shadow maps for this render
-            try
-            {
-                if (MapSkipMovers) HideMovers(now);
-                hc.RenderWithShader(_sky.PrecipHeightShader, "RenderType");
-                if (_waterLayer >= 0 && (cam.cullingMask & (1 << _waterLayer)) != 0)
-                {
-                    hc.clearFlags = CameraClearFlags.Nothing;
-                    hc.cullingMask = 1 << _waterLayer;
-                    hc.RenderWithShader(_sky.PrecipHeightShader, "");
-                }
-            }
-            finally
-            {
-                QualitySettings.shadowDistance = sd;
-                hc.targetTexture = null;
-                foreach (var r in _hidden) if (r) r.forceRenderingOff = false;
-                _hidden.Clear();
-            }
-            v.MapCenter = center;
-            v.MapAt = now;
-            v.MapReady = true;
-            v.MapBox = new Vector4(center.x - 0.5f * size, center.y - 0.5f * size, size, 1f);
-        }
-
-        /// <summary>Hides, for the map's render only, every non-kinematic body that has moved since it was first seen.</summary>
-        private void HideMovers(float now)
-        {
-            if (now - _bodiesAt > MoverListEvery)
-            {
-                _bodiesAt = now;
-                _bodies.Clear();
-                foreach (var rb in UnityEngine.Object.FindObjectsByType<Rigidbody>(FindObjectsInactive.Exclude, FindObjectsSortMode.None))
-                    if (!rb.isKinematic) _bodies.Add(rb);
-                if (_moved.Count > 4 * _bodies.Count + 500) _moved.RemoveWhere(b => !b);
-                if (_bodyRenderers.Count > 4 * _bodies.Count + 500)
-                {
-                    var dead = new List<Rigidbody>();
-                    foreach (var kv in _bodyRenderers) if (!kv.Key) dead.Add(kv.Key);
-                    foreach (var d in dead) _bodyRenderers.Remove(d);
-                }
-            }
-            float v2 = MoverSpeed * MoverSpeed;
-            MapSkipped = 0;
-            foreach (var rb in _bodies)
-            {
-                if (!rb) continue;
-                if (!_moved.Contains(rb))
-                {
-                    if (rb.IsSleeping() || rb.velocity.sqrMagnitude < v2) continue;
-                    _moved.Add(rb);
-                }
-                if (!_bodyRenderers.TryGetValue(rb, out var rs)) _bodyRenderers[rb] = rs = rb.GetComponentsInChildren<Renderer>();
-                foreach (var r in rs)
-                    if (r && r.enabled && !r.forceRenderingOff) { r.forceRenderingOff = true; _hidden.Add(r); MapSkipped++; }
-            }
         }
 
         private void Before(ModCamera c)
@@ -403,7 +253,8 @@ namespace GraphicsOverhaul
             // Indoors: the game's ambient areas (it does the same with its own rain). Elsewhere the height map keeps drops out of
             // buildings and from under roofs; the lighting's indoor flag (rays up hitting buildings, which a street between tall
             // buildings also passes) only stands in while there's no map.
-            bool noMap = !v.MapReady || _heightFailed;
+            bool haveMap = _occ.MapOf(cam, out var mapTex, out var mapBoxNow);
+            bool noMap = !haveMap;
             if (c.InAmbientTrigger || (noMap && _lighting != null && _lighting.InsideOf(cam) > 0.5f) || kind == Precip.None) target = 0f;
             v.Target = target;
             // A change of kind (into a snow area) fades out, then in.
@@ -465,8 +316,8 @@ namespace GraphicsOverhaul
             v.Cb.Clear();
             v.Drops = 0;
             v.Splashes = 0;
-            var map = v.MapReady && v.Height ? (Texture)v.Height : Texture2D.blackTexture;
-            var mapBox = v.MapReady && v.Height ? v.MapBox : Vector4.zero;
+            var map = haveMap ? mapTex : Texture2D.blackTexture;
+            var mapBox = haveMap ? mapBoxNow : Vector4.zero;
             var turb = new Vector4(eddy, EddyRate * (1f + 0.5f * v.Storm), snow ? EddyVertical : 0f, 1.7f);
             float scale = QualityScale(_quality.Value);
             float pixAt1 = 2f * Mathf.Tan(0.5f * cam.fieldOfView * Mathf.Deg2Rad) / Mathf.Max(1, cam.pixelHeight);
@@ -519,7 +370,7 @@ namespace GraphicsOverhaul
             }
             // Rain's splashes on the height map (snow just settles: it fades on the surface).
             int splashes = Mathf.RoundToInt(SplashSlots * scale * v.Amount);
-            if (!snow && v.MapReady && splashes > 0 && v.Kind == Precip.Rain)
+            if (!snow && haveMap && splashes > 0 && v.Kind == Precip.Rain)
             {
                 var p = v.Props[0];   // the near layer's: the same light, lamps, fog and map
                 var smid = pos + ahead * (SplashBox * BoxAhead);
@@ -607,7 +458,7 @@ namespace GraphicsOverhaul
             }
             _views.Clear();
             if (_mat) UnityEngine.Object.Destroy(_mat);
-            if (_heightCam) UnityEngine.Object.Destroy(_heightCam.gameObject);
+            _occ.KeepMaps.Remove(_keep);
         }
     }
 }
