@@ -66,6 +66,42 @@ float4 _GOLinLights;          // x the other lights' falloff (0, 1, 2 above), y 
                               // writes its terms, r falloff x cookie x shadow, g falloff, b cookie x shadow; the sun and moon 0),
                               // w the unshadowed point lights' scale (the game's indoor and decor lights: Lighting.PointScaleNow;
                               // the ones LampShadows shadows blend to x's physical scale by their shadow's strength)
+// The point lights' guard (LampShadows.cs; the owner: "i don't like lights popping in as i drive around the town"): every
+// point light at its physical scale, shadowed or not, so joining the shadowed set adds only the shadow. An unshadowed light
+// can't be stopped by walls, so the guard stands in: from the precipitation's top-down height map, a light under a roof lights
+// only pixels under the same roof (its top within a metre or so). w 0: no map here; then the game's scale as before.
+sampler2D _GOLampHeight;
+float4 _GOLampMap;            // xy the map's low corner (x, z), z its size, w 1 when there is one
+float _GOLampMapTexel;
+float GOLampTop(float2 xz)
+{
+    float2 uv = (xz - _GOLampMap.xy) / _GOLampMap.z;
+    if (any(uv <= 0) || any(uv >= 1)) return -1e4;
+    float res = _GOLampMap.z / max(1e-3, _GOLampMapTexel);
+    float2 t = uv * res - 0.5, i0 = floor(t), f = t - i0;
+    float2 c = (i0 + 0.5) / res; float d = 1 / res;
+    float h00 = max(tex2Dlod(_GOLampHeight, float4(c, 0, 0)).r - 20000, -1000);
+    float h10 = max(tex2Dlod(_GOLampHeight, float4(c + float2(d, 0), 0, 0)).r - 20000, -1000);
+    float h01 = max(tex2Dlod(_GOLampHeight, float4(c + float2(0, d), 0, 0)).r - 20000, -1000);
+    float h11 = max(tex2Dlod(_GOLampHeight, float4(c + float2(d, d), 0, 0)).r - 20000, -1000);
+    return lerp(lerp(h00, h10, f.x), lerp(h01, h11, f.x), f.y);
+}
+// -1: no answer (no map, or the light past it); else 0 to 1, how much of the light's physical scale reaches this pixel.
+float GOLampGuard(float3 wpos)
+{
+    if (_GOLampMap.w < 0.5) return -1;
+    float tl = GOLampTop(_LightPos.xz);
+    if (tl < -900) return -1;
+    float under = saturate((tl - _LightPos.y - 0.2) / 0.3);          // the light is under a roof
+    if (under <= 0) return 1;
+    float tp = GOLampTop(wpos.xz);
+    float covered = tp < -900 ? 0 : saturate((tp - wpos.y - 0.05) / 0.25);   // the pixel too
+    float same = tp < -900 ? 0 : 1 - saturate((abs(tp - tl) - 1.0) / 1.0);  // under the same roof
+    return lerp(1, covered * same, under);
+}
+float4 _GOLightReach;         // x a spot's range stretch, y a point's (LightReach.cs: the range is k times the game's while the
+                              // camera renders; the falloff stays the inverse square of the game's range, 1 / (1 + 25 d^2 / r^2),
+                              // under a smooth window at the stretched edge, so the light fades out instead of stopping)
 
 // The ratio for a point: its ray toward the light meets y = 0 where the map was marched from, so the same clouds.
 float CloudShadowRatio(float3 wpos)
@@ -156,8 +192,20 @@ float4 CalculateLinear (unity_v2f_deferred i)
         lc *= 1.0 + _GOShadowLightFwd.w * (CloudShadowRatio(wpos) - 1.0);
     lc *= cookie * shadow;
 #else
-    if (probe) return float4(falloff * cookie * shadow, falloff, cookie * shadow, 0);
     float mode = _GOLinLights.x;
+    #if defined (SPOT)
+    float reach = max(1, _GOLightReach.x);
+    #else
+    float reach = max(1, _GOLightReach.y);
+    #endif
+    if (reach > 1.001 && mode < 0.5)
+    {
+        // the owner: "headlights seem to have a distance cutoff beyond which the light is cut off. It should respect the
+        // inverse square law, not cut off suddenly"
+        float win = saturate(1 - d2r2 * d2r2);
+        falloff = win * win / (1 + 25 * d2r2 * reach * reach);
+    }
+    if (probe) return float4(falloff * cookie * shadow, falloff, cookie * shadow, 0);
     if (mode > 1.5)
     {
         float win = saturate(1 - d2r2 * d2r2);
@@ -168,9 +216,12 @@ float4 CalculateLinear (unity_v2f_deferred i)
     #if (defined (POINT) || defined (POINT_COOKIE)) && defined (SHADOWS_CUBE)
     // A point light the mod shadows (LampShadows.cs): its physical scale, blended in with its shadow's strength as it joins
     // the set (_LightShadowData.x is 1 - the strength), so it's never bright without its shadow.
-    lc *= lerp(_GOLinLights.w, _GOLinParams.x, saturate(1 - _LightShadowData.x)) * shadow;
+    float guard = GOLampGuard(wpos);
+    float unshadowed = guard < 0 ? _GOLinLights.w : _GOLinParams.x * guard;
+    lc *= lerp(unshadowed, _GOLinParams.x, saturate(1 - _LightShadowData.x)) * shadow;
     #elif defined (POINT) || defined (POINT_COOKIE)
-    lc *= _GOLinLights.w * shadow;
+    float guard = GOLampGuard(wpos);
+    lc *= (guard < 0 ? _GOLinLights.w : _GOLinParams.x * guard) * shadow;
     #else
     lc *= _GOLinParams.x * shadow;
     #endif

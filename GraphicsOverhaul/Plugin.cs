@@ -42,6 +42,7 @@ namespace GraphicsOverhaul
         private WeatherFeature _weather;
         private ConfigEntry<LampShadowQuality> _lampShadowQuality;
         private LampShadows _lampShadows;
+        private LightReach _reach;
 
         private void Awake()
         {
@@ -111,7 +112,9 @@ namespace GraphicsOverhaul
             _weather = new WeatherFeature(this, Log, _clouds, _weatherSounds);
             _lighting.SnowAt = p => _weather.GroundAt(p) == Precip.Snow;
             _lampShadows = new LampShadows(this, Log, _lighting, _lampShadowQuality);
+            _reach = new LightReach(this, Log, _lighting);
             _precip = new PrecipFeature(this, Log, _sky, _clouds, _weather, _lighting, _precipQuality);
+            if (_lampShadows != null) _lampShadows.Precip = _precip;
             _wet = new WetnessFeature(this, Log, _sky, _lighting, _weather, _precip, _ao, _wetOn);
             _snow = new SnowFeature(this, Log, _sky, _weather, _precip, _ao, _snowOn, _precipQuality);
             Log.LogInfo($"Graphics Overhaul {MyPluginInfo.PLUGIN_VERSION} on game {GameInfo.Version} ({GameInfo.Flavour}): sky {(_sky.Ready ? _skyMode.Value.ToString() : "off (no shaders)")}, " +
@@ -168,6 +171,7 @@ namespace GraphicsOverhaul
             _weather?.Dispose();
             _meter?.Dispose();
             _lampShadows?.Dispose();
+            _reach?.Dispose();
             _snow?.Dispose();
             _wet?.Dispose();
             _precip?.Dispose();

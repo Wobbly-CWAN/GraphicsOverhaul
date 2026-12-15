@@ -47,6 +47,13 @@ namespace GraphicsOverhaul
         public float ShadowBias = 0.01f, NormalBias = 0.1f;
         public bool TwoSided = true, ForceCasters = false;
         public float CasterMinSize = 1.5f;
+        /// <summary>The guard (DeferredShading.shader): every point light physical, the height map keeping an indoor light's
+        /// light under its own roof. Set by the plugin after the precipitation is made.</summary>
+        public PrecipFeature Precip;
+        public bool Guard = true;
+        private bool _keepAdded;
+        private static readonly int IdLampHeight = Shader.PropertyToID("_GOLampHeight"), IdLampMap = Shader.PropertyToID("_GOLampMap"),
+            IdLampTexel = Shader.PropertyToID("_GOLampMapTexel");
         private readonly Dictionary<MeshRenderer, ShadowCastingMode> _casterJudged = new Dictionary<MeshRenderer, ShadowCastingMode>();
         private readonly List<MeshRenderer> _casters = new List<MeshRenderer>();
         private float _castersListedAt = -100f;
@@ -74,6 +81,18 @@ namespace GraphicsOverhaul
         {
             var cam = c.Camera;
             int budget = Budget(_quality.Value);
+            if (Precip != null && !_keepAdded)
+            {
+                _keepAdded = true;
+                Precip.KeepMaps.Add(k => Guard && _lighting.Physical && _lighting.LinearOn(k));
+            }
+            if (Guard && Precip != null && cam && Precip.MapOf(cam, out var map, out var mbox))
+            {
+                Shader.SetGlobalTexture(IdLampHeight, map);
+                Shader.SetGlobalVector(IdLampMap, new Vector4(mbox.x, mbox.y, mbox.z, 1f));
+                Shader.SetGlobalFloat(IdLampTexel, mbox.z / Mathf.Max(1, map.width));
+            }
+            else Shader.SetGlobalVector(IdLampMap, Vector4.zero);
             if (!cam || !_lighting.Physical || !_lighting.LinearOn(cam))
             {
                 _fades.Remove(cam);

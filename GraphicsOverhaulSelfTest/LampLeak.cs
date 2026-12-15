@@ -32,7 +32,7 @@ namespace GraphicsOverhaulSelfTest
             var L = lamp.GetType();
             object Get(string f) => L.GetField(f).GetValue(lamp);
             void Set(string f, object v) => L.GetField(f).SetValue(lamp, v);
-            var was = new[] { "ShadowBias", "NormalBias", "TwoSided", "ForceCasters" }.ToDictionary(f => f, Get);
+            var was = new[] { "ShadowBias", "NormalBias", "TwoSided", "ForceCasters", "Guard" }.ToDictionary(f => f, Get);
             string lightWas = lightOn.GetSerializedValue(), qWas = q.GetSerializedValue();
             var lightsOff = new List<Light>();
             float ts0 = Time.timeScale;
@@ -41,7 +41,7 @@ namespace GraphicsOverhaulSelfTest
                 foreach (var l in lightsOff) if (l) l.enabled = true;
                 Time.timeScale = ts0;
                 foreach (var kv in was) Set(kv.Key, kv.Value);
-                LightSet("Physical", false); LightSet("Linear", false);
+                LightSet("Physical", false); LightSet("Linear", false); LightSet("PointLampsPhysical", false);
                 q.SetSerializedValue(qWas); lightOn.SetSerializedValue(lightWas);
                 Force(clouds, null);
             });
@@ -55,15 +55,20 @@ namespace GraphicsOverhaulSelfTest
                 IslandSpots[0], IslandSpots[1],
                 Over("village-close", new Vector3(293, 31, 10), 9f, new Vector3(240, 26, -40)),
             };
-            var variants = new (string Name, float Bias, float Normal, bool Two, bool Force)[]
+            // The shadows' variants with the guard off (as before it), then the guard: with no shadows at all (every point light
+            // physical, the height map keeping indoor light indoors), against every point light physical with no guard (the leak).
+            var variants = new (string Name, float Bias, float Normal, bool Two, bool Force, bool Guard, string Q, bool AllPhys)[]
             {
-                ("default", 0.05f, 0.4f, false, false),
-                ("bias", 0.01f, 0.1f, false, false),
-                ("two-sided", 0.05f, 0.4f, true, false),
-                ("both", 0.01f, 0.1f, true, false),
-                ("both+force", 0.01f, 0.1f, true, true),
+                ("default", 0.05f, 0.4f, false, false, false, "Ultra", false),
+                ("bias", 0.01f, 0.1f, false, false, false, "Ultra", false),
+                ("two-sided", 0.05f, 0.4f, true, false, false, "Ultra", false),
+                ("both", 0.01f, 0.1f, true, false, false, "Ultra", false),
+                ("both+force", 0.01f, 0.1f, true, true, false, "Ultra", false),
+                ("both+guard", 0.01f, 0.1f, true, false, true, "Ultra", false),
+                ("guard-only", 0.01f, 0.1f, true, false, true, "Off", false),
+                ("all-physical-unguarded", 0.01f, 0.1f, true, false, false, "Off", true),
             };
-            int better = 0, views2 = 0;
+            int better = 0, views2 = 0, guardBetter = 0;
             for (int v = 0; v < views.Length; v++)
             {
                 var view = views[v];
@@ -86,7 +91,8 @@ namespace GraphicsOverhaulSelfTest
                 var lit = new Dictionary<string, int>();
                 foreach (var va in variants)
                 {
-                    Set("ShadowBias", va.Bias); Set("NormalBias", va.Normal); Set("TwoSided", va.Two); Set("ForceCasters", va.Force);
+                    Set("ShadowBias", va.Bias); Set("NormalBias", va.Normal); Set("TwoSided", va.Two); Set("ForceCasters", va.Force); Set("Guard", va.Guard);
+                    q.SetSerializedValue(va.Q); LightSet("PointLampsPhysical", va.AllPhys);
                     yield return Wait(1.5f);   // the fade (0.4 s) and the lists
                     yield return G13Grab();
                     var lum = G13Lum(_g13Grab);
@@ -100,9 +106,11 @@ namespace GraphicsOverhaulSelfTest
                 }
                 views2++;
                 if (lit["both"] <= lit["default"]) better++;
-                Info($"lamp-leak {view.Name}: the fixes light {lit["default"] - lit["both"]} fewer pixels than the defaults ({lit["default"]} to {lit["both"]}); forcing the non-casters: {lit["both+force"]}");
+                Info($"lamp-leak {view.Name}: the fixes light {lit["default"] - lit["both"]} fewer pixels than the defaults ({lit["default"]} to {lit["both"]}); forcing the non-casters: {lit["both+force"]}; with the guard {lit["both+guard"]}; the guard alone {lit["guard-only"]} against {lit["all-physical-unguarded"]} unguarded");
+                if (lit["guard-only"] < lit["all-physical-unguarded"]) guardBetter++;
             }
             Check("lamp-leak: in every view the fixes light no more pixels than Unity's defaults", better == views2, $"{better}/{views2}");
+            Check("lamp-leak: in every view the guard alone lights fewer pixels than every point light physical with no guard", guardBetter == views2, $"{guardBetter}/{views2}");
             Time.timeScale = ts0;
             foreach (var kv in was) Set(kv.Key, kv.Value);
             Unpin();
