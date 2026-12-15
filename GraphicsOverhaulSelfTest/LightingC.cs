@@ -21,6 +21,8 @@ namespace GraphicsOverhaulSelfTest
     public partial class SelfTest
     {
         private Shader _dsCopy, _dsTest;
+        private Shader[] _lightShaders = new Shader[0];
+        private ComputeShader[] _lightComputes = new ComputeShader[0];
         private ComputeShader _gtao, _volCs;
 
         // T18: the gate the test shader reads, per camera
@@ -107,6 +109,7 @@ namespace GraphicsOverhaulSelfTest
                 _restore.Insert(0, () => bundle.Unload(true));
                 var shaders = bundle.LoadAllAssets<Shader>();
                 var computes = bundle.LoadAllAssets<ComputeShader>();
+                _lightShaders = shaders; _lightComputes = computes;
                 _dsCopy = shaders.FirstOrDefault(s => s.name == "Hidden/GraphicsOverhaul/DeferredShadingCopy");
                 _dsTest = shaders.FirstOrDefault(s => s.name == "Hidden/GraphicsOverhaul/DeferredShadingTest");
                 _gtao = computes.FirstOrDefault(c => c.name == "GOXeGTAO");

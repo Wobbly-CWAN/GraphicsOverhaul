@@ -8,6 +8,7 @@
 //   light-a     the lighting plan's run A: the hooks the lighting foundation rests on, at 1280x720 (Lighting.cs).
 //   light-a2    run A's water checks on open sea and the rain's thinning (Lighting.cs).
 //   light-c     the lighting plan's run C: bundle shaders in the deferred slot, XeGTAO, 3D textures (LightingC.cs).
+//   light-d     run C's second part: the shadow and reflection slots, the cascade copy, the mask, G-buffer copies (LightingD.cs).
 // Every change it makes is undone in Restore (and the runner puts the copy's saves back).
 using System;
 using System.Collections;
@@ -83,6 +84,7 @@ namespace GraphicsOverhaulSelfTest
                 case "light-a": yield return Guard("light-a", LightA(), 1700f); break;
                 case "light-a2": yield return Guard("light-a2", LightA2(), 900f); break;
                 case "light-c": yield return Guard("light-c", LightC(), 1500f); break;
+                case "light-d": yield return Guard("light-d", LightD(), 1500f); break;
                 case "explore":   // the owner plays: no checks, nothing touched; the run ends when the game is closed
                     Info("explore: free play with the mod on; close the game when done; F9 logs the view and saves a shot, F10 moves the sky on to its next mood");
                     float labelUntil = 0f;
