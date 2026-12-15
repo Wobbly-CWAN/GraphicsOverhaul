@@ -78,8 +78,12 @@ namespace GraphicsOverhaulSelfTest
             yield return Pin(street.Eye, street.Look);
             yield return SetTimeAndWait(250f);
             yield return Wait(20f);   // the ground soaks
+            var precip = ModField("_precip");
+            var cam1 = ModCameras.All.FirstOrDefault(c => c.LocalPlayerId == 0)?.Camera;
+            if (precip != null && cam1) Info($"gpu-profile: the drops before profiling: {precip.GetType().GetMethod("StateOf")?.Invoke(precip, new object[] { cam1 })}");
             GpuResult storm = null;
             yield return GpuProfile("street storm night, 1 camera", r => storm = r);
+            if (precip != null && cam1) Info($"gpu-profile: the drops after: {precip.GetType().GetMethod("StateOf")?.Invoke(precip, new object[] { cam1 })}");
             Check("gpu-profile: the storm's rain is timed", storm.Of("GraphicsOverhaul precipitation") > 0, $"{storm.Of("GraphicsOverhaul precipitation"):0.000} ms");
 
             // Two players.
