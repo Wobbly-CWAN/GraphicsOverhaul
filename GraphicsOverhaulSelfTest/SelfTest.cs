@@ -143,6 +143,7 @@ namespace GraphicsOverhaulSelfTest
                 case "wx-precip": yield return Guard("wx-precip", WxPrecip(), 900f); break;
                 case "wx-wet": yield return Guard("wx-wet", WxWet(), 1500f); break;
                 case "pass-order": yield return Guard("pass-order", PassOrderTest(), 600f); break;
+                case "refl-p0r": yield return Guard("refl-p0r", ReflP0r(), 1200f); break;
                 case "wx-snow": yield return Guard("wx-snow", WxSnow(), 1100f); break;
                 case "wx-state": yield return Guard("wx-state", WxStateMode(), 300f); break;
                 case "light-g6": yield return Guard("light-g6", LightG6(), 2400f); break;
