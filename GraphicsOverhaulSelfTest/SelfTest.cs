@@ -23,6 +23,7 @@ using ModdingToolkit.Testing;
 using UnityEngine;
 using UnityEngine.Rendering.PostProcessing;
 using UnityEngine.SceneManagement;
+using Lut = DigitalRuby.SimpleLUT.SimpleLUT;
 
 namespace GraphicsOverhaulSelfTest
 {
@@ -73,6 +74,15 @@ namespace GraphicsOverhaulSelfTest
         protected override IEnumerator WorldChecks()
         {
             Info($"mode {_mode.Value}");
+            // Every picture is judged against the game's neutral screen. The copies once carried brightness 0.227 from the
+            // owner's save, and the game applies it twice (the gameplay camera's SimpleLUT and the UI camera's copy), so
+            // every shot was brighter than the colours drawn. A copy whose settings aren't neutral fails the run here.
+            var luts = UnityEngine.Object.FindObjectsOfType<Lut>(true);
+            var off = luts.Where(l => Mathf.Abs(l.Brightness) > 1e-4f || Mathf.Abs(l.Contrast) > 1e-4f).ToList();
+            Check("screen: the game's brightness and contrast are neutral (0) on every SimpleLUT", luts.Length > 0 && off.Count == 0,
+                luts.Length == 0 ? "no SimpleLUT found" :
+                string.Join(", ", luts.Select(l => $"'{l.name}' brightness {l.Brightness:0.###} contrast {l.Contrast:0.###}")) +
+                (off.Count > 0 ? "; set both to 0 in the copy's Settings/Graphics.sav" : ""));
             switch (_mode.Value)
             {
                 case "probe": yield return Guard("probe", Probe(), 1100f); break;
