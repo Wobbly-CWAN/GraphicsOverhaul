@@ -35,7 +35,13 @@ namespace GraphicsOverhaul
         private const float FadeRate = 2f;
 
         // Tunables, picked from contact sheets (research.md section 3; how dark nights get is the owner's call 7).
-        public float SurfaceExposure = 0.18f;    // times the sky's exposure, for surfaces: the clear-noon sunlit white card near 0.92
+        // Calibrated on run light1b-b's lookup values (noon: sun 17.7, sky 0.79, exposure 1.5): the clear-noon white card 0.95 in
+        // the sun and 0.45 in the shade; then dusk comes out 0.78 and 0.37, overcast about 0.75, a storm about 0.5.
+        public float SurfaceExposure = 0.24f;    // times the sky's exposure, for surfaces
+        public float SkyLight = 2f;              // the sky's light on surfaces, times the lookup's: the sky shader's radiance is
+                                                 // tuned for display, a 22nd of the sun's; real skylight is about a 5th to an 8th
+        public float NightExposure = 2f;         // the surfaces' exposure at least this with the sun down (the sky's own drops to
+                                                 // 0.5 to keep the night sky dark); how dark nights get is the owner's call 7
         public float GroundAlbedo = 0.25f;       // the ground's mean reflectance, for the bounce from below
         public float GroundCap = 1f;             // the bounce from below at most this times the sky from above (a style limit)
         public float OvercastTransmit = 0.3f;    // the share of the clear light a full overcast lets through, as sky light
@@ -187,6 +193,7 @@ namespace GraphicsOverhaul
         {
             var sunDir = _sky.SunDir;
             float exposure = _sky.ExposureNow;
+            if (sunDir.y < 0f) exposure = Mathf.Max(exposure, NightExposure);   // continuous: at dusk the sky's is higher
             float dim = Mathf.Clamp01(Mathf.Max(_sky.Overcast, _sky.Storm));
             float sat = Mathf.Lerp(LightSaturation, 0.8f, Mathf.Clamp01(_sky.HazeAmount));
 
@@ -208,7 +215,7 @@ namespace GraphicsOverhaul
                 for (int j = 0; j < Az; j++)
                 {
                     float phi = (j + 0.5f) * dPhi;
-                    var L = Sample(phi / Mathf.PI * (LutW - 1), row);
+                    var L = Sample(phi / Mathf.PI * (LutW - 1), row) * SkyLight;
                     float dOmega = ce * dEl * dPhi;
                     var h = s * Mathf.Cos(phi);
                     var side = t * Mathf.Sin(phi);

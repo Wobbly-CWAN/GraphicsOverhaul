@@ -178,6 +178,24 @@ namespace GraphicsOverhaulSelfTest
                     $"ambient {on.Mode}, HDR {on.Hdr}, sun {C(on.SunCI)} against the model's {C(sunCard)}, probed frame {on.Frame}");
                 Check($"light-1b {name}: outside the camera's render the game's ambient mode is back", RenderSettings.ambientMode != AmbientMode.Custom, $"ambient {RenderSettings.ambientMode}");
                 yield return Shot($"{name}-b-sky-light");
+                // Call 7 (how dark nights get): the same night at two other surface exposures (the b shot is the default, 2).
+                if (name.EndsWith("-night"))
+                {
+                    var ne = lighting.GetType().GetField("NightExposure");
+                    float neWas = (float)ne.GetValue(lighting);
+                    try
+                    {
+                        foreach (var v in new[] { 1f, 4f })
+                        {
+                            ne.SetValue(lighting, v);
+                            yield return Wait(1f);
+                            yield return Hold($"{name}: NIGHT EXPOSURE {v}");
+                            Info($"light-1b {name} night exposure {v}: moon card {C(P("MoonCard"))}, sky above {C(P("AmbientUpCard"))}");
+                            yield return Shot($"{name}-c-night{v:0}");
+                        }
+                    }
+                    finally { ne.SetValue(lighting, neWas); }
+                }
             }
             finally
             {
