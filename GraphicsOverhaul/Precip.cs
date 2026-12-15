@@ -57,6 +57,9 @@ namespace GraphicsOverhaul
         // 6000, 9000, 9000): about five times the drops, the mid layer three times as dense.
         public float[] LayerBox = { 16f, 50f, 160f };
         public int[] LayerDrops = { 16000, 50000, 60000 };
+        /// <summary>How much of each box lies below the camera (the rest above): drops under the ground are culled, so a box
+        /// centred on the camera wasted half of them.</summary>
+        public float BoxBelow = 0.3f;
         // The wind's eddies (Precip.shader's Eddies): their reach (m) in calm air, a rain storm and a blizzard, and their rate.
         // A blizzard's wind is gusty and swirls (the owner: "wind strength and direction isn't constant, they change a lot, and
         // you often get the effect of swirls"): the eddies move drops several metres off their line, and the wind's direction
@@ -403,7 +406,7 @@ namespace GraphicsOverhaul
                 int n = Mathf.RoundToInt(LayerDrops[l] * (snow || l > 0 ? 1f : RainNearDrops) * scale * v.Amount);
                 if (n <= 0 || v.Kind == Precip.None) continue;
                 var p = v.Props[l];
-                p.SetVector("_GOPrecipBox", new Vector4(pos.x - S / 2f, pos.y - S / 2f, pos.z - S / 2f, S));
+                p.SetVector("_GOPrecipBox", new Vector4(pos.x - S / 2f, pos.y - S * BoxBelow, pos.z - S / 2f, S));
                 var disp = new Vector4[4];
                 for (int g = 0; g < 4; g++) { var d = v.Disp[l, g]; disp[g] = new Vector4(d.x, d.y, d.z, GroupSpeed[g]); }
                 p.SetVectorArray("_GOPrecipDisp", disp);
