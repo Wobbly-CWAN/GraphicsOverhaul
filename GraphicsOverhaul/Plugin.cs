@@ -37,6 +37,7 @@ namespace GraphicsOverhaul
         private PrecipFeature _precip;
         private OcclusionFeature _occ;
         private WeatherState _state;
+        private WeatherAir _air;
         private ConfigEntry<bool> _wetOn;
         private ConfigEntry<WetReflectionQuality> _wetReflQuality;
         private WetnessFeature _wet;
@@ -112,7 +113,9 @@ namespace GraphicsOverhaul
             ModSettings.AddPage(this, "Graphics Overhaul", BuildPage);
 
             _sky = new SkyFeature(this, Log, _skyMode);
-            _clouds = new CloudsFeature(this, Log, _sky, _cloudsOn, _cloudQuality);
+            _state = new WeatherState(Log);   // the weather that's here: everything below reads it
+            _sky.Weather = _state;
+            _clouds = new CloudsFeature(this, Log, _sky, _cloudsOn, _cloudQuality, _state);
             _lighting = new LightingFeature(this, Log, _sky, _lightingOn);
             _capture = new SkyCapture(Log, _sky, _clouds, _captureQuality);
             _lighting.Capture = _capture;
@@ -125,14 +128,15 @@ namespace GraphicsOverhaul
             _bloom = new BloomFeature(this, Log, _lighting, _bloomQuality);
             _meter = new ExposureMeter(this, Log, _sky, _lighting);
             _lighting.CameraScale = _meter.Scale;
-            _weather = new WeatherFeature(this, Log, _clouds, _weatherSounds);
+            _weather = new WeatherFeature(this, Log, _clouds, _state, _weatherSounds);
+            _state.Places = _weather;
+            _air = new WeatherAir(this, _state, () => _sky.Overhaul);   // the Air group's fog on each camera
             // Snow round the camera (the bounce off the ground): the field's kinds near it, else the game's rule at the point.
             _lighting.SnowAt = p => _occ != null ? _occ.Near(p, Precip.Snow, 60f) : _weather.GroundAt(p) == Precip.Snow;
             _lampShadows = new LampShadows(this, Log, _lighting, _lampShadowQuality);
             _reach = new LightReach(this, Log, _lighting);
             _ssgi = new SsgiFeature(this, Log, _sky, _lighting, _ao, _ssgiQuality);
             _occ = new OcclusionFeature(this, Log, _sky, _precipQuality);
-            _state = new WeatherState(_weather);
             _occ.KindAt = _state.KindAt;
             _precip = new PrecipFeature(this, Log, _sky, _clouds, _weather, _lighting, _precipQuality, _occ);
             if (_lampShadows != null) _lampShadows.Precip = _precip;
@@ -180,7 +184,8 @@ namespace GraphicsOverhaul
 
         private void Update()
         {
-            _clouds?.Update();   // first: the clouds set the sky's storminess
+            _state?.Update();    // first: the weather everything reads this frame
+            _clouds?.Update();   // the clouds set the sky's storminess
             _weather?.Update();  // the weather's sounds follow the clouds' mood
             _sky?.Update();
             _capture?.Update(_lightingOn.Value && _sky != null && _sky.Overhaul);   // after the clouds and sky: it draws them
@@ -201,6 +206,7 @@ namespace GraphicsOverhaul
         {
             PassOrder.Stop();
             _weather?.Dispose();
+            _air?.Dispose();
             _meter?.Dispose();
             _lampShadows?.Dispose();
             _reach?.Dispose();

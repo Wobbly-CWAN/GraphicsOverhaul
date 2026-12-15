@@ -138,12 +138,12 @@ namespace GraphicsOverhaul
         public Func<Vector3, bool> SnowNear;
         private bool SnowNearby(Vector3 p) => SnowNear != null ? SnowNear(p) : _weather != null && _weather.GroundAt(p) == Precip.Snow;
 
-        // How hard it snows in view (the cover grows with it; the shader keeps it to where snow lies).
-        private float SnowfallAt(Vector3 p) => _weather == null ? 0f : SnowNear != null ? (SnowNear(p) ? State.Amount : 0f) : State.SnowAt(p);   // indoors or in the jungle it still snows outside
+        // How hard it snows in view (the cover grows with it; the shader keeps it to where snow lies): indoors or in the jungle
+        // it still snows outside.
+        private float SnowfallAt(Vector3 p) => State == null || !State.Live ? 0f : SnowNear != null ? (SnowNear(p) ? State.Amount : 0f) : State.SnowAt(p);
 
-        private WeatherState _state;
-        /// <summary>The weather here (WeatherState.cs); the plugin sets it, else one over the game's weather.</summary>
-        public WeatherState State { get => _state ??= new WeatherState(_weather); set => _state = value; }
+        /// <summary>The weather here (WeatherState.cs); the plugin sets it.</summary>
+        public WeatherState State { get; set; }
 
         /// <summary>Every frame: the stamps of grounded wheels and feet near any camera.</summary>
         public void Update()

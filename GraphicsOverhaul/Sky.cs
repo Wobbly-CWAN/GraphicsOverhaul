@@ -152,8 +152,12 @@ namespace GraphicsOverhaul
             Shader.SetGlobalFloat(IdExposure, _exposure * r);
         }
         internal float SaturationNow => _saturation;
-        /// <summary>The weather's haze, 0 in clear air to 1 in thick fog or rain (from the game's fog distance).</summary>
+        /// <summary>The weather's haze, 0 in clear air to 1 in thick fog or rain: the weather state's Air group (the lighting
+        /// reads it here), else the game's fog fill.</summary>
         internal float HazeAmount => _haze;
+
+        /// <summary>The weather that's here (WeatherState.cs): its Air group owns the haze. The plugin sets it.</summary>
+        internal WeatherState Weather;
 
         public SkyFeature(BaseUnityPlugin mod, ManualLogSource log, ConfigEntry<SkyMode> mode)
         {
@@ -256,9 +260,9 @@ namespace GraphicsOverhaul
             }
             var sun = SunDirection();
             SunDir = sun;
-            // The weather: the game's fog distance as haze, 0 in clear air (fog from 2000 m) to 1 in thick fog or rain (200 m).
-            // The game eases its fog distance between weathers, so the haze eases too.
-            _haze = Mathf.Clamp01(_swapped.GetFloat(IdFogFill));
+            // The weather: haze, 0 in clear air (fog from 2000 m) to 1 in thick fog or rain (200 m). The weather state's Air group
+            // owns it (eased with the rest of the weather); without the state, the game's fog fill (from its eased fog distance).
+            _haze = Weather != null && Weather.Live ? Weather.Haze : Mathf.Clamp01(_swapped.GetFloat(IdFogFill));
             _saturation = Mathf.Lerp(Saturation, 0.7f, _haze);
             // Only the sun's height and the haze change the lookup (it's stored relative to the sun's azimuth). 0.001 is about
             // 0.06 degrees.

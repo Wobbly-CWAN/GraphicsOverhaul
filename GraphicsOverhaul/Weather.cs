@@ -1,6 +1,8 @@
-// Graphics Overhaul: the weather's sounds follow the drawn sky (lighting step 1f; D69, D71). The game switches its rain loop and
-// its storm sound at once when the weather changes, while the mod's clouds ease into the new weather over a minute or two; so
-// the mod holds the rain and storm sounds to what the sky shows, and thunder plays only with lightning a local camera can see.
+// Graphics Overhaul: the weather's sounds follow the weather that's here (lighting step 1f, D69, D71; weather-design.md 3.2b,
+// "Sound"). The game switches its rain loop and its storm sound at once when the weather changes; the mod's weather state
+// changes with inertia, so the sounds follow the state: FMOD's WeatherIntensity from its rain rate, IsStorm from its
+// storminess, the loops' level from both; thunder plays only with lightning a local camera can see, once the state's
+// lightning has built.
 //
 // TOOLKIT-GAP: the toolkit (0.4.3) has no weather or sound API (docs: graphics-overhaul.md, "Still needed", Weather). This file
 // is the mod's only use of game types: public members of Game.dll and Utils.dll (GameLibs, not publicized; strict-check), each
@@ -31,30 +33,31 @@ namespace GraphicsOverhaul
         // The game also writes "IsRaining" (WeatherSystem.cs:352), which no bank defines (run wx-probe-a): not held.
         internal const string ParamStorm = "IsStorm", ParamIntensity = "WeatherIntensity";
 
-        // The gates. Storm: on the drawn sky's storminess (storm moods draw 0.9 to 1, rain and showers at most 0.5, CloudMoods.cs).
-        // Precipitation: on how far the drawn sky has come toward the weather's own since the weather last changed.
-        public float StormFrom = 0.5f, StormTo = 0.85f;
-        public float PrecipFrom = 0.4f, PrecipTo = 0.8f;
+        /// <summary>Strikes a minute the state's lightning needs before a strike's thunder may sound (it builds with the storm).</summary>
+        public float LightningFrom = 0.5f;
         /// <summary>Heights above the strike's ground point tested for a view of the bolt, metres.</summary>
         public float[] BoltHeights = { 1f, 15f, 50f, 104f, 200f, 310f };   // the strike's forks hang 104 m and 310 m up
 
         private readonly ManualLogSource _log;
         private readonly CloudsFeature _clouds;
+        private readonly WeatherState _state;
         private readonly ConfigEntry<bool> _enabled;
         private bool _broken;
         private string _brokenWhy;
 
-        /// <summary>0 to 1: how far the storm sounds may come through (1: the game's own).</summary>
+        /// <summary>0 to 1: the state's storm (IsStorm) while the mod holds the sounds (1: the game's own).</summary>
         public float StormGate { get; private set; } = 1f;
-        /// <summary>0 to 1: how far the rain or snow sounds and particles may come through (1: the game's own).</summary>
+        /// <summary>0 to 1: how far rain or snow sounds come through (the rate up to 1 mm/h) while the mod holds them.</summary>
         public float PrecipGate { get; private set; } = 1f;
-        /// <summary>The mod holds the sounds to the drawn sky now (its clouds are drawn and the feature is on).</summary>
+        /// <summary>The mod holds the sounds to the weather state now (the feature is on and the state is live).</summary>
         public bool Gating { get; private set; }
         /// <summary>What the mod puts out: WeatherIntensity, and the share of the loops' volume and the particles' rate.</summary>
         public float Intensity { get; private set; }
         public float Volume { get; private set; } = 1f;
         public int Strikes { get; private set; }
         public int MutedHidden { get; private set; }
+        /// <summary>Strikes muted because the state's lightning hadn't built yet.</summary>
+        public int MutedEarly { get; private set; }
         public string LastStrike { get; private set; } = "";
         /// <summary>The share of the game's rain and snow particles kept (0 while the mod draws its own: Precip.cs).</summary>
         public float GameShare = 1f;
@@ -65,15 +68,6 @@ namespace GraphicsOverhaul
         public int RumblesMuted { get; private set; }
         public bool MuteRumbles = true;
 
-        // Progress toward the weather's sky, from the last change (of the game's weather, or of the drawn sky's kind): the
-        // drawn mood then and the values put out then.
-        private SkyWeather _weather;
-        private bool _hadWeather;
-        private CloudSky.Mood _from;
-        private float _fromIntensity, _fromVolume;
-        private object _gameData;           // the game's weather (its data object) at the last change
-        private bool _pending, _pendingSawUnmoved;   // the game's weather changed, the drawn sky's kind not yet
-        private float _pendingSince;
 
         // FMOD.
         private readonly Studio.EventDescription[] _loopDesc;
@@ -95,10 +89,11 @@ namespace GraphicsOverhaul
         private readonly Dictionary<ParticleSystem, float> _rates = new Dictionary<ParticleSystem, float>();
         private float _particlesAt = -1f, _particlesGate = -1f;
 
-        public WeatherFeature(BaseUnityPlugin mod, ManualLogSource log, CloudsFeature clouds, ConfigEntry<bool> enabled)
+        public WeatherFeature(BaseUnityPlugin mod, ManualLogSource log, CloudsFeature clouds, WeatherState state, ConfigEntry<bool> enabled)
         {
             _log = log;
             _clouds = clouds;
+            _state = state;
             _enabled = enabled;
             _loopDesc = new Studio.EventDescription[Loops.Length];
             _onStrike = OnStrike;
@@ -116,7 +111,7 @@ namespace GraphicsOverhaul
             try { Release(); } catch { }
         }
 
-        /// <summary>Every frame, after the clouds' update (it reads their mood).</summary>
+        /// <summary>Every frame, after the weather state's update.</summary>
         public void Update()
         {
             if (_broken) return;
@@ -124,7 +119,7 @@ namespace GraphicsOverhaul
             try { g = ReadGame(); }
             catch (Exception e) { Fail("the game's weather can't be read (a changed game?)", e); return; }
             bool on = _enabled.Value && g.Exists && ModCameras.All.Count > 0;
-            bool drawn = on && _clouds != null && _clouds.CanCapture;
+            bool drawn = on && _state != null && _state.Live && !_state.Broken;
             try { Subscribe(g); }
             catch (Exception e) { Fail("the strike event can't be followed", e); return; }
             if (!on)
@@ -157,62 +152,19 @@ namespace GraphicsOverhaul
                 StormGate = PrecipGate = 1f;
                 Intensity = _gameRain;
                 Volume = 1f;
-                _hadWeather = _pending = false;
                 return;
             }
-            float now = Time.unscaledTime;
-            var mood = _clouds.Mood;
-            if (!_hadWeather) { _hadWeather = true; _weather = _clouds.Weather; _gameData = g.Data; Restart(mood); }
-            if (!ReferenceEquals(g.Data, _gameData))
-            {
-                // The game's weather changed; its fog (which the clouds read) eases over its transition, so the drawn sky's
-                // kind follows a few seconds later. Nothing comes through until it does.
-                _gameData = g.Data;
-                _pending = true;
-                _pendingSawUnmoved = false;
-                _pendingSince = now;
-                Restart(mood);
-            }
-            if (_clouds.Weather != _weather) { _weather = _clouds.Weather; _pending = false; Restart(mood); }
-            if (_pending)
-            {
-                // Two weathers of one kind: the hold ends with the game's transition (its flag is stale on the first frame).
-                _pendingSawUnmoved |= !g.Moved;
-                if (g.Moved && (_pendingSawUnmoved || now - _pendingSince > 2f)) _pending = false;
-            }
-            StormGate = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(StormFrom, StormTo, mood.Storm));
-            float p = 0f;
-            if (!_pending)
-            {
-                var target = _clouds.MoodTarget;
-                float whole = Dist(_from, target), left = Dist(mood, target);
-                p = whole < 0.02f ? 1f : Mathf.Clamp01(1f - left / whole);
-            }
-            PrecipGate = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(PrecipFrom, PrecipTo, p));
             Outputs();
         }
 
-        /// <summary>Up: from where it was toward the game's, with the sky. Down: the game's at once (out of rain the game
-        /// stops the loop and the particles at once).</summary>
+        /// <summary>The state's: IsStorm its storm, WeatherIntensity from its rain rate, the loops' level up to 1 mm/h (and its
+        /// storm's gust layer on top, so the wind you hear follows the wind you see).</summary>
         private void Outputs()
         {
-            if (_gameRain <= _fromIntensity) _fromIntensity = _gameRain;
-            Intensity = Mathf.Lerp(_fromIntensity, _gameRain, PrecipGate);
-            Volume = Mathf.Lerp(_fromVolume, 1f, PrecipGate);
-        }
-
-        /// <summary>A change: what's put out now is the start, and progress counts from the drawn mood now.</summary>
-        private void Restart(CloudSky.Mood mood)
-        {
-            _from = mood;
-            _fromIntensity = Intensity;
-            _fromVolume = _gameRain > 0f ? Volume : 0f;   // nothing falling (clear to rain): from silence; else from the share now
-        }
-
-        private static float Dist(CloudSky.Mood a, CloudSky.Mood b)
-        {
-            float d = a.Density - b.Density, s = a.Storm - b.Storm, o = a.Overcast - b.Overcast, k = a.Dark - b.Dark;
-            return Mathf.Sqrt(d * d + s * s + o * o + k * k);
+            StormGate = _state.Storm;
+            PrecipGate = Mathf.Clamp01(_state.Rate / 1f);
+            Intensity = _state.Intensity;
+            Volume = PrecipGate;
         }
 
         // ---- the game's state ----
@@ -386,6 +338,13 @@ namespace GraphicsOverhaul
             {
                 Strikes++;
                 string where = $"({pos.x:0},{pos.y:0},{pos.z:0}) under {AtStrike(pos)}";
+                if (Gating && _state.Lightning < LightningFrom)
+                {
+                    // The game strikes from the first moment of its storm; the state's lightning builds with the storminess.
+                    MutedEarly++;
+                    LastStrike = $"muted at {where}: the storm's lightning hasn't built yet ({_state.Lightning:0.0} a minute), {StopNewStrikeSounds()} sound(s) stopped";
+                    return;
+                }
                 if (Visible(pos, out string who)) { LastStrike = $"heard at {where}, seen by {who}"; return; }
                 MutedHidden++;
                 int stopped = StopNewStrikeSounds();
@@ -474,7 +433,7 @@ namespace GraphicsOverhaul
             float storm = _gameStorm ? 1f : 0f, intensity = _gameRain;
             if (Gating)
             {
-                storm = _discreteStorm ? (StormGate >= 0.5f ? storm : 0f) : storm * StormGate;
+                storm = _discreteStorm ? Mathf.Round(StormGate) : StormGate;
                 intensity = _discreteIntensity ? Mathf.Round(Intensity) : Intensity;
             }
             else if (!_paramsOwned) return;
@@ -575,7 +534,7 @@ namespace GraphicsOverhaul
 
         private void ApplyParticles()
         {
-            float gate = (Gating ? Volume : 1f) * GameShare;
+            float gate = (Gating ? Mathf.Clamp01(_state.Amount / 0.35f) : 1f) * GameShare;
             if (Time.unscaledTime - _particlesAt > 1f) { _particlesAt = Time.unscaledTime; FindParticles(); _particlesGate = -1f; }
             if (Mathf.Abs(gate - _particlesGate) < 0.005f) return;
             _particlesGate = gate;
@@ -613,7 +572,6 @@ namespace GraphicsOverhaul
             Gating = false;
             StormGate = PrecipGate = 1f;
             Volume = 1f;
-            _hadWeather = _pending = false;
             _isRumble.Clear();   // sounds die with their banks; a handle can come back as another sound
             try
             {

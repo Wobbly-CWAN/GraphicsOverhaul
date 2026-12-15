@@ -3,10 +3,11 @@
 // particle box 20 m over the player (rain 300 or 700 drops a second, snow 400 flakes, GameplayCameraFX.cs); the mod turns its
 // rate to 0 (through the weather feature, which already owns it) and draws its own per camera: layers of drops in boxes that
 // wrap round the camera (Precip.shader), near and dense to far and sparse, so the view fills to the fog.
-// Per camera, the game's own rule decides rain or snow (the weather areas, Weather.At), and nothing falls indoors. The amount
-// follows the weather's intensity as the weather feature lets it through (held to the drawn sky); the storm's share follows its
-// storm gate. Wind: the clouds' direction, its surface speed by the weather (calm to a storm's), with gusts. In snow the storm
-// is a blizzard (D71): the strongest wind, and the fog closing in (a whiteout) on that camera.
+// Per camera, the game's own rule decides rain or snow (the weather areas, Weather.At), and nothing falls indoors. How hard it
+// falls, the storm, the wind with its gusts and the snow's swirl bursts are the weather state's (WeatherState.cs: one set of
+// numbers with inertia on the shared clock, so every player gets the same); per camera only the fades stay, under cover and
+// when the kind changes. In snow the storm is a blizzard (D71): the strongest wind, and the fog closing in (a whiteout) on that
+// camera.
 // Mechanics with physical defaults (D70); the look is tuned later.
 using System;
 using System.Collections.Generic;
@@ -52,9 +53,9 @@ namespace GraphicsOverhaul
         public float StreakTime = 2f / 45f;
         public float RainAlpha = 0.6f, SnowAlpha = 0.9f;
         public float SnowFlutter = 0.12f;                      // m: the circle a flake flutters round its path
-        public float WindCalm = 1.5f, WindLight = 3f, WindHeavy = 6f, WindStorm = 12f, WindBlizzard = 18f;   // m/s at the surface
-        public float Gust = 0.25f;                             // the gusts' share (more in a storm)
+        // The wind at the surface and its gusts are the weather state's (WeatherState.SurfaceWind, Gust).
         public float BlizzardFogEnd = 100f;                    // m: a blizzard's visibility (blizzard: 400 m or less; heavy 100 to 200)
+        /// <summary>s: the fade when the camera goes under cover or the kind changes (the amount itself has the state's inertia).</summary>
         public float EaseSeconds = 2f;
         // The lamps on the drops: the nearest spot lights (street lamps, car lights) whose reach comes within LampReach of the
         // camera, at most the level's count. Point lights are the game's indoor and decor lights (light-g11), whose light would
@@ -85,7 +86,8 @@ namespace GraphicsOverhaul
         public float EddyRainCalm = 0.05f, EddyRainStorm = 0.3f;
         // Snow swirls in bursts (the owner: "swirling shouldn't be on all the time, but only some times when it gets more
         // intense"): a slow irregular envelope (periods of about 25 to 130 s) passes a threshold now and then (in a blizzard
-        // more often), and then the wind picks up and the eddies swell; between bursts snow just drifts (EddyCalm).
+        // more often), and then the wind picks up and the eddies swell; between bursts snow just drifts (EddyCalm). The bursts
+        // are the weather state's (on the shared clock); their gust and eddies are applied here.
         public float EddySnowBurst = 1.2f, BurstGust = 0.4f;
         /// <summary>Rain's near layer has this many times the drops (the near streaks are what reads as rain).</summary>
         public float RainNearDrops = 2f;
@@ -94,7 +96,7 @@ namespace GraphicsOverhaul
         public float BurstNow { get; private set; }
         /// <summary>The swirl burst on this camera's last frame, 0 before it has drawn.</summary>
         public float BurstOf(Camera cam) => cam && _views.TryGetValue(cam, out var v) ? v.Burst : 0f;
-        public float StormVeer = 0.6f, StormGust = 0.45f;
+        public float StormVeer = 0.6f;
         // The top-down height map is OcclusionFeature's (Occlusion.cs); these forward to it for the self-tests.
         public int MapSkipped => _occ.MapSkipped;
         public bool MapSkipMovers { get => _occ.MapSkipMovers; set => _occ.MapSkipMovers = value; }
@@ -134,7 +136,7 @@ namespace GraphicsOverhaul
             public MaterialPropertyBlock[] Props;
             public Vector3[,] Disp = new Vector3[3, 4];
             public Precip Kind = Precip.None;
-            public float Amount, Storm, Heavy, Wind = -1f, LastTime = -1f;
+            public float Amount, Storm, Heavy, Wind = -1f, LastTime = -1f, Share;
             public int Drops;
             public float FogEnd = -1f;
             public bool FogSaved;
@@ -158,9 +160,8 @@ namespace GraphicsOverhaul
         private readonly LightingFeature _lighting;
 
         private readonly OcclusionFeature _occ;
-        private WeatherState _state;
-        /// <summary>The weather here (WeatherState.cs); the plugin sets it, else one over the game's weather.</summary>
-        public WeatherState State { get => _state ??= new WeatherState(_weather); set => _state = value; }
+        /// <summary>The weather here (WeatherState.cs); the plugin sets it.</summary>
+        public WeatherState State { get; set; }
         private readonly Func<Camera, bool> _keep;
 
         public PrecipFeature(BaseUnityPlugin mod, ManualLogSource log, SkyFeature sky, CloudsFeature clouds, WeatherFeature weather, LightingFeature lighting, ConfigEntry<PrecipQuality> quality, OcclusionFeature occ)
@@ -250,51 +251,47 @@ namespace GraphicsOverhaul
             float dt = v.LastTime < 0f ? 0f : Mathf.Clamp(now - v.LastTime, 0f, 0.25f);
             v.LastTime = now;
 
-            // What falls here and how much: the game's rule per place, the weather's intensity as let through.
+            // What falls here and how much: the game's rule per place, the weather state's amount (it has its own inertia).
             var pos = cam.transform.position;
             var st = State;
-            Precip kind = ForceKind == "rain" ? Precip.Rain : ForceKind == "snow" ? Precip.Snow : st.KindAt(pos);
-            float target = ForceAmount >= 0f ? ForceAmount : st.Amount;
-            float heavy = st.Heavy;
-            float storm = ForceStorm >= 0f ? ForceStorm : st.Storm;
+            bool live = st != null && st.Live;
+            Precip kind = ForceKind == "rain" ? Precip.Rain : ForceKind == "snow" ? Precip.Snow : live ? st.KindAt(pos) : Precip.None;
+            float amount = ForceAmount >= 0f ? ForceAmount : live ? st.Amount : 0f;
+            float heavy = ForceAmount >= 0f ? Mathf.Clamp01((ForceAmount - 0.35f) / 0.65f) : live ? st.Heavy : 0f;
+            float storm = ForceStorm >= 0f ? ForceStorm : live ? st.Storm : 0f;
             // Indoors: the game's ambient areas (it does the same with its own rain). Elsewhere the height map keeps drops out of
             // buildings and from under roofs; the lighting's indoor flag (rays up hitting buildings, which a street between tall
             // buildings also passes) only stands in while there's no map.
             bool haveMap = _occ.MapOf(cam, out var mapTex, out var mapBoxNow);
             bool noMap = !haveMap;
-            if (c.InAmbientTrigger || (noMap && _lighting != null && _lighting.InsideOf(cam) > 0.5f) || kind == Precip.None) target = 0f;
-            v.Target = target;
-            // A change of kind (into a snow area) fades out, then in.
+            bool covered = c.InAmbientTrigger || (noMap && _lighting != null && _lighting.InsideOf(cam) > 0.5f) || kind == Precip.None;
+            v.Target = covered ? 0f : amount;
+            // Kept per camera (weather-design.md 3.2b): the fade under cover, and a change of kind (into a snow area) fades out,
+            // then in.
+            float share = covered ? 0f : 1f;
             if (kind != v.Kind && kind != Precip.None)
             {
-                if (v.Amount > 0.01f) target = 0f;
+                if (v.Share > 0.01f) share = 0f;
                 else v.Kind = kind;
             }
-            float k = EaseSeconds > 0f ? dt / EaseSeconds : 1f;
-            v.Amount = Mathf.MoveTowards(v.Amount, target, k);
-            v.Storm = Mathf.MoveTowards(v.Storm, storm, k * 0.5f);
-            v.Heavy = Mathf.MoveTowards(v.Heavy, ForceAmount >= 0f ? Mathf.Clamp01((ForceAmount - 0.35f) / 0.65f) : heavy, k);
+            v.Share = Mathf.MoveTowards(v.Share, share, EaseSeconds > 0f ? dt / EaseSeconds : 1f);
+            v.Amount = amount * v.Share;
+            v.Storm = storm;
+            v.Heavy = heavy;
             bool snow = v.Kind == Precip.Snow;
 
-            // The wind: the clouds' direction, wandering in a storm, the surface speed by the weather, gusts.
-            var wd = _clouds != null ? _clouds.WindNow : Vector2.zero;
+            // The wind: the state's one wind (its direction aloft, its surface speed for what falls here), its gusts and the
+            // snow's bursts from the shared clock; a storm veers it quickly, a burst more.
+            var wd = live ? st.WindAloft : Vector2.zero;
             wd = wd.sqrMagnitude > 1e-6f ? wd.normalized : new Vector2(1f, 0f);
-            double tv = Time.timeAsDouble;
-            float veer = StormVeer * v.Storm * (snow ? 0.3f + 0.7f * v.Burst : 1f) * (float)(0.6 * Math.Sin(tv * 0.23 + 0.5) + 0.4 * Math.Sin(tv * 0.71 + 2.1));
+            float burst = snow && live ? st.Burst : 0f;
+            float veer = StormVeer * v.Storm * (snow ? 0.3f + 0.7f * burst : 1f) * (live ? st.Veer : 0f);
             wd = new Vector2(wd.x * Mathf.Cos(veer) - wd.y * Mathf.Sin(veer), wd.x * Mathf.Sin(veer) + wd.y * Mathf.Cos(veer));
-            float speed = v.Amount <= 0.01f ? WindCalm : Mathf.Lerp(WindLight, WindHeavy, v.Heavy);
-            speed = Mathf.Lerp(speed, snow ? WindBlizzard : WindStorm, v.Storm);
-            double t = Time.timeAsDouble;
-            float gust = 1f + (Gust + StormGust * v.Storm) * (float)(0.6 * Math.Sin(t * 0.37) * Math.Sin(t * 0.11 + 1.3) + 0.4 * Math.Sin(t * 1.7 + 0.4));
-            float slow = 0.5f + 0.5f * (float)(0.55 * Math.Sin(t * 0.11 + 0.3) + 0.3 * Math.Sin(t * 0.047 + 1.9) + 0.15 * Math.Sin(t * 0.23 + 4.1));
-            float th = Mathf.Lerp(0.82f, 0.55f, v.Storm);
-            float burst = snow ? Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(th, th + 0.15f, slow)) : 0f;
-            v.Burst = burst;   // this view's own: the veer above reads last frame's of this camera, not another's
+            v.Burst = burst;
             BurstNow = burst;
             float eddy = (snow ? Mathf.Lerp(EddyCalm, Mathf.Lerp(EddySnowBurst, EddyBlizzard, v.Storm), burst) : Mathf.Lerp(EddyRainCalm, EddyRainStorm, v.Storm)) * Mathf.Clamp01(v.Amount / 0.35f);
-            gust *= 1f + BurstGust * burst;
-            float windNow = speed * gust;
-            v.Wind = v.Wind < 0f ? windNow : Mathf.Lerp(v.Wind, windNow, 1f - Mathf.Exp(-dt / 0.8f));
+            float gust = (live ? st.Gust : 1f) * (1f + BurstGust * burst);
+            v.Wind = (live ? st.SurfaceWind(v.Kind) : 0f) * gust;
             float fall = snow ? SnowFall : Mathf.Lerp(RainFallLight, RainFallHeavy, v.Heavy);
             var vel = new Vector3(wd.x * v.Wind, -fall, wd.y * v.Wind);
 

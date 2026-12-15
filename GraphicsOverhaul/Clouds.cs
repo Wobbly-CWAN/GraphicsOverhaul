@@ -26,11 +26,11 @@ namespace GraphicsOverhaul
     }
 
     /// <summary>
-    /// The clouds (D64): 3D clouds built from spheres (PuffClouds.cs), their moods from the weather (CloudMoods.cs), drawn over the overhaul's sky in
-    /// each gameplay camera, with the game's own cloud cubemap left out for those cameras. Their mood (how many, how big,
-    /// storms, packed into an overcast) follows the weather, which the game's fog tells apart, and changes every half hour within
-    /// it. Only where the overhaul's sky is up; the main menu's camera isn't reached (the toolkit doesn't hook it), so it
-    /// keeps the game's clouds.
+    /// The clouds (D64): 3D clouds built from spheres (PuffClouds.cs), drawn over the overhaul's sky in each gameplay camera,
+    /// with the game's own cloud cubemap left out for those cameras. Their mood (how many, how big, storms, packed into an
+    /// overcast) and their wind are the weather state's cloud and wind groups (WeatherState.cs: the game's weather and its
+    /// mood, with inertia, on the shared clock, so every player gets the same sky). Only where the overhaul's sky is up; the
+    /// main menu's camera isn't reached (the toolkit doesn't hook it), so it keeps the game's clouds.
     /// </summary>
     internal sealed partial class CloudsFeature : IDisposable
     {
@@ -43,18 +43,13 @@ namespace GraphicsOverhaul
         private readonly ConfigEntry<CloudQuality> _quality;
         private readonly Material _composite, _puffMat;
         private readonly PuffRenderer _puffs;
-        private readonly CloudSky _moods = new CloudSky();
-        private CloudSky.Mood _lastMood;
-        private bool _hadMood;
-        // The game's weather last frame, and until when its last change still speeds the clouds up (unscaled seconds).
-        private SkyWeather _lastWeather;
-        private bool _hadWeather;
-        private float _weatherShiftUntil = -1f;
+        // The weather state: its cloud group is the mood, its wind the clouds' wind. Called _moods for the self-tests, which
+        // hold moods and pin its seed through it by name.
+        private readonly WeatherState _moods;
         private readonly Dictionary<Camera, View> _views = new Dictionary<Camera, View>();
         private readonly List<Camera> _dead = new List<Camera>();
         private readonly ModCameraHook _before, _after;
         private readonly Mesh _triangle;
-        private readonly double _clock0;
         private bool _active;
         private Material _cloudless;   // the sky material while a camera with our clouds draws it
 
@@ -80,23 +75,24 @@ namespace GraphicsOverhaul
         /// <summary>A mood to hold instead of the weather's (the self-test sets it).</summary>
         public CloudSky.Mood? Forced { get; set; }
 
-        /// <summary>Jumps to the current weather's mood instead of easing into it (the self-test, after it sets a weather).</summary>
+        /// <summary>Jumps every weather value to its goal (local: the self-test, after it sets a weather).</summary>
         public void Snap() => _moods.Snap();
 
-        /// <summary>The weather as last read from the game's fog.</summary>
-        public SkyWeather Weather { get; private set; }
+        /// <summary>The game's weather, as the weather state knows it (from its weather data, not its fog).</summary>
+        public SkyWeather Weather => _moods.Weather;
 
         /// <summary>The mood being drawn.</summary>
-        public CloudSky.Mood Mood => Forced ?? _moods.Current;
+        public CloudSky.Mood Mood => Forced ?? _moods.Clouds;
 
-        /// <summary>The mood the drawn one eases toward (the weather's; the forced one when forced).</summary>
-        public CloudSky.Mood MoodTarget => Forced ?? _moods.Toward;
+        /// <summary>The mood the drawn one is heading for (the state's goals; the forced one when forced).</summary>
+        public CloudSky.Mood MoodTarget => Forced ?? _moods.CloudsGoal;
 
-        /// <summary>The kind of sky the weather is heading for (a name, for logs and tests).</summary>
-        public string MoodKind => Forced != null ? "forced" : _moods.Target;
+        /// <summary>The weather's mood (a name, for logs and tests).</summary>
+        public string MoodKind => Forced != null ? "forced" : _moods.Mood;
 
-        /// <summary>Starts the blend into the next mood now and returns its kind (the self-test's explore, F10).</summary>
-        public string NextMood() => _moods.Next(_clock0 + Time.unscaledTimeAsDouble);
+        /// <summary>Holds the weather's next mood from now on and returns it (the self-test's explore, F10; a hold, since the
+        /// shared clock can't be moved).</summary>
+        public string NextMood() => _moods.Next();
 
         /// <summary>Sphere slots drawn for the last camera.</summary>
         public int Count => _puffs != null ? _puffs.Slots : 0;
@@ -104,15 +100,14 @@ namespace GraphicsOverhaul
         /// <summary>Main-thread time the clouds took last frame (field update and every camera's draws), milliseconds.</summary>
         public float CpuMs { get; private set; }
 
-        public CloudsFeature(BaseUnityPlugin mod, ManualLogSource log, SkyFeature sky, ConfigEntry<bool> enabled, ConfigEntry<CloudQuality> quality)
+        public CloudsFeature(BaseUnityPlugin mod, ManualLogSource log, SkyFeature sky, ConfigEntry<bool> enabled, ConfigEntry<CloudQuality> quality, WeatherState state)
         {
             _log = log;
             _sky = sky;
             _enabled = enabled;
             _quality = quality;
-            var rng = new System.Random();
-            _clock0 = rng.NextDouble() * 1e6;   // each session starts somewhere else in the moods
-            _moods.Seed = (uint)rng.Next();
+            _moods = state;
+            var rng = new System.Random();   // the cloud shapes' seed: still per session (weather-design.md 3.2b, "What 'the same' covers")
             ModConsole.Add(mod, "clouds", Usage, Command);
             if (!sky.Ready || !sky.CompositeShader || !sky.CompositeShader.isSupported || !sky.PuffShader || !sky.PuffShader.isSupported
                 || !sky.PuffTrace || !SystemInfo.supportsComputeShaders)
@@ -139,20 +134,6 @@ namespace GraphicsOverhaul
 
         public bool Ready => _puffs != null;
 
-        /// <summary>The weather from the game's fog. Fog ends at 2000 m in clear weather, 800 in light fog, 200 in heavy
-        /// fog and light rain, 150 in a thunderstorm; at 200, rain's fog is the grey-blue one, fog's a saturated blue.
-        /// Holiday weathers (snow) read as rain or fog by the same rule. Between weathers the game eases its fog distance,
-        /// so the reading passes through the ones between; the moods ease over a minute.</summary>
-        internal static SkyWeather Classify(float fogEnd, Color fog)
-        {
-            if (fogEnd >= 1400f) return SkyWeather.Clear;
-            if (fogEnd >= 500f) return SkyWeather.LightFog;
-            if (fogEnd < 175f) return SkyWeather.Storm;
-            float max = Mathf.Max(fog.r, Mathf.Max(fog.g, fog.b)), min = Mathf.Min(fog.r, Mathf.Min(fog.g, fog.b));
-            float saturation = max > 1e-3f ? (max - min) / max : 0f;
-            return saturation < 0.4f ? SkyWeather.Rain : SkyWeather.HeavyFog;
-        }
-
         /// <summary>Called every frame from the plugin's Update, before the sky's (it sets the sky's storminess).</summary>
         public void Update()
         {
@@ -169,28 +150,18 @@ namespace GraphicsOverhaul
                 CpuMs = 0f;
                 return;
             }
-            Weather = Classify(RenderSettings.fogEndDistance, _sky.GameFog);
-            _moods.Update(Weather, _clock0 + Time.unscaledTimeAsDouble, Time.unscaledDeltaTime);
             var mood = Mood;
             _sky.Overcast = mood.Overcast;   // the sky sets the global and greys its haze
             _sky.Storm = mood.Storm;
-            // How fast the sky is changing (a whole change of weather eases over about a minute): the clouds evolve
-            // faster while it does (owner).
+            // The clouds evolve faster while the weather changes (owner): from how fast the state's cloud values move, after a
+            // change of the game's weather only (not a mood drifting within one).
             float dt = Time.deltaTime;
-            float moved = Mathf.Abs(mood.Density - _lastMood.Density) + Mathf.Abs(mood.Storm - _lastMood.Storm)
-                        + Mathf.Abs(mood.Overcast - _lastMood.Overcast) + 0.5f * Mathf.Abs(mood.Size - _lastMood.Size)
-                        + 0.5f * Mathf.Abs(mood.Height - _lastMood.Height);
-            float change = dt > 1e-4f && _hadMood ? Mathf.Min(moved / dt * _moods.Ease, 2f) : 0f;
-            _lastMood = mood;
-            _hadMood = true;
-            // Only a change of the game's weather speeds them up, not the slow drift between moods within one
-            // weather (owner). The mood eases over a minute, so the speed-up gets about three.
-            if (_hadWeather && Weather != _lastWeather) _weatherShiftUntil = Time.unscaledTime + 3f * _moods.Ease;
-            _lastWeather = Weather;
-            _hadWeather = true;
-            if (Time.unscaledTime > _weatherShiftUntil) change = 0f;
+            float change = Forced != null ? 0f : Mathf.Min(_moods.CloudChange, 2f);
             _puffs.SetMood(mood.Density, mood.Size, mood.Height, mood.Storm, mood.Overcast, mood.Dark, mood.Wind);
-            _puffs.Advance(dt, _clock0 + Time.timeAsDouble, change);
+            // The wind: the state's (it has its own inertia, so it's taken as it is); a forced mood's speed along its direction.
+            var wind = _moods.WindAloft;
+            if (Forced != null) wind = (wind.sqrMagnitude > 1e-6f ? wind.normalized : new Vector2(1f, 0f)) * mood.Wind;
+            _puffs.Advance(dt, wind, change);
             CpuMs = (float)sw.Elapsed.TotalMilliseconds + draws;
             Report();
         }

@@ -165,6 +165,22 @@ namespace GraphicsOverhaul
             PhasePuff += PuffEvolve * EvolveBoost * (1f + 0.5f * Storm) * dt;
         }
 
+        /// <summary>
+        /// Moves the field on by dt seconds with a wind given from outside (the game's weather state, which has its own inertia
+        /// and its gusts on the shared clock, so it's used as it is: no wander or easing here). change as in the other overload.
+        /// </summary>
+        public void Advance(float dt, Vector2 wind, float change)
+        {
+            dt = Mathf.Clamp(dt, 0f, 0.25f);   // a hitch or a load doesn't fling the clouds
+            WindNow = wind;
+            _advanced = true;
+            float boost = 1f + 1.5f * Mathf.SmoothStep(0f, 1f, Mathf.Clamp01((change - 0.05f) / 0.35f));
+            EvolveBoost = Mathf.Lerp(EvolveBoost, boost, 1f - Mathf.Exp(-dt / 8f));
+            Drift += WindNow * dt;
+            PhaseBig += Evolve * EvolveBoost * dt;
+            PhasePuff += PuffEvolve * EvolveBoost * (1f + 0.5f * Storm) * dt;
+        }
+
         /// <summary>Look-dev and reproductions: the field as it stands after clock seconds of a steady Wind and evolution.</summary>
         public void SetClock(float clock)
         {

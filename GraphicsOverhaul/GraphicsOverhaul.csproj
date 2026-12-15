@@ -26,8 +26,9 @@
   </ItemGroup>
 
   <!-- The game's Post Processing v2 assembly, compile-time only, for building PostProcessProfiles, and FMOD's (third-party)
-       for the weather's sounds. Everything game-specific goes through the toolkit, except Weather.cs (TOOLKIT-GAP: the toolkit
-       has no weather or sound API), which reads public members of Game and Utils only. The GameLibs copy is publicized
+       for the weather's sounds. Everything game-specific goes through the toolkit, except Weather.cs and WeatherState.cs
+       (TOOLKIT-GAP: the toolkit has no weather, sound or network-clock API), which read public members of Game, Utils and
+       HawkNetworking only (and three private fields of WeatherSystem by reflection). The GameLibs copy is publicized
        without IgnoresAccessChecksTo, so a private member would compile and fail at JIT time: strict-check-mod.sh catches it.
        RefCheck covers these calls on every build. -->
   <ItemGroup Condition="'$(WobblyLifeDir)' == ''">
@@ -38,6 +39,7 @@
     <Reference Include="FMODUnity" HintPath="$(PkgWobblyLife_GameLibs)/lib/FMODUnity.dll" Private="false" />
     <Reference Include="Game" HintPath="$(PkgWobblyLife_GameLibs)/lib/Game.dll" Private="false" />
     <Reference Include="Utils" HintPath="$(PkgWobblyLife_GameLibs)/lib/Utils.dll" Private="false" />
+    <Reference Include="HawkNetworking" HintPath="$(PkgWobblyLife_GameLibs)/lib/HawkNetworking.dll" Private="false" />
   </ItemGroup>
   <!-- Or a local install: -p:WobblyLifeDir="C:\path\to\Wobbly Life" (not publicized: only public members compile). -->
   <ItemGroup Condition="'$(WobblyLifeDir)' != ''">
@@ -45,6 +47,7 @@
     <Reference Include="FMODUnity" HintPath="$(WobblyLifeDir)/Wobbly Life_Data/Managed/FMODUnity.dll" Private="false" />
     <Reference Include="Game" HintPath="$(WobblyLifeDir)/Wobbly Life_Data/Managed/Game.dll" Private="false" />
     <Reference Include="Utils" HintPath="$(WobblyLifeDir)/Wobbly Life_Data/Managed/Utils.dll" Private="false" />
+    <Reference Include="HawkNetworking" HintPath="$(WobblyLifeDir)/Wobbly Life_Data/Managed/HawkNetworking.dll" Private="false" />
   </ItemGroup>
 
   <!-- The shader bundle, built from Shaders/ with Unity 2022.3.62f2 (the game's version) by tools/build-shaders.sh. CI can't

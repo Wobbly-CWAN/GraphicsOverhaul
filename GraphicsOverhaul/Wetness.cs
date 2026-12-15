@@ -141,15 +141,15 @@ namespace GraphicsOverhaul
         public RenderTexture MaskOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.Mask : null;
 
         /// <summary>How hard it rains where the camera is, 0 to 1 (light rain 0.35); indoors too (it rains outside).</summary>
-        private float RainAt(Vector3 p) => _weather == null ? 0f : RainNear != null ? (RainNear(p) ? State.Amount : 0f) : State.RainAt(p);   // on the snow by the jungle it still rains there
+        // How hard it rains in view (the shader keeps the wet to where rain lies): on the snow by the jungle it still rains there.
+        private float RainAt(Vector3 p) => State == null || !State.Live ? 0f : RainNear != null ? (RainNear(p) ? State.Amount : 0f) : State.RainAt(p);
 
         /// <summary>Whether rain lies anywhere in view of a point (the occlusion field's weather volumes; the plugin sets it). The
         /// shader keeps the wet to where rain lies, per texel.</summary>
         public Func<Vector3, bool> RainNear;
 
-        private WeatherState _state;
-        /// <summary>The weather here (WeatherState.cs); the plugin sets it, else one over the game's weather.</summary>
-        public WeatherState State { get => _state ??= new WeatherState(_weather); set => _state = value; }
+        /// <summary>The weather here (WeatherState.cs); the plugin sets it.</summary>
+        public WeatherState State { get; set; }
 
         private void Before(ModCamera c)
         {
