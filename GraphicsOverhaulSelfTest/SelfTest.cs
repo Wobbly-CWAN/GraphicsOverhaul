@@ -11,6 +11,8 @@
 //   light-d     run C's second part: the shadow and reflection slots, the cascade copy, the mask, G-buffer copies (LightingD.cs).
 //   light-t7    T7: a per-pass GPU timer through D3D11 timestamp queries from C#, staged and self-checked (LightingT7.cs).
 //   light-t10   T10: the interior gate in seven interiors, special scenes loaded as a solo host (LightingT10.cs).
+//   gi-b        run B for the baked GI: motion vectors, the top-down capture, settle times, a probe's G-buffer cube, the
+//               emission-only RT3, the content hash's inputs (GiB.cs). At 1280x720, as the light-* modes.
 // Every change it makes is undone in Restore (and the runner puts the copy's saves back).
 using System;
 using System.Collections;
@@ -43,7 +45,7 @@ namespace GraphicsOverhaulSelfTest
         {
             _mode = Config.Bind("SelfTest", "Mode", "probe", "probe, rig-island, rig-space, rig-arcade or sky");
             _traceScale = Config.Bind("SelfTest", "TraceScale", 0f, "judge: force the sphere trace's scale (0.5 runs the edge re-trace on a small window); 0 keeps the mod's");
-            if (_mode.Value.StartsWith("light", StringComparison.Ordinal))
+            if (_mode.Value.StartsWith("light", StringComparison.Ordinal) || _mode.Value.StartsWith("gi-", StringComparison.Ordinal))
             {
                 // Lighting runs stay at 1280x720 (the GPU is the owner's desktop's): after the game applies its saved resolution,
                 // and once now in case it already has. The copy's Graphics.sav isn't touched.
@@ -53,6 +55,7 @@ namespace GraphicsOverhaulSelfTest
             }
             ModCameras.Added += c => Info($"camera added: id {c.LocalPlayerId}, layer {LayerMask.LayerToName(c.PlayerLayer)}, ModWorld.Kind {ModWorld.Kind}, active scene '{SceneManager.GetActiveScene().name}', in ambient trigger {c.InAmbientTrigger}");
             ModCameras.Removed += c => Info($"camera removed: id {c.LocalPlayerId}, ModWorld.Kind {ModWorld.Kind}");
+            ModWorld.Loaded += k => _giWorldAt = Time.realtimeSinceStartup;   // gi-b's settle time (P5)
             ModWorld.Loaded += k => Info($"world loaded: {k}, active scene '{SceneManager.GetActiveScene().name}', cameras All {ModCameras.All.Count} Count {ModCameras.Count}");
         }
 
@@ -129,6 +132,7 @@ namespace GraphicsOverhaulSelfTest
                 case "wx-snow": yield return Guard("wx-snow", WxSnow(), 1100f); break;
                 case "light-g6": yield return Guard("light-g6", LightG6(), 2400f); break;
                 case "light-t10": yield return Guard("light-t10", LightT10(), 1500f); break;
+                case "gi-b": yield return Guard("gi-b", GiB(), 1500f); break;
                 case "wx-probe": yield return Guard("wx-probe", WxProbe(), 600f); break;
                 case "wx-sound": yield return Guard("wx-sound", WxSound(), 900f); break;
                 case "walk": yield return Walk(); break;   // the owner plays, stepping through scenarios (Walk.cs)
