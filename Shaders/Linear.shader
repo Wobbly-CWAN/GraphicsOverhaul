@@ -10,6 +10,9 @@
 //   RT1 decoded from sRGB (the gamma dielectric 0.2209 is 0.04). SHlin is the sky's light in the curve's units (a white card
 //   under irradiance E shows (1 - exp(-x))^(1/2.2) with x = E/pi x exposure, 1b's construction). The emission, first form:
 //   the linear light whose encode is the game's emission colour (its look kept when alone; physical units come later).
+//   Step 3a: above white (an HDR emitter, the game's colour x a multiplier), the colour's chroma e / max(e) takes the
+//   inverse and the multiplier max(e) scales it, linear (x its power, 1), so the hue in the buffer stays as the multiplier
+//   grows and it's continuous at white; then x the emission's scale (1, the game's look).
 //   Pass 1, the encode, at AfterLighting: x to (1 - exp(-x))^(1/2.2), 1b's white-card curve, per pixel (no tail above
 //   white yet: bloom comes with it).
 // Both mask by the depth (the background, drawn after AfterLighting, holds the last frame there: written back untouched;
@@ -27,6 +30,8 @@ Shader "Hidden/GraphicsOverhaul/Linear"
         Texture2D<float4> _GOLinSrc;    // the camera target's copy
         Texture2D<float> _GOLinDepth;   // ResolvedDepth (0 on the background, reversed Z)
         float4 _GOLinParams;            // x lamp scale, y debug flags (1: no specular), z the albedo's white limit (linear), w 1: write back untouched (the self-test's identity)
+        float4 _GOLinLights;            // x the other lights' falloff, y the probe (DeferredShading), z 1: raw, the encode leaves the linear light (the self-test reads it)
+        float4 _GOLinEmit;              // x the emission's scale, y the HDR multiplier's power, z the chroma's white clamp (0.98)
 
         struct v2f { float4 pos : SV_POSITION; };
 
@@ -102,8 +107,11 @@ Shader "Hidden/GraphicsOverhaul/Linear"
                 float3 sky = max(0, SH(n, _GOLinSHAr, _GOLinSHAg, _GOLinSHAb, _GOLinSHBr, _GOLinSHBg, _GOLinSHBb, _GOLinSHC));
                 float3 diffuse = albedo * (1 - Max3(f0)) * g0.a * Ao(p) * sky;
 
-                // The emission, first form: its look when alone kept (the encode's inverse), white past 0.98.
-                float3 em = -log(1 - pow(min(e, 0.98), 2.2));
+                // The emission: its look when alone kept (the encode's inverse) up to white; above, the chroma's inverse x the
+                // multiplier (the clamp on the chroma only, so the inverse stays finite).
+                float m = Max3(e);
+                float3 em = -log(1 - pow(min(e / max(1, m), _GOLinEmit.z), 2.2));
+                em *= pow(max(1, m), _GOLinEmit.y) * _GOLinEmit.x;
                 return float4(min(diffuse + em, 60000), src.a);
             }
             ENDCG
@@ -121,7 +129,7 @@ Shader "Hidden/GraphicsOverhaul/Linear"
             {
                 int2 p = int2(i.pos.xy);
                 float4 src = _GOLinSrc.Load(int3(p, 0));
-                if (!Geometry(p) || _GOLinParams.w > 0.5) return src;
+                if (!Geometry(p) || _GOLinParams.w > 0.5 || _GOLinLights.z > 0.5) return src;
                 float3 x = max(0, src.rgb);   // NaN to 0 as well
                 return float4(pow(1 - exp(-x), 1.0 / 2.2), src.a);
             }

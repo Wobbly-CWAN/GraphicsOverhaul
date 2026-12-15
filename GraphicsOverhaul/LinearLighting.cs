@@ -24,6 +24,7 @@ namespace GraphicsOverhaul
     {
         private static readonly int IdOn = Shader.PropertyToID("_GOLinOn"), IdSrc = Shader.PropertyToID("_GOLinSrc"),
             IdDepth = Shader.PropertyToID("_GOLinDepth"), IdParams = Shader.PropertyToID("_GOLinParams"), IdTmp = Shader.PropertyToID("_GOLinTmp"),
+            IdLights = Shader.PropertyToID("_GOLinLights"), IdEmit = Shader.PropertyToID("_GOLinEmit"),
             IdG0 = Shader.PropertyToID("_GOGBuf0"), IdG1 = Shader.PropertyToID("_GOGBuf1"), IdG2 = Shader.PropertyToID("_GOGBuf2"),
             IdSunLin = Shader.PropertyToID("_GOSunLin"), IdMoonLin = Shader.PropertyToID("_GOMoonLin"),
             IdSunFwd = Shader.PropertyToID("_GOSunFwd"), IdMoonFwd = Shader.PropertyToID("_GOMoonFwd");
@@ -50,7 +51,10 @@ namespace GraphicsOverhaul
         // The console (F6), live only like the clouds command: nothing is saved.
         private const string Usage =
             "lighting: show the lighting. lighting linear <on|off>: the surfaces lit in linear light (step 1g, being built). " +
-            "lighting <lamps|forward> <value>: every other light's scale, the forward objects' boost under linear light.";
+            "lighting <lamps|forward> <value>: every other light's scale, the forward objects' boost under linear light. " +
+            "lighting falloff <unity|game|smooth>: how lamps fade with distance under linear light. lighting emission <value>: glowing surfaces' scale.";
+
+        private static readonly string[] Falloffs = { "unity", "game", "smooth" };
 
         private void Command(ConsoleCall call)
         {
@@ -60,7 +64,8 @@ namespace GraphicsOverhaul
                 var cam = ModCameras.All.Count > 0 ? ModCameras.All[0].Camera : null;
                 call.Reply($"Lighting {(_lighting.Active ? "on" : "off")}; linear {(_lighting.Linear ? "on" : "off")}" +
                            $"{(_lighting.Linear && !Ready ? " (shaders missing)" : "")}{(cam && _lighting.LinearOn(cam) ? ", running on player 1's view" : "")}; " +
-                           $"lamps x{_lighting.LampScale:0.##}, forward x{_lighting.ForwardBoost:0.##}. {_lighting.Raw}");
+                           $"lamps x{_lighting.LampScale:0.##} ({Falloffs[Mathf.Clamp(_lighting.LampFalloff, 0, 2)]} falloff), emission x{_lighting.EmissionScale:0.##}, " +
+                           $"forward x{_lighting.ForwardBoost:0.##}. {_lighting.Raw}");
                 return;
             }
             switch (a[0].ToLowerInvariant())
@@ -72,9 +77,16 @@ namespace GraphicsOverhaul
                     break;
                 case "lamps":
                 case "forward":
+                case "emission":
                     if (a.Count < 2 || !call.TryFloat(1, out float v) || v < 0f || v > 20f) { call.Error($"lighting {a[0]} <0 to 20>"); return; }
-                    if (a[0] == "lamps") _lighting.LampScale = v; else _lighting.ForwardBoost = v;
+                    if (a[0] == "lamps") _lighting.LampScale = v; else if (a[0] == "forward") _lighting.ForwardBoost = v; else _lighting.EmissionScale = v;
                     call.Reply($"{a[0]} x{v:0.##}.");
+                    break;
+                case "falloff":
+                    int f = a.Count < 2 ? -1 : Array.IndexOf(Falloffs, a[1].ToLowerInvariant());
+                    if (f < 0) { call.Error("lighting falloff <unity|game|smooth>"); return; }
+                    _lighting.LampFalloff = f;
+                    call.Reply($"Lamps fade with {Falloffs[f]} falloff.");
                     break;
                 default:
                     call.Error(Usage);
@@ -132,6 +144,8 @@ namespace GraphicsOverhaul
             cb.SetGlobalVector(IdSunFwd, sun ? (Vector4)sun.transform.forward : Vector4.zero);
             cb.SetGlobalVector(IdMoonFwd, moon ? (Vector4)moon.transform.forward : Vector4.zero);
             cb.SetGlobalVector(IdParams, Params());
+            cb.SetGlobalVector(IdLights, LightsParams());
+            cb.SetGlobalVector(IdEmit, new Vector4(_lighting.EmissionScale, _lighting.EmissionPower, 0.98f, 0f));
             cb.SetGlobalTexture(IdG0, BuiltinRenderTextureType.GBuffer0);
             cb.SetGlobalTexture(IdG1, BuiltinRenderTextureType.GBuffer1);
             cb.SetGlobalTexture(IdG2, BuiltinRenderTextureType.GBuffer2);
@@ -152,6 +166,8 @@ namespace GraphicsOverhaul
             cb.Clear();
             var mat = Mat();
             cb.SetGlobalVector(IdParams, Params());
+            cb.SetGlobalVector(IdLights, LightsParams());
+            cb.SetGlobalVector(IdEmit, new Vector4(_lighting.EmissionScale, _lighting.EmissionPower, 0.98f, 0f));
             cb.SetGlobalTexture(IdDepth, BuiltinRenderTextureType.ResolvedDepth);
             cb.GetTemporaryRT(IdTmp, -1, -1, 0, FilterMode.Point, RenderTextureFormat.ARGBHalf);
             cb.Blit(BuiltinRenderTextureType.CameraTarget, IdTmp);
@@ -162,6 +178,9 @@ namespace GraphicsOverhaul
             cb.SetGlobalFloat(IdOn, 0f);
             cb.SetRenderTarget(BuiltinRenderTextureType.CameraTarget, BuiltinRenderTextureType.CameraTarget);
         }
+
+        private Vector4 LightsParams() => new Vector4(Mathf.Clamp(_lighting.LampFalloff, 0, 2), (_lighting.LinearDebug & 8) != 0 ? 1f : 0f,
+                                                      (_lighting.LinearDebug & 4) != 0 ? 1f : 0f, 0f);
 
         private Vector4 Params() => new Vector4(_lighting.LampScale, _lighting.LinearDebug & 1, _lighting.WhiteLimit, _lighting.LinearIdentity ? 1f : 0f);
 

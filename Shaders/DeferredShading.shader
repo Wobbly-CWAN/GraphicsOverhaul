@@ -9,6 +9,10 @@
 // linear, pre-exposed light: the sun and moon take the mod's colours (_GOSunLin, _GOMoonLin, picked by direction), every
 // other light pow(its gamma colour x intensity, 2.2) x a lamp scale (what it meant on screen, as linear light). Lambert
 // diffuse with the energy split (1 - F0), GGX specular as Unity's BRDF1 in linear space (no gamma shortcuts).
+// The other lights' falloff (_GOLinLights.x, step 3a): 0 Unity's own curve taken as linear light (1 / (1 + 25 d^2 / r^2),
+// an inverse square with a core, and Unity's fade at the range); 1 the game's pool, pow(colour x falloff x cookie, 2.2),
+// what the gamma frame shows; 2 the inverse square with a smooth window, (1 - (d/r)^4)^2 / (1 + 25 d^2 / r^2). The shadow
+// and n.l stay outside the pow in every form (a gamma shadow or n.l raised to 2.2 would be the gamma look, not light).
 
 Shader "Hidden/GraphicsOverhaul/DeferredShading" {
 Properties {
@@ -58,6 +62,8 @@ float _GOLinOn;               // 1 between the compose and the encode on a camer
 float4 _GOSunLin, _GOMoonLin; // rgb: the sun's and moon's linear, pre-exposed colour (a white card at normal incidence), the clouds' average in
 float4 _GOSunFwd, _GOMoonFwd; // xyz: their lights' forward directions
 float4 _GOLinParams;          // x lamp scale, y debug flags (1: no specular), z the albedo's white limit (linear)
+float4 _GOLinLights;          // x the other lights' falloff (0, 1, 2 above), y 1: the self-test's probe (every other light
+                              // writes its terms, r falloff x cookie x shadow, g falloff, b cookie x shadow; the sun and moon 0)
 
 // The ratio for a point: its ray toward the light meets y = 0 where the map was marched from, so the same clouds.
 float CloudShadowRatio(float3 wpos)
@@ -78,25 +84,87 @@ float CloudShadowRatio(float3 wpos)
 float3 FromSrgb(float3 c) { c = saturate(c); return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
 float Max3(float3 c) { return max(c.r, max(c.g, c.b)); }
 
+// UnityDeferredCalculateLightParams (UnityDeferredLibrary.cginc, 2022.3.62f2) with its attenuation kept in parts: the
+// falloff (Unity's _LightTextureB0 curve), the cookie (a spot's cone, a point's cube) and the shadow; d2r2 is d^2 / range^2.
+void GOLightParams (unity_v2f_deferred i, out float3 outWorldPos, out float2 outUV, out half3 outLightDir,
+                    out float outFalloff, out float outCookie, out float outShadow, out float outD2R2)
+{
+    i.ray = i.ray * (_ProjectionParams.z / i.ray.z);
+    float2 uv = i.uv.xy / i.uv.w;
+    float depth = SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture, uv);
+    depth = Linear01Depth (depth);
+    float4 vpos = float4(i.ray * depth,1);
+    float3 wpos = mul (unity_CameraToWorld, vpos).xyz;
+    float fadeDist = UnityComputeShadowFadeDistance(wpos, vpos.z);
+    float falloff = 1, cookie = 1, shadow = 1, d2r2 = 0;
+    #if defined (SPOT)
+        float3 tolight = _LightPos.xyz - wpos;
+        half3 lightDir = normalize (tolight);
+        float4 uvCookie = mul (unity_WorldToLight, float4(wpos,1));
+        cookie = tex2Dbias (_LightTexture0, float4(uvCookie.xy / uvCookie.w, 0, -8)).w;
+        cookie *= uvCookie.w < 0;
+        d2r2 = dot(tolight, tolight) * _LightPos.w;
+        falloff = tex2D (_LightTextureB0, d2r2.rr).r;
+        shadow = UnityDeferredComputeShadow (wpos, fadeDist, uv);
+    #elif defined (DIRECTIONAL) || defined (DIRECTIONAL_COOKIE)
+        half3 lightDir = -_LightDir.xyz;
+        shadow = UnityDeferredComputeShadow (wpos, fadeDist, uv);
+        #if defined (DIRECTIONAL_COOKIE)
+        cookie = tex2Dbias (_LightTexture0, float4(mul(unity_WorldToLight, half4(wpos,1)).xy, 0, -8)).w;
+        #endif
+    #elif defined (POINT) || defined (POINT_COOKIE)
+        float3 tolight = wpos - _LightPos.xyz;
+        half3 lightDir = -normalize (tolight);
+        d2r2 = dot(tolight, tolight) * _LightPos.w;
+        falloff = tex2D (_LightTextureB0, d2r2.rr).r;
+        shadow = UnityDeferredComputeShadow (tolight, fadeDist, uv);
+        #if defined (POINT_COOKIE)
+        cookie = texCUBEbias(_LightTexture0, float4(mul(unity_WorldToLight, half4(wpos,1)).xyz, -8)).w;
+        #endif
+    #else
+        half3 lightDir = 0;
+        falloff = 0;
+    #endif
+    outWorldPos = wpos;
+    outUV = uv;
+    outLightDir = lightDir;
+    outFalloff = falloff;
+    outCookie = cookie;
+    outShadow = shadow;
+    outD2R2 = d2r2;
+}
+
 float4 CalculateLinear (unity_v2f_deferred i)
 {
     float3 wpos;
     float2 uv;
-    float atten, fadeDist;
+    float falloff, cookie, shadow, d2r2;
     half3 l;
-    UnityDeferredCalculateLightParams (i, wpos, uv, l, atten, fadeDist);
+    GOLightParams (i, wpos, uv, l, falloff, cookie, shadow, d2r2);
 
     float3 lc;
+    bool probe = _GOLinLights.y > 0.5;
 #if defined (DIRECTIONAL) || defined (DIRECTIONAL_COOKIE)
-    if (dot(_LightDir.xyz, _GOSunFwd.xyz) > 0.999) lc = _GOSunLin.rgb;
-    else if (dot(_LightDir.xyz, _GOMoonFwd.xyz) > 0.999) lc = _GOMoonLin.rgb;
+    bool sun = dot(_LightDir.xyz, _GOSunFwd.xyz) > 0.999, moon = !sun && dot(_LightDir.xyz, _GOMoonFwd.xyz) > 0.999;
+    if (probe) return float4(sun || moon ? 0 : float3(cookie * shadow, 1, cookie * shadow), 0);
+    if (sun) lc = _GOSunLin.rgb;
+    else if (moon) lc = _GOMoonLin.rgb;
     else lc = pow(max(_LightColor.rgb, 0), 2.2) * _GOLinParams.x;
     if (_GOLightGate > 0.5 && dot(_LightDir.xyz, _GOShadowLightFwd.xyz) > 0.999)
         lc *= 1.0 + _GOShadowLightFwd.w * (CloudShadowRatio(wpos) - 1.0);
+    lc *= cookie * shadow;
 #else
-    lc = pow(max(_LightColor.rgb, 0), 2.2) * _GOLinParams.x;
+    if (probe) return float4(falloff * cookie * shadow, falloff, cookie * shadow, 0);
+    float mode = _GOLinLights.x;
+    if (mode > 1.5)
+    {
+        float win = saturate(1 - d2r2 * d2r2);
+        lc = pow(max(_LightColor.rgb, 0), 2.2) * (win * win / (1 + 25 * d2r2)) * cookie;
+    }
+    else if (mode > 0.5) lc = pow(max(_LightColor.rgb * falloff * cookie, 0), 2.2);
+    else lc = pow(max(_LightColor.rgb, 0), 2.2) * falloff * cookie;
+    lc *= _GOLinParams.x * shadow;
 #endif
-    lc *= atten;
 
     float4 g0 = tex2D (_CameraGBufferTexture0, uv);
     float4 g1 = tex2D (_CameraGBufferTexture1, uv);

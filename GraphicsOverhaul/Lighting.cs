@@ -61,7 +61,13 @@ namespace GraphicsOverhaul
         public float LampScale = 1f;      // every light but the sun and moon: pow(its gamma colour x intensity, 2.2) x this
         public float WhiteLimit = 1f;     // the albedo's limit, linear (D61's no pure white; 1 is off)
         public float ForwardBoost = 1f;   // the game's gamma lights and probe x this on linear cameras (only forward objects see them)
-        public int LinearDebug = 0;       // bit 1: no specular; bit 2: the compose only (the lights and reflections as Unity's)
+        public int LinearDebug = 0;       // bit 1: no specular; bit 2: the compose only (the lights and reflections as Unity's);
+                                          // bit 4: raw (the encode leaves the linear light); bit 8: the probe (every light but the
+                                          // sun and moon writes its falloff, cookie and shadow: the self-test's)
+        public int LampFalloff = 0;       // every light but the sun and moon: 0 Unity's curve as linear light (an inverse square),
+                                          // 1 the game's pool (pow(colour x falloff, 2.2)), 2 an inverse square with a smooth window
+        public float EmissionScale = 1f;  // the emission x this (1: the game's look when alone)
+        public float EmissionPower = 1f;  // above white, the emission's multiplier ^ this (1: linear)
         public bool LinearIdentity = false;   // the self-test's: the compose and encode write the camera target back untouched
         /// <summary>Whether the linear path can run now (the AO's compose can, the linear lighting holds its slots).</summary>
         public Func<bool> LinearPossible;
