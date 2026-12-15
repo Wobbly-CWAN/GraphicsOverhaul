@@ -51,6 +51,7 @@ namespace GraphicsOverhaulSelfTest
             float startTime = ModTime.TimeOfDay;
             _restore.Insert(0, () => SetTime(startTime));
             FreezeClock();
+            ShadowsOff();   // step 1e came later: this test's baselines are without it
             _skyMode = SkyModeEntry();
             var clouds = ModField("_clouds");
             var lighting = ModField("_lighting");

@@ -43,7 +43,7 @@ sampler2D _CameraGBufferTexture1;
 sampler2D _CameraGBufferTexture2;
 
 float _GOLightGate;           // 1 inside the lighting's bracket on a camera it lights, 0 (unset) everywhere else
-float4 _GOShadowLightFwd;     // the active light's forward direction now (the gate)
+float4 _GOShadowLightFwd;     // the active light's forward direction now (the gate); w the mod's share of that light
 float4 _GOShadowMapDir;       // the map's light direction, toward the light (frozen with the map)
 float4 _GOShadowMapArea;      // x, z of the map's centre (m), its half-extent (m), texels per side
 float4 _GOShadowMapTerms;     // x 1 / avg', y the pattern's weight (0 at a low sun: the average only), z the cloud base (m), w the top (m)
@@ -77,7 +77,7 @@ half4 CalculateLight (unity_v2f_deferred i)
     light.color = _LightColor.rgb * atten;
 #if defined (DIRECTIONAL) || defined (DIRECTIONAL_COOKIE)
     if (_GOLightGate > 0.5 && dot(_LightDir.xyz, _GOShadowLightFwd.xyz) > 0.999)
-        light.color *= CloudShadowRatio(wpos);
+        light.color *= 1.0 + _GOShadowLightFwd.w * (CloudShadowRatio(wpos) - 1.0);
 #endif
 
     // unpack Gbuffer

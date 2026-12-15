@@ -71,6 +71,16 @@ namespace GraphicsOverhaulSelfTest
             Unpin();
         }
 
+        /// <summary>The cloud shadows Off for this run (put back after), for the tests written before them.</summary>
+        private void ShadowsOff()
+        {
+            var q = ModConfig("Lighting", "CloudShadows");
+            if (q == null) return;
+            string was = q.GetSerializedValue();
+            q.SetSerializedValue("Off");
+            _restore.Add(() => q.SetSerializedValue(was));
+        }
+
         private IEnumerator WaitMap(int after, float limit = 20f)
         {
             float t0 = Time.realtimeSinceStartup;
@@ -214,7 +224,7 @@ namespace GraphicsOverhaulSelfTest
 
         private IEnumerator ShProjection(object clouds, Spot s, float[] mood)
         {
-            const int N = 256, Block = 4;
+            const int N = 256, Block = 2;   // 62.5 m blocks: smaller than the shift a building's height gives at these suns
             var rng = new System.Random(1234);
             var blocks = new Texture2D(N, N, TextureFormat.RFloat, false, true) { filterMode = FilterMode.Bilinear, wrapMode = TextureWrapMode.Clamp };
             var cpu = new float[N * N];
@@ -246,7 +256,8 @@ namespace GraphicsOverhaulSelfTest
                 yield return MoveTo(s.Stand);
                 yield return Pin(s.Eye, s.Look);
                 Force(clouds, mood);
-                foreach (float time in new[] { 50f, 130f })
+                bool first = true;
+                foreach (float time in new[] { 35f, 135f })
                 {
                     if (ModTime.HasCycle) yield return SetTimeAndWait(time);
                     yield return WaitMap(ShGet<int>("Version"), 30f);
@@ -255,6 +266,14 @@ namespace GraphicsOverhaulSelfTest
                     NeutralLuts();
                     Texture2D a = null, b = null, c = null;
                     ShSet("DebugMap", ones); yield return Frames(4); yield return Capture(t => a = t);
+                    Texture2D a2 = null;
+                    if (first)
+                    {
+                        // The average put in the light and taken out per pixel: at 0.2 the deferred pixels match the frame at 1
+                        // (the ground's bounce shifts a little with it); the ones that don't are lit forward (water, glass).
+                        ShSet("DebugAvg", 0.2f); yield return Frames(4); yield return Capture(t => a2 = t);
+                        ShSet("DebugAvg", 1f); yield return Frames(4);
+                    }
                     ShSet("DebugMap", blocks); yield return Frames(4); yield return Capture(t => b = t);
                     Vector2 centre = ShGet<Vector2>("BoundCentre");
                     Vector3 L = ShGet<Vector3>("MapToLight");
@@ -267,9 +286,36 @@ namespace GraphicsOverhaulSelfTest
                     if (!a || !b || !c || !cam) { Check($"light-1e projection at {time:0}: screen grabs", false); continue; }
                     var pa = a.GetPixels(); var pb = b.GetPixels(); var pc = c.GetPixels();
                     int w = a.width, h = a.height;
+                    if (first && a2)
+                    {
+                        var p2 = a2.GetPixels();
+                        var rel = new List<float>();
+                        var mask = new Texture2D(w, h, TextureFormat.RGB24, false);
+                        for (int i = 0; i < pa.Length; i++)
+                        {
+                            float la = Lum(pa[i]), lc = Lum(pc[i]), l2 = Lum(p2[i]);
+                            bool sunlit = la - lc > 0.08f;
+                            float d = la > 1e-3f ? Mathf.Abs(l2 - la) / la : 0f;
+                            if (sunlit) rel.Add(d);
+                            float g = Lum(pa[i]) * 0.5f;
+                            mask.SetPixel(i % w, i / w, sunlit && d > 0.05f ? new Color(1f, 0.1f, 0.1f) : new Color(g, g, g));
+                        }
+                        mask.Apply();
+                        Directory.CreateDirectory(ShotDir);
+                        File.WriteAllBytes(Path.Combine(ShotDir, "l1e-forward-mask.png"), mask.EncodeToPNG());
+                        UnityEngine.Object.Destroy(mask);
+                        rel.Sort();
+                        float medRel = rel.Count > 0 ? rel[rel.Count / 2] : float.NaN, off = rel.Count > 0 ? rel.Count(v => v > 0.05f) / (float)rel.Count : float.NaN;
+                        Info($"light-1e average undone: {rel.Count} sunlit pixels; relative change with the average at 0.2 instead of 1: median {medRel:0.###}, 90th percentile {(rel.Count > 0 ? rel[(int)(rel.Count * 0.9f)] : float.NaN):0.###}; " +
+                             $"share changed over 5% (lit forward, or the bounce) {off:0.###} (red in l1e-forward-mask)");
+                        Check("light-1e average undone: the average put in the light comes back out per deferred pixel", rel.Count >= 300 && medRel < 0.03f,
+                            $"{rel.Count} pixels, median change {medRel:0.###}");
+                        UnityEngine.Object.Destroy(a2);
+                    }
+                    first = false;
                     var obs = new List<float>();
-                    var exp = new List<float>[5];
-                    for (int k = 0; k < 5; k++) exp[k] = new List<float>();
+                    var exp = new List<float>[7];
+                    for (int k = 0; k < 7; k++) exp[k] = new List<float>();
                     float half = 4000f;
                     for (int y = 4; y < h; y += 8)
                     for (int x = 4; x < w; x += 8)
@@ -287,12 +333,15 @@ namespace GraphicsOverhaulSelfTest
                         exp[2].Add(Sample(u, 1f - v));
                         exp[3].Add(Sample(v, u));
                         exp[4].Add(Sample(1f - u, 1f - v));
+                        // The height ignored (the point's own x, z), and projected the wrong way.
+                        exp[5].Add(Sample((p.x - centre.x) / (2f * half) + 0.5f, (p.z - centre.y) / (2f * half) + 0.5f));
+                        exp[6].Add(Sample((p.x + L.x * p.y / L.y - centre.x) / (2f * half) + 0.5f, (p.z + L.z * p.y / L.y - centre.y) / (2f * half) + 0.5f));
                     }
                     var r = exp.Select(e => Pearson(obs, e)).ToArray();
                     float best = r.Skip(1).Max();
                     Info($"light-1e projection at {time:0} (toward the light {L.x:0.##} {L.y:0.##} {L.z:0.##}): {obs.Count} sunlit points; correlation with the pattern {r[0]:0.###}, " +
-                         $"mirrored across {r[1]:0.###}, mirrored along {r[2]:0.###}, transposed {r[3]:0.###}, half-turned {r[4]:0.###}");
-                    Check($"light-1e projection at {time:0}: the pattern lands where projected along the sun (and not its mirrors)", obs.Count >= 300 && r[0] > 0.6f && r[0] - best > 0.3f,
+                         $"mirrored across {r[1]:0.###}, mirrored along {r[2]:0.###}, transposed {r[3]:0.###}, half-turned {r[4]:0.###}, height ignored {r[5]:0.###}, height the wrong way {r[6]:0.###}");
+                    Check($"light-1e projection at {time:0}: the pattern lands where projected along the sun (not its mirrors, nor with the height ignored or reversed)", obs.Count >= 300 && r[0] > 0.6f && r[0] - best > 0.3f,
                         $"{obs.Count} points, correlation {r[0]:0.###}, best mirror {best:0.###}");
                     foreach (var t in new[] { a, b, c }) UnityEngine.Object.Destroy(t);
                 }
@@ -371,6 +420,8 @@ namespace GraphicsOverhaulSelfTest
                     if (ab == 1) yield return WaitMap(ShGet<int>("Version"), 30f);
                     NeutralLuts();
                     Info($"light-1e {cs.Name} {(ab == 0 ? "a off" : "b on")}: average {ShGet<float>("Avg"):0.###}, pattern {ShGet<float>("Pattern"):0.##}, ready {ShGet<bool>("Ready")}; {Prop(_light1d, "Raw")}");
+                    if (ab == 1 && cs.Time > 200f)
+                        Check("light-1e night: the map is the moon's, and in use", ShGet<bool>("Ready") && !ShGet<bool>("MapIsSun"), $"ready {ShGet<bool>("Ready")}, the sun's {ShGet<bool>("MapIsSun")}");
                     yield return Hold($"1E {cs.Name.ToUpper()}: {(ab == 0 ? "NO CLOUD SHADOWS" : "CLOUD SHADOWS")}");
                     yield return Shot($"l1e{k:00}-{cs.Name}-{(ab == 0 ? "a-off" : "b-shadows")}");
                 }

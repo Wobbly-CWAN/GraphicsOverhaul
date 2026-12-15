@@ -116,10 +116,12 @@ namespace GraphicsOverhaul
             var q = _quality.Value;
             var cs = _sky.ShadowCompute;
             var shader = _sky.DeferredShader;
-            bool on = wanted && q != CloudShadowQuality.Off && cs && shader && shader.isSupported && _clouds != null && _clouds.CanCapture;
+            if (cs && _kernel < 0 && cs.HasKernel("CSShadow")) _kernel = cs.FindKernel("CSShadow");
+            bool usable = cs && _kernel >= 0 && shader && shader.isSupported;
+            bool on = wanted && q != CloudShadowQuality.Off && usable && _clouds != null && _clouds.CanCapture;
             if (!on)
             {
-                if (wanted && q != CloudShadowQuality.Off && (!cs || !shader || !shader.isSupported) && !_warned)
+                if (wanted && q != CloudShadowQuality.Off && !usable && !_warned)
                 {
                     _log.LogWarning("Cloud shadows: the shaders are missing or unsupported; the light keeps its packed-cloud cut.");
                     _warned = true;
@@ -143,8 +145,10 @@ namespace GraphicsOverhaul
             Pattern = Mathf.InverseLerp(FadeLow, FadeHigh, toLight.y);
             Pattern = Pattern * Pattern * (3f - 2f * Pattern);
 
-            // A new light (the day/night flip) or a jump (time set): the old map is another light's.
-            if (_frontValid && (_frontSnap.Sun != isSun || Vector3.Angle(_lastToLight, toLight) > 5f)) { _frontValid = false; _building = false; }
+            // A new light (the day/night flip) or a jump (time set): the old map, or the one being built, is another light's.
+            bool jumped = Vector3.Angle(_lastToLight, toLight) > 5f;
+            if (_frontValid && (_frontSnap.Sun != isSun || jumped)) _frontValid = false;
+            if (_building && (_build.Sun != isSun || Vector3.Angle(_build.ToLight, toLight) > 5f)) _building = false;
             _lastToLight = toLight;
 
             int size = q == CloudShadowQuality.Low ? 512 : q == CloudShadowQuality.Medium ? 1024 : 2048;
@@ -159,8 +163,13 @@ namespace GraphicsOverhaul
             CpuMs = (float)sw.Elapsed.TotalMilliseconds;
         }
 
-        /// <summary>Inside the lighting's bracket on a camera it lights: opens the gate with the map's values.</summary>
-        public void Bind()
+        /// <summary>The map is the sun's (else the moon's).</summary>
+        public bool MapIsSun => _frontSnap.Sun;
+
+        /// <summary>Inside the lighting's bracket on a camera it lights: opens the gate with the map's values. through: the
+        /// average the lighting put in the light's intensity this frame (undone per pixel); share: the mod's share of that
+        /// light (below 1 through a door, where the game's light is blended in and only the mod's part gets the pattern).</summary>
+        public void Bind(float through, float share)
         {
             if (!Ready) return;
             var sun = ModTime.Sun;
@@ -169,14 +178,15 @@ namespace GraphicsOverhaul
             if (!light) return;
             float b = _frontSnap.B.x, top = b + _frontSnap.A.x * 1.4f + _frontSnap.B.y;
             Shader.SetGlobalFloat(IdGate, 1f);
-            Shader.SetGlobalVector(IdLightFwd, light.transform.forward);
+            var fwd = light.transform.forward;
+            Shader.SetGlobalVector(IdLightFwd, new Vector4(fwd.x, fwd.y, fwd.z, share));
             Shader.SetGlobalVector(IdMapDir, _frontSnap.ToLight);
             // The clouds drift as one with the wind (their slow change aside), so the map follows the drift since its snapshot:
             // the pattern moves smoothly between maps, and only the slow change steps at a swap.
             var centre = _frontSnap.Centre + _clouds.Drift - new Vector2(_frontSnap.C.x, _frontSnap.C.y);
             BoundCentre = centre;
             Shader.SetGlobalVector(IdMapArea, new Vector4(centre.x, centre.y, HalfExtent, _frontSnap.Size));
-            Shader.SetGlobalVector(IdMapTerms, new Vector4(1f / Avg, Pattern, b, top));
+            Shader.SetGlobalVector(IdMapTerms, new Vector4(1f / Mathf.Max(through, 0.002f), Pattern, b, top));
             Shader.SetGlobalTexture(IdMap, DebugMap ? DebugMap : _front);
         }
 
@@ -206,7 +216,6 @@ namespace GraphicsOverhaul
 
         private void Step(ComputeShader cs)
         {
-            if (_kernel < 0) _kernel = cs.FindKernel("CSShadow");
             int k = _kernel;
             int n = _build.Size;
             int rows = (int)Math.Max(8L, Math.Min(n, Budget / ((long)n * _build.Steps)));

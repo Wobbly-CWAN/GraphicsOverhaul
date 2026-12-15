@@ -83,6 +83,7 @@ namespace GraphicsOverhaul
         // colour x intensity as the game's gamma-space lights take it.
         private SphericalHarmonicsL2 _sh;
         private Color _sunCI, _moonCI;
+        private float _through = 1f;   // the cloud term baked into _sunCI and _moonCI (the cloud shadows' average when mapped)
         private bool _ready;
         /// <summary>The model's inputs and its curve, for the self-test's log (calibration).</summary>
         public string Raw { get; private set; } = "";
@@ -302,8 +303,9 @@ namespace GraphicsOverhaul
             // pattern goes on per pixel), else a cut by how packed the clouds are.
             bool mapped = Shadows != null && Shadows.Active;
             float through = mapped ? Shadows.Avg : Mathf.Lerp(1f, SunUnderOvercast, dim);
-            float sunMag = Mathf.Max(0f, sunlit - shade) * through * SunBoost * SunScale;
-            float moonMag = Mathf.Max(0f, moonlit - shade) * through * SunBoost * MoonScale;
+            _through = through;
+            float sunMag = Mathf.Max(0f, sunlit - shade) * SunBoost * SunScale;
+            float moonMag = Mathf.Max(0f, moonlit - shade) * SunBoost * MoonScale;
 
             // The ambient: the sky above and the ground's bounce below, in the sky's colours, one brightness scale for all.
             var groundE = skyUp + (sunE * sunUp + moonE * moonUp) * through;
@@ -326,8 +328,11 @@ namespace GraphicsOverhaul
             // The sun and moon: their colour (from the lookup, with the lights' saturation) times their share of the curve,
             // limited so a white card turned to them, with the shade's light, stays at or under MaxCard in every channel.
             var shadeCard = CardFrom(_sh, Vector3.up);
-            _sunCI = Fit(Chroma(sunE, sat) * sunMag, shadeCard, MaxCard);
-            _moonCI = Fit(Chroma(moonE, sat) * moonMag, shadeCard, MaxCard);
+            // The clouds' cut after the limit: the clear-sky light is what's limited, so a gap in the clouds (T(x) / avg' on
+            // the cloud shadows' path) gets exactly the clear sky's sun.
+            _sunCI = Fit(Chroma(sunE, sat) * sunMag, shadeCard, MaxCard) * through;
+            _moonCI = Fit(Chroma(moonE, sat) * moonMag, shadeCard, MaxCard) * through;
+            _sunCI.a = _moonCI.a = 1f;
 
             Raw = $"exposure {exposure:0.###} dim {dim:0.##} haze {_sky.HazeAmount:0.##} storm {_sky.Storm:0.##} | sun {Lum(sunE):0.###} (up {sunUp:0.##}), moon {Lum(moonE):0.####}, sky up {skyUpLum:0.###} | " +
                   $"curve: shade {shade:0.###}, sunlit {sunlit:0.###}, moonlit {moonlit:0.###}, through {through:0.##}{(mapped ? $" (cloud shadows, pattern {Shadows.Pattern:0.##}{(Shadows.Ready ? "" : ", no map yet")})" : "")} | {cap}{(CaptureUsed ? " (used)" : "")}";
@@ -452,9 +457,11 @@ namespace GraphicsOverhaul
             v.Moon = LightState.Of(ModTime.Moon);
             _sky.LightOwned = true;
 
-            SetLight(v.Sun, _sunCI, w);
-            SetLight(v.Moon, _moonCI, w);
-            if (Shadows != null && Shadows.Ready) Shadows.Bind();
+            // With the cloud shadows bound, the lights stay on however dim their average: the gaps get T(x) / avg' back.
+            bool bound = Shadows != null && Shadows.Ready;
+            float sunShare = SetLight(v.Sun, _sunCI, w, bound);
+            float moonShare = SetLight(v.Moon, _moonCI, w, bound);
+            if (bound) Shadows.Bind(_through, Shadows.MapIsSun ? sunShare : moonShare);
 
             // The game's ambient (a flat colour, in the game's gamma space) as SH, blended out as the lighting fades in.
             var probe = _sh;
@@ -491,23 +498,28 @@ namespace GraphicsOverhaul
 
         /// <summary>Sets a light to the model's colour x intensity, blended from the game's by w, with full-strength shadows
         /// while it carries light (D68).</summary>
-        private static void SetLight(LightState game, Color modCI, float w)
+        /// <returns>The mod's share of the light set (0 to 1): through a door the game's light is blended in, and only the mod's
+        /// share carries the clouds' average, so only it gets the clouds' pattern.</returns>
+        private static float SetLight(LightState game, Color modCI, float w, bool keepOn = false)
         {
             var l = game.Light;
-            if (!l) return;
+            if (!l) return 0f;
             var gameCI = game.Enabled ? game.Color * game.Intensity : Color.black;
             var ci = Color.Lerp(gameCI, modCI, w);
             float i = Mathf.Max(ci.r, Mathf.Max(ci.g, ci.b));
-            if (i < 0.01f)
+            float modI = w * Mathf.Max(modCI.r, Mathf.Max(modCI.g, modCI.b));
+            float share = i > 1e-6f ? Mathf.Clamp01(modI / i) : 0f;
+            if (i < (keepOn && modI > 1e-6f ? 1e-5f : 0.01f))
             {
                 l.enabled = false;
-                return;
+                return 0f;
             }
             l.enabled = true;
             l.intensity = i;
             l.color = new Color(ci.r / i, ci.g / i, ci.b / i, 1f);
             l.shadowStrength = Mathf.Lerp(game.Enabled ? game.Strength : 1f, 1f, w);
             if (l.shadows == LightShadows.None) l.shadows = LightShadows.Soft;
+            return share;
         }
 
         // TOOLKIT-GAP: the game's indoor flag (GameplayCameraIndoorOutdoor.IsIndoors) isn't in the toolkit, and the mod uses
