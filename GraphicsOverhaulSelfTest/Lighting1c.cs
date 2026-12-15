@@ -308,7 +308,9 @@ namespace GraphicsOverhaulSelfTest
                 float a = L(full[i]), b = L(none[i]), taken = a - b;
                 byte bg = 0;
                 Color32 c = new Color32(bg, bg, bg, 255);
-                if (taken > 0.003f)
+                // Above 0.01: the post-processing's dithering moves the sky's stale pixels by about 0.004 between the two frames
+                // (run light1c-c: green speckle over the whole sky at 0.003).
+                if (taken > 0.01f)
                 {
                     geo++; res.Add(b); sumTaken += taken; sumLeft += b;
                     if (b < -0.02f) { neg++; c = new Color32((byte)Mathf.Clamp(128 - b * 1270f, 0, 255), 0, 0, 255); }
