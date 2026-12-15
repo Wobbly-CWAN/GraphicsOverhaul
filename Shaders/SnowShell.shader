@@ -64,6 +64,13 @@ Shader "Hidden/GraphicsOverhaul/SnowShell"
                 return r;
             }
             float3 G(float3 x) { return max(1.055 * pow(max(x, 0), 0.416666667) - 0.055, 0); }
+            float Hash(float2 p) { p = frac(p * float2(123.34, 456.21)); p += dot(p, p + 45.32); return frac(p.x * p.y); }
+            float Swell(float2 xz)   // the cap's thickness varies: value noise, about 2 m across
+            {
+                float2 q = xz * 0.5, i = floor(q), f = q - i;
+                f = f * f * (3 - 2 * f);
+                return lerp(lerp(Hash(i), Hash(i + float2(1, 0)), f.x), lerp(Hash(i + float2(0, 1)), Hash(i + float2(1, 1)), f.x), f.y);
+            }
 
             struct appdata { float4 vertex : POSITION; float3 normal : NORMAL; };
             struct v2g { float3 w : TEXCOORD0; float3 n : TEXCOORD1; };
@@ -104,7 +111,7 @@ Shader "Hidden/GraphicsOverhaul/SnowShell"
                 if (base < 0.004) return;
                 float3 p[3] = { p0, p1, p2 };
                 float o[3], t[3];
-                [unroll] for (int k = 0; k < 3; k++) { o[k] = Open(p[k], nf.y); t[k] = base * o[k]; }
+                [unroll] for (int k = 0; k < 3; k++) { o[k] = Open(p[k], nf.y); t[k] = base * o[k] * (0.55 + 0.9 * Swell(p[k].xz)); }
                 if (max(o[0], max(o[1], o[2])) < 0.5) return;
                 float3 nTop = normalize(lerp(nf, float3(0, 1, 0), 0.6));
                 float3 lift = float3(0, 1, 0);

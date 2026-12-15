@@ -33,6 +33,17 @@ Shader "Hidden/GraphicsOverhaul/Snow"
         float _GOSnowRow0Up;              // as the wetness's Row0Up
         float4 _GOSnowLevel;              // x the fresh cover (0 to 1), y the bumps' strength, z the grooves' strength, w packed snow's albedo factor
         float4 _GOSnowLook;               // rgb fresh snow's albedo (gamma), a its smoothness
+        float4 _GOSnowFx;                 // x the swells' and grain's strength, y the share of cells that glint, z a glint's smoothness, w the hollows' blue
+        // After the owner's snow shader workflow (a broad displacement, a fine one, subsurface scattering, glints on the peaks):
+        // in a deferred G-buffer that is metre-wide swells and 3 cm grain in the normal, a little blue in the hollows (the
+        // light snow scatters from below, which the G-buffer can't carry), and sparse, very smooth, randomly tilted cells
+        // that catch the sun.
+        float3 Hash33(float3 p)
+        {
+            p = frac(p * float3(0.1031, 0.1030, 0.0973));
+            p += dot(p, p.yxz + 33.33);
+            return frac((p.xxy + p.yxx) * p.zyx);
+        }
 
         struct v2f { float4 pos : SV_POSITION; };
         v2f vert(uint id : SV_VertexID)
@@ -134,11 +145,36 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             float tx = Track(w.xz + float2(tw, 0)).x, tz = Track(w.xz + float2(0, tw)).x;
             float depth = t0.x * match;
             float3 groove = float3((tx - t0.x) / tw, 0, (tz - t0.x) / tw) * match * _GOSnowLevel.z;   // a groove's walls face inward
+            // Swells (metres wide) and grain (3 cm, where it spans two pixels or more).
+            float foot = z * 2 * _GOSnowUp.w / _GOSnowClip.w;   // a pixel's size here (m)
+            float eb = 0.3, b0 = Noise(w.xz * 0.45 + 3.1);
+            float bx = Noise((w.xz + float2(eb, 0)) * 0.45 + 3.1), bz = Noise((w.xz + float2(0, eb)) * 0.45 + 3.1);
+            bump += float3(-(bx - b0) / eb, 0, -(bz - b0) / eb) * 0.3 * _GOSnowFx.x;
+            float fine = 1 - smoothstep(0.012, 0.03, foot);
+            if (fine > 0)
+            {
+                float ef = 0.01, f0 = Noise(w.xz * 33);
+                float fx = Noise((w.xz + float2(ef, 0)) * 33), fz = Noise((w.xz + float2(0, ef)) * 33);
+                bump += float3(-(fx - f0) / ef, 0, -(fz - f0) / ef) * 0.006 * fine * _GOSnowFx.x;
+            }
             nNew = normalize(n + snow * (bump + groove));
+            // Glints: cells at least 1.5 pixels wide (1.5 cm up close, doubling with distance), a few of them very smooth and
+            // tilted at random, so each catches the sun from its own angle and they twinkle as the view moves.
+            float lod = max(0, ceil(log2(foot * 1.5 / 0.015)));
+            float cs = 0.015 * exp2(lod);
+            float3 gh = Hash33(floor(w / cs) + 17.0);
+            float glint = step(gh.x, _GOSnowFx.y) * snow * (1 - smoothstep(30, 60, z));   // on 1.2's textured snow too
             // Fresh cover: toward the snow's own albedo; packed snow a little darker.
             float3 target = _GOSnowLook.rgb * omr;
             float3 rgb = lerp(g0.rgb, target, fresh) * lerp(1, _GOSnowLevel.w, depth * snow);
+            float hollow = saturate((0.45 - d0) * 2.5) * snow * _GOSnowFx.w;
+            rgb *= lerp(float3(1, 1, 1), float3(0.86, 0.92, 1.0), hollow);
             sNew = lerp(g1.a, _GOSnowLook.a, fresh);
+            if (glint > 0.5)
+            {
+                nNew = normalize(nNew + (gh.yzx * 2 - 1) * 0.35);
+                sNew = _GOSnowFx.z;
+            }
             return float4(rgb, 1);
         }
         ENDCG

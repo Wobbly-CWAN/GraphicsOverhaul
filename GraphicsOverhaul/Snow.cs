@@ -55,6 +55,9 @@ namespace GraphicsOverhaul
         public float CoverSeconds = 120f, MeltSeconds = 900f, FillSeconds = 90f;
         // The look: bumps' and grooves' strength, packed snow's albedo factor, fresh snow's albedo (gamma) and smoothness.
         public float BumpStrength = 0.35f, GrooveStrength = 0.6f, PackedFactor = 0.82f, SnowSmooth = 0.3f;
+        // After the owner's snow shader workflow: the swells' and grain's strength, the share of cells that glint, a glint's
+        // smoothness, the hollows' blue (0 to 1).
+        public float DetailStrength = 1f, GlintShare = 0.08f, GlintSmooth = 0.92f, HollowBlue = 1f;
         public Color SnowAlbedo = new Color(0.93f, 0.95f, 1f);
         // The track map: its side (m), texel (m), the snap its centre moves by (m); stamps: feet and wheels.
         public float TrackSize = 64f, TrackTexel = 0.125f, TrackSnap = 8f, StampReach = 80f;
@@ -96,7 +99,7 @@ namespace GraphicsOverhaul
 
         private static readonly int IdMaskA = Shader.PropertyToID("_GOSnowMaskA"), IdMaskB = Shader.PropertyToID("_GOSnowMaskB"),
             IdDepth = Shader.PropertyToID("_GOSnowDepth"), IdHeight = Shader.PropertyToID("_GOSnowHeight"), IdTracks = Shader.PropertyToID("_GOSnowTracks"),
-            IdMap = Shader.PropertyToID("_GOSnowMap"), IdShell = Shader.PropertyToID("_GOShell"), IdShellLook = Shader.PropertyToID("_GOShellLook"), IdMapTexel = Shader.PropertyToID("_GOSnowMapTexel"), IdTrackBox = Shader.PropertyToID("_GOSnowTrackBox"), IdCam = Shader.PropertyToID("_GOSnowCam"),
+            IdMap = Shader.PropertyToID("_GOSnowMap"), IdShell = Shader.PropertyToID("_GOShell"), IdShellLook = Shader.PropertyToID("_GOShellLook"), IdFx = Shader.PropertyToID("_GOSnowFx"), IdMapTexel = Shader.PropertyToID("_GOSnowMapTexel"), IdTrackBox = Shader.PropertyToID("_GOSnowTrackBox"), IdCam = Shader.PropertyToID("_GOSnowCam"),
             IdRight = Shader.PropertyToID("_GOSnowRight"), IdUp = Shader.PropertyToID("_GOSnowUp"), IdFwd = Shader.PropertyToID("_GOSnowFwd"),
             IdClip = Shader.PropertyToID("_GOSnowClip"), IdRow0 = Shader.PropertyToID("_GOSnowRow0Up"), IdLevel = Shader.PropertyToID("_GOSnowLevel"),
             IdLook = Shader.PropertyToID("_GOSnowLook"), IdRefill = Shader.PropertyToID("_GOSnowRefill"), IdOld = Shader.PropertyToID("_GOSnowOld"),
@@ -418,6 +421,7 @@ namespace GraphicsOverhaul
             cb.SetGlobalFloat(IdRow0, Row0Up);
             cb.SetGlobalVector(IdLevel, new Vector4(cover, BumpStrength, GrooveStrength, PackedFactor));
             cb.SetGlobalVector(IdLook, new Vector4(SnowAlbedo.r, SnowAlbedo.g, SnowAlbedo.b, SnowSmooth));
+            cb.SetGlobalVector(IdFx, new Vector4(DetailStrength, GlintShare, GlintSmooth, HollowBlue));
             var sh = RenderSettings.ambientProbe;
             for (int c = 0; c < 3; c++)
             {

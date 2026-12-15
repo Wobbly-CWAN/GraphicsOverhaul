@@ -127,6 +127,24 @@ namespace GraphicsOverhaulSelfTest
             yield return SetTimeAndWait(210f);
             yield return Wait(1f);
             yield return Shot("wxs-buildup-street-night");
+            // (2c) The snow's look after the owner's snow shader workflow: swells, grain, blue hollows and glints, against none
+            // of them; on the street at a low morning sun (glints show best with the light low), looking down at the snow.
+            yield return SetTimeAndWait(20f);
+            var fxNames = new[] { "DetailStrength", "GlintShare", "HollowBlue" };
+            var fxWas = fxNames.Select(f => (float)S.GetField(f).GetValue(snow)).ToArray();
+            _restore.Add(() => { for (int i = 0; i < fxNames.Length; i++) S.GetField(fxNames[i]).SetValue(snow, fxWas[i]); });
+            void Fx(bool b) { for (int i = 0; i < fxNames.Length; i++) S.GetField(fxNames[i]).SetValue(snow, b ? fxWas[i] : 0f); }
+            var down = street.Eye + (street.Look - street.Eye).normalized * 3f + Vector3.down * 4f;
+            yield return Pin(street.Eye, down);
+            yield return Wait(1f);
+            yield return FramePair(() => Fx(false), () => Fx(true), r => pc = r);
+            Info($"wx-snow look (swells, grain, hollows, glints): {pc.Changed:P2} of the pixels change");
+            Check("wx-snow: the snow's look changes the close view (over 0.3% of the pixels)", pc.Changed > 0.003f, $"{pc.Changed:P2}");
+            Fx(false); yield return Wait(0.3f); yield return Shot("wxs-look-plain");
+            Fx(true); yield return Wait(0.3f); yield return Shot("wxs-look-detail");
+            yield return Pin(street.Eye, street.Look);
+            yield return Wait(0.5f);
+            yield return Shot("wxs-look-street-morning");
             yield return SetTimeAndWait(90f);
             Unpin();
             yield return MoveTo(view.Stand);
