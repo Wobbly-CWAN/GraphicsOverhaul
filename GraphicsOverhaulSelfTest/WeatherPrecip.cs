@@ -147,7 +147,16 @@ namespace GraphicsOverhaulSelfTest
             // The storm at night, at the street by a lamp.
             yield return SetTimeAndWait(210f);
             yield return Wait(2f);
+            int lampsNight = (int)_precip.GetType().GetProperty("LampsNow").GetValue(_precip);
+            Info($"wx-precip night: {PrecipText(Cam())}; lamps on the drops {lampsNight}");
+            Check("wx-precip: at night the nearest lamps light the drops", lampsNight > 0, $"{lampsNight}");
             yield return Shot("wxp-storm-night");
+            var gainF = _precip.GetType().GetField("LampGain");
+            float gainWas = (float)gainF.GetValue(_precip);
+            gainF.SetValue(_precip, 0f);
+            yield return Wait(0.5f);
+            yield return Shot("wxp-storm-night-nolamps");
+            gainF.SetValue(_precip, gainWas);
             yield return SetTimeAndWait(176f);
             yield return Wait(2f);
             yield return Shot("wxp-storm-dusk");

@@ -33,6 +33,15 @@ Shader "Hidden/GraphicsOverhaul/Precip"
             float4 _GOPrecipFog;       // x on (1) or off (0), y start (linear), z end (linear), w density (exponential modes; 0 linear)
             float4 _GOPrecipFogColor;
             float4 _GOPrecipScreen;    // xy the target's size (pixels), z the size of a pixel at 1 m (2 tan(fov / 2) / height)
+            // The nearest lamps (Precip.cs picks them per camera): position and 1 / range^2; colour x intensity x the gain, and
+            // 1 for a spot; a spot's direction and the cosines of its outer and inner half-angles (packed: w outer, the
+            // count's y inner per light is in _GOPrecipLightCone).
+            #define GO_PRECIP_LIGHTS 16
+            float4 _GOPrecipLightPos[GO_PRECIP_LIGHTS];
+            float4 _GOPrecipLightCol[GO_PRECIP_LIGHTS];
+            float4 _GOPrecipLightDir[GO_PRECIP_LIGHTS];   // xyz the spot's direction, w cos(outer half-angle)
+            float4 _GOPrecipLightCone[GO_PRECIP_LIGHTS];  // x cos(inner half-angle)
+            float4 _GOPrecipLights;                       // x how many
             UNITY_DECLARE_DEPTH_TEXTURE(_CameraDepthTexture);
 
             struct v2f
@@ -120,6 +129,23 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                     float3 toEye = normalize(_WorldSpaceCameraPos - p);
                     float glint = pow(saturate(dot(-toEye, _GOPrecipSunDir.xyz)), 12.0);
                     col = 1.1 * lerp(_GOPrecipAmbSide.rgb, _GOPrecipAmbUp.rgb, 0.5) + 0.6 * glint * _GOPrecipSun.rgb;
+                }
+                // The lamps: Unity's falloff (an inverse square with a core, fading out at the range), a spot's cone, and the
+                // drop's scattering: rain sends the light on forward (it glitters between you and a lamp), snow all round.
+                float3 v = normalize(p - _WorldSpaceCameraPos);
+                int nl = (int)_GOPrecipLights.x;
+                for (int li = 0; li < nl; li++)
+                {
+                    float3 L = _GOPrecipLightPos[li].xyz - p;
+                    float x2 = dot(L, L) * _GOPrecipLightPos[li].w;
+                    if (x2 >= 1) continue;
+                    float3 l = L * rsqrt(max(1e-6, dot(L, L)));
+                    float att = saturate(4 * (1 - x2)) / (1 + 25 * x2);
+                    if (_GOPrecipLightCol[li].w > 0.5)
+                        att *= smoothstep(_GOPrecipLightDir[li].w, _GOPrecipLightCone[li].x, dot(-l, _GOPrecipLightDir[li].xyz));
+                    float fwd = saturate(dot(v, l));
+                    float phase = _GOPrecipLook.x > 0.5 ? 0.8 * (0.8 + 0.4 * fwd) : 0.3 + 2.5 * pow(fwd, 8);
+                    col += _GOPrecipLightCol[li].rgb * (att * phase);
                 }
                 float fog = 1;
                 if (_GOPrecipFog.x > 0.5)

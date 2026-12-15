@@ -45,6 +45,13 @@ namespace GraphicsOverhaul
         public float Gust = 0.25f;                             // the gusts' share (more in a storm)
         public float BlizzardFogEnd = 100f;                    // m: a blizzard's visibility (blizzard: 400 m or less; heavy 100 to 200)
         public float EaseSeconds = 2f;
+        // The lamps on the drops: the nearest spot lights (street lamps, car lights) whose reach comes within LampReach of the
+        // camera, at most the level's count. Point lights are the game's indoor and decor lights (light-g11), whose light would
+        // reach the rain outside through their walls: off unless PointLamps.
+        public float LampGain = 1f;
+        public float LampReach = 60f;
+        public bool PointLamps = false;
+        public static int LampCount(PrecipQuality q) => q == PrecipQuality.Low ? 4 : q == PrecipQuality.Medium ? 8 : q == PrecipQuality.High ? 12 : q == PrecipQuality.Ultra ? 16 : 0;
         // Layers: the box's size (m) and its drops at Medium in heavy rain; the amount and the quality scale the count.
         public float[] LayerBox = { 14f, 40f, 110f };
         public int[] LayerDrops = { 6000, 9000, 9000 };
@@ -69,6 +76,12 @@ namespace GraphicsOverhaul
         private readonly Dictionary<Camera, View> _views = new Dictionary<Camera, View>();
         private readonly Vector3[] _dirs = { Vector3.up, new Vector3(1, 0, 0), new Vector3(-1, 0, 0), new Vector3(0, 0, 1), new Vector3(0, 0, -1) };
         private readonly Color[] _shOut = new Color[5];
+        private readonly List<Light> _lamps = new List<Light>();
+        private float _lampsListed = -100f;
+        private readonly Vector4[] _lPos = new Vector4[16], _lCol = new Vector4[16], _lDir = new Vector4[16], _lCone = new Vector4[16];
+        private readonly List<(float Key, Light L)> _near = new List<(float, Light)>();
+        /// <summary>The lamps on the drops for the last camera drawn (the self-test's).</summary>
+        public int LampsNow { get; private set; }
 
         public bool Active => !_failed && !_weather.Broken && _quality.Value != PrecipQuality.Game && _sky.PrecipShader;
 
@@ -168,6 +181,8 @@ namespace GraphicsOverhaul
             var ambUp = _shOut[0];
             var ambSide = (_shOut[1] + _shOut[2] + _shOut[3] + _shOut[4]) * 0.25f;
             var (sunCol, sunDir) = KeyLight();
+            int lamps = PickLamps(pos, LampCount(_quality.Value));
+            LampsNow = lamps;
 
             // The whiteout: in a blizzard the fog closes in on this camera.
             v.FogSaved = true;
@@ -215,9 +230,50 @@ namespace GraphicsOverhaul
                 p.SetVector("_GOPrecipFog", fog);
                 p.SetVector("_GOPrecipFogColor", RenderSettings.fogColor);
                 p.SetVector("_GOPrecipScreen", screen);
+                p.SetVectorArray("_GOPrecipLightPos", _lPos);
+                p.SetVectorArray("_GOPrecipLightCol", _lCol);
+                p.SetVectorArray("_GOPrecipLightDir", _lDir);
+                p.SetVectorArray("_GOPrecipLightCone", _lCone);
+                p.SetVector("_GOPrecipLights", new Vector4(lamps, 0f, 0f, 0f));
                 v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 0, MeshTopology.Triangles, n * 6, 1, p);
                 v.Drops += n;
             }
+        }
+
+        /// <summary>Fills the lamp arrays with the nearest lamps whose reach comes within LampReach of the camera.</summary>
+        private int PickLamps(Vector3 cam, int max)
+        {
+            if (Time.unscaledTime - _lampsListed > 1f)   // the game turns its lights on and off by distance: list them now and then
+            {
+                _lampsListed = Time.unscaledTime;
+                _lamps.Clear();
+                foreach (var l in UnityEngine.Object.FindObjectsOfType<Light>())
+                    if (l.type == LightType.Spot || (PointLamps && l.type == LightType.Point)) _lamps.Add(l);
+            }
+            _near.Clear();
+            foreach (var l in _lamps)
+            {
+                if (!l || !l.isActiveAndEnabled || l.intensity <= 0f || l.range <= 0f) continue;
+                if (l.type == LightType.Point && !PointLamps) continue;
+                float gap = (l.transform.position - cam).magnitude - l.range;
+                if (gap < LampReach) _near.Add((Mathf.Max(0f, gap), l));
+            }
+            _near.Sort((a, b) => a.Key.CompareTo(b.Key));
+            int n = Mathf.Min(max, Mathf.Min(_near.Count, _lPos.Length));
+            for (int i = 0; i < _lPos.Length; i++)
+            {
+                if (i >= n) { _lCol[i] = Vector4.zero; continue; }
+                var l = _near[i].L;
+                var lp = l.transform.position;
+                var c = l.color * (l.intensity * LampGain);
+                bool spot = l.type == LightType.Spot;
+                var fwd = l.transform.forward;
+                _lPos[i] = new Vector4(lp.x, lp.y, lp.z, 1f / (l.range * l.range));
+                _lCol[i] = new Vector4(c.r, c.g, c.b, spot ? 1f : 0f);
+                _lDir[i] = new Vector4(fwd.x, fwd.y, fwd.z, spot ? Mathf.Cos(0.5f * l.spotAngle * Mathf.Deg2Rad) : -1f);
+                _lCone[i] = new Vector4(1f, 0f, 0f, 0f);   // soft to the edge, like the built-in pipeline's spot cookie (it has no inner angle)
+            }
+            return n;
         }
 
         /// <summary>The sun or the moon, whichever lights the forward objects more now: its colour x intensity and the way to it.</summary>
