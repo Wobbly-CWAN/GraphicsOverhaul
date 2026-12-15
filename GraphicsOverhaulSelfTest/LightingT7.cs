@@ -42,8 +42,12 @@ namespace GraphicsOverhaulSelfTest
         [StructLayout(LayoutKind.Sequential)] private struct QueryDesc { public int Query; public uint MiscFlags; }
 
         public const int OpCount = 1, OpInit = 2, OpQueries = 3, OpFrameBegin = 4, OpFrameEnd = 5, OpStamp = 6, OpRelease = 7;
-        public const int Slots = 6, Markers = 10, Rows = 512;
-        public static int Id(int op, int slot, int marker) => op * 100000 + slot * 100 + marker;
+        // The same with the slot kept on the render thread (it moves on at each frame's begin), so a command buffer recorded
+        // once can stamp every frame (GpuProfile).
+        public const int OpFrameBeginAuto = 8, OpStampAuto = 9, OpFrameEndAuto = 10;
+        public const int Slots = 6, Markers = 160, Rows = 256;
+        public static int Id(int op, int slot, int marker) => op * 1000000 + slot * 1000 + marker;
+        private static int _cur;
 
         // Rooted for the process's life: native code holds the pointer.
         private static readonly RenderEvent Callback = OnEvent;
@@ -80,7 +84,13 @@ namespace GraphicsOverhaulSelfTest
         {
             try
             {
-                int op = id / 100000, slot = id / 100 % 1000, marker = id % 100;
+                int op = id / 1000000, slot = id / 1000 % 1000, marker = id % 1000;
+                if (op >= OpFrameBeginAuto)
+                {
+                    if (op == OpFrameBeginAuto) _cur = (_cur + 1) % Slots;
+                    slot = _cur;
+                    op = op == OpFrameBeginAuto ? OpFrameBegin : op == OpStampAuto ? OpStamp : OpFrameEnd;
+                }
                 switch (op)
                 {
                     case OpCount:

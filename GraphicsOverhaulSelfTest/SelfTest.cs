@@ -114,6 +114,7 @@ namespace GraphicsOverhaulSelfTest
                 case "light-1b": yield return Guard("light-1b", Light1b(), 1500f); break;
                 case "light-1c": yield return Guard("light-1c", Light1c(), 2400f); break;
                 case "ao-t": yield return Guard("ao-t", AoT(), 600f); break;
+                case "gpu-profile": yield return Guard("gpu-profile", GpuProfileTest(), 900f); break;
                 case "lamp-leak": yield return Guard("lamp-leak", LampLeak(), 700f); break;
                 case "inside": yield return Guard("inside", Inside(), 600f); break;
                 case "gi-ssgi": yield return Guard("gi-ssgi", GiSsgi(), 900f); break;
