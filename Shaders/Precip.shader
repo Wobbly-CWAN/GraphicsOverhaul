@@ -18,7 +18,7 @@ Shader "Hidden/GraphicsOverhaul/Precip"
     float4 _GOPrecipDisp[4];   // xyz each speed group's displacement (m, kept within the box), w the group's speed factor
     float4 _GOPrecipVel;       // xyz the drops' velocity (m/s), w the streak's time (s: the drop's path over it is drawn)
     float4 _GOPrecipSize;      // x width (m), y the least width (pixels), z near fade (m), w the layer's seed
-    float4 _GOPrecipLook;      // x kind (0 rain, 1 snow), y alpha, z the soft fade depth (m), w snow's flutter (m)
+    float4 _GOPrecipLook;      // x kind (0 rain, 1 snow), y alpha, z the soft fade depth (m), w snow's flutter (m) or rain's floor over the haze
     float4 _GOPrecipAmbUp;     // rgb the ambient from above
     float4 _GOPrecipAmbSide;   // rgb the ambient from the side
     float4 _GOPrecipSun;       // rgb the sun's or moon's colour x intensity (what the forward objects get)
@@ -106,6 +106,7 @@ Shader "Hidden/GraphicsOverhaul/Precip"
             float glint = pow(saturate(dot(v, _GOPrecipSunDir.xyz)), 12.0);
             // A drop is a small lens: it shows the bright sky above it (the owner's reference: streaks brighter than what's behind).
             col = 1.4 * lerp(_GOPrecipAmbSide.rgb, _GOPrecipAmbUp.rgb, 0.75) + 0.6 * glint * _GOPrecipSun.rgb;
+            col = max(col, _GOPrecipLook.w * _GOPrecipFogColor.rgb);   // never darker than the haze behind it
         }
         int nl = (int)_GOPrecipLights.x;
         for (int li = 0; li < nl; li++)

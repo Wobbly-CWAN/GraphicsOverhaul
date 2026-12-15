@@ -36,9 +36,16 @@ namespace GraphicsOverhaul
         // ---- the physical defaults (D70) ----
         public float RainFallLight = 6f, RainFallHeavy = 9f;   // m/s: small drops about 4 to 6, big ones 9 (terminal speeds)
         public float SnowFall = 1.2f;                          // m/s: a snowflake's terminal speed, about 1
-        public float RainWidth = 0.003f, SnowWidth = 0.012f;   // m: a raindrop 1 to 4 mm, a snowflake aggregate 0.5 to 2 cm
-        public float MinPixels = 1f;                           // the least width drawn (thinner: less alpha, so no flicker)
-        public float StreakTime = 1f / 30f;                    // s: rain's shutter (the owner's reference: long thin streaks)
+        // m: a snowflake aggregate 0.5 to 2 cm; a raindrop is 1 to 4 mm, drawn 6 mm (the eye's blur: at 3 mm nearly every streak
+        // was one pixel and read as hair, run wxprecip-c).
+        public float RainWidth = 0.006f, SnowWidth = 0.012f;
+        public float MinPixels = 1f, RainMinPixels = 1.5f;     // the least width drawn (thinner: less alpha, so no flicker)
+        // Rain's near fade (m): drops closer than this fade out (within a metre a streak crosses the screen).
+        public float RainNear = 0.8f;
+        // Rain's brightness floor: a drop shows the sky round it, never darker than the haze behind it (at dusk the ambient
+        // alone drew dark scratches).
+        public float RainOverHaze = 1.15f;
+        public float StreakTime = 1f / 45f;                    // s: rain's shutter (the owner: "little streaks"; 1/30 drew 0.3 to 0.5 m lines)
         public float RainAlpha = 0.6f, SnowAlpha = 0.9f;
         public float SnowFlutter = 0.12f;                      // m: the circle a flake flutters round its path
         public float WindCalm = 1.5f, WindLight = 3f, WindHeavy = 6f, WindStorm = 12f, WindBlizzard = 18f;   // m/s at the surface
@@ -413,8 +420,8 @@ namespace GraphicsOverhaul
                 p.SetVector("_GOPrecipVel", new Vector4(vel.x, vel.y, vel.z, snow ? SnowStreakTime : StreakTime));
                 p.SetVector("_GOPrecipDof", dof);
                 p.SetVector("_GOPrecipFlake", new Vector4(FlakeSpread, FlakeClumps, FlakeClumpSize, FlakeIrregular));
-                p.SetVector("_GOPrecipSize", new Vector4(snow ? SnowWidth : RainWidth, MinPixels, l == 0 ? 0.3f : 2f, 17 + l * 101));
-                p.SetVector("_GOPrecipLook", new Vector4(snow ? 1f : 0f, snow ? SnowAlpha : RainAlpha, 0.5f, snow ? SnowFlutter : 0f));
+                p.SetVector("_GOPrecipSize", new Vector4(snow ? SnowWidth : RainWidth, snow ? MinPixels : RainMinPixels, l == 0 ? (snow ? 0.3f : RainNear) : 2f, 17 + l * 101));
+                p.SetVector("_GOPrecipLook", new Vector4(snow ? 1f : 0f, snow ? SnowAlpha : RainAlpha, 0.5f, snow ? SnowFlutter : RainOverHaze));
                 p.SetVector("_GOPrecipAmbUp", ambUp);
                 p.SetVector("_GOPrecipAmbSide", ambSide);
                 p.SetVector("_GOPrecipSun", sunCol);
