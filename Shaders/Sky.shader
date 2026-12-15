@@ -53,12 +53,7 @@ Shader "GraphicsOverhaul/Sky"
         Tags { "Queue"="Background" "RenderType"="Background" "PreviewType"="Skybox" "IgnoreProjector"="True" "ForceNoShadowCasting"="True" }
         Cull Off ZWrite Off
 
-        Pass
-        {
-            CGPROGRAM
-            #pragma vertex vert
-            #pragma fragment frag
-            #pragma target 3.0
+            CGINCLUDE
             #include "UnityCG.cginc"
             #include "SkyCommon.cginc"
 
@@ -185,8 +180,13 @@ Shader "GraphicsOverhaul/Sky"
             }
 
             // Linear radiance to the screen (the game renders in gamma space): an exponential curve, saturation, gamma.
+            // The sky capture (SkyCapture.cs) sets this global while it draws: linear radiance in the lookup's units, for the
+            // ambient's SH, instead of the screen's colours; no stars and no discs (the sun and moon lights carry those).
+            float _GOCapture;
+
             float3 ToScreen(float3 L)
             {
+                if (_GOCapture > 0.5) return max(L, 0);
                 float3 m = 1.0 - exp(-max(L, 0) * _GOExposure);
                 float lum = dot(m, float3(0.2126, 0.7152, 0.0722));
                 m = max(0, lerp(lum.xxx, m, _GOSaturation));
@@ -201,11 +201,12 @@ Shader "GraphicsOverhaul/Sky"
                 float3 sunDir = -_LightTransformMatrix._m02_m12_m22;
                 float3 L = tex2Dlod(_GOSkyLut, float4(GoLutUv(view, sunDir), 0, 0)).rgb + _GONightSky.rgb;
                 float clearAir = 1.0 - saturate(_GOHaze);
-                float3 col = ToScreen(L) + Stars(i.objPos) * _StarsVisibility * _GOStars * clearAir;
+                float3 col = ToScreen(L);
+                if (_GOCapture < 0.5) col += Stars(i.objPos) * _StarsVisibility * _GOStars * clearAir;
                 // The discs add to the sky (the game replaces it), so their textures' dark edges don't cut holes in a bright sky.
                 float cover;
                 float4 d = Discs(toCam, cover);
-                if (d.a > 0) col += d.rgb * (d.a < 1.5 ? _GOSunBoost : _GOMoonBoost) * clearAir * clearAir;
+                if (d.a > 0 && _GOCapture < 0.5) col += d.rgb * (d.a < 1.5 ? _GOSunBoost : _GOMoonBoost) * clearAir * clearAir;
                 [branch] if (_GOCloudsOn > 0.5)
                 {
                     float3 hz = ToScreen(Misc(GO_MISC_HAZE) + _GONightSky);
@@ -247,6 +248,89 @@ Shader "GraphicsOverhaul/Sky"
                 [branch] if (_GOMode < 0.5) return float4(GameSky(i, toCam), 1);
                 return float4(OverhaulSky(i, toCam), 1);
             }
+
+            // ---- the sky capture's passes (SkyCapture.cs): one cube face at a time into a viewport of its atlas ----
+            float4 _GOCapFwd, _GOCapRight, _GOCapUp;   // the face's axes (a 90-degree view: tangents 1)
+            float _GOCapCloudsOn, _GOCapFace;
+            sampler2D _GOCapClouds;                    // the clouds drawn for this face (premultiplied, linear radiance)
+            sampler2D _GOCapAtlas;                     // the six faces, side by side (the display pass reads it)
+
+            struct v2c { float4 pos : SV_POSITION; float2 uv : TEXCOORD0; };
+
+            // One triangle over the viewport. uv's v is 0 at the target's first row, as the cloud trace's is, on D3D and GL.
+            v2c vertCap(uint id : SV_VertexID)
+            {
+                float2 c = float2((id << 1) & 2, id & 2);
+                v2c o;
+                o.pos = float4(c * 2 - 1, 0.5, 1);
+                o.uv = c;
+            #if UNITY_UV_STARTS_AT_TOP
+                o.uv.y = 1 - o.uv.y;
+            #endif
+                return o;
+            }
+
+            float3 CapDir(float2 uv) { return normalize(_GOCapFwd.xyz + (uv.x * 2 - 1) * _GOCapRight.xyz + (uv.y * 2 - 1) * _GOCapUp.xyz); }
+
+            // 1: the sky (and the clouds over it) in linear radiance, with _GOCapture set.
+            float4 fragCap(v2c i) : SV_Target
+            {
+                float3 dir = CapDir(i.uv);
+                v2f f;
+                f.pos = 0;
+                f.objPos = dir;
+                f.worldPos = 0;
+                float sn, cs;
+                sincos(radians(_Time.y * _RotationSpeed + _Rotation), sn, cs);
+                f.cloudDir = float3(cs * dir.x - sn * dir.z, dir.y, sn * dir.x + cs * dir.z);
+                float3 col = OverhaulSky(f, -dir);
+                if (_GOCapCloudsOn > 0.5)
+                {
+                    float4 cl = tex2D(_GOCapClouds, i.uv);   // as the composite blends it: One, OneMinusSrcAlpha
+                    col = col * (1 - cl.a) + cl.rgb;
+                }
+                return float4(col, 1);
+            }
+
+            // 2: a face of the atlas in the screen's colours, into the reflection cube's face.
+            float4 fragCapScreen(v2c i) : SV_Target
+            {
+                float3 L = tex2D(_GOCapAtlas, float2((_GOCapFace + i.uv.x) / 6.0, i.uv.y)).rgb;
+                float3 m = 1.0 - exp(-max(L, 0) * _GOExposure);
+                float lum = dot(m, float3(0.2126, 0.7152, 0.0722));
+                m = max(0, lerp(lum.xxx, m, _GOSaturation));
+                return float4(pow(m, 1.0 / 2.2), 1);
+            }
+            ENDCG
+
+        Pass
+        {
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma target 3.0
+            ENDCG
+        }
+
+        Pass
+        {
+            Name "Capture"
+            ZTest Always
+            CGPROGRAM
+            #pragma vertex vertCap
+            #pragma fragment fragCap
+            #pragma target 3.5
+            ENDCG
+        }
+
+        Pass
+        {
+            Name "CaptureScreen"
+            ZTest Always
+            CGPROGRAM
+            #pragma vertex vertCap
+            #pragma fragment fragCapScreen
+            #pragma target 3.5
             ENDCG
         }
     }

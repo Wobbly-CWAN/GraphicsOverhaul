@@ -87,6 +87,24 @@ namespace GraphicsOverhaul
         /// <summary>The model's inputs and its curve, for the self-test's log (calibration).</summary>
         public string Raw { get; private set; } = "";
 
+        // ---- the sky capture (SkyCapture.cs, piece 1d) ----
+        /// <summary>The capture, set by the plugin; null runs the light model on the sky lookup alone.</summary>
+        public SkyCapture Capture { get; set; }
+        /// <summary>The ambient's colour and direction from the capture (the sky with its clouds); its brightness stays the
+        /// model's. Off: the model's own sky (the lookup, and an overcast dome).</summary>
+        public bool UseCapture = true;
+        /// <summary>The sky reflection from the capture's cube, fading out indoors.</summary>
+        public bool UseCaptureReflection = true;
+        /// <summary>A capture older than this (seconds) is stale: the model's own sky is used.</summary>
+        public float CaptureMaxAge = 2f;
+        /// <summary>For the self-test: whether the last compute used the capture, the model's sky (before the capture
+        /// replaced it) and the capture's, both scaled to the same light from above.</summary>
+        public bool CaptureUsed { get; private set; }
+        public SphericalHarmonicsL2 ModelSky { get; private set; }
+        public SphericalHarmonicsL2 CaptureSky { get; private set; }
+        /// <summary>Whether a capture is fresh enough to use.</summary>
+        public bool CaptureFresh => Capture != null && Capture.Version > 0 && Time.unscaledTime - Capture.ResultTime < CaptureMaxAge;
+
         private sealed class View
         {
             public float Outdoor = -1f;   // 1 outdoors, 0 indoors, eased; -1 until the first frame
@@ -98,6 +116,10 @@ namespace GraphicsOverhaul
             public AmbientMode Mode;
             public SphericalHarmonicsL2 Probe;
             public LightState Sun, Moon;
+            public bool ReflSaved;
+            public DefaultReflectionMode ReflMode;
+            public Texture ReflTexture;
+            public float ReflIntensity;
         }
 
         private struct LightState
@@ -249,6 +271,25 @@ namespace GraphicsOverhaul
             var sky = Add(Add(Scaled(clear, Gray(1f - dim)), Scaled(dome, Gray(dim))), Scaled(_upperUnit, floor));
             var skyUp = eUp * (1f - dim) + tint * (domeE * dim) + floor * _upperUnitUp;
             float skyUpLum = Lum(skyUp);
+            // The capture: the sky as drawn, clouds and the night's floor in it, scaled to the model's light from above, so
+            // the brightness (and the ground's share below) stays the model's and only the colour and direction change.
+            ModelSky = sky;
+            CaptureUsed = false;
+            string cap = "capture: none";
+            if (CaptureFresh)
+            {
+                float modelUp = Lum(Eval(sky, Vector3.up)), capUp = Lum(Eval(Capture.Sky, Vector3.up));
+                if (modelUp > 1e-8f && capUp > 1e-8f)
+                {
+                    CaptureSky = Scaled(Capture.Sky, Gray(modelUp / capUp));
+                    cap = $"capture: up {Lum(Capture.Up):0.###} against the model's {skyUpLum:0.###}, clouds {(Capture.HadClouds ? "in" : "out")}";
+                    if (UseCapture)
+                    {
+                        sky = CaptureSky;
+                        CaptureUsed = true;
+                    }
+                }
+            }
 
             // The curve on the totals: a shaded white card, and one turned to the sun (or the moon).
             float shade = Curve(skyUpLum, exposure);
@@ -283,7 +324,7 @@ namespace GraphicsOverhaul
             _moonCI = Fit(Chroma(moonE, sat) * moonMag, shadeCard, MaxCard);
 
             Raw = $"exposure {exposure:0.###} dim {dim:0.##} haze {_sky.HazeAmount:0.##} storm {_sky.Storm:0.##} | sun {Lum(sunE):0.###} (up {sunUp:0.##}), moon {Lum(moonE):0.####}, sky up {skyUpLum:0.###} | " +
-                  $"curve: shade {shade:0.###}, sunlit {sunlit:0.###}, moonlit {moonlit:0.###}, through {through:0.##}";
+                  $"curve: shade {shade:0.###}, sunlit {sunlit:0.###}, moonlit {moonlit:0.###}, through {through:0.##} | {cap}{(CaptureUsed ? " (used)" : "")}";
         }
 
         /// <summary>The surface curve: what a white card shows (gamma) under a total irradiance (the lookup's units).</summary>
@@ -384,6 +425,17 @@ namespace GraphicsOverhaul
             }
             v.LastTime = now;
             float w = v.Outdoor;
+            // The sky reflection: the capture's cube outdoors, fading out indoors, where the game still reflected the sky.
+            if (UseCaptureReflection && Capture != null && Capture.Version > 0 && Capture.Cube)
+            {
+                v.ReflSaved = true;
+                v.ReflMode = RenderSettings.defaultReflectionMode;
+                v.ReflTexture = RenderSettings.customReflectionTexture;
+                v.ReflIntensity = RenderSettings.reflectionIntensity;
+                RenderSettings.defaultReflectionMode = DefaultReflectionMode.Custom;
+                RenderSettings.customReflectionTexture = Capture.Cube;
+                RenderSettings.reflectionIntensity = v.ReflIntensity * w;
+            }
             if (w <= 0f) return;   // indoors: the game's own light
 
             v.Saved = true;
@@ -412,7 +464,15 @@ namespace GraphicsOverhaul
         {
             var cam = c.Camera;
             _sky.LightOwned = false;
-            if (!cam || !_views.TryGetValue(cam, out var v) || !v.Saved) return;
+            if (!cam || !_views.TryGetValue(cam, out var v)) return;
+            if (v.ReflSaved)
+            {
+                v.ReflSaved = false;
+                RenderSettings.defaultReflectionMode = v.ReflMode;
+                RenderSettings.customReflectionTexture = v.ReflTexture;
+                RenderSettings.reflectionIntensity = v.ReflIntensity;
+            }
+            if (!v.Saved) return;
             v.Saved = false;
             RenderSettings.ambientMode = v.Mode;
             RenderSettings.ambientProbe = v.Probe;

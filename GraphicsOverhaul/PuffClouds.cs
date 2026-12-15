@@ -8,6 +8,41 @@ using UnityEngine;
 using UnityEngine.Rendering;
 namespace GraphicsOverhaul
 {
+    /// <summary>What the clouds are drawn for: an eye, its basis, the half-angle tangents of its view and the view-projection
+    /// the buffer uses (with a depth range that reaches the clouds). From a camera, or a face of the sky capture.</summary>
+    public struct CloudView
+    {
+        public Vector3 Eye, Forward, Right, Up;
+        public float TanX, TanY;
+        public Matrix4x4 ViewProj;
+
+        public static CloudView Of(Camera cam, Vector3 eye)
+        {
+            var tr = cam.transform;
+            float ty = Mathf.Tan(cam.fieldOfView * 0.5f * Mathf.Deg2Rad);
+            return new CloudView
+            {
+                Eye = eye, Forward = tr.forward, Right = tr.right, Up = tr.up, TanX = ty * cam.aspect, TanY = ty,
+                ViewProj = PuffRenderer.BufferViewProj(cam.projectionMatrix, cam.worldToCameraMatrix),
+            };
+        }
+
+        /// <summary>A square 90-degree view from eye with the axes given (the sky capture's cube faces, which are mirrored
+        /// against a camera's: their right isn't up x forward).</summary>
+        public static CloudView Face(Vector3 eye, Vector3 right, Vector3 forward, Vector3 up)
+        {
+            var worldToCamera = Matrix4x4.identity;
+            worldToCamera.SetRow(0, new Vector4(right.x, right.y, right.z, -Vector3.Dot(right, eye)));
+            worldToCamera.SetRow(1, new Vector4(up.x, up.y, up.z, -Vector3.Dot(up, eye)));
+            worldToCamera.SetRow(2, new Vector4(-forward.x, -forward.y, -forward.z, Vector3.Dot(forward, eye)));
+            return new CloudView
+            {
+                Eye = eye, Forward = forward, Right = right, Up = up, TanX = 1f, TanY = 1f,
+                ViewProj = PuffRenderer.BufferViewProj(Matrix4x4.Perspective(90f, 1f, 1f, 1000f), worldToCamera),
+            };
+        }
+    }
+
     public sealed class PuffRenderer : IDisposable
     {
         // The field. Spacing: metres between sites. NoiseScale: metres per unit of the big noise (a cloud mass is about
@@ -155,7 +190,7 @@ namespace GraphicsOverhaul
         }
 
         /// <summary>Sphere slots built last time (most are empty sky and cost only a thread each).</summary>
-        public int Slots { get; private set; }
+        public int Slots { get; internal set; }
         /// <summary>The counters of the last frame that was read back (look-dev): spheres, overflow flags, longest lists.</summary>
         public ComputeBuffer Counters => _count;
         public const int MaxSpheres = 131072;
@@ -209,13 +244,13 @@ namespace GraphicsOverhaul
 
         /// <summary>The camera's view-projection with a depth range that reaches the clouds (the game clips each camera at
         /// about fog distance + 300 m).</summary>
-        internal static Matrix4x4 BufferViewProj(Camera cam)
+        internal static Matrix4x4 BufferViewProj(Matrix4x4 projection, Matrix4x4 worldToCamera)
         {
-            var p = cam.projectionMatrix;
+            var p = projection;
             const float n = 1f, f = 200000f;
             p.m22 = -(f + n) / (f - n);
             p.m23 = -2f * f * n / (f - n);
-            return GL.GetGPUProjectionMatrix(p, true) * cam.worldToCameraMatrix;
+            return GL.GetGPUProjectionMatrix(p, true) * worldToCamera;
         }
 
         public void Dispose()
@@ -234,8 +269,12 @@ namespace GraphicsOverhaul
             _coarseCount = new ComputeBuffer(coarse, 4);
         }
 
-        public void Record(CommandBuffer cb, Camera cam, Vector3 eye, RenderTargetIdentifier output, int w, int h)
+        public void Record(CommandBuffer cb, Camera cam, Vector3 eye, RenderTargetIdentifier output, int w, int h) =>
+            Record(cb, CloudView.Of(cam, eye), output, w, h);
+
+        public void Record(CommandBuffer cb, CloudView view, RenderTargetIdentifier output, int w, int h)
         {
+            var eye = view.Eye;
             // Half size on a small screen steps the edges where clouds cross (they get no anti-aliasing); a budget keeps
             // small screens at full size.
             float scale = TraceScale > 0f ? TraceScale : Mathf.Clamp(Mathf.Sqrt((float)TracePixels / ((float)w * h)), 0.5f, 1f);
@@ -245,10 +284,9 @@ namespace GraphicsOverhaul
             CoarseBuffers(cx * cy);
             var cs = _trace;
 
-            var vp = BufferViewProj(cam);
-            float focal = h / (2f * Mathf.Tan(cam.fieldOfView * 0.5f * Mathf.Deg2Rad)), focalT = focal * th / h;
-            var tr = cam.transform;
-            float ty = Mathf.Tan(cam.fieldOfView * 0.5f * Mathf.Deg2Rad), tx = ty * cam.aspect;
+            var vp = view.ViewProj;
+            float ty = view.TanY, tx = view.TanX;
+            float focal = h / (2f * ty), focalT = focal * th / h;
             // Storms sit lower and tower higher (cumulonimbus); an overcast is flat.
             float baseH = BaseHeight * Mathf.Lerp(1f, 0.75f, Mathf.Clamp01(Storm * 2f));
             float tower = TowerHeight * Height * Mathf.Lerp(1f, 0.35f, Overcast * (1f - Storm)) * Mathf.Lerp(1f, 2.8f, Storm);   // tallest: storms
@@ -273,9 +311,9 @@ namespace GraphicsOverhaul
             cb.SetGlobalVector(IdBufSize, new Vector4(w, h, focal, 0f));          // the light pass: the buffer
             cb.SetComputeVectorParam(cs, IdBufSize, new Vector4(tw, th, focalT, 0f));   // the compute passes: the trace
             cb.SetGlobalVector(IdTraceSize, new Vector4(tw, th, 1f / tw, 1f / th));
-            Set(IdCamFwd, new Vector4(tr.forward.x, tr.forward.y, tr.forward.z, tx));
-            Set(IdCamRight, new Vector4(tr.right.x, tr.right.y, tr.right.z, ty));
-            Set(IdCamUp, tr.up);
+            Set(IdCamFwd, new Vector4(view.Forward.x, view.Forward.y, view.Forward.z, tx));
+            Set(IdCamRight, new Vector4(view.Right.x, view.Right.y, view.Right.z, ty));
+            Set(IdCamUp, view.Up);
             cb.SetComputeVectorParam(cs, IdTiles, new Vector4(fx, fy, cx, cy));
             cb.SetComputeVectorParam(cs, IdBlend, new Vector4(Blend, BaseSoftness, 0f, 0f));
             cb.SetComputeIntParam(cs, IdMax, MaxSpheres);

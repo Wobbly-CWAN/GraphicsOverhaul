@@ -22,6 +22,7 @@ namespace GraphicsOverhaul
         private QualityPresets _quality;
         private ConfigEntry<bool> _lightingOn;
         private LightingFeature _lighting;
+        private SkyCapture _capture;
         private ConfigEntry<AoQuality> _aoQuality;
         private AmbientOcclusionFeature _ao;
 
@@ -50,6 +51,8 @@ namespace GraphicsOverhaul
             _sky = new SkyFeature(this, Log, _skyMode);
             _clouds = new CloudsFeature(this, Log, _sky, _cloudsOn, _cloudQuality);
             _lighting = new LightingFeature(this, Log, _sky, _lightingOn);
+            _capture = new SkyCapture(Log, _sky, _clouds);
+            _lighting.Capture = _capture;
             _ao = new AmbientOcclusionFeature(this, Log, _sky, _lighting, _aoQuality);
             Log.LogInfo($"Graphics Overhaul {MyPluginInfo.PLUGIN_VERSION} on game {GameInfo.Version} ({GameInfo.Flavour}): sky {(_sky.Ready ? _skyMode.Value.ToString() : "off (no shaders)")}, " +
                         $"clouds {(_clouds.Ready ? (_cloudsOn.Value ? _cloudQuality.Value + " quality" : "off") : "off (no shaders)")}; lighting {(_lightingOn.Value ? "on" : "off")}, " +
@@ -79,7 +82,8 @@ namespace GraphicsOverhaul
         {
             _clouds?.Update();   // first: the clouds set the sky's storminess
             _sky?.Update();
-            _lighting?.Update(); // it reads the sky's lookup and state
+            _capture?.Update(_lightingOn.Value && _sky != null && _sky.Overhaul);   // after the clouds and sky: it draws them
+            _lighting?.Update(); // it reads the sky's lookup and state, and the capture
             _ao?.Update();
         }
 
@@ -87,6 +91,7 @@ namespace GraphicsOverhaul
         {
             _ao?.Dispose();
             _lighting?.Dispose();
+            _capture?.Dispose();
             _clouds?.Dispose();
             _sky?.Dispose();
         }

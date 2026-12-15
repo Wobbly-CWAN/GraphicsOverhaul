@@ -192,6 +192,21 @@ namespace GraphicsOverhaul
             Report();
         }
 
+        /// <summary>The clouds for one face of the sky capture (SkyCapture.cs), into target, with the screen's renderer and
+        /// mood. Recorded into cb, which the capture runs from Update, before any camera draws: the renderer's buffers and
+        /// globals are rebuilt by each camera's own record after it. False when the clouds aren't drawn.</summary>
+        internal bool RecordCapture(CommandBuffer cb, CloudView view, RenderTexture target)
+        {
+            if (!_active || _puffs == null) return false;
+            int slots = _puffs.Slots;
+            _puffs.Record(cb, view, target, target.width, target.height);
+            _puffs.Slots = slots;   // the count the console shows stays the screen's
+            return true;
+        }
+
+        /// <summary>The first gameplay camera (the first local player's), or null.</summary>
+        internal static Camera Viewer() => FirstCamera();
+
         private static Camera FirstCamera()
         {
             Camera first = null;
