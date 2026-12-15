@@ -333,7 +333,7 @@ namespace GraphicsOverhaul
             // buildings and from under roofs; the lighting's indoor flag (rays up hitting buildings, which a street between tall
             // buildings also passes) only stands in while there's no map.
             bool noMap = !v.MapReady || _heightFailed;
-            if (c.InAmbientTrigger || (noMap && _lighting != null && _lighting.IndoorsOf(cam)) || kind == Precip.None) target = 0f;
+            if (c.InAmbientTrigger || (noMap && _lighting != null && _lighting.InsideOf(cam) > 0.5f) || kind == Precip.None) target = 0f;
             v.Target = target;
             // A change of kind (into a snow area) fades out, then in.
             if (kind != v.Kind && kind != Precip.None)

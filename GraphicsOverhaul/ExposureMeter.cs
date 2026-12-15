@@ -87,6 +87,10 @@ namespace GraphicsOverhaul
         public float Albedo = 0.1f;        // the scene's mean reflectance the curve was made for: q = geometry / (this x the clear card);
                                            // 0.1: q 1 on 1.1's village at clear noon (light-g12 a: 0.54 at 0.18)
         public float BrightenSeconds = 1.5f, DarkenSeconds = 0.7f;   // the easing's time constants (an eye opens slower than it closes)
+        // Inside a building (the lighting's InsideOf, eased) the eye adapts to the room both ways: a dim room by day brightens,
+        // a lamp-lit room at night darkens, and stepping out eases back (the owner: "going inside, exposure should adjust
+        // smoothly to the brighter lights ... going outside same"). Outdoors keeps the approved look (no darker than the curve).
+        public float IndoorBeta = 0.8f, IndoorUpStops = 3f, IndoorDownStops = 3f, IndoorDeadbandStops = 0.3f;
         public float MinCoverage = 0.1f, FullCoverage = 0.25f;       // the say fades out as the frame's geometry falls under these
         private struct SayState { public float LogR, Target, Q; public int Frame; public float Time; }
         private readonly Dictionary<Camera, SayState> _say = new Dictionary<Camera, SayState>();
@@ -113,8 +117,10 @@ namespace GraphicsOverhaul
                 q = v.Last.Geo / Mathf.Max(1e-12f, want);
                 float w = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(MinCoverage, FullCoverage, v.Last.Coverage));
                 float l = Mathf.Log(Mathf.Max(1e-9f, q), 2f);
-                l = Mathf.Sign(l) * Mathf.Max(0f, Mathf.Abs(l) - DeadbandStops);
-                target = Mathf.Clamp(-Beta * l, -DownStops, UpStops) * w;
+                float inside = _lighting.InsideOf(cam);
+                float dead = Mathf.Lerp(DeadbandStops, IndoorDeadbandStops, inside), beta = Mathf.Lerp(Beta, IndoorBeta, inside);
+                l = Mathf.Sign(l) * Mathf.Max(0f, Mathf.Abs(l) - dead);
+                target = Mathf.Clamp(-beta * l, -Mathf.Lerp(DownStops, IndoorDownStops, inside), Mathf.Lerp(UpStops, IndoorUpStops, inside)) * w;
             }
             float tau = target > s.LogR ? BrightenSeconds : DarkenSeconds;
             s.LogR = s.Frame == 0 ? target : s.LogR + (target - s.LogR) * (1f - Mathf.Exp(-dt / Mathf.Max(0.01f, tau)));

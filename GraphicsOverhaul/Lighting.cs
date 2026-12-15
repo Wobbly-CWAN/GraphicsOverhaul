@@ -95,6 +95,12 @@ namespace GraphicsOverhaul
         /// <summary>Whether the lighting has a camera indoors now (its ambient area or the indoor flag for buildings without
         /// one; eased, so true from halfway through the fade). False while the lighting is off.</summary>
         public bool IndoorsOf(Camera c) => Active && c && _views.TryGetValue(c, out var v) && v.Outdoor >= 0f && v.Outdoor < 0.5f;
+        /// <summary>How far inside a building this camera is (0 to 1, eased over InsideSeconds): the game's roof raycasts or a
+        /// sealed space. The lighting doesn't change for it (the owner: "going inside shouldn't completely swap the lighting
+        /// system"); the exposure meter widens its range with it, so the eye adapts to the room.</summary>
+        public float InsideOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.Inside : 0f;
+        public float InsideSeconds = 0.8f;
+        public float InsideReflection = 0.25f;   // the sky reflection's share inside a building (until the height field does it per pixel)
         public float LampLux = 20f;      // a street lamp's pool centre (lux): Portland's residential lamps measured 23.7 (physical-values.md 6)
         public float LampRef = 0.0427f;  // the median village lamp's value at its pool centre in the shader's units (falloff mode 0; light-g8 a:
                                          // 16 lit lamps 8.4 m up, two kinds: 0.478 at intensity 1, 0.023 to 0.043 at 0.25 to 0.33)
@@ -217,6 +223,9 @@ namespace GraphicsOverhaul
             public float LastTime;
             public bool Indoors;
             public float IndoorAt = -1f;
+            public bool Sealed;
+            public float SealedAt = -1f;
+            public float Inside;
             // What the game had, put back after the camera renders.
             public bool Saved;
             public AmbientMode Mode;
@@ -690,8 +699,18 @@ namespace GraphicsOverhaul
                 if (!_hdrWas.ContainsKey(cam)) _hdrWas[cam] = false;
                 cam.allowHDR = true;
             }
-            bool indoor = c.InAmbientTrigger || IndoorFlag(c, v);
+            // Only a sealed space (an ambient area where the game hides the sun and moon: the bank, the museum's basement, the
+            // caves, sewers, temple and trial rooms) hands the light back to the game. In houses, the museum, the jungle tunnel
+            // and the mine the physical lighting carries on, and the exposure adapts (the owner: "going inside shouldn't
+            // completely swap the lighting system, it should be the same system continuously. Only interior spaces which are
+            // completely sealed from the main world should have the light system change").
+            bool indoor = SealedOf(c, v);
+            bool inside = indoor || IndoorFlag(c, v);
             float now = Time.time;
+            {
+                float dti = v.LastTime > 0f ? Mathf.Clamp(now - v.LastTime, 0f, 0.25f) : 1f;
+                v.Inside = Mathf.MoveTowards(v.Inside, inside ? 1f : 0f, dti / Mathf.Max(0.01f, InsideSeconds));
+            }
             if (v.Outdoor < 0f) v.Outdoor = indoor ? 0f : 1f;
             else
             {
@@ -719,7 +738,7 @@ namespace GraphicsOverhaul
                 v.ReflIntensity = RenderSettings.reflectionIntensity;
                 RenderSettings.defaultReflectionMode = DefaultReflectionMode.Custom;
                 RenderSettings.customReflectionTexture = Capture.Cube;
-                RenderSettings.reflectionIntensity = v.ReflIntensity * w;
+                RenderSettings.reflectionIntensity = v.ReflIntensity * w * Mathf.Lerp(1f, InsideReflection, v.Inside);
             }
             if (w <= 0f) return;   // indoors: the game's own light
 
@@ -831,6 +850,26 @@ namespace GraphicsOverhaul
             new Vector3(0f, 0.6f, 1f).normalized, new Vector3(0f, 0.6f, -1f).normalized,
         };
         private int _indoorMask = -1;
+
+        // TOOLKIT-GAP: whether the game hides the sun and moon for this camera (GameplayCameraAmbient.Update, 1.1 and 1.2 alike):
+        // the first ambient area under a 1 cm sphere at the camera, its day/night flag, then the two shadow-setting overrides.
+        private readonly Collider[] _overlap = new Collider[64];
+        private bool SealedOf(ModCamera c, View v)
+        {
+            if (!c.InAmbientTrigger) { v.SealedAt = -1f; return v.Sealed = false; }
+            float now = Time.time;
+            if (v.SealedAt >= 0f && now - v.SealedAt < 0.5f) return v.Sealed;
+            v.SealedAt = now;
+            int n = Physics.OverlapSphereNonAlloc(c.Camera.transform.position, 0.01f, _overlap, int.MaxValue, QueryTriggerInteraction.Collide);
+            AmbientTrigger t = null;
+            for (int i = 0; i < n && !t; i++) if (_overlap[i]) t = _overlap[i].GetComponentInParent<AmbientTrigger>();
+            if (!t) return v.Sealed;   // the toolkit says inside one but none found: keep the last answer
+            bool shadowsOn = QualitySettings.shadows != ShadowQuality.Disable;
+            bool sunKept = t.IsUseDayNightCycleLight();
+            if (!shadowsOn) { if (t.IsForceDayNightCycleLightOffForDisabledShadows()) sunKept = false; }
+            else if (t.IsOverrideDisableDayNightCycleLightForDisabledShadows()) sunKept = true;
+            return v.Sealed = !sunKept;
+        }
 
         /// <summary>The game's indoor flag for this camera (T10), for buildings without an ambient area.</summary>
         private bool IndoorFlag(ModCamera c, View v)
