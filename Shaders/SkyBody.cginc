@@ -4,6 +4,7 @@
 #define GO_SKY_BODY_INCLUDED
 #include "UnityCG.cginc"
 #include "SkyCommon.cginc"
+#include "GoTail.cginc"
 
 samplerCUBE _CloudTexture;
 sampler2D _SunTexture, _MoonTexture, _GOSkyLut;
@@ -137,7 +138,9 @@ float3 ToScreen(float3 L)
     float3 m = 1.0 - exp(-max(L, 0) * _GOExposure);
     float lum = dot(m, float3(0.2126, 0.7152, 0.0722));
     m = max(0, lerp(lum.xxx, m, _GOSaturation));
-    return pow(m, 1.0 / 2.2);
+    // The tail above white (GoTail.cginc) where the mod's bloom runs, so the sun's glow blooms; not for the sky capture,
+    // which inverts this curve for the SH.
+    return pow(m, 1.0 / 2.2) + (_GOCapture < 0.5 ? GoTailAdd(max(L, 0) * _GOExposure) : 0);
 }
 
 float3 Misc(int index) { return tex2Dlod(_GOSkyLut, float4(GoMiscUv(index), 0, 0)).rgb; }

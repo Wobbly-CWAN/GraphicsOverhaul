@@ -26,9 +26,11 @@ namespace GraphicsOverhaul
         private ConfigEntry<AoQuality> _aoQuality;
         private ConfigEntry<SkyCaptureQuality> _captureQuality;
         private ConfigEntry<CloudShadowQuality> _shadowQuality;
+        private ConfigEntry<BloomQuality> _bloomQuality;
         private CloudShadows _shadows;
         private AmbientOcclusionFeature _ao;
         private LinearLighting _linear;
+        private BloomFeature _bloom;
 
         private void Awake()
         {
@@ -44,6 +46,8 @@ namespace GraphicsOverhaul
                 "The sky's light and reflections taken from the sky as drawn, clouds included (its colours and from where it comes), instead of a model of a cloudless sky. Needs \"Lit by the sky\" on. Off: the model, and the game's reflections. Low: the sky without the clouds. Medium: with the clouds. High and Ultra: renewed twice as often.");
             _shadowQuality = Config.Bind("Lighting", "CloudShadows", CloudShadowQuality.Medium,
                 "The clouds' shadows on the ground, moving with them; under a packed sky, the sun gets through only where the clouds thin. Needs \"Lit by the sky\" and the 3D clouds on. Off: the sun dims evenly by how packed the clouds are. Low, Medium, High: sharper shadows (a map of 512, 1024 or 2048 texels over 8 km), and Ultra the same as High.");
+            _bloomQuality = Config.Bind("Lighting", "Bloom", BloomQuality.High,
+                "A glow round lamps, windows, the sun and bright highlights. It runs with the new linear lighting only (being built; not in the menu yet), where only light above white blooms, so snow and sunlit walls don't. Off, Low (fewer samples), High.");
             _cloudQuality = Config.Bind("Clouds", "Quality", CloudQuality.Medium,
                 "Low: softer cloud edges, about half the cost (older graphics cards, like a GTX 1050 Ti). Medium: sharp edges (cards like an RTX 3060 Ti). High: the clouds at full resolution everywhere (the fastest cards). To save more, turn Enabled off: the new sky stays, with the game's own clouds.");
             // Granular quality settings under one preset (D66). Each costly part adds its setting here; the cost marks come from
@@ -59,6 +63,8 @@ namespace GraphicsOverhaul
             // Not timed in game yet. The map is built a band of rows a frame under a fixed budget (about 0.1 ms on an RTX 3060 Ti,
             // from look-dev R4), so the levels differ in how often the map renews, not in frame time.
             _quality.Add(_shadowQuality, heavy: false, low: CloudShadowQuality.Low, medium: CloudShadowQuality.Medium, high: CloudShadowQuality.High, ultra: CloudShadowQuality.Ultra);
+            // Not timed yet; PPv2's bloom is a few blurs at falling resolution. Added to the menu once linear lighting ships.
+            _quality.Add(_bloomQuality, heavy: false, low: BloomQuality.Low, medium: BloomQuality.High, high: BloomQuality.High, ultra: BloomQuality.High);
             _quality.Reconcile();
             ModSettings.AddPage(this, "Graphics Overhaul", BuildPage);
 
@@ -73,6 +79,7 @@ namespace GraphicsOverhaul
             _linear = new LinearLighting(this, Log, _sky, _lighting);
             _ao.Linear = _linear;
             _lighting.LinearPossible = () => _ao.CanRun && _linear.Slotted;
+            _bloom = new BloomFeature(this, Log, _lighting, _bloomQuality);
             Log.LogInfo($"Graphics Overhaul {MyPluginInfo.PLUGIN_VERSION} on game {GameInfo.Version} ({GameInfo.Flavour}): sky {(_sky.Ready ? _skyMode.Value.ToString() : "off (no shaders)")}, " +
                         $"clouds {(_clouds.Ready ? (_cloudsOn.Value ? _cloudQuality.Value + " quality" : "off") : "off (no shaders)")}; lighting {(_lightingOn.Value ? "on" : "off")}, " +
                         $"ambient occlusion {(_sky.GtaoCompute && _sky.ComposeShader ? _aoQuality.Value.ToString() : "off (no shaders)")}, sky capture {(_sky.CaptureShader ? _captureQuality.Value.ToString() : "off (no shader)")}, cloud shadows {(_sky.DeferredShader && _sky.ShadowCompute ? _shadowQuality.Value.ToString() : "off (no shaders)")}; preset {_quality.Preset.Value}");
@@ -113,6 +120,7 @@ namespace GraphicsOverhaul
 
         private void OnDestroy()
         {
+            _bloom?.Dispose();
             _linear?.Dispose();
             _ao?.Dispose();
             _lighting?.Dispose();

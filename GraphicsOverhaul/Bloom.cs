@@ -1,0 +1,172 @@
+// Graphics Overhaul: bloom (lighting step 1g, option B step 4; D61: bloom and the HDR look stay on).
+// The game has no bloom (its gameplay profile has Bloom off and no code turns it on). This adds the game's own PPv2 Bloom
+// through a mod volume, per camera, and only where the linear path runs: there the encode keeps values over 1 above a
+// knee (GoTail.cginc), so only emission, the sun and highlights bloom while lit diffuse surfaces (snow included) stay
+// under it. Under the game's gamma lighting (1b) sunlit surfaces already pass white (up to 1.3) and would all bloom, so
+// the volume's weight is 0 there.
+// Mechanics first (D70): the numbers below are starting values, tuned once the meter and physical light values are in.
+using System;
+using BepInEx;
+using BepInEx.Configuration;
+using BepInEx.Logging;
+using ModdingToolkit;
+using UnityEngine;
+using UnityEngine.Rendering.PostProcessing;
+
+namespace GraphicsOverhaul
+{
+    public enum BloomQuality { Off, Low, High }
+
+    internal sealed class BloomFeature : IDisposable
+    {
+        private static readonly int IdTail = Shader.PropertyToID("_GOTail");
+
+        // ---- the bloom, in the frame's own values (the game's gamma colours, HDR) ----
+        public float Intensity = 3f;      // PPv2's intensity: the bloom added is (2^(intensity / 10) - 1) x the blurred light
+        public float Start = 1.0f;        // the frame value where bloom starts (the bottom of the soft knee): white
+        public float Knee = 0.5f;         // PPv2's soft knee, 0 to 1
+        public float Clamp = 4f;          // the frame value each pixel's contribution is capped at (forward emissives skip the tail)
+        public float Diffusion = 7f;      // PPv2's spread, 1 to 10
+
+        // ---- the tail above white (GoTail.cginc), in x (the light the encode maps) ----
+        public float TailKnee = 3f;       // above the noon white card (x 2.75), so lit diffuse surfaces stay on 1b's curve
+        public float TailStrength = 1f;   // a: the log tail's scale (0: no tail)
+
+        private readonly ManualLogSource _log;
+        private readonly LightingFeature _lighting;
+        private readonly ConfigEntry<BloomQuality> _quality;
+        private readonly PostProcessProfile _profile;
+        private readonly UnityEngine.Rendering.PostProcessing.Bloom _bloom;
+        private readonly ModVolume _volume;
+        private readonly ModCameraHook _before, _after;
+        private string _applied;
+        private readonly System.Collections.Generic.Dictionary<Camera, int> _ranAt = new System.Collections.Generic.Dictionary<Camera, int>();
+
+        public BloomFeature(BaseUnityPlugin mod, ManualLogSource log, LightingFeature lighting, ConfigEntry<BloomQuality> quality)
+        {
+            _log = log;
+            _lighting = lighting;
+            _quality = quality;
+            _profile = ScriptableObject.CreateInstance<PostProcessProfile>();
+            _profile.hideFlags = HideFlags.HideAndDontSave;
+            _bloom = _profile.AddSettings<UnityEngine.Rendering.PostProcessing.Bloom>();
+            Apply();
+            // One profile for every camera, always returned (a null isn't retried); its values are rewritten when they change.
+            _volume = ModPostFx.AddVolume(mod, "bloom", 500f, c => _profile);
+            _before = ModCameras.OnBeforeRender(mod, "bloom", Before);   // after the lighting (-10): it reads the linear decision
+            _after = ModCameras.OnAfterRender(mod, "bloom", After);
+            ModConsole.Add(mod, "bloom", Usage, Command);
+        }
+
+        /// <summary>Whether the bloom runs on this camera this frame (the linear path runs and the setting isn't Off). Inside the
+        /// camera's hooks only: the lighting decides per frame.</summary>
+        public bool On(Camera cam) => cam && _quality.Value != BloomQuality.Off && _lighting.LinearOn(cam);
+
+        /// <summary>Whether the bloom ran on this camera in the last two frames (for checks outside the hooks).</summary>
+        public bool Ran(Camera cam) => cam && _ranAt.TryGetValue(cam, out int f) && Time.frameCount - f <= 2;
+
+        /// <summary>The threshold PPv2 is given: it makes it linear (GammaToLinearSpace) and compares that with the frame's values,
+        /// which are gamma colours, and its soft knee starts at threshold x (1 - knee). So for bloom to start at Start:</summary>
+        public float ThresholdParam => Mathf.LinearToGammaSpace(Start / Mathf.Max(1e-3f, 1f - Knee));
+
+        /// <summary>The clamp PPv2 is given (it makes it linear too, then caps the frame's values at it).</summary>
+        public float ClampParam => Mathf.LinearToGammaSpace(Clamp);
+
+        /// <summary>_GOTail: the knee, the curve and its slope there, the strength.</summary>
+        public Vector4 Tail()
+        {
+            float k = Mathf.Max(0.01f, TailKnee), e = Mathf.Exp(-k), m = 1f - e;
+            float y = Mathf.Pow(m, 1f / 2.2f), slope = 1f / 2.2f * Mathf.Pow(m, 1f / 2.2f - 1f) * e;
+            return new Vector4(k, y, slope, Mathf.Max(0f, TailStrength));
+        }
+
+        /// <summary>The encode with the tail (the shader's, for checks): x to the frame's value.</summary>
+        public float Encode(float x, bool tail)
+        {
+            x = Mathf.Max(0f, x);
+            var t = Tail();
+            float curve = Mathf.Pow(1f - Mathf.Exp(-x), 1f / 2.2f);
+            if (!tail || t.w <= 0f || x <= t.x) return curve;
+            return t.y + t.w * Mathf.Log(1f + t.z * (x - t.x) / t.w);
+        }
+
+        private void Apply()
+        {
+            string key = $"{Intensity}|{Start}|{Knee}|{Clamp}|{Diffusion}|{_quality.Value}";
+            if (key == _applied) return;
+            _applied = key;
+            _bloom.enabled.Override(true);
+            _bloom.intensity.Override(Intensity);
+            _bloom.threshold.Override(ThresholdParam);
+            _bloom.softKnee.Override(Mathf.Clamp01(Knee));
+            _bloom.clamp.Override(ClampParam);
+            _bloom.diffusion.Override(Mathf.Clamp(Diffusion, 1f, 10f));
+            _bloom.fastMode.Override(_quality.Value == BloomQuality.Low);
+        }
+
+        private void Before(ModCamera c)
+        {
+            var cam = c.Camera;
+            if (!cam) return;
+            bool on = On(cam);
+            if (on)
+            {
+                Apply();
+                if (_ranAt.Count > 16)   // cameras that went away
+                    foreach (var k in new System.Collections.Generic.List<Camera>(_ranAt.Keys)) if (!k) _ranAt.Remove(k);
+                _ranAt[cam] = Time.frameCount;
+            }
+            _volume?.SetWeight(c, on ? 1f : 0f);
+            Shader.SetGlobalVector(IdTail, on ? Tail() : Vector4.zero);
+        }
+
+        private void After(ModCamera c) => Shader.SetGlobalVector(IdTail, Vector4.zero);   // the capture and other cameras: no tail
+
+        // The console (F6), live only: nothing is saved.
+        private const string Usage =
+            "bloom: show the bloom. bloom <intensity|start|knee|clamp|diffusion> <value>: the bloom (start and clamp in the frame's " +
+            "values, white 1). bloom tail <knee> <strength>: where the encode's tail above white starts (in light, x) and its scale (0: none).";
+
+        private void Command(ConsoleCall call)
+        {
+            var a = call.Args;
+            if (a.Count == 0)
+            {
+                var cam = ModCameras.All.Count > 0 ? ModCameras.All[0].Camera : null;
+                call.Reply($"Bloom {_quality.Value}{(cam && Ran(cam) ? ", running on player 1's view" : _lighting.Linear ? "" : " (it runs with linear lighting only)")}: " +
+                           $"intensity {Intensity:0.##}, start {Start:0.##}, knee {Knee:0.##}, clamp {Clamp:0.##}, diffusion {Diffusion:0.#}; " +
+                           $"tail from x {TailKnee:0.##} (frame {Encode(TailKnee, false):0.###}), strength {TailStrength:0.##}.");
+                return;
+            }
+            string what = a[0].ToLowerInvariant();
+            if (what == "tail")
+            {
+                if (a.Count < 3 || !call.TryFloat(1, out float k) || !call.TryFloat(2, out float s) || k < 0.5f || k > 20f || s < 0f || s > 10f)
+                { call.Error("bloom tail <knee 0.5 to 20> <strength 0 to 10>"); return; }
+                TailKnee = k; TailStrength = s;
+                call.Reply($"Tail from x {k:0.##} (frame {Encode(k, false):0.###}), strength {s:0.##}.");
+                return;
+            }
+            if (a.Count < 2 || !call.TryFloat(1, out float v)) { call.Error(Usage); return; }
+            switch (what)
+            {
+                case "intensity": if (v < 0f || v > 50f) { call.Error("bloom intensity <0 to 50>"); return; } Intensity = v; break;
+                case "start": if (v < 0.5f || v > 8f) { call.Error("bloom start <0.5 to 8>"); return; } Start = v; break;
+                case "knee": if (v < 0f || v > 0.95f) { call.Error("bloom knee <0 to 0.95>"); return; } Knee = v; break;
+                case "clamp": if (v < 1f || v > 1000f) { call.Error("bloom clamp <1 to 1000>"); return; } Clamp = v; break;
+                case "diffusion": if (v < 1f || v > 10f) { call.Error("bloom diffusion <1 to 10>"); return; } Diffusion = v; break;
+                default: call.Error(Usage); return;
+            }
+            call.Reply($"Bloom {what} {v:0.##}.");
+        }
+
+        public void Dispose()
+        {
+            _before?.Dispose();
+            _after?.Dispose();
+            _volume?.Dispose();
+            Shader.SetGlobalVector(IdTail, Vector4.zero);
+            if (_profile) UnityEngine.Object.Destroy(_profile);
+        }
+    }
+}

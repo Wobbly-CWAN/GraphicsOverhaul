@@ -37,6 +37,7 @@ Shader "Hidden/GraphicsOverhaul/Puffs"
         #pragma target 4.5
         #include "UnityCG.cginc"
         #include "SkyCommon.cginc"
+        #include "GoTail.cginc"
         #include "PuffGen.cginc"
 
         float4x4 _GOInvViewProj;
@@ -141,6 +142,7 @@ Shader "Hidden/GraphicsOverhaul/Puffs"
         float4 _GONightSky, _GOWetTint;
         float _GOGlow, _GOHaze, _GOMoonK, _GOMoonRim, _GOMoonInner, _GOMoonFace;
         float _GOExposure, _GOSaturation;
+        float _GOCapture;   // the sky capture draws (SkyCapture.cs): no tail, it inverts the curve
 
         struct v2fFull { float4 pos : SV_POSITION; };
         v2fFull vertFull(uint vid : SV_VertexID)
@@ -159,7 +161,7 @@ Shader "Hidden/GraphicsOverhaul/Puffs"
             float3 m = 1.0 - exp(-max(L, 0) * _GOExposure);
             float lum = dot(m, float3(0.2126, 0.7152, 0.0722));
             m = max(0, lerp(lum.xxx, m, _GOSaturation));
-            return pow(m, 1.0 / 2.2);
+            return pow(m, 1.0 / 2.2) + (_GOCapture < 0.5 ? GoTailAdd(max(L, 0) * _GOExposure) : 0);   // the tail (GoTail.cginc)
         }
 
         // The sky behind a cloud, on screen, as Sky.shader draws it (without stars and discs): the lookup, thick weather

@@ -26,6 +26,7 @@ Shader "Hidden/GraphicsOverhaul/Linear"
 
         CGINCLUDE
         #include "UnityCG.cginc"
+        #include "GoTail.cginc"
 
         Texture2D<float4> _GOLinSrc;    // the camera target's copy
         Texture2D<float> _GOLinDepth;   // ResolvedDepth (0 on the background, reversed Z)
@@ -131,7 +132,7 @@ Shader "Hidden/GraphicsOverhaul/Linear"
                 float4 src = _GOLinSrc.Load(int3(p, 0));
                 if (!Geometry(p) || _GOLinParams.w > 0.5 || _GOLinLights.z > 0.5) return src;
                 float3 x = max(0, src.rgb);   // NaN to 0 as well
-                return float4(pow(1 - exp(-x), 1.0 / 2.2), src.a);
+                return float4(pow(1 - exp(-x), 1.0 / 2.2) + GoTailAdd(x), src.a);   // the tail above the knee (GoTail.cginc)
             }
             ENDCG
         }
