@@ -36,6 +36,7 @@ namespace GraphicsOverhaul
         private ConfigEntry<PrecipQuality> _precipQuality;
         private PrecipFeature _precip;
         private OcclusionFeature _occ;
+        private WeatherState _state;
         private ConfigEntry<bool> _wetOn;
         private ConfigEntry<WetReflectionQuality> _wetReflQuality;
         private WetnessFeature _wet;
@@ -130,10 +131,12 @@ namespace GraphicsOverhaul
             _reach = new LightReach(this, Log, _lighting);
             _ssgi = new SsgiFeature(this, Log, _sky, _lighting, _ao, _ssgiQuality);
             _occ = new OcclusionFeature(Log, _sky, _precipQuality);
+            _state = new WeatherState(_weather);
             _precip = new PrecipFeature(this, Log, _sky, _clouds, _weather, _lighting, _precipQuality, _occ);
             if (_lampShadows != null) _lampShadows.Precip = _precip;
             _wet = new WetnessFeature(this, Log, _sky, _lighting, _weather, _precip, _ao, _wetOn, _wetReflQuality);
             _snow = new SnowFeature(this, Log, _sky, _weather, _precip, _ao, _snowOn, _precipQuality);
+            _precip.State = _wet.State = _snow.State = _state;   // one weather for the drops, the wet ground and the snow
             _wet.Snow = _snow;   // the snow owns the pixels it covers; the wetness leaves them alone
             Log.LogInfo($"Graphics Overhaul {MyPluginInfo.PLUGIN_VERSION} on game {GameInfo.Version} ({GameInfo.Flavour}): sky {(_sky.Ready ? _skyMode.Value.ToString() : "off (no shaders)")}, " +
                         $"clouds {(_clouds.Ready ? (_cloudsOn.Value ? _cloudQuality.Value + " quality" : "off") : "off (no shaders)")}; lighting {(_lightingOn.Value ? "on" : "off")}, " +

@@ -154,6 +154,9 @@ namespace GraphicsOverhaul
         private readonly LightingFeature _lighting;
 
         private readonly OcclusionFeature _occ;
+        private WeatherState _state;
+        /// <summary>The weather here (WeatherState.cs); the plugin sets it, else one over the game's weather.</summary>
+        public WeatherState State { get => _state ??= new WeatherState(_weather); set => _state = value; }
         private readonly Func<Camera, bool> _keep;
 
         public PrecipFeature(BaseUnityPlugin mod, ManualLogSource log, SkyFeature sky, CloudsFeature clouds, WeatherFeature weather, LightingFeature lighting, ConfigEntry<PrecipQuality> quality, OcclusionFeature occ)
@@ -245,11 +248,11 @@ namespace GraphicsOverhaul
 
             // What falls here and how much: the game's rule per place, the weather's intensity as let through.
             var pos = cam.transform.position;
-            Precip kind = ForceKind == "rain" ? Precip.Rain : ForceKind == "snow" ? Precip.Snow : _weather.At(pos);
-            float intensity = _weather.Intensity;   // 0 none, 1 light, 2 heavy
-            float target = ForceAmount >= 0f ? ForceAmount : intensity <= 1f ? 0.35f * intensity : Mathf.Lerp(0.35f, 1f, intensity - 1f);
-            float heavy = Mathf.Clamp01(intensity - 1f);
-            float storm = ForceStorm >= 0f ? ForceStorm : _weather.GameStorm ? _weather.StormGate : 0f;
+            var st = State;
+            Precip kind = ForceKind == "rain" ? Precip.Rain : ForceKind == "snow" ? Precip.Snow : st.KindAt(pos);
+            float target = ForceAmount >= 0f ? ForceAmount : st.Amount;
+            float heavy = st.Heavy;
+            float storm = ForceStorm >= 0f ? ForceStorm : st.Storm;
             // Indoors: the game's ambient areas (it does the same with its own rain). Elsewhere the height map keeps drops out of
             // buildings and from under roofs; the lighting's indoor flag (rays up hitting buildings, which a street between tall
             // buildings also passes) only stands in while there's no map.

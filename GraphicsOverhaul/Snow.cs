@@ -133,12 +133,11 @@ namespace GraphicsOverhaul
         public RenderTexture MaskOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.MaskA : null;
         public RenderTexture TracksOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.Tracks : null;
 
-        private float SnowfallAt(Vector3 p)
-        {
-            if (_weather == null || _weather.At(p) != Precip.Snow) return 0f;
-            float i = _weather.Intensity;
-            return i <= 1f ? 0.35f * i : Mathf.Lerp(0.35f, 1f, i - 1f);
-        }
+        private float SnowfallAt(Vector3 p) => _weather == null ? 0f : State.SnowAt(p);
+
+        private WeatherState _state;
+        /// <summary>The weather here (WeatherState.cs); the plugin sets it, else one over the game's weather.</summary>
+        public WeatherState State { get => _state ??= new WeatherState(_weather); set => _state = value; }
 
         /// <summary>Every frame: the stamps of grounded wheels and feet near any camera.</summary>
         public void Update()

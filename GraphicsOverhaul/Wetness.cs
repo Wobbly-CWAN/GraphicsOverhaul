@@ -140,12 +140,11 @@ namespace GraphicsOverhaul
         public RenderTexture MaskOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.Mask : null;
 
         /// <summary>How hard it rains where the camera is, 0 to 1 (light rain 0.35); indoors too (it rains outside).</summary>
-        private float RainAt(Vector3 p)
-        {
-            if (_weather == null || _weather.At(p) != Precip.Rain) return 0f;
-            float i = _weather.Intensity;
-            return i <= 1f ? 0.35f * i : Mathf.Lerp(0.35f, 1f, i - 1f);
-        }
+        private float RainAt(Vector3 p) => _weather == null ? 0f : State.RainAt(p);
+
+        private WeatherState _state;
+        /// <summary>The weather here (WeatherState.cs); the plugin sets it, else one over the game's weather.</summary>
+        public WeatherState State { get => _state ??= new WeatherState(_weather); set => _state = value; }
 
         private void Before(ModCamera c)
         {
