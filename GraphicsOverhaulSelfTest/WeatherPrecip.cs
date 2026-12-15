@@ -91,7 +91,9 @@ namespace GraphicsOverhaulSelfTest
 
         /// <summary>The share of pixels whose brightness changes by over 0.01 between the frame with the drops and without (time
         /// stopped, so nothing else moves: the museum's frames match to the pixel).</summary>
-        private IEnumerator DropsShare(Action<float> done)
+        /// <summary>The share of pixels that change with the drops hidden (time stopped). With maxDist, only pixels whose
+        /// surface (a ray per 16-pixel cell) lies within maxDist m: what the camera's height map covers.</summary>
+        private IEnumerator DropsShare(Action<float> done, float maxDist = 0f)
         {
             var hide = _precip.GetType().GetField("HideDrops");
             float ts = Time.timeScale;
@@ -106,9 +108,31 @@ namespace GraphicsOverhaulSelfTest
             var b = G13Lum(_g13Grab);
             hide.SetValue(_precip, false);
             Time.timeScale = ts;
-            int changed = 0;
-            for (int i = 0; i < a.Length && i < b.Length; i++) if (Mathf.Abs(a[i] - b[i]) > 0.01f) changed++;
-            done(a.Length > 0 ? (float)changed / a.Length : -1f);
+            int changed = 0, counted = 0;
+            int w = _g13Grab ? _g13Grab.width : 0, h = _g13Grab ? _g13Grab.height : 0;
+            bool[] near = null;
+            int cw = 0;
+            var cam = ModCameras.All.FirstOrDefault(c => c.LocalPlayerId == 0)?.Camera;
+            if (maxDist > 0f && cam && w > 0)
+            {
+                cw = (w + 15) / 16;
+                int ch = (h + 15) / 16;
+                near = new bool[cw * ch];
+                for (int cy = 0; cy < ch; cy++)
+                    for (int cx = 0; cx < cw; cx++)
+                    {
+                        var ray = cam.ScreenPointToRay(new Vector3((cx * 16 + 8f) * cam.pixelWidth / w, (cy * 16 + 8f) * cam.pixelHeight / h, 0f));
+                        near[cy * cw + cx] = Physics.Raycast(ray, out var hit, maxDist, ~0, QueryTriggerInteraction.Ignore);
+                    }
+            }
+            for (int i = 0; i < a.Length && i < b.Length; i++)
+            {
+                if (near != null && !near[(i / w / 16) * cw + (i % w) / 16]) continue;
+                counted++;
+                if (Mathf.Abs(a[i] - b[i]) > 0.01f) changed++;
+            }
+            if (near != null) Info($"drops share: {counted} of {a.Length} pixels within {maxDist:0} m");
+            done(counted > 0 ? (float)changed / counted : -1f);
         }
 
         /// <summary>The game's rain and snow systems under this camera's effect root, with their rates now.</summary>
@@ -275,9 +299,12 @@ namespace GraphicsOverhaulSelfTest
                     Check($"wx-precip: indoors ({inside.Name}): the height map has the roof over the camera", roof > cp.y + 1f, $"map {roof:0.0}, camera {cp.y:0.0}");
                 }
                 float inShare = -1f;
-                yield return DropsShare(f => inShare = f);
-                Info($"wx-precip indoors: {inShare:P3} of the pixels change with the drops hidden");
-                Check($"wx-precip: indoors ({inside.Name}) no drops show (under 0.1% of the pixels change with them hidden)", inShare >= 0f && inShare < 0.001f, $"{inShare:P3}");
+                // Only what the height map covers (run d: the museum's view shows the outdoor world through a gap below it, where
+                // the wider far layer's rain is right to show).
+                float reach = hm.Box.w > 0.5f ? 0.5f * hm.Box.z - 4f : 28f;
+                yield return DropsShare(f => inShare = f, reach);
+                Info($"wx-precip indoors: {inShare:P3} of the pixels within {reach:0} m change with the drops hidden");
+                Check($"wx-precip: indoors ({inside.Name}) no drops show in front of what's within the map (under 0.1% of those pixels change with them hidden)", inShare >= 0f && inShare < 0.001f, $"{inShare:P3}");
                 yield return Shot("wxp-indoors");
             }
 
