@@ -94,6 +94,20 @@ namespace GraphicsOverhaul
         // Per level (Low to Ultra): the map's side (m) at a quarter metre a texel. Drops past it aren't kept out.
         public float[] MapSizes = { 48f, 64f, 96f, 128f };
         public float MapSnap = 4f, MapEvery = 0.5f, MapTexel = 0.25f;
+        // What the map leaves out: anything that has moved since it was first seen (cars being driven, knocked props) and the
+        // characters. The owner, on the dry rectangle under a moving police car: "it should only affect static cars that are
+        // not driving, not cars that are driving on the street". A body parked since the scene loaded keeps the ground under it
+        // dry (and snow-free); one that has moved never does, so no dry patch pops in when a car stops.
+        public bool MapSkipMovers = true;
+        public float MoverSpeed = 0.3f, MoverListEvery = 3f;
+        private readonly List<Rigidbody> _bodies = new List<Rigidbody>();
+        private readonly HashSet<Rigidbody> _moved = new HashSet<Rigidbody>();
+        private readonly Dictionary<Rigidbody, Renderer[]> _bodyRenderers = new Dictionary<Rigidbody, Renderer[]>();
+        private readonly List<Renderer> _hidden = new List<Renderer>();
+        private float _bodiesAt = -100f;
+        private int _charMask = -1;
+        /// <summary>The self-test's: the renderers the last map left out.</summary>
+        public int MapSkipped { get; private set; }
         // Depth of field on the drops, as a lens focused on the player (the owner's snow reference: near flakes are soft discs):
         // the focus (m), the blur circle's diameter (pixels at 1 m, at 1080 rows), the least alpha share a blurred drop keeps,
         // the largest blur (pixels at 1080 rows).
@@ -269,10 +283,17 @@ namespace GraphicsOverhaul
             hc.backgroundColor = Color.clear;   // 0: nothing there (the map stores height + 20000)
             hc.cullingMask = cam.cullingMask;
             hc.targetTexture = v.Height;
+            if (_charMask == -1)
+            {
+                _charMask = 0;
+                foreach (var ln in new[] { "Player", "Ragdoll", "Character" }) { int l = LayerMask.NameToLayer(ln); if (l >= 0) _charMask |= 1 << l; }
+            }
+            if (MapSkipMovers) hc.cullingMask &= ~_charMask;
             float sd = QualitySettings.shadowDistance;
             QualitySettings.shadowDistance = 0f;   // no shadow maps for this render
             try
             {
+                if (MapSkipMovers) HideMovers(now);
                 hc.RenderWithShader(_sky.PrecipHeightShader, "RenderType");
                 if (_waterLayer >= 0 && (cam.cullingMask & (1 << _waterLayer)) != 0)
                 {
@@ -285,11 +306,46 @@ namespace GraphicsOverhaul
             {
                 QualitySettings.shadowDistance = sd;
                 hc.targetTexture = null;
+                foreach (var r in _hidden) if (r) r.forceRenderingOff = false;
+                _hidden.Clear();
             }
             v.MapCenter = center;
             v.MapAt = now;
             v.MapReady = true;
             v.MapBox = new Vector4(center.x - 0.5f * size, center.y - 0.5f * size, size, 1f);
+        }
+
+        /// <summary>Hides, for the map's render only, every non-kinematic body that has moved since it was first seen.</summary>
+        private void HideMovers(float now)
+        {
+            if (now - _bodiesAt > MoverListEvery)
+            {
+                _bodiesAt = now;
+                _bodies.Clear();
+                foreach (var rb in UnityEngine.Object.FindObjectsByType<Rigidbody>(FindObjectsInactive.Exclude, FindObjectsSortMode.None))
+                    if (!rb.isKinematic) _bodies.Add(rb);
+                if (_moved.Count > 4 * _bodies.Count + 500) _moved.RemoveWhere(b => !b);
+                if (_bodyRenderers.Count > 4 * _bodies.Count + 500)
+                {
+                    var dead = new List<Rigidbody>();
+                    foreach (var kv in _bodyRenderers) if (!kv.Key) dead.Add(kv.Key);
+                    foreach (var d in dead) _bodyRenderers.Remove(d);
+                }
+            }
+            float v2 = MoverSpeed * MoverSpeed;
+            MapSkipped = 0;
+            foreach (var rb in _bodies)
+            {
+                if (!rb) continue;
+                if (!_moved.Contains(rb))
+                {
+                    if (rb.IsSleeping() || rb.velocity.sqrMagnitude < v2) continue;
+                    _moved.Add(rb);
+                }
+                if (!_bodyRenderers.TryGetValue(rb, out var rs)) _bodyRenderers[rb] = rs = rb.GetComponentsInChildren<Renderer>();
+                foreach (var r in rs)
+                    if (r && r.enabled && !r.forceRenderingOff) { r.forceRenderingOff = true; _hidden.Add(r); MapSkipped++; }
+            }
         }
 
         private void Before(ModCamera c)
