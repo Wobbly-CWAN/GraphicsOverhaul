@@ -530,10 +530,10 @@ namespace GraphicsOverhaul
             // Equal power: each view outdoors in it adds its share of the power, so two views in rain sound as one.
             _mix[0] = Mathf.Sqrt(rainW / n);
             _mix[1] = Mathf.Sqrt(snowW / n);
-            GustVolume = Mathf.Clamp(1f + GustToVolume * (_state.Gust - 1f), 0.6f, 1.4f);
+            GustVolume = Gating ? Mathf.Clamp(1f + GustToVolume * (_state.Gust - 1f), 0.6f, 1.4f) : 1f;
             for (int l = 0; l < 2; l++)
             {
-                float vol = Volume * _mix[l] * GustVolume;
+                float vol = Gating ? Volume * _mix[l] * GustVolume : 0f;   // not holding: the game's loops play, not the mod's
                 Play(l, vol, now);
             }
         }
