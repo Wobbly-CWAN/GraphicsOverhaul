@@ -94,6 +94,10 @@ namespace GraphicsOverhaul
         public Shader CaptureShader { get; private set; }
         /// <summary>Unity's deferred lighting shader with the cloud shadows' term (DeferredShading.shader).</summary>
         public Shader DeferredShader { get; private set; }
+        /// <summary>Unity's deferred reflections shader, adding nothing under the linear lighting (DeferredReflections.shader).</summary>
+        public Shader DeferredReflShader { get; private set; }
+        /// <summary>The linear lighting's compose and encode (Linear.shader, step 1g's option (B)).</summary>
+        public Shader LinearShader { get; private set; }
         /// <summary>The cloud shadows' map (CloudShadow.compute).</summary>
         public ComputeShader ShadowCompute { get; private set; }
 
@@ -159,6 +163,8 @@ namespace GraphicsOverhaul
                 else if (s.name == "Hidden/GraphicsOverhaul/AoCompose") ComposeShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/SkyCapture") CaptureShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/DeferredShading") DeferredShader = s;
+                else if (s.name == "Hidden/GraphicsOverhaul/DeferredReflections") DeferredReflShader = s;
+                else if (s.name == "Hidden/GraphicsOverhaul/Linear") LinearShader = s;
             }
             foreach (var c in _bundle.LoadAllAssets<ComputeShader>())
             {

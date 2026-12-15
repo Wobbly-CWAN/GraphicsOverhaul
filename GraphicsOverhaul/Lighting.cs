@@ -55,6 +55,31 @@ namespace GraphicsOverhaul
         public float NightFloor = 1f;            // times SkyFeature.NightSky: the starlight and airglow in the ambient
         public float SunScale = 1f, MoonScale = 1f, AmbientScale = 1f;
 
+        // ---- step 1g's option (B) (LinearLighting.cs), behind a switch while it's built and checked ----
+        /// <summary>The deferred surfaces lit in linear light, on the cameras the lighting runs on outdoors.</summary>
+        public bool Linear;
+        public float LampScale = 1f;      // every light but the sun and moon: pow(its gamma colour x intensity, 2.2) x this
+        public float WhiteLimit = 1f;     // the albedo's limit, linear (D61's no pure white; 1 is off)
+        public float ForwardBoost = 1f;   // the game's gamma lights and probe x this on linear cameras (only forward objects see them)
+        public int LinearDebug = 0;       // bit 1: no specular; bit 2: the compose only (the lights and reflections as Unity's)
+        public bool LinearIdentity = false;   // the self-test's: the compose and encode write the camera target back untouched
+        /// <summary>Whether the linear path can run now (the AO's compose can, the linear lighting holds its slots).</summary>
+        public Func<bool> LinearPossible;
+        /// <summary>The sky's light in the curve's units, linear (a white card facing n under the sky alone has x = ShLin(n)).</summary>
+        public SphericalHarmonicsL2 ShLin { get; private set; }
+        /// <summary>The sun's and moon's x on a white card at normal incidence, linear, the clouds' average in.</summary>
+        public Color SunLin { get; private set; }
+        public Color MoonLin { get; private set; }
+        /// <summary>The curve's scale: x = E x Kx for a white card under irradiance E (the lookup's units).</summary>
+        public float Kx { get; private set; }
+        /// <summary>Whether this camera's frame takes the linear path.</summary>
+        public bool LinearOn(Camera c) => c && _views.TryGetValue(c, out var v) && v.LinearFrame == Time.frameCount;
+        /// <summary>For the self-test (a coroutine runs a frame after the render): whether it took the linear path lately.</summary>
+        public bool LinearRan(Camera c) => c && _views.TryGetValue(c, out var v) && Time.frameCount - v.LinearFrame <= 2;
+        /// <summary>For the self-test: why the linear path does or doesn't run.</summary>
+        public string LinearWhy(Camera c) => $"switch {Linear}, active {Active}, possible {(LinearPossible != null && LinearPossible())}, " +
+                                             $"outdoor {OutdoorOf(c):0.###}, last frame {(c && _views.TryGetValue(c, out var v) ? v.LinearFrame : -1)} (now {Time.frameCount})";
+
         // The lookup: SkyCommon.cginc's layout (rows 0-63 radiance by azimuth from the sun and elevation; row 64 single values).
         private const int LutW = 128, LutH = 66, LutRows = 64, MiscSun = 0, MiscMoon = 1, MiscHaze = 5;
         // The sampling grid over the sky: azimuths 0..pi from the sun (mirrored, the sky is symmetric about the sun's plane)
@@ -112,6 +137,7 @@ namespace GraphicsOverhaul
         private sealed class View
         {
             public float Outdoor = -1f;   // 1 outdoors, 0 indoors, eased; -1 until the first frame
+            public int LinearFrame = -1;  // the last frame it took the linear path
             public float LastTime;
             public bool Indoors;
             public float IndoorAt = -1f;
@@ -313,6 +339,14 @@ namespace GraphicsOverhaul
             float ambSat = Mathf.Lerp(AmbientSaturation, 0.8f, Mathf.Clamp01(_sky.HazeAmount));
             sky = Saturate(sky, ambSat);
             ground = Saturate(ground, ambSat);
+            // Step 1g's (B): the same sky and ground in the curve's units, linear: a white card facing up under the sky alone has
+            // x = Kx x skyUp (its screen value 1b's shade, (1 - exp(-x))^(1/2.2)); the sun's x at normal incidence is Kx x sunE.
+            float kx = exposure * SurfaceExposure / Mathf.PI;
+            Kx = kx;
+            float sLin = Ratio(kx * skyUpLum, Lum(Eval(sky, Vector3.up)));
+            ShLin = Add(Scaled(sky, Gray(sLin)), Scaled(ground, Gray(sLin)));
+            SunLin = sunE * (kx * SunScale * through);
+            MoonLin = moonE * (kx * MoonScale * through);
             float shadeTarget = Mathf.Pow(Mathf.Clamp01(shade * AmbientScale), 2.2f);   // the shaded card, linear (the shader gamma-encodes SH)
             float k = Ratio(shadeTarget, Lum(Eval(sky, Vector3.up)));
             var skyK = Scaled(sky, Gray(k));
@@ -457,10 +491,17 @@ namespace GraphicsOverhaul
             v.Moon = LightState.Of(ModTime.Moon);
             _sky.LightOwned = true;
 
+            // Step 1g's (B), outdoors only for now: the deferred surfaces lit in linear light; the game's lights and probe stay
+            // 1b's for the forward objects, x ForwardBoost, and the probe loses its L2 band (the compose subtracts what the
+            // G-buffer pass wrote, which evaluates L2 per vertex: run light-g0).
+            bool linear = Linear && w >= 0.999f && LinearPossible != null && LinearPossible();
+            if (linear) v.LinearFrame = Time.frameCount;
+            float fb = linear ? ForwardBoost : 1f;
+
             // With the cloud shadows bound, the lights stay on however dim their average: the gaps get T(x) / avg' back.
             bool bound = Shadows != null && Shadows.Ready;
-            float sunShare = SetLight(v.Sun, _sunCI, w, bound);
-            float moonShare = SetLight(v.Moon, _moonCI, w, bound);
+            float sunShare = SetLight(v.Sun, _sunCI * fb, w, bound);
+            float moonShare = SetLight(v.Moon, _moonCI * fb, w, bound);
             if (bound) Shadows.Bind(_through, Shadows.MapIsSun ? sunShare : moonShare);
 
             // The game's ambient (a flat colour, in the game's gamma space) as SH, blended out as the lighting fades in.
@@ -471,13 +512,22 @@ namespace GraphicsOverhaul
                 game.AddAmbientLight(RenderSettings.ambientSkyColor.linear);
                 probe = Add(Scaled(game, Gray(1f - w)), Scaled(_sh, Gray(w)));
             }
+            if (linear && !LinearIdentity) probe = NoL2(Scaled(probe, Gray(Mathf.Pow(fb, 2.2f))));
             RenderSettings.ambientMode = AmbientMode.Custom;
             RenderSettings.ambientProbe = probe;
+        }
+
+        private static SphericalHarmonicsL2 NoL2(SphericalHarmonicsL2 sh)
+        {
+            for (int c = 0; c < 3; c++)
+                for (int i = 4; i < 9; i++) sh[c, i] = 0f;
+            return sh;
         }
 
         private void After(ModCamera c)
         {
             CloudShadows.Unbind();
+            LinearLighting.Shut();
             var cam = c.Camera;
             _sky.LightOwned = false;
             if (!cam || !_views.TryGetValue(cam, out var v)) return;

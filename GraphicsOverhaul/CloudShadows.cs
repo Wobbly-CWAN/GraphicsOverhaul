@@ -74,8 +74,6 @@ namespace GraphicsOverhaul
         private Snap _frontSnap, _build;
         private bool _building, _frontValid, _slotSet, _warned;
         private int _row;
-        private Shader _slotWas;
-        private BuiltinShaderMode _slotModeWas;
         private float _avgTarget = 1f, _avgShown = 1f;
         private bool _readPending, _haveAvg;
         private int _kernel = -1;
@@ -293,24 +291,19 @@ namespace GraphicsOverhaul
             _building = false;
         }
 
-        /// <summary>Our shader in the DeferredShading slot while the feature runs; what was there before comes back after.</summary>
+        /// <summary>Our shader in the DeferredShading slot while the feature runs; what was there before comes back after
+        /// (shared with the linear lighting, DeferredSlots).</summary>
         private void Slot(Shader shader)
         {
             if (_slotSet) return;
-            _slotWas = GraphicsSettings.GetCustomShader(BuiltinShaderType.DeferredShading);
-            _slotModeWas = GraphicsSettings.GetShaderMode(BuiltinShaderType.DeferredShading);
-            GraphicsSettings.SetCustomShader(BuiltinShaderType.DeferredShading, shader);
-            GraphicsSettings.SetShaderMode(BuiltinShaderType.DeferredShading, BuiltinShaderMode.UseCustom);
+            DeferredSlots.Take(this, BuiltinShaderType.DeferredShading, shader, _log);
             _slotSet = true;
-            _log.LogInfo($"Cloud shadows: the deferred lighting shader is now '{GraphicsSettings.GetCustomShader(BuiltinShaderType.DeferredShading)?.name}' " +
-                         $"({GraphicsSettings.GetShaderMode(BuiltinShaderType.DeferredShading)}).");
         }
 
         private void Unslot()
         {
             if (!_slotSet) return;
-            GraphicsSettings.SetCustomShader(BuiltinShaderType.DeferredShading, _slotWas);
-            GraphicsSettings.SetShaderMode(BuiltinShaderType.DeferredShading, _slotModeWas);
+            DeferredSlots.Give(this, BuiltinShaderType.DeferredShading);
             _slotSet = false;
         }
 

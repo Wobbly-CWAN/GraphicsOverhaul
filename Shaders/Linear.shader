@@ -1,0 +1,131 @@
+// The lighting plan's step 1g, option (B), first form (strategy.md): the deferred surfaces lit in linear light, encoded
+// back for the rest of the frame. The frame stays the game's gamma frame everywhere else (the sky, water, clouds, fog and
+// forward objects draw after the encode, as today). Per camera, only where the mod's lighting runs outdoors.
+//   Pass 0, the compose, at BeforeReflections (in the AO feature's buffer, in place of its gamma pass 0), from a copy of the
+//   camera target (RT3). It takes out the ambient the G-buffer pass wrote (diffuse x matOcc x G(SH(n)), with the SH's L2 band
+//   out of the game's probe so per-vertex and per-pixel agree: run light-g0), which leaves the emission, then writes RT3 as
+//   linear, pre-exposed light:
+//     albedo x (1 - F0) x matOcc x AO x SHlin(n) + emission
+//   The albedo comes back from RT0 / (1 - max RT1) (RT0 holds albedo x the gamma dielectric's 0.7791), then pow 2.2; F0 is
+//   RT1 decoded from sRGB (the gamma dielectric 0.2209 is 0.04). SHlin is the sky's light in the curve's units (a white card
+//   under irradiance E shows (1 - exp(-x))^(1/2.2) with x = E/pi x exposure, 1b's construction). The emission, first form:
+//   the linear light whose encode is the game's emission colour (its look kept when alone; physical units come later).
+//   Pass 1, the encode, at AfterLighting: x to (1 - exp(-x))^(1/2.2), 1b's white-card curve, per pixel (no tail above
+//   white yet: bloom comes with it).
+// Both mask by the depth (the background, drawn after AfterLighting, holds the last frame there: written back untouched;
+// stencil 128 works too, Unity's _StencilNonBackground isn't set on 1.1: run light-g0-wb). Full-screen triangle, no
+// viewport: in split-screen each camera's targets are its own size from 0,0 (T1).
+Shader "Hidden/GraphicsOverhaul/Linear"
+{
+    SubShader
+    {
+        ZTest Always ZWrite Off Cull Off
+
+        CGINCLUDE
+        #include "UnityCG.cginc"
+
+        Texture2D<float4> _GOLinSrc;    // the camera target's copy
+        Texture2D<float> _GOLinDepth;   // ResolvedDepth (0 on the background, reversed Z)
+        float4 _GOLinParams;            // x lamp scale, y debug flags (1: no specular), z the albedo's white limit (linear), w 1: write back untouched (the self-test's identity)
+
+        struct v2f { float4 pos : SV_POSITION; };
+
+        v2f vert(uint id : SV_VertexID)
+        {
+            v2f o;
+            float2 uv = float2((id << 1) & 2, id & 2);
+            o.pos = float4(uv * 2 - 1, 0.5, 1);
+            return o;
+        }
+
+        bool Geometry(int2 p) { return _GOLinDepth.Load(int3(p, 0)) > 0; }
+        ENDCG
+
+        // 0: the compose
+        Pass
+        {
+            ColorMask RGBA
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma target 5.0
+
+            Texture2D<float4> _GOGBuf0;     // RT0: diffuse colour, material occlusion
+            Texture2D<float4> _GOGBuf1;     // RT1: specular colour, smoothness
+            Texture2D<float4> _GOGBuf2;     // RT2: world normal x 0.5 + 0.5
+            Texture2D<uint> _GOAo;          // XeGTAO's final term: visibility x 255
+            float _GOAoStrength, _GOAoForce;
+            float4 _GOSHAr, _GOSHAg, _GOSHAb, _GOSHBr, _GOSHBg, _GOSHBb, _GOSHC;                       // the game's probe (what the G-buffer pass saw)
+            float4 _GOLinSHAr, _GOLinSHAg, _GOLinSHAb, _GOLinSHBr, _GOLinSHBg, _GOLinSHBb, _GOLinSHC;  // the sky's light, linear, pre-exposed
+
+            float3 SH(float3 n, float4 ar, float4 ag, float4 ab, float4 br, float4 bg, float4 bb, float4 c)
+            {
+                float4 n4 = float4(n, 1);
+                float3 r = float3(dot(ar, n4), dot(ag, n4), dot(ab, n4));
+                float4 vB = n.xyzz * n.yzzx;
+                r += float3(dot(br, vB), dot(bg, vB), dot(bb, vB));
+                r += c.rgb * (n.x * n.x - n.y * n.y);
+                return r;
+            }
+
+            float3 G(float3 x) { return max(1.055 * pow(max(x, 0), 0.416666667) - 0.055, 0); }
+            float3 FromSrgb(float3 c) { c = saturate(c); return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
+            float Max3(float3 c) { return max(c.r, max(c.g, c.b)); }
+
+            float Ao(int2 p)
+            {
+                if (_GOAoForce >= 0) return _GOAoForce;
+                float v = min(1.0, _GOAo.Load(int3(p, 0)) / 255.0);
+                return lerp(1.0, v, _GOAoStrength);
+            }
+
+            float4 frag(v2f i) : SV_Target
+            {
+                int2 p = int2(i.pos.xy);
+                float4 src = _GOLinSrc.Load(int3(p, 0));
+                if (!Geometry(p) || _GOLinParams.w > 0.5) return src;
+                float4 g0 = _GOGBuf0.Load(int3(p, 0));
+                float4 g1 = _GOGBuf1.Load(int3(p, 0));
+                float3 nRaw = _GOGBuf2.Load(int3(p, 0)).xyz * 2 - 1;   // as the game's shaders evaluate it (un-normalised)
+
+                // What the G-buffer pass wrote for the ambient, out: the emission is left (within 0.001, run light-g0).
+                float3 amb = g0.rgb * g0.a * G(max(0, SH(nRaw, _GOSHAr, _GOSHAg, _GOSHAb, _GOSHBr, _GOSHBg, _GOSHBb, _GOSHC)));
+                float3 e = src.rgb - amb;
+                e = e > 1.5 / 255.0 ? e : 0;   // the rounding of 8-bit RT0 and the half-float RT3
+
+                // The surface, linear.
+                float omrG = 1 - Max3(g1.rgb);
+                float3 albedo = omrG > 0.02 ? g0.rgb / omrG : 0;
+                albedo = min(pow(saturate(albedo), 2.2), _GOLinParams.z);
+                float3 f0 = FromSrgb(g1.rgb);
+                float3 n = normalize(nRaw);
+                float3 sky = max(0, SH(n, _GOLinSHAr, _GOLinSHAg, _GOLinSHAb, _GOLinSHBr, _GOLinSHBg, _GOLinSHBb, _GOLinSHC));
+                float3 diffuse = albedo * (1 - Max3(f0)) * g0.a * Ao(p) * sky;
+
+                // The emission, first form: its look when alone kept (the encode's inverse), white past 0.98.
+                float3 em = -log(1 - pow(min(e, 0.98), 2.2));
+                return float4(min(diffuse + em, 60000), src.a);
+            }
+            ENDCG
+        }
+
+        // 1: the encode
+        Pass
+        {
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma target 5.0
+
+            float4 frag(v2f i) : SV_Target
+            {
+                int2 p = int2(i.pos.xy);
+                float4 src = _GOLinSrc.Load(int3(p, 0));
+                if (!Geometry(p) || _GOLinParams.w > 0.5) return src;
+                float3 x = max(0, src.rgb);   // NaN to 0 as well
+                return float4(pow(1 - exp(-x), 1.0 / 2.2), src.a);
+            }
+            ENDCG
+        }
+    }
+}

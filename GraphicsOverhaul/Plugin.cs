@@ -28,6 +28,7 @@ namespace GraphicsOverhaul
         private ConfigEntry<CloudShadowQuality> _shadowQuality;
         private CloudShadows _shadows;
         private AmbientOcclusionFeature _ao;
+        private LinearLighting _linear;
 
         private void Awake()
         {
@@ -69,6 +70,9 @@ namespace GraphicsOverhaul
             _shadows = new CloudShadows(Log, _sky, _clouds, _shadowQuality);
             _lighting.Shadows = _shadows;
             _ao = new AmbientOcclusionFeature(this, Log, _sky, _lighting, _aoQuality);
+            _linear = new LinearLighting(this, Log, _sky, _lighting);
+            _ao.Linear = _linear;
+            _lighting.LinearPossible = () => _ao.CanRun && _linear.Slotted;
             Log.LogInfo($"Graphics Overhaul {MyPluginInfo.PLUGIN_VERSION} on game {GameInfo.Version} ({GameInfo.Flavour}): sky {(_sky.Ready ? _skyMode.Value.ToString() : "off (no shaders)")}, " +
                         $"clouds {(_clouds.Ready ? (_cloudsOn.Value ? _cloudQuality.Value + " quality" : "off") : "off (no shaders)")}; lighting {(_lightingOn.Value ? "on" : "off")}, " +
                         $"ambient occlusion {(_sky.GtaoCompute && _sky.ComposeShader ? _aoQuality.Value.ToString() : "off (no shaders)")}, sky capture {(_sky.CaptureShader ? _captureQuality.Value.ToString() : "off (no shader)")}, cloud shadows {(_sky.DeferredShader && _sky.ShadowCompute ? _shadowQuality.Value.ToString() : "off (no shaders)")}; preset {_quality.Preset.Value}");
@@ -103,11 +107,13 @@ namespace GraphicsOverhaul
             _capture?.Update(_lightingOn.Value && _sky != null && _sky.Overhaul);   // after the clouds and sky: it draws them
             _shadows?.Update(_lightingOn.Value && _sky != null && _sky.Overhaul);   // after the clouds; the lighting reads its average
             _lighting?.Update(); // it reads the sky's lookup and state, and the capture
+            _linear?.Update();   // its deferred slots, while the lighting's switch is on
             _ao?.Update();
         }
 
         private void OnDestroy()
         {
+            _linear?.Dispose();
             _ao?.Dispose();
             _lighting?.Dispose();
             _shadows?.Dispose();

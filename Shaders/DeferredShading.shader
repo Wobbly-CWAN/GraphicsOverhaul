@@ -4,6 +4,11 @@
 // direction is the active light's, and only where the mod's lighting has opened a camera (_GOLightGate); everything else
 // renders as Unity's own. The light's intensity carries the map's area average (avg'), for forward objects such as the
 // water; here each deferred pixel gets T(x) / avg' on top, so the product is the map's own transmittance T(x).
+// Step 1g's option (B) (Linear.shader has the frame): where _GOLinOn is set (the camera's own command buffers set it at
+// BeforeReflections and clear it at AfterLighting), every light runs a linear BRDF on the linear albedo and F0, adding
+// linear, pre-exposed light: the sun and moon take the mod's colours (_GOSunLin, _GOMoonLin, picked by direction), every
+// other light pow(its gamma colour x intensity, 2.2) x a lamp scale (what it meant on screen, as linear light). Lambert
+// diffuse with the energy split (1 - F0), GGX specular as Unity's BRDF1 in linear space (no gamma shortcuts).
 
 Shader "Hidden/GraphicsOverhaul/DeferredShading" {
 Properties {
@@ -49,6 +54,11 @@ float4 _GOShadowMapArea;      // x, z of the map's centre (m), its half-extent (
 float4 _GOShadowMapTerms;     // x 1 / avg', y the pattern's weight (0 at a low sun: the average only), z the cloud base (m), w the top (m)
 sampler2D _GOShadowMap;       // transmittance exp(-tau) on the y = 0 grid
 
+float _GOLinOn;               // 1 between the compose and the encode on a camera the linear lighting runs on
+float4 _GOSunLin, _GOMoonLin; // rgb: the sun's and moon's linear, pre-exposed colour (a white card at normal incidence), the clouds' average in
+float4 _GOSunFwd, _GOMoonFwd; // xyz: their lights' forward directions
+float4 _GOLinParams;          // x lamp scale, y debug flags (1: no specular), z the albedo's white limit (linear)
+
 // The ratio for a point: its ray toward the light meets y = 0 where the map was marched from, so the same clouds.
 float CloudShadowRatio(float3 wpos)
 {
@@ -63,6 +73,56 @@ float CloudShadowRatio(float3 wpos)
     // Above the cloud base, the clouds below don't shadow it: full light by the top (1 / avg' undoes the light's average).
     float above = saturate((wpos.y - _GOShadowMapTerms.z) / max(1.0, _GOShadowMapTerms.w - _GOShadowMapTerms.z));
     return lerp(ratio, _GOShadowMapTerms.x, above);
+}
+
+float3 FromSrgb(float3 c) { c = saturate(c); return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
+float Max3(float3 c) { return max(c.r, max(c.g, c.b)); }
+
+float4 CalculateLinear (unity_v2f_deferred i)
+{
+    float3 wpos;
+    float2 uv;
+    float atten, fadeDist;
+    half3 l;
+    UnityDeferredCalculateLightParams (i, wpos, uv, l, atten, fadeDist);
+
+    float3 lc;
+#if defined (DIRECTIONAL) || defined (DIRECTIONAL_COOKIE)
+    if (dot(_LightDir.xyz, _GOSunFwd.xyz) > 0.999) lc = _GOSunLin.rgb;
+    else if (dot(_LightDir.xyz, _GOMoonFwd.xyz) > 0.999) lc = _GOMoonLin.rgb;
+    else lc = pow(max(_LightColor.rgb, 0), 2.2) * _GOLinParams.x;
+    if (_GOLightGate > 0.5 && dot(_LightDir.xyz, _GOShadowLightFwd.xyz) > 0.999)
+        lc *= 1.0 + _GOShadowLightFwd.w * (CloudShadowRatio(wpos) - 1.0);
+#else
+    lc = pow(max(_LightColor.rgb, 0), 2.2) * _GOLinParams.x;
+#endif
+    lc *= atten;
+
+    float4 g0 = tex2D (_CameraGBufferTexture0, uv);
+    float4 g1 = tex2D (_CameraGBufferTexture1, uv);
+    float4 g2 = tex2D (_CameraGBufferTexture2, uv);
+    float omrG = 1 - Max3(g1.rgb);
+    float3 albedo = omrG > 0.02 ? g0.rgb / omrG : 0;
+    albedo = min(pow(saturate(albedo), 2.2), _GOLinParams.z);
+    float3 f0 = FromSrgb(g1.rgb);
+    float3 n = normalize(g2.xyz * 2 - 1);
+    float3 v = -normalize(wpos - _WorldSpaceCameraPos);
+
+    float nl = saturate(dot(n, l));
+    float3 c = albedo * (1 - Max3(f0)) * lc * nl;
+    if (_GOLinParams.y < 0.5 && Max3(f0) > 0)
+    {
+        float3 h = Unity_SafeNormalize(l + v);
+        float nv = abs(dot(n, v));
+        float nh = saturate(dot(n, h));
+        float lh = saturate(dot(l, h));
+        float perceptual = 1 - g1.a;
+        float roughness = max(perceptual * perceptual, 0.002);
+        float spec = SmithJointGGXVisibilityTerm(nl, nv, roughness) * GGXTerm(nh, roughness) * UNITY_PI * nl;
+        spec = min(max(0, spec), 2000);   // the half range: at the roughness floor GGX reaches about 8e4
+        c += spec * lc * FresnelTerm(f0, lh);
+    }
+    return float4(min(c, 60000), 0);
 }
 
 half4 CalculateLight (unity_v2f_deferred i)
@@ -106,6 +166,9 @@ fixed4
 #endif
 frag (unity_v2f_deferred i) : SV_Target
 {
+    #ifdef UNITY_HDR_ON
+    if (_GOLinOn > 0.5) return CalculateLinear(i);
+    #endif
     half4 c = CalculateLight(i);
     #ifdef UNITY_HDR_ON
     return c;

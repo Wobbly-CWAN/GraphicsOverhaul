@@ -31,6 +31,11 @@ namespace GraphicsOverhaul
         public float FinalPower = 2.2f;      // XeGTAO's FinalValuePower: the visibility's contrast (it sits inside the gamma encode)
         public float Strength = 1f;          // 0 to 1, a lerp from no occlusion
         public float ForceAo = -1f;          // the self-test's: at 0 or more, the compose pass uses this AO everywhere
+        /// <summary>Step 1g's linear lighting: on the frames the lighting gives it a camera, its compose replaces the gamma
+        /// one here, and its encode runs at AfterLighting.</summary>
+        public LinearLighting Linear;
+        /// <summary>The compose can run (the quality isn't the game's, and the shaders are in the bundle).</summary>
+        public bool CanRun => _quality.Value != AoQuality.Game && _sky.GtaoCompute && _sky.ComposeShader;
 
         private readonly ManualLogSource _log;
         private readonly SkyFeature _sky;
@@ -46,7 +51,7 @@ namespace GraphicsOverhaul
         {
             public Camera Cam;
             public int W, H;
-            public CommandBuffer Cb;
+            public CommandBuffer Cb, Encode;
             public RenderTexture Depth, Edges, Ao, AoPong, Final;
             public bool Running;
             public float Share;
@@ -107,7 +112,7 @@ namespace GraphicsOverhaul
             _noMsvo?.SetWeight(c, want ? share : 0f);
             if (!want)
             {
-                if (_cams.TryGetValue(cam, out var off) && off.Running) { off.Cb.Clear(); off.Running = false; }
+                if (_cams.TryGetValue(cam, out var off) && off.Running) { off.Cb.Clear(); off.Encode.Clear(); off.Running = false; }
                 if (_quality.Value != AoQuality.Game && (!kernels || !_sky.ComposeShader) && !_warned)
                 {
                     _warned = true;
@@ -127,13 +132,14 @@ namespace GraphicsOverhaul
             int w = cam.pixelWidth, h = cam.pixelHeight;
             if (_cams.TryGetValue(cam, out var p) && p.W == w && p.H == h) return p;
             if (p != null) Release(p);
-            p = new PerCamera { Cam = cam, W = w, H = h, Cb = new CommandBuffer { name = "GraphicsOverhaul GTAO" } };
+            p = new PerCamera { Cam = cam, W = w, H = h, Cb = new CommandBuffer { name = "GraphicsOverhaul GTAO" }, Encode = new CommandBuffer { name = "GraphicsOverhaul linear encode" } };
             p.Depth = Uav(w, h, GraphicsFormat.R16_SFloat, "GO gtao depth", 5);
             p.Edges = Uav(w, h, GraphicsFormat.R8_UNorm, "GO gtao edges");
             p.Ao = Uav(w, h, GraphicsFormat.R8_UInt, "GO gtao term");
             p.AoPong = Uav(w, h, GraphicsFormat.R8_UInt, "GO gtao term pong");
             p.Final = Uav(w, h, GraphicsFormat.R8_UInt, "GO gtao final");
             cam.AddCommandBuffer(CameraEvent.BeforeReflections, p.Cb);
+            cam.AddCommandBuffer(CameraEvent.AfterLighting, p.Encode);
             _cams[cam] = p;
             return p;
         }
@@ -226,8 +232,12 @@ namespace GraphicsOverhaul
             cb.SetGlobalFloat(IdForce, ForceAo);
             cb.SetGlobalTexture(IdG0, BuiltinRenderTextureType.GBuffer0);
             cb.SetGlobalTexture(IdG2, BuiltinRenderTextureType.GBuffer2);
+            bool linear = Linear != null && _lighting != null && _lighting.LinearOn(cam);
             cb.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
-            cb.DrawProcedural(Matrix4x4.identity, _compose, 0, MeshTopology.Triangles, 3);
+            if (linear) Linear.RecordCompose(cb);   // the AO goes on the linear ambient there
+            else cb.DrawProcedural(Matrix4x4.identity, _compose, 0, MeshTopology.Triangles, 3);
+            if (linear) Linear.RecordEncode(p.Encode);
+            else p.Encode.Clear();
             cb.SetRenderTarget(BuiltinRenderTextureType.GBuffer0);
             cb.DrawProcedural(Matrix4x4.identity, _compose, 1, MeshTopology.Triangles, 3);
             // Leave the camera target bound, as Unity left it: the reflections and the lights draw right after this event.
@@ -237,7 +247,9 @@ namespace GraphicsOverhaul
         private static void Release(PerCamera p)
         {
             if (p.Cam && p.Cb != null) p.Cam.RemoveCommandBuffer(CameraEvent.BeforeReflections, p.Cb);
+            if (p.Cam && p.Encode != null) p.Cam.RemoveCommandBuffer(CameraEvent.AfterLighting, p.Encode);
             p.Cb?.Release();
+            p.Encode?.Release();
             foreach (var rt in new[] { p.Depth, p.Edges, p.Ao, p.AoPong, p.Final })
                 if (rt) { rt.Release(); UnityEngine.Object.Destroy(rt); }
         }
