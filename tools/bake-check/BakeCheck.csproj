@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The baked-GI format's no-launch checks (r7-bake.md section 5, steps 2 and 3). It links the mod's Bake/*.cs rather than
+       referencing the mod, so it needs no game or Unity assemblies. net472 runs under mono, the closest thing to the game's
+       runtime here: dotnet build -c Release, then mono bin/Release/net472/bake-check.exe, or dotnet bin/Release/net9.0/bake-check.dll. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFrameworks>net9.0;net472</TargetFrameworks>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AssemblyName>bake-check</AssemblyName>
+    <RootNamespace>GraphicsOverhaul.Bake.Check</RootNamespace>
+    <Optimize>true</Optimize>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(TargetFramework)' == 'net472'">
+    <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Compile Include="../../GraphicsOverhaul/Bake/*.cs" Link="Bake/%(Filename)%(Extension)" />
+  </ItemGroup>
+
+</Project>
