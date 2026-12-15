@@ -80,6 +80,16 @@ namespace GraphicsOverhaulSelfTest
             yield return Wait(20f);   // the ground soaks
             var precip = ModField("_precip");
             var cam1 = ModCameras.All.FirstOrDefault(c => c.LocalPlayerId == 0)?.Camera;
+            // The fall waits for the clouds to build (the weather's gate, a minute or more): wait for it, up to 180 s.
+            float amount = 0f;
+            for (float t = 0f; t < 180f && precip != null && cam1; t += 2f)
+            {
+                var st = precip.GetType().GetMethod("StateOf")?.Invoke(precip, new object[] { cam1 });
+                amount = st == null ? 0f : (float)st.GetType().GetField("Item2").GetValue(st);
+                if (amount > 0.5f) break;
+                yield return Wait(2f);
+            }
+            Info($"gpu-profile: the fall's amount before profiling {amount:0.00}");
             if (precip != null && cam1) Info($"gpu-profile: the drops before profiling: {precip.GetType().GetMethod("StateOf")?.Invoke(precip, new object[] { cam1 })}");
             GpuResult storm = null;
             yield return GpuProfile("street storm night, 1 camera", r => storm = r);

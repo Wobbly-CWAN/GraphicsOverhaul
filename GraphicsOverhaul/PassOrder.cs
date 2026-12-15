@@ -64,6 +64,17 @@ namespace GraphicsOverhaul
 
         private static readonly ConditionalWeakTable<Camera, State> Cams = new ConditionalWeakTable<Camera, State>();
         private static int _seq;
+        // Camera.GetCommandBuffers hands back new managed wrappers each call, so a buffer is known by its native pointer.
+        private static readonly Func<CommandBuffer, IntPtr> PtrOf = MakePtrOf();
+        private static Func<CommandBuffer, IntPtr> MakePtrOf()
+        {
+            var f = typeof(CommandBuffer).GetField("m_Ptr", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            if (f == null || f.FieldType != typeof(IntPtr)) return null;
+            var p = System.Linq.Expressions.Expression.Parameter(typeof(CommandBuffer), "cb");
+            return System.Linq.Expressions.Expression.Lambda<Func<CommandBuffer, IntPtr>>(System.Linq.Expressions.Expression.Field(p, f), p).Compile();
+        }
+        private static bool Same(CommandBuffer a, CommandBuffer b) =>
+            ReferenceEquals(a, b) || (a != null && b != null && (PtrOf != null ? PtrOf(a) == PtrOf(b) : a.name == b.name));
         /// <summary>How many times an event's buffers were put back in order (the self-test's: it stays still once settled, unless
         /// the camera hands back new wrappers for the same buffers, which would make every frame a reorder).</summary>
         public static int Fixes { get; private set; }
@@ -75,6 +86,7 @@ namespace GraphicsOverhaul
             _hook?.Dispose();
             _hook = ModCameras.OnBeforeRender(mod, "pass order", c => Enforce(c.Camera), 50);
             ModCameras.Removed += Gone;
+            BepInEx.Logging.Logger.CreateLogSource("GraphicsOverhaul.PassOrder").LogInfo(PtrOf != null ? "Pass order: buffers matched by native pointer" : "Pass order: no m_Ptr on CommandBuffer, buffers matched by name");
         }
 
         public static void Stop()
@@ -136,7 +148,7 @@ namespace GraphicsOverhaul
             bool ok = true;
             for (int i = 0; i < cur.Length && ok; i++)
             {
-                if (next < list.Count && cur[i] == list[next].Cb) { if (first < 0) first = i; next++; }
+                if (next < list.Count && Same(cur[i], list[next].Cb)) { if (first < 0) first = i; next++; }
                 else if (first >= 0 && !Exempt(cur[i])) ok = false;   // after ours: one of ours out of rank order, or a foreign buffer
             }
             if (ok && next == list.Count) return;
