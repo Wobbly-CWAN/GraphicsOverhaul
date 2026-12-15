@@ -13,16 +13,21 @@ namespace GraphicsOverhaul
     /// <summary>
     /// The light model (D61 step 2; the lighting plan's step 1b): the sun, the moon and the sky's ambient all come from the
     /// sky lookup the sky is drawn with, so the world is lit in the sky's colours at every moment.
-    ///   - One exposure rule for all of them (the white card, research.md section 3): each light is set so a white card facing
-    ///     it shows what the sky's own curve (Sky.ToScreen) shows for the same light.
+    ///   - One exposure rule for all of them (the white card, research.md section 3), applied to the totals a card receives:
+    ///     a white card in the shade shows curve(sky), a white card turned to the sun shows curve(sky + sun), and the sun's
+    ///     light is the difference. The curve is the sky's (1 - exp, the sky's exposure by sun height) with its own surface
+    ///     exposure, anchored so the clear-noon sunlit card sits just under white. (Run light1b-a: the curve per light, at the
+    ///     sky's exposure, puts a sunlit card far up the shoulder, so storms barely darkened and the lights added past white.)
     ///   - The ambient is the sky's radiance as L2 spherical harmonics, in Custom ambient mode per camera (Unity ignores a
     ///     written probe in Flat mode; run A's T2), with the ground's bounce below the horizon and a starlight floor at night.
-    ///   - Packed clouds blend the sky toward an overcast dome (brighter overhead, tinted like the sky's haze) and take the sun's
-    ///     direct light. That replaces the clouds' even dimming (CloudsFeature.Shade) until the cloud shadows (step 1e).
+    ///   - Packed clouds blend the sky toward an overcast dome (brighter overhead, tinted like the sky's haze, carrying a share
+    ///     of the clear light, before the curve) and take the sun's direct light (after the curve, as the cloud shadows of step
+    ///     1e will). That replaces the clouds' even dimming (CloudsFeature.Shade). The fog is already in the lookup's sun.
     ///   - The mod owns the sun's and moon's shadows (D68): full strength wherever there is direct light.
     ///   - Indoors (the game's ambient areas, or its indoor flag in buildings without one; T10) the lighting fades back to the
     ///     game's own, at the game's own rate.
-    /// Only where the overhaul sky is up. HDR is forced on while it lights a camera (D68).
+    /// Only where the overhaul sky is up. HDR is forced on for every camera while the lighting is on (D68), and put back when
+    /// it's turned off: not flipped per frame, since the post-processing reads the flag before the mod's hook.
     /// </summary>
     internal sealed class LightingFeature : IDisposable
     {
@@ -30,9 +35,13 @@ namespace GraphicsOverhaul
         private const float FadeRate = 2f;
 
         // Tunables, picked from contact sheets (research.md section 3; how dark nights get is the owner's call 7).
-        public float GroundAlbedo = 0.3f;        // the ground's mean reflectance, for the bounce from below
-        public float OvercastTransmit = 0.35f;   // the share of the sun and sky that reaches the ground through a full overcast
+        public float SurfaceExposure = 0.18f;    // times the sky's exposure, for surfaces: the clear-noon sunlit white card near 0.92
+        public float GroundAlbedo = 0.25f;       // the ground's mean reflectance, for the bounce from below
+        public float GroundCap = 1f;             // the bounce from below at most this times the sky from above (a style limit)
+        public float OvercastTransmit = 0.3f;    // the share of the clear light a full overcast lets through, as sky light
+        public float StormTransmit = 0.15f;      // the same under storm clouds
         public float SunUnderOvercast = 0.1f;    // the sun's direct light left under a full overcast (until the cloud shadows)
+        public float LightSaturation = 1.25f;    // the lights' colour, around grey (the sky uses 1.7); eased to 0.8 in haze
         public float NightFloor = 1f;            // times SkyFeature.NightSky: the starlight and airglow in the ambient
         public float SunScale = 1f, MoonScale = 1f, AmbientScale = 1f;
 
@@ -65,6 +74,8 @@ namespace GraphicsOverhaul
         private SphericalHarmonicsL2 _sh;
         private Color _sunCI, _moonCI;
         private bool _ready;
+        /// <summary>The model's inputs and its curve, for the self-test's log (calibration).</summary>
+        public string Raw { get; private set; } = "";
 
         private sealed class View
         {
@@ -74,7 +85,6 @@ namespace GraphicsOverhaul
             public float IndoorAt = -1f;
             // What the game had, put back after the camera renders.
             public bool Saved;
-            public bool Hdr;
             public AmbientMode Mode;
             public SphericalHarmonicsL2 Probe;
             public LightState Sun, Moon;
@@ -105,6 +115,8 @@ namespace GraphicsOverhaul
         }
 
         private readonly Dictionary<Camera, View> _views = new Dictionary<Camera, View>();
+        // The cameras the lighting forced HDR on, with what they had (put back when the lighting stops).
+        private readonly Dictionary<Camera, bool> _hdrWas = new Dictionary<Camera, bool>();
 
         public LightingFeature(BaseUnityPlugin mod, ManualLogSource log, SkyFeature sky, ConfigEntry<bool> enabled)
         {
@@ -132,7 +144,11 @@ namespace GraphicsOverhaul
 
         public void Update()
         {
-            if (!_enabled.Value || !_sky.Overhaul) return;
+            if (!_enabled.Value || !_sky.Overhaul)
+            {
+                RestoreHdr();
+                return;
+            }
             var lut = _sky.Lut;
             if (!lut) return;
             if (!_readbackPending && _requestedVersion != _sky.LutVersion && SystemInfo.supportsAsyncGPUReadback)
@@ -170,8 +186,9 @@ namespace GraphicsOverhaul
         private void Compute()
         {
             var sunDir = _sky.SunDir;
-            float exposure = _sky.ExposureNow, saturation = _sky.SaturationNow;
+            float exposure = _sky.ExposureNow;
             float dim = Mathf.Clamp01(Mathf.Max(_sky.Overcast, _sky.Storm));
+            float sat = Mathf.Lerp(LightSaturation, 0.8f, Mathf.Clamp01(_sky.HazeAmount));
 
             // The sky's frame: the sun at azimuth 0. s is the sun's horizontal direction, t a right angle from it.
             var s = new Vector3(sunDir.x, 0f, sunDir.z);
@@ -179,7 +196,7 @@ namespace GraphicsOverhaul
             s.Normalize();
             var t = new Vector3(-s.z, 0f, s.x);
 
-            // The clear sky, from the lookup.
+            // The clear sky, from the lookup, in its own units (radiance; the sun at cloud height is about 20).
             var clear = new SphericalHarmonicsL2();
             var eUp = Color.black;   // its irradiance on a card facing up
             float dPhi = Mathf.PI / Az, dEl = Mathf.PI * 0.5f / El;
@@ -201,43 +218,105 @@ namespace GraphicsOverhaul
                 }
             }
 
-            // The direct lights reaching cloud height (the lookup's single values), and the sun's share left under the clouds.
-            var sunE = Misc(MiscSun) * Mathf.Lerp(1f, SunUnderOvercast, dim);
-            var moonE = Misc(MiscMoon) * Mathf.Lerp(1f, SunUnderOvercast, dim);
+            // The direct lights reaching cloud height (the lookup's single values; the fog's dimming is already in them).
+            var sunE = Misc(MiscSun);
+            var moonE = Misc(MiscMoon);
             float sunUp = Mathf.Max(0f, sunDir.y), moonUp = Mathf.Max(0f, -sunDir.y);   // the moon sits opposite the sun
-            var clearSunOnGround = Misc(MiscSun) * sunUp + Misc(MiscMoon) * moonUp;
 
-            // The overcast dome: brighter overhead, tinted like the sky's haze (grey, and blue in storms), carrying the share of
-            // the light a full overcast lets through.
+            // The overcast dome: brighter overhead, tinted like the sky's haze (grey, and blue in storms), carrying a share of
+            // the clear light (sky and sun) as sky light.
             var haze = Misc(MiscHaze);
             float hazeLum = Lum(haze);
             var tint = hazeLum > 1e-6f ? haze * (1f / hazeLum) : Color.white;
-            float domeE = OvercastTransmit * Lum(eUp + clearSunOnGround);
+            tint.a = 0f;
+            float transmit = Mathf.Lerp(OvercastTransmit, StormTransmit, Mathf.Clamp01(_sky.Storm));
+            float domeE = transmit * Lum(eUp + sunE * sunUp + moonE * moonUp);
             var dome = Scaled(_domeUnit, tint * (domeE / Mathf.Max(1e-6f, _domeUnitUp)));
-            var domeUp = tint * domeE;
 
             // The sky above: the clear sky and the dome, blended by how packed the clouds are, with the night's floor.
             var floor = SkyFeature.NightSky * NightFloor;
-            var sky = Add(Scaled(clear, Gray(1f - dim)), Scaled(dome, Gray(dim)));
-            sky = Add(sky, Scaled(_upperUnit, floor));
-            var skyUp = eUp * (1f - dim) + domeUp * dim + floor * _upperUnitUp;
+            var sky = Add(Add(Scaled(clear, Gray(1f - dim)), Scaled(dome, Gray(dim))), Scaled(_upperUnit, floor));
+            var skyUp = eUp * (1f - dim) + tint * (domeE * dim) + floor * _upperUnitUp;
+            float skyUpLum = Lum(skyUp);
 
-            // The ground below: its albedo times what reaches it (the sky, and the sun and moon through the clouds).
-            var groundE = skyUp + (Misc(MiscSun) * sunUp + Misc(MiscMoon) * moonUp) * Mathf.Lerp(1f, SunUnderOvercast, dim);
+            // The curve on the totals: a shaded white card, and one turned to the sun (or the moon).
+            float shade = Curve(skyUpLum, exposure);
+            float sunlit = Curve(skyUpLum + Lum(sunE), exposure);
+            float moonlit = Curve(skyUpLum + Lum(moonE), exposure);
+            float through = Mathf.Lerp(1f, SunUnderOvercast, dim);   // the clouds take the direct light, after the curve
+            float sunMag = Mathf.Max(0f, sunlit - shade) * through * SunScale;
+            float moonMag = Mathf.Max(0f, moonlit - shade) * through * MoonScale;
+
+            // The ambient: the sky above and the ground's bounce below, in the sky's colours, one brightness scale for all.
+            var groundE = skyUp + (sunE * sunUp + moonE * moonUp) * through;
             var ground = Scaled(_lowerUnit, groundE * (GroundAlbedo / Mathf.PI));
-            var all = Add(sky, ground);
+            sky = Saturate(sky, sat);
+            ground = Saturate(ground, sat);
+            float shadeTarget = Mathf.Pow(Mathf.Clamp01(shade * AmbientScale), 2.2f);   // the shaded card, linear (the shader gamma-encodes SH)
+            float k = Ratio(shadeTarget, Lum(Eval(sky, Vector3.up)));
+            var skyK = Scaled(sky, Gray(k));
+            var groundK = Scaled(ground, Gray(k));
+            // The bounce from below at most GroundCap times the sky from above (in what the screen shows).
+            float upLum = Lum(Eval(Add(skyK, groundK), Vector3.up));
+            float downSky = Lum(Eval(skyK, Vector3.down)), downGround = Lum(Eval(groundK, Vector3.down));
+            float capLin = Mathf.Pow(Mathf.Pow(upLum, 1f / 2.2f) * GroundCap, 2.2f);
+            if (downGround > 1e-6f && downSky + downGround > capLin)
+                groundK = Scaled(groundK, Gray(Mathf.Max(0f, (capLin - downSky) / downGround)));
+            _sh = Add(skyK, groundK);
 
-            // The white-card rule for the ambient: a card facing up shows the sky's curve of its irradiance (as radiance, /pi);
-            // everything else keeps its ratio to that card.
-            var target = ToLinear(SkyFeature.ToScreen(skyUp * (1f / Mathf.PI), exposure, saturation));
-            var have = Eval(all, Vector3.up);
-            var k = new Color(Ratio(target.r, have.r), Ratio(target.g, have.g), Ratio(target.b, have.b), 0f) * AmbientScale;
-            _sh = Scaled(all, k);
+            // The sun and moon: their colour (from the lookup, with the lights' saturation) times their share of the curve,
+            // limited so a white card turned to them, with the shade's light, stays at or under white in every channel.
+            var shadeCard = CardFrom(_sh, Vector3.up);
+            _sunCI = Fit(Chroma(sunE, sat) * sunMag, shadeCard);
+            _moonCI = Fit(Chroma(moonE, sat) * moonMag, shadeCard);
 
-            // The white-card rule for the sun and the moon: their gamma-space colour x intensity.
-            _sunCI = SkyFeature.ToScreen(sunE * (1f / Mathf.PI), exposure, saturation) * SunScale;
-            _moonCI = SkyFeature.ToScreen(moonE * (1f / Mathf.PI), exposure, saturation) * MoonScale;
-            _sunCI.a = _moonCI.a = 1f;
+            Raw = $"exposure {exposure:0.###} dim {dim:0.##} haze {_sky.HazeAmount:0.##} storm {_sky.Storm:0.##} | sun {Lum(sunE):0.###} (up {sunUp:0.##}), moon {Lum(moonE):0.####}, sky up {skyUpLum:0.###} | " +
+                  $"curve: shade {shade:0.###}, sunlit {sunlit:0.###}, moonlit {moonlit:0.###}, through {through:0.##}";
+        }
+
+        /// <summary>The surface curve: what a white card shows (gamma) under a total irradiance (the lookup's units).</summary>
+        private float Curve(float irradiance, float exposure)
+        {
+            float x = Mathf.Max(0f, irradiance) / Mathf.PI * exposure * SurfaceExposure;
+            return Mathf.Pow(1f - Mathf.Exp(-x), 1f / 2.2f);
+        }
+
+        /// <summary>A light's colour in the game's gamma space, of luminance 1, with the lights' saturation (never negative).</summary>
+        private static Color Chroma(Color linear, float sat)
+        {
+            float l = Lum(linear);
+            if (l <= 1e-8f) return new Color(1f, 1f, 1f, 0f);
+            const float inv = 1f / 2.2f;
+            var g = new Color(Mathf.Pow(Mathf.Max(0f, linear.r / l), inv), Mathf.Pow(Mathf.Max(0f, linear.g / l), inv), Mathf.Pow(Mathf.Max(0f, linear.b / l), inv), 0f);
+            float gl = Lum(g);
+            g *= 1f / Mathf.Max(1e-6f, gl);
+            g = new Color(Mathf.Max(0f, 1f + sat * (g.r - 1f)), Mathf.Max(0f, 1f + sat * (g.g - 1f)), Mathf.Max(0f, 1f + sat * (g.b - 1f)), 0f);
+            return g * (1f / Mathf.Max(1e-6f, Lum(g)));
+        }
+
+        /// <summary>Scales a light down so light + shade stays at or under 1 in every channel (keeps its hue).</summary>
+        private static Color Fit(Color light, Color shade)
+        {
+            float f = 1f;
+            for (int c = 0; c < 3; c++)
+                if (light[c] > 1e-6f && shade[c] + light[c] > 1f) f = Mathf.Min(f, Mathf.Max(0f, 1f - shade[c]) / light[c]);
+            var r = light * f;
+            r.a = 1f;
+            return r;
+        }
+
+        /// <summary>Saturation around grey, on SH coefficients (a linear operation, so it holds for every direction).</summary>
+        private static SphericalHarmonicsL2 Saturate(SphericalHarmonicsL2 sh, float sat)
+        {
+            for (int i = 0; i < 9; i++)
+            {
+                float r = sh[0, i], g = sh[1, i], b = sh[2, i];
+                float l = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                sh[0, i] = l + sat * (r - l);
+                sh[1, i] = l + sat * (g - l);
+                sh[2, i] = l + sat * (b - l);
+            }
+            return sh;
         }
 
         private void BuildShapes()
@@ -274,6 +353,14 @@ namespace GraphicsOverhaul
             var cam = c.Camera;
             if (!cam) return;
             if (!_views.TryGetValue(cam, out var v)) _views[cam] = v = new View();
+            // HDR on for as long as the lighting is (D68), indoors too (no bloom pop at a door). Set before the stand-down,
+            // and left set between frames: the post-processing reads it before this hook. The game's options can turn it
+            // back off; then it's set again here, a frame later.
+            if (!cam.allowHDR)
+            {
+                if (!_hdrWas.ContainsKey(cam)) _hdrWas[cam] = false;
+                cam.allowHDR = true;
+            }
             bool indoor = c.InAmbientTrigger || IndoorFlag(c, v);
             float now = Time.time;
             if (v.Outdoor < 0f) v.Outdoor = indoor ? 0f : 1f;
@@ -288,14 +375,12 @@ namespace GraphicsOverhaul
             if (w <= 0f) return;   // indoors: the game's own light
 
             v.Saved = true;
-            v.Hdr = cam.allowHDR;
             v.Mode = RenderSettings.ambientMode;
             v.Probe = RenderSettings.ambientProbe;
             v.Sun = LightState.Of(ModTime.Sun);
             v.Moon = LightState.Of(ModTime.Moon);
             _sky.LightOwned = true;
 
-            cam.allowHDR = true;
             SetLight(v.Sun, _sunCI, w);
             SetLight(v.Moon, _moonCI, w);
 
@@ -317,7 +402,6 @@ namespace GraphicsOverhaul
             _sky.LightOwned = false;
             if (!cam || !_views.TryGetValue(cam, out var v) || !v.Saved) return;
             v.Saved = false;
-            cam.allowHDR = v.Hdr;
             RenderSettings.ambientMode = v.Mode;
             RenderSettings.ambientProbe = v.Probe;
             v.Sun.Restore();
@@ -370,10 +454,19 @@ namespace GraphicsOverhaul
             return v.Indoors = true;
         }
 
+        private void RestoreHdr()
+        {
+            if (_hdrWas.Count == 0) return;
+            foreach (var kv in _hdrWas)
+                if (kv.Key) kv.Key.allowHDR = kv.Value;
+            _hdrWas.Clear();
+        }
+
         public void Dispose()
         {
             _before?.Dispose();
             _after?.Dispose();
+            RestoreHdr();
             _views.Clear();
         }
 

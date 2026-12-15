@@ -30,12 +30,17 @@ namespace GraphicsOverhaulSelfTest
 
         private Rendered _rendered;
         private ModCameraHook _probeHook;
+        private bool _hdrGame;                       // the camera's HDR with the lighting off (the game's option)
+        private float _noonTotal = -1f, _noonSun = -1f;   // clear noon's sunlit white card and sun, for the weather checks
+
+        private static Camera Cam1() => ModCameras.All.FirstOrDefault(c => c.LocalPlayerId == 0)?.Camera;
+        private static float Lum1b(Color c) => 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b;
+        private static float Sat(Color c) { float mx = Mathf.Max(c.r, Mathf.Max(c.g, c.b)), mn = Mathf.Min(c.r, Mathf.Min(c.g, c.b)); return mx > 1e-4f ? (mx - mn) / mx : 0f; }
 
         private IEnumerator Light1b()
         {
             PresetChecks();
-            ForceHdr();
-            _withLook = false;
+            _withLook = false;   // no ForceHdr: the mod's own HDR forcing is under test (D68)
             float startTime = ModTime.TimeOfDay;
             _restore.Insert(0, () => SetTime(startTime));
             FreezeClock();
@@ -68,6 +73,12 @@ namespace GraphicsOverhaulSelfTest
 
             cloudsOn.SetSerializedValue("true");
             yield return SetMode("Overhaul");
+            lightOn.SetSerializedValue("false");
+            yield return Frames(3);
+            _hdrGame = Cam1() && Cam1().allowHDR;
+            lightOn.SetSerializedValue("true");
+            yield return Frames(3);
+            Info($"light-1b: the camera's HDR with the lighting off (the game's option) {_hdrGame}, on {(Cam1() ? Cam1().allowHDR.ToString() : "?")}");
             yield return ClearWeather();
             var sea = SkySpots[1];
             var village = SkySpots[0];
@@ -129,13 +140,34 @@ namespace GraphicsOverhaulSelfTest
                 yield return Frames(20);
                 yield return Hold($"{name}: GAME'S LIGHT");
                 var off = _rendered;
+                bool hdrOff = Cam1() && Cam1().allowHDR;
                 yield return Shot($"{name}-a-game-light");
 
                 lightOn.SetSerializedValue("true");
                 yield return Wait(1f);   // the model recomputes from the lookup (4 times a second)
                 yield return Hold($"{name}: LIT BY THE SKY");
                 var on = _rendered;
+                bool hdrOn = Cam1() && Cam1().allowHDR;
                 Color P(string prop) => (Color)Prop(lighting, prop);
+                Info($"light-1b {name} raw: {Prop(lighting, "Raw")}");
+                Check($"light-1b {name}: HDR is on between renders with the lighting, and the game's own with it off", hdrOn && hdrOff == _hdrGame,
+                    $"on {hdrOn}, off {hdrOff}, the game's {_hdrGame}");
+                Color sunC = P("SunCard"), moonC = P("MoonCard"), upC = P("AmbientUpCard"), downC = P("AmbientDownCard");
+                Color sunlitC = sunC + upC, moonlitC = moonC + upC;
+                bool inRange = true;
+                foreach (var col in new[] { sunC, moonC, upC, downC, sunlitC, moonlitC })
+                    for (int ch = 0; ch < 3; ch++) inRange &= col[ch] >= 0f && col[ch] <= 1.005f;
+                Check($"light-1b {name}: every white card (sun, moon, sky, ground, sun + sky, moon + sky) is between black and white",
+                    inRange, $"sun + sky {C(sunlitC)}, moon + sky {C(moonlitC)}, ground {C(downC)}");
+                Check($"light-1b {name}: the ground's bounce is no brighter, and not much more coloured, than the sky above",
+                    Lum1b(downC) <= Lum1b(upC) * 1.05f + 0.005f && Sat(downC) <= Sat(upC) + 0.1f,
+                    $"ground {C(downC)} lum {Lum1b(downC):0.###} sat {Sat(downC):0.##}, sky {C(upC)} lum {Lum1b(upC):0.###} sat {Sat(upC):0.##}");
+                float total = Lum1b(sunlitC), sunL = Lum1b(sunC);
+                if (name.EndsWith("village-noon")) { _noonTotal = total; _noonSun = sunL; }
+                else if (_noonTotal > 0f && (name.Contains("overcast") || name.Contains("rain") || name.Contains("fog") || name.Contains("storm")))
+                    Check($"light-1b {name}: darker than clear noon (sun + sky){(name.Contains("storm") ? ", with the sun under half of noon's" : "")}",
+                        total < _noonTotal && (!name.Contains("storm") || sunL < 0.5f * _noonSun),
+                        $"sun + sky {total:0.###} against noon's {_noonTotal:0.###}; sun {sunL:0.###} against {_noonSun:0.###}");
                 Info($"light-1b {name}: white card under the sun {C(P("SunCard"))}, the moon {C(P("MoonCard"))}, the sky above {C(P("AmbientUpCard"))}, the ground below {C(P("AmbientDownCard"))}; " +
                      $"rendered with lighting off: ambient {off.Mode}, sun {(off.SunOn ? C(off.SunCI) : "off")} shadows {off.SunStrength:0.##}, moon {(off.MoonOn ? C(off.MoonCI) : "off")}; " +
                      $"on: ambient {on.Mode}, HDR {on.Hdr}, sun {(on.SunOn ? C(on.SunCI) : "off")} shadows {on.SunStrength:0.##}, moon {(on.MoonOn ? C(on.MoonCI) : "off")}");

@@ -111,6 +111,8 @@ namespace GraphicsOverhaul
         /// <summary>The sky's exposure and saturation this frame (ToScreen's arguments).</summary>
         internal float ExposureNow => _exposure;
         internal float SaturationNow => _saturation;
+        /// <summary>The weather's haze, 0 in clear air to 1 in thick fog or rain (from the game's fog distance).</summary>
+        internal float HazeAmount => _haze;
 
         public SkyFeature(BaseUnityPlugin mod, ManualLogSource log, ConfigEntry<SkyMode> mode)
         {
