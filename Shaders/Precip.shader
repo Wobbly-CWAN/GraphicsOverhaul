@@ -13,6 +13,7 @@ Shader "Hidden/GraphicsOverhaul/Precip"
 {
     CGINCLUDE
     #include "UnityCG.cginc"
+    #include "Occlusion.cginc"
 
     float4 _GOPrecipBox;       // xyz the box's low corner (world: the camera - size / 2), w its size (m)
     float4 _GOPrecipDisp[4];   // xyz each speed group's displacement (m, kept within the box), w the group's speed factor
@@ -35,9 +36,6 @@ Shader "Hidden/GraphicsOverhaul/Precip"
     float4 _GOPrecipLightDir[GO_PRECIP_LIGHTS];   // xyz the spot's direction, w cos(outer half-angle)
     float4 _GOPrecipLightCone[GO_PRECIP_LIGHTS];  // x cos(inner half-angle)
     float4 _GOPrecipLights;                       // x how many
-    // The height map: xy its low corner (world x, z), z its size (m), w 1 when there is one.
-    sampler2D _GOPrecipHeight;
-    float4 _GOPrecipHeightBox;
     // Splashes: xyz the box's low corner (y unused), w its size; x how long an impact shows (s), y the ripple's largest radius
     // (m), z the distance they fade out by (m), w how long the ripple shows (s).
     float4 _GOPrecipSplashBox;
@@ -94,10 +92,7 @@ Shader "Hidden/GraphicsOverhaul/Precip"
     /// The height map's surface at a point, or far below (-1e4 or less) outside the map (open sky) or where nothing was drawn.
     float SurfaceAt(float2 xz)
     {
-        if (_GOPrecipHeightBox.w < 0.5) return -1e4;
-        float2 uv = (xz - _GOPrecipHeightBox.xy) / _GOPrecipHeightBox.z;
-        if (any(uv <= 0) || any(uv >= 1)) return -1e4;
-        return tex2Dlod(_GOPrecipHeight, float4(uv, 0, 0)).r - 20000;   // stored + 20000: a cleared texel reads -20000
+        return GO_TopPoint(xz);   // where the sky reaches (Occlusion.cginc)
     }
 
     /// The light on a drop or splash at p: the ambient, the sun or moon, the nearest lamps; snow scatters all round, rain

@@ -242,17 +242,7 @@ namespace GraphicsOverhaul
 
             SetView(cb, cam, w, h);
             cb.SetGlobalTexture(IdSnowMask, snow ? (Texture)Snow.MaskOf(cam) : Texture2D.blackTexture);
-            if (_precip != null && _precip.MapOf(cam, out var map, out var box))
-            {
-                cb.SetGlobalTexture(IdHeight, map);
-                cb.SetGlobalVector(IdMap, box);
-                cb.SetGlobalFloat(IdMapTexel, box.z / Mathf.Max(1, map.width));
-            }
-            else
-            {
-                cb.SetGlobalTexture(IdHeight, Texture2D.blackTexture);
-                cb.SetGlobalVector(IdMap, Vector4.zero);
-            }
+            // where the sky reaches: the occlusion feature binds this camera's map for Occlusion.cginc
             float cover = ForceCover >= 0f ? ForceCover : PuddleCover;
             float film = ForceCover >= 0f ? 0f : FilmCover;
             cb.SetGlobalVector(IdLevel, new Vector4(level, PorousFactor, WetSmoothSealed, WaterSmooth));

@@ -7,6 +7,7 @@
 
 using System;
 using System.Collections.Generic;
+using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
 using ModdingToolkit;
@@ -57,11 +58,40 @@ namespace GraphicsOverhaul
 
         public bool Failed => _failed;
 
-        public OcclusionFeature(ManualLogSource log, SkyFeature sky, ConfigEntry<PrecipQuality> quality)
+        private static readonly int IdOccHeight = Shader.PropertyToID("_GOOccHeight"), IdOccBox = Shader.PropertyToID("_GOOccBox"),
+            IdOccTexel = Shader.PropertyToID("_GOOccTexel"), IdOccKind = Shader.PropertyToID("_GOOccKind");
+        private readonly ModCameraHook _bind;
+
+        /// <summary>What falls at a point (the plugin sets it to the weather state's rule): the shaders' GO_Kind, per camera
+        /// until W1 records it per texel.</summary>
+        public Func<Vector3, Precip> KindAt;
+
+        public OcclusionFeature(BaseUnityPlugin mod, ManualLogSource log, SkyFeature sky, ConfigEntry<PrecipQuality> quality)
         {
             _log = log;
             _sky = sky;
             _quality = quality;
+            // Before every other pass records (they're all later than -20): the camera's map into the globals
+            // Occlusion.cginc reads, so every shader that asks where the sky reaches gets this camera's answer.
+            _bind = ModCameras.OnBeforeRender(mod, "occlusion", Bind, -20);
+        }
+
+        private void Bind(ModCamera mc)
+        {
+            var cam = mc.Camera;
+            if (MapOf(cam, out var map, out var box))
+            {
+                Shader.SetGlobalTexture(IdOccHeight, map);
+                Shader.SetGlobalVector(IdOccBox, box);
+                Shader.SetGlobalFloat(IdOccTexel, box.z / Mathf.Max(1, map.width));
+            }
+            else
+            {
+                Shader.SetGlobalTexture(IdOccHeight, Texture2D.blackTexture);
+                Shader.SetGlobalVector(IdOccBox, Vector4.zero);
+            }
+            var kind = KindAt != null && cam ? KindAt(cam.transform.position) : Precip.None;
+            Shader.SetGlobalVector(IdOccKind, new Vector4(kind == Precip.Rain ? 1f : kind == Precip.Snow ? 2f : 0f, 0f, 0f, 0f));
         }
 
         /// <summary>A camera's map and its box (x, z of the low corner, size, 1), if it has one.</summary>
@@ -218,6 +248,8 @@ namespace GraphicsOverhaul
 
         public void Dispose()
         {
+            _bind?.Dispose();
+            Shader.SetGlobalVector(IdOccBox, Vector4.zero);
             foreach (var v in _views.Values) Free(v);
             _views.Clear();
             if (_heightCam) UnityEngine.Object.Destroy(_heightCam.gameObject);

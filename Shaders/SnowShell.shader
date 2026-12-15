@@ -25,35 +25,13 @@ Shader "Hidden/GraphicsOverhaul/SnowShell"
             #pragma fragment frag
             #pragma target 5.0
             #include "UnityCG.cginc"
+            #include "Occlusion.cginc"
 
-            sampler2D _GOSnowHeight;
-            float4 _GOSnowMap;          // the height map's box: xy low corner (x, z), z size, w 1 when there is one
-            float _GOSnowMapTexel;
             float4 _GOShell;            // x depth at full (m), y the cover (0 to 1), z the reach (m), w the lip (share of the depth)
             float4 _GOShellLook;        // rgb albedo (gamma), a smoothness
             float4 _GOSHAr, _GOSHAg, _GOSHAb, _GOSHBr, _GOSHBg, _GOSHBb, _GOSHC;
 
-            float Top(float2 xz)
-            {
-                float2 uv = (xz - _GOSnowMap.xy) / _GOSnowMap.z;
-                if (_GOSnowMap.w < 0.5 || any(uv <= 0) || any(uv >= 1)) return -1e4;
-                float res = _GOSnowMap.z / max(1e-3, _GOSnowMapTexel);
-                float2 t = uv * res - 0.5, i0 = floor(t), f = t - i0;
-                float2 c = (i0 + 0.5) / res; float d = 1 / res;
-                float h00 = max(tex2Dlod(_GOSnowHeight, float4(c, 0, 0)).r - 20000, -1000);
-                float h10 = max(tex2Dlod(_GOSnowHeight, float4(c + float2(d, 0), 0, 0)).r - 20000, -1000);
-                float h01 = max(tex2Dlod(_GOSnowHeight, float4(c + float2(0, d), 0, 0)).r - 20000, -1000);
-                float h11 = max(tex2Dlod(_GOSnowHeight, float4(c + float2(d, d), 0, 0)).r - 20000, -1000);
-                return lerp(lerp(h00, h10, f.x), lerp(h01, h11, f.x), f.y);
-            }
-            float Open(float3 w, float ny)
-            {
-                float2 uv = (w.xz - _GOSnowMap.xy) / _GOSnowMap.z;
-                if (_GOSnowMap.w < 0.5) return 0;                       // no map: nothing (the safe side)
-                if (any(uv <= 0) || any(uv >= 1)) return 1;             // past the map: outdoors
-                float slack = 0.15 + 0.5 * _GOSnowMapTexel * min(4, sqrt(saturate(1 - ny * ny)) / max(0.2, ny));
-                return saturate((w.y - Top(w.xz) + slack) / 0.25);
-            }
+            float Open(float3 w, float ny) { return GO_Open(w, ny); }   // where the sky reaches (Occlusion.cginc)
             float3 SH(float3 n)
             {
                 float4 n4 = float4(n, 1);

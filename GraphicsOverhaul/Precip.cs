@@ -324,8 +324,6 @@ namespace GraphicsOverhaul
             v.Cb.Clear();
             v.Drops = 0;
             v.Splashes = 0;
-            var map = haveMap ? mapTex : Texture2D.blackTexture;
-            var mapBox = haveMap ? mapBoxNow : Vector4.zero;
             var turb = new Vector4(eddy, EddyRate * (1f + 0.5f * v.Storm), snow ? EddyVertical : 0f, 1.7f);
             float scale = QualityScale(_quality.Value);
             float pixAt1 = 2f * Mathf.Tan(0.5f * cam.fieldOfView * Mathf.Deg2Rad) / Mathf.Max(1, cam.pixelHeight);
@@ -370,8 +368,6 @@ namespace GraphicsOverhaul
                 p.SetVectorArray("_GOPrecipLightDir", _lDir);
                 p.SetVectorArray("_GOPrecipLightCone", _lCone);
                 p.SetVector("_GOPrecipLights", new Vector4(lamps, 0f, 0f, 0f));
-                p.SetTexture("_GOPrecipHeight", map);
-                p.SetVector("_GOPrecipHeightBox", mapBox);
                 p.SetVector("_GOPrecipTurb", turb);
                 if (!HideDrops) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 0, MeshTopology.Triangles, n * 6, 1, p);
                 v.Drops += n;

@@ -303,9 +303,6 @@ namespace GraphicsOverhaul
             }
             if (_shellNear.Count > max) _shellNear.Sort((x, y) => x.D.CompareTo(y.D));
 
-            cb.SetGlobalTexture(IdHeight, map);
-            cb.SetGlobalVector(IdMap, mbox);
-            cb.SetGlobalFloat(IdMapTexel, mbox.z / Mathf.Max(1, map.width));
             cb.SetGlobalVector(IdShell, new Vector4(ShellDepth, cover, reach, ShellLip));
             cb.SetGlobalVector(IdShellLook, new Vector4(SnowAlbedo.r, SnowAlbedo.g, SnowAlbedo.b, SnowSmooth));
             var sh = RenderSettings.ambientProbe;
@@ -420,12 +417,7 @@ namespace GraphicsOverhaul
             cb.SetGlobalTexture(IdG1, BuiltinRenderTextureType.GBuffer1);
             cb.SetGlobalTexture(IdG2, BuiltinRenderTextureType.GBuffer2);
             cb.SetGlobalTexture(IdTracks, v.Tracks);
-            if (_precip != null && _precip.MapOf(cam, out var map, out var mbox))
-            {
-                cb.SetGlobalTexture(IdHeight, map); cb.SetGlobalVector(IdMap, mbox);
-                cb.SetGlobalFloat(IdMapTexel, mbox.z / Mathf.Max(1, map.width));
-            }
-            else { cb.SetGlobalTexture(IdHeight, Texture2D.blackTexture); cb.SetGlobalVector(IdMap, Vector4.zero); }
+            // where the sky reaches: the occlusion feature binds this camera's map for Occlusion.cginc
             cb.SetGlobalVector(IdCam, new Vector4(pos.x, pos.y, pos.z, SystemInfo.usesReversedZBuffer ? 1f : 0f));
             var r = tr.right; var u = tr.up; var f = tr.forward;
             cb.SetGlobalVector(IdRight, new Vector4(r.x, r.y, r.z, 1f / P.m00));

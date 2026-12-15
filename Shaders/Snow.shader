@@ -19,13 +19,11 @@ Shader "Hidden/GraphicsOverhaul/Snow"
 
         CGINCLUDE
         #include "UnityCG.cginc"
+        #include "Occlusion.cginc"
         Texture2D<float4> _GOSnowMaskA, _GOSnowMaskB;
         Texture2D<float> _GOSnowDepth;
         Texture2D<float4> _GOGBuf0, _GOGBuf1, _GOGBuf2;
-        sampler2D _GOSnowHeight;          // the precipitation's height map (height + 20000)
         sampler2D _GOSnowTracks;          // the track map
-        float4 _GOSnowMap;                // the height map's box: xy low corner (x, z), z size, w 1 when there is one
-        float _GOSnowMapTexel;            // its texel (m)
         float4 _GOSnowTrackBox;           // the track map's box: xy low corner, z size, w its texel (m)
         float4 _GOSnowCam;                // xyz the camera, w 1 reversed Z
         float4 _GOSnowRight, _GOSnowUp, _GOSnowFwd;   // the camera's axes; w of right tan(half fov x), of up tan(half fov y)
@@ -65,28 +63,10 @@ Shader "Hidden/GraphicsOverhaul/Snow"
         {
             return 0.65 * Noise(xz * float2(1.3, 2.1)) + 0.35 * Noise(xz * float2(4.1, 5.3) + 7.7);
         }
-        // The map's top, bilinear between texel centres (a point read stair-stepped on slopes: the owner saw teeth on the
-        // snow mountain). A texel with nothing drawn reads -1000.
-        float Top(float2 xz)
-        {
-            float2 uv = (xz - _GOSnowMap.xy) / _GOSnowMap.z;
-            if (_GOSnowMap.w < 0.5 || any(uv <= 0) || any(uv >= 1)) return -1e4;
-            float res = _GOSnowMap.z / max(1e-3, _GOSnowMapTexel);
-            float2 t = uv * res - 0.5, i0 = floor(t), f = t - i0;
-            float2 c = (i0 + 0.5) / res; float d = 1 / res;
-            float h00 = max(tex2Dlod(_GOSnowHeight, float4(c, 0, 0)).r - 20000, -1000);
-            float h10 = max(tex2Dlod(_GOSnowHeight, float4(c + float2(d, 0), 0, 0)).r - 20000, -1000);
-            float h01 = max(tex2Dlod(_GOSnowHeight, float4(c + float2(0, d), 0, 0)).r - 20000, -1000);
-            float h11 = max(tex2Dlod(_GOSnowHeight, float4(c + float2(d, d), 0, 0)).r - 20000, -1000);
-            return lerp(lerp(h00, h10, f.x), lerp(h01, h11, f.x), f.y);
-        }
-        // How far under the map's top a surface may sit and still count as open: the bilinear top's error grows with the slope.
-        float Slack(float ny) { return 0.15 + 0.5 * _GOSnowMapTexel * min(4, sqrt(saturate(1 - ny * ny)) / max(0.2, ny)); }
-        bool InMap(float2 xz)
-        {
-            float2 uv = (xz - _GOSnowMap.xy) / _GOSnowMap.z;
-            return _GOSnowMap.w > 0.5 && all(uv > 0) && all(uv < 1);
-        }
+        // Where the sky reaches: Occlusion.cginc (one reader for every effect).
+        float Top(float2 xz) { return GO_Top(xz); }
+        float Slack(float ny) { return GO_Slack(ny); }
+        bool InMap(float2 xz) { return GO_InMap(xz); }
         float2 Track(float2 xz)   // (depth, ground height)
         {
             float2 uv = (xz - _GOSnowTrackBox.xy) / _GOSnowTrackBox.z;
@@ -123,7 +103,7 @@ Shader "Hidden/GraphicsOverhaul/Snow"
 
             float up = smoothstep(0.35, 0.75, n.y);
             if (up <= 0) return float4(g0.rgb, 0);
-            float open = InMap(w.xz) ? saturate((w.y - Top(w.xz) + Slack(n.y)) / 0.25) : (_GOSnowMap.w > 0.5 ? 1 : 0);   // no map: no fresh cover (safe)
+            float open = InMap(w.xz) ? saturate((w.y - Top(w.xz) + Slack(n.y)) / 0.25) : (GO_HasMap() ? 1 : 0);   // no map: no fresh cover (safe)
             float fresh = _GOSnowLevel.x * open * up;
             // Snow already in the textures: bright and nearly grey (RT0 is albedo x 0.78 for the gamma dielectric).
             float omr = 1 - max(g1.r, max(g1.g, g1.b));

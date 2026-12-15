@@ -130,8 +130,9 @@ namespace GraphicsOverhaul
             _lampShadows = new LampShadows(this, Log, _lighting, _lampShadowQuality);
             _reach = new LightReach(this, Log, _lighting);
             _ssgi = new SsgiFeature(this, Log, _sky, _lighting, _ao, _ssgiQuality);
-            _occ = new OcclusionFeature(Log, _sky, _precipQuality);
+            _occ = new OcclusionFeature(this, Log, _sky, _precipQuality);
             _state = new WeatherState(_weather);
+            _occ.KindAt = _state.KindAt;
             _precip = new PrecipFeature(this, Log, _sky, _clouds, _weather, _lighting, _precipQuality, _occ);
             if (_lampShadows != null) _lampShadows.Precip = _precip;
             _wet = new WetnessFeature(this, Log, _sky, _lighting, _weather, _precip, _ao, _wetOn, _wetReflQuality);
