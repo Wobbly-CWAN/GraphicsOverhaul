@@ -30,9 +30,17 @@ namespace GraphicsOverhaulSelfTest
             var T = _ao1c.GetType().GetField("Temporal");
             float tWas = (float)T.GetValue(_ao1c);
             string modeWas = _skyMode.GetSerializedValue(), lightWas = lightOn.GetSerializedValue(), aoWas = _aoQ1c.GetSerializedValue();
+            // The fresh snow's bumps, cover and buildup and the wet ground change the G-buffer the AO reads (owner: "ao test
+            // may be picking the snow cover thing, disable that during tests"), so both are off here.
+            var snowOn = ModConfig("Weather", "FreshSnow"); var wetOn = ModConfig("Weather", "Wetness");
+            string snowWas = snowOn?.GetSerializedValue(), wetWas = wetOn?.GetSerializedValue();
+            snowOn?.SetSerializedValue("false"); wetOn?.SetSerializedValue("false");
+            Check("ao-t: the fresh snow and wet ground are off for the test", snowOn != null && wetOn != null);
             _restore.Add(() =>
             {
                 T.SetValue(_ao1c, tWas);
+                if (snowWas != null) snowOn.SetSerializedValue(snowWas);
+                if (wetWas != null) wetOn.SetSerializedValue(wetWas);
                 _skyMode.SetSerializedValue(modeWas); lightOn.SetSerializedValue(lightWas); _aoQ1c.SetSerializedValue(aoWas);
                 Force(clouds, null);
             });
