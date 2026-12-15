@@ -141,6 +141,15 @@ namespace GraphicsOverhaul
             cam.AddCommandBuffer(CameraEvent.BeforeReflections, p.Cb);
         }
 
+        /// <summary>Puts this camera's linear encode after any AfterLighting buffer added since (the screen-space GI adds
+        /// linear light into the light buffer there, so it has to run before the encode turns it to gamma).</summary>
+        public void MoveEncodeLast(Camera cam)
+        {
+            if (!cam || !_cams.TryGetValue(cam, out var p)) return;
+            cam.RemoveCommandBuffer(CameraEvent.AfterLighting, p.Encode);
+            cam.AddCommandBuffer(CameraEvent.AfterLighting, p.Encode);
+        }
+
         private PerCamera For(Camera cam)
         {
             int w = cam.pixelWidth, h = cam.pixelHeight;

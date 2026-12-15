@@ -4,7 +4,7 @@ Graphics Overhaul includes code from the projects below, under their own licence
 
 ## XeGTAO
 
-Ambient occlusion (`Shaders/XeGTAO.h`, `Shaders/XeGTAO.hlsli`, `Shaders/Gtao.compute`, compiled into the shader bundle the mod embeds) is a port of Intel's XeGTAO, https://github.com/GameTechDev/XeGTAO.
+Ambient occlusion (`Shaders/XeGTAO.h`, `Shaders/XeGTAO.hlsli`, `Shaders/Gtao.compute`, compiled into the shader bundle the mod embeds) is a port of Intel's XeGTAO, https://github.com/GameTechDev/XeGTAO. The screen-space GI (`Shaders/Ssgi.compute`) includes `XeGTAO.h` for its Hilbert curve noise.
 
 ```
 MIT License

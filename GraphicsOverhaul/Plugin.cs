@@ -43,6 +43,8 @@ namespace GraphicsOverhaul
         private ConfigEntry<LampShadowQuality> _lampShadowQuality;
         private LampShadows _lampShadows;
         private LightReach _reach;
+        private ConfigEntry<SsgiQuality> _ssgiQuality;
+        private SsgiFeature _ssgi;
 
         private void Awake()
         {
@@ -70,6 +72,8 @@ namespace GraphicsOverhaul
                 "A glow round lamps, windows, the sun and bright highlights. It runs with the new linear lighting only (being built; not in the menu yet), where only light above white blooms, so snow and sunlit walls don't. Off, Low (fewer samples), High.");
             _lampShadowQuality = Config.Bind("Lighting", "LampShadows", LampShadowQuality.Medium,
                 "Shadows for the indoor and decor lights nearest you, so walls and roofs stop their light and they shine at their real brightness (the rest stay as dim as the game has them). With the new linear lighting only (being built; not in the menu yet). Off, Low (2 lights), Medium (4), High (8), Ultra (16).");
+            _ssgiQuality = Config.Bind("Lighting", "ScreenSpaceGI", SsgiQuality.Off,
+                "Light bouncing off what's on screen: a sunlit wall brightens the shaded street in front of it, and at night lamps and lit windows light the walls and ground round them. With the new linear lighting only (being built; not in the menu yet), outdoors. Off, Low (cheap and grainier), Medium, High (more samples), Ultra (full resolution).");
             _cloudQuality = Config.Bind("Clouds", "Quality", CloudQuality.Medium,
                 "Low: softer cloud edges, about half the cost (older graphics cards, like a GTX 1050 Ti). Medium: sharp edges (cards like an RTX 3060 Ti). High: the clouds at full resolution everywhere (the fastest cards). To save more, turn Enabled off: the new sky stays, with the game's own clouds.");
             // Granular quality settings under one preset (D66). Each costly part adds its setting here; the cost marks come from
@@ -92,6 +96,8 @@ namespace GraphicsOverhaul
             // Not timed yet (wx-precip times it): thin streaks, a few tens of thousands at most.
             _quality.Add(_precipQuality, heavy: false, low: PrecipQuality.Low, medium: PrecipQuality.Medium, high: PrecipQuality.High, ultra: PrecipQuality.Ultra);
             _quality.Add(_lampShadowQuality, heavy: true, low: LampShadowQuality.Low, medium: LampShadowQuality.Medium, high: LampShadowQuality.High, ultra: LampShadowQuality.Ultra);
+            // The screen-space GI isn't under the presets yet (Off by default while it's built): it joins them once timed in
+            // game, likely heavy, Off at Low (the 1050 Ti's budget), and Medium, High and Ultra from there.
             _quality.Reconcile();
             ModSettings.AddPage(this, "Graphics Overhaul", BuildPage);
 
@@ -113,6 +119,7 @@ namespace GraphicsOverhaul
             _lighting.SnowAt = p => _weather.GroundAt(p) == Precip.Snow;
             _lampShadows = new LampShadows(this, Log, _lighting, _lampShadowQuality);
             _reach = new LightReach(this, Log, _lighting);
+            _ssgi = new SsgiFeature(this, Log, _sky, _lighting, _ao, _ssgiQuality);
             _precip = new PrecipFeature(this, Log, _sky, _clouds, _weather, _lighting, _precipQuality);
             if (_lampShadows != null) _lampShadows.Precip = _precip;
             _wet = new WetnessFeature(this, Log, _sky, _lighting, _weather, _precip, _ao, _wetOn);
@@ -159,6 +166,7 @@ namespace GraphicsOverhaul
             _lighting?.Update(); // it reads the sky's lookup and state, and the capture
             _linear?.Update();   // its deferred slots, while the lighting's switch is on
             _ao?.Update();
+            _ssgi?.Update();
             _meter?.Update();
             _lampShadows?.Update();
             _precip?.Update();
@@ -176,6 +184,7 @@ namespace GraphicsOverhaul
             _wet?.Dispose();
             _precip?.Dispose();
             _bloom?.Dispose();
+            _ssgi?.Dispose();
             _linear?.Dispose();
             _ao?.Dispose();
             _lighting?.Dispose();

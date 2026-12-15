@@ -47,7 +47,7 @@ namespace GraphicsOverhaulSelfTest
             _traceScale = Config.Bind("SelfTest", "TraceScale", 0f, "judge: force the sphere trace's scale (0.5 runs the edge re-trace on a small window); 0 keeps the mod's");
             if (_mode.Value.StartsWith("light", StringComparison.Ordinal) || _mode.Value.StartsWith("gi-", StringComparison.Ordinal))
             {
-                // Lighting runs stay at 1280x720 (the GPU is the owner's desktop's): after the game applies its saved resolution,
+                // Lighting runs (light-*, gi-*) stay at 1280x720 (the GPU is the owner's desktop's): after the game applies its saved resolution,
                 // and once now in case it already has. The copy's Graphics.sav isn't touched.
                 new HarmonyLib.Harmony(Guid).Patch(HarmonyLib.AccessTools.Method(typeof(SaveGraphicsData), nameof(SaveGraphicsData.PostLoad)),
                     postfix: new HarmonyLib.HarmonyMethod(typeof(SelfTest), nameof(ResolutionPostfix)));
@@ -106,6 +106,7 @@ namespace GraphicsOverhaulSelfTest
                 case "ao-t": yield return Guard("ao-t", AoT(), 600f); break;
                 case "lamp-leak": yield return Guard("lamp-leak", LampLeak(), 700f); break;
                 case "inside": yield return Guard("inside", Inside(), 600f); break;
+                case "gi-ssgi": yield return Guard("gi-ssgi", GiSsgi(), 900f); break;
                 case "light-dusk": yield return Guard("light-dusk", LightDusk(), 600f); break;
                 case "light-1d": yield return Guard("light-1d", Light1d(), 2400f); break;
                 case "light-1e": yield return Guard("light-1e", Light1e(), 2400f); break;

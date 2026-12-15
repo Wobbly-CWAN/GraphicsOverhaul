@@ -1,0 +1,307 @@
+// Screen-space GI for Graphics Overhaul (the lighting plan's 4.8): one diffuse bounce of what's on screen, with the visibility
+// bitmask of Therrien et al. 2023 ("Screen Space Indirect Lighting with Visibility Bitmask", arXiv 2301.11376), written
+// fresh from the paper. No code from Community Shaders (GPL) or SSRT3 (its denoiser is under the Unity Companion licence);
+// the defaults follow Community Shaders' numbers (4 slices of 8 steps, half resolution, 16 frames). XeGTAO.h (MIT,
+// XeGTAO-LICENSE.txt) is included for its Hilbert curve, and the slices follow XeGTAO's conventions (Gtao.compute), so the
+// view space, the reprojection and the noise are the AO's.
+// Per camera, at AfterLighting, before the linear encode (Ssgi.cs):
+//   CSPrepare  the working buffer: per working texel (half or full resolution), the view-space normal and depth.
+//   CSGI       per working texel, slices round the view vector as in GTAO. Each slice's half circle round the normal is cut
+//              into 32 sectors; every sample marks the sectors its surface covers (its front, seen from the texel, to its back
+//              a fixed thickness behind), and the sectors it marks first add its radiance. That radiance is last frame's lit
+//              buffer, reprojected by the camera's motion, so lamps, sunlit walls and the bounce itself all light their
+//              neighbours (the bounce feeds back, clamped).
+//   CSTemporal a 3x3 edge-aware blur of this frame's term, then a blend into its history (up to 16 frames), reprojected the
+//              AO's way and rejected where the surface there wasn't this one (its plane or its normal).
+// Ssgi.shader then upsamples the history edge-aware into the light buffer (x albedo x material occlusion) and captures the
+// result for the next frame.
+// The sectors are spread evenly in the slice's share of the cosine-weighted solid angle (XeGTAO's arc integral, solid angle's
+// |sin| about the view vector included), not in angle, so each carries the same weight as the AO gives those directions:
+// the weighted sum over the slices is the cosine-weighted mean of the radiance arriving (irradiance / pi), which x albedo
+// is the light the surface reflects. A plain cosine in the slice would be view-dependent: from a wall seen head-on, a 1 m
+// wall 1 m away would get 0.15 of the weight instead of 0.25.
+// Only sectors a sample covers carry light: the open ones are the sky's, which the ambient (x the AO) already lights.
+
+#pragma kernel CSPrepare
+#pragma kernel CSGI
+#pragma kernel CSTemporal
+
+#define XE_GTAO_USE_HALF_FLOAT_PRECISION 0
+#define VA_SATURATE saturate
+#define VA_PI       3.1415926535897932384626433832795
+#define XE_GTAO_USE_DEFAULT_CONSTANTS 1
+#include "XeGTAO.h"
+
+#define PI       3.1415926535897932
+#define HALF_PI  1.5707963267948966
+#define SKY_Z    65000.0     // the working depth written for the background (beyond any radius, and in half-float range)
+#define SKY_TEST 60000.0
+
+int2   _SsgiFullSize;            // the camera's pixels
+int2   _SsgiSize;                // the working texels (half or full)
+int    _SsgiScale;               // camera pixels per working texel, each way (2 or 1)
+float2 _SsgiFullPixelSize;       // 1 / _SsgiFullSize
+float2 _SsgiDepthUnpack;         // XeGTAO's DepthUnpackConsts
+float2 _SsgiNDCToViewMul;        // XeGTAO's: uv -> view xy at depth 1
+float2 _SsgiNDCToViewAdd;
+float4x4 _SsgiWorldToView;       // world normal -> XeGTAO view (Unity's camera space with y and z negated), as _GTAOWorldToView
+float4x4 _SsgiReproj;            // this frame's XeGTAO view position -> the last frame's, as _GTAOReproj
+float  _SsgiRadius;              // metres: the reach (the AO's, so the bounce comes from what the AO takes the sky's light from)
+float  _SsgiFalloffMul;          // XeGTAO's fade over the reach's last stretch
+float  _SsgiFalloffAdd;
+float  _SsgiThickness;           // metres: how deep every surface is assumed to be behind what's on screen
+float  _SsgiMaxTexels;           // the reach on screen at most this many working texels (near the camera)
+int    _SsgiSlices;              // at most 8
+int    _SsgiSteps;               // per side of a slice, at most 16
+int    _SsgiNoiseIndex;          // frame % 64: the noise turns every frame, the history averages it
+int    _SsgiRadianceValid;       // last frame's light was captured for this camera
+int    _SsgiHistoryValid;
+float  _SsgiMaxFrames;           // the history's length (16)
+float  _SsgiMaxValue;            // the term's clamp (NaN to 0 too)
+
+SamplerState g_samplerLinearClamp;     // Unity inline sampler: bilinear, clamp
+
+// ---- shared ----
+
+float2 UvOf( int2 q ) { return ( q * _SsgiScale + 0.5 ) * _SsgiFullPixelSize; }   // a working texel's camera pixel (its block's first)
+
+float3 ViewPos( int2 q, float z ) { return float3( ( _SsgiNDCToViewMul * UvOf( q ) + _SsgiNDCToViewAdd ) * z, z ); }
+
+float3 ViewPosUv( float2 uv, float z ) { return float3( ( _SsgiNDCToViewMul * uv + _SsgiNDCToViewAdd ) * z, z ); }
+
+// The last frame's uv of a view position (x < 0 when it was behind the camera).
+float2 PrevUv( float3 pos, out float prevZ )
+{
+    float3 pv = mul( _SsgiReproj, float4( pos, 1 ) ).xyz;
+    prevZ = pv.z;
+    if (pv.z < 1e-3) return -1;
+    return ( pv.xy / pv.z - _SsgiNDCToViewAdd ) / _SsgiNDCToViewMul;
+}
+
+// acos to about 1e-4 rad, cheaper than the intrinsic (Lagarde's fit, as XeGTAO uses).
+float FastAcos( float x )
+{
+    float a = abs( x );
+    float r = ( -0.156583 * a + HALF_PI ) * sqrt( saturate( 1 - a ) );
+    return x >= 0 ? r : PI - r;
+}
+
+// XeGTAO's spatio-temporal noise: a Hilbert curve index through the R2 sequence, shifted every frame.
+float2 Noise( uint2 q, uint frame )
+{
+    uint index = HilbertIndex( q.x, q.y ) + 288 * ( frame % 64 );
+    return frac( 0.5 + index * float2( 0.75487766624669276005, 0.5698402909980532659114 ) );
+}
+
+// ---- CSPrepare: the working buffer ----
+
+Texture2D<float>    g_srcDepth;      // ResolvedDepth (reversed Z: 0 on the background)
+Texture2D<float4>   g_srcNormals;    // RT2: world normal x 0.5 + 0.5
+RWTexture2D<float4> g_outPrep;       // view normal, view depth (SKY_Z on the background)
+
+[numthreads(8, 8, 1)]
+void CSPrepare( uint2 q : SV_DispatchThreadID )
+{
+    if (any( q >= (uint2)_SsgiSize )) return;
+    int2 p = min( int2( q ) * _SsgiScale, _SsgiFullSize - 1 );   // the block's first pixel: no blend across edges
+    float raw = g_srcDepth.Load( int3( p, 0 ) );
+    if (!( raw > 0 )) { g_outPrep[q] = float4( 0, 0, 1, SKY_Z ); return; }
+    float z = min( _SsgiDepthUnpack.x / ( _SsgiDepthUnpack.y - raw ), 50000.0 );
+    float3 nWS = g_srcNormals.Load( int3( p, 0 ) ).xyz * 2 - 1;
+    float l = dot( nWS, nWS );
+    nWS = l > 1e-6 ? nWS * rsqrt( l ) : float3( 0, 1, 0 );
+    g_outPrep[q] = float4( normalize( mul( (float3x3)_SsgiWorldToView, nWS ) ), z );
+}
+
+// ---- CSGI: the bounce ----
+
+Texture2D<float4>   g_srcPrep;       // this frame's working buffer
+Texture2D<float4>   g_srcRadiance;   // last frame's lit buffer at the working size (Ssgi.shader pass 1), linear, clamped
+RWTexture2D<float4> g_outGI;         // the cosine-weighted mean radiance from the covered sectors (x albedo = the bounce)
+
+// The sectors [round(lo x 32), round(hi x 32)) of 32. Rounding (not floor and ceil) keeps thin spans unbiased on average.
+uint Sectors( float lo, float hi )
+{
+    uint a = (uint)clamp( round( lo * 32 ), 0, 32 );
+    uint b = (uint)clamp( round( hi * 32 ), 0, 32 );
+    if (b <= a) return 0;
+    uint below = b >= 32 ? 0xFFFFFFFFu : ( ( 1u << b ) - 1u );
+    uint skip = a >= 32 ? 0xFFFFFFFFu : ( ( 1u << a ) - 1u );
+    return below & ~skip;
+}
+
+// Last frame's light where a view position was. The capture is premultiplied by the share of its block that wasn't
+// background (alpha), so dividing by the filtered alpha keeps a roof's edge against the sky from fading toward 0.
+float3 Radiance( float3 pos )
+{
+    if (_SsgiRadianceValid == 0) return 0;
+    float pz;
+    float2 puv = PrevUv( pos, pz );
+    if (any( puv <= 0 ) || any( puv >= 1 )) return 0;   // off last frame's screen: nothing known
+    // Texel q holds pixels q x scale onward, centred on pixel (q + 0.5) x scale: exact on odd camera sizes too.
+    float4 r = g_srcRadiance.SampleLevel( g_samplerLinearClamp, puv * _SsgiFullSize / ( _SsgiSize * _SsgiScale ), 0 );
+    return r.a > 0.01 ? r.rgb / r.a : 0;
+}
+
+// XeGTAO's arc integral from the view vector to angle t (signed, about the view vector) for a projected normal at angle n:
+// the cosine-weighted solid angle in the slice, |sin t| included. Rises monotonically over [n - pi/2, n + pi/2].
+float Arc( float t, float n, float cosN, float sinN )
+{
+    return ( t >= 0 ? 0.25 : -0.25 ) * ( cosN + 2 * t * sinN - cos( 2 * t - n ) );
+}
+
+[numthreads(8, 8, 1)]
+void CSGI( uint2 q : SV_DispatchThreadID )
+{
+    if (any( q >= (uint2)_SsgiSize )) return;
+    float4 c = g_srcPrep.Load( int3( q, 0 ) );
+    if (c.w >= SKY_TEST) { g_outGI[q] = 0; return; }
+    float3 N = c.xyz;
+    float z = c.w * 0.9992;   // nudged toward the camera against 16-bit depth's steps (XeGTAO's value for FP16)
+    float3 P = ViewPos( int2( q ), z );
+    float3 V = normalize( -P );
+
+    // The reach in working texels: a texel spans z x 2 tan(fov/2) / width x scale in view space.
+    float texelView = z * _SsgiNDCToViewMul.x * _SsgiFullPixelSize.x * _SsgiScale;
+    float radiusTx = min( _SsgiRadius / max( texelView, 1e-6 ), _SsgiMaxTexels );
+    if (radiusTx < 2) { g_outGI[q] = 0; return; }   // far off: the reach is under two texels
+    float minS = 1.5 / radiusTx;                     // the first step a texel and a half out (the centre tells nothing)
+
+    float2 noise = Noise( q, (uint)_SsgiNoiseIndex );
+    int slices = clamp( _SsgiSlices, 1, 8 ), steps = clamp( _SsgiSteps, 1, 16 );
+    float3 sum = 0;
+    float wsum = 0;
+    [loop] for (int sl = 0; sl < slices; sl++)
+    {
+        float phi = ( sl + noise.x ) / slices * PI;
+        float cphi = cos( phi ), sphi = sin( phi );
+        float2 omega = float2( cphi, -sphi ) * radiusTx;   // on screen, in texels (rows run as the view's y: the AO's convention)
+        float3 dirV = float3( cphi, sphi, 0 );
+        float3 ortho = dirV - dot( dirV, V ) * V;
+        float3 axis = normalize( cross( ortho, V ) );
+        float3 projN = N - axis * dot( N, axis );
+        float projLen = length( projN );
+        if (projLen < 1e-3) continue;                  // the normal lies across the slice: it sees nothing of it
+        float n = ( dot( ortho, projN ) >= 0 ? 1 : -1 ) * FastAcos( saturate( dot( projN, V ) / projLen ) );
+        float cosN = cos( n ), sinN = sin( n );
+        float arcLo = Arc( n - HALF_PI, n, cosN, sinN );
+        float arcAll = cosN + n * sinN;                 // the whole half circle's (1 to pi/2): Arc(n + pi/2) - arcLo
+
+        uint bits = 0;
+        float3 sliceL = 0;
+        [unroll] for (int side = 0; side < 2; side++)
+        {
+            float sgn = side == 0 ? 1 : -1;
+            [loop] for (int st = 0; st < steps; st++)
+            {
+                float s = ( st + frac( noise.y + ( sl + st * steps ) * 0.6180339887498948 ) ) / steps;
+                s = s * s + minS;                      // denser near the texel (XeGTAO's distribution power 2)
+                int2 qs = int2( q ) + int2( round( s * omega ) ) * (int)sgn;
+                if (any( qs < 0 ) || any( qs >= _SsgiSize )) break;   // off screen: so is the rest of this side
+                float4 sp = g_srcPrep.Load( int3( qs, 0 ) );
+                if (sp.w >= SKY_TEST) continue;
+                float3 d = ViewPos( qs, sp.w ) - P;
+                float dist = length( d );
+                float fall = saturate( dist * _SsgiFalloffMul + _SsgiFalloffAdd );
+                if (fall <= 0 || dist < 1e-4) continue;   // out of reach
+                float3 h = d / dist;
+                float3 hb = normalize( d - V * _SsgiThickness );   // the surface's back, a thickness further from the camera
+                // Signed angles about the view vector, held to the normal's half circle, mapped 0..1 by the arc integral.
+                float tF = clamp( sgn * FastAcos( dot( h, V ) ), n - HALF_PI, n + HALF_PI );
+                float tB = clamp( sgn * FastAcos( dot( hb, V ) ), n - HALF_PI, n + HALF_PI );
+                float uF = ( Arc( tF, n, cosN, sinN ) - arcLo ) / arcAll;
+                float uB = ( Arc( tB, n, cosN, sinN ) - arcLo ) / arcAll;
+                uint mask = Sectors( min( uF, uB ), max( uF, uB ) );
+                uint fresh = mask & ~bits;
+                [branch] if (fresh != 0)
+                {
+                    // A surface lights this texel only from its front: back faces seen through it give nothing.
+                    float facing = saturate( dot( sp.xyz, -h ) * 4 );
+                    [branch] if (facing > 0)
+                        sliceL += Radiance( ViewPos( qs, sp.w ) ) * ( countbits( fresh ) * ( 1.0 / 32.0 ) * facing * fall );
+                }
+                bits |= mask;
+            }
+        }
+        // Each slice by its share of the cosine-weighted hemisphere (GTAO's projected normal's length x the arc's total).
+        sum += sliceL * projLen * arcAll;
+        wsum += projLen * arcAll;
+    }
+    float3 gi = wsum > 0 ? sum / wsum : 0;
+    g_outGI[q] = float4( min( max( gi, 0 ), _SsgiMaxValue ), 0 );   // max() takes NaN to 0 on D3D11
+}
+
+// ---- CSTemporal: blur and history ----
+
+Texture2D<float4>   g_srcGI;         // this frame's term
+Texture2D<float4>   g_srcPrevPrep;   // last frame's working buffer (its view space)
+Texture2D<float4>   g_srcHistory;    // last frame's: the term, frames accumulated
+RWTexture2D<float4> g_outHistory;
+
+[numthreads(8, 8, 1)]
+void CSTemporal( uint2 q : SV_DispatchThreadID )
+{
+    if (any( q >= (uint2)_SsgiSize )) return;
+    float4 c = g_srcPrep.Load( int3( q, 0 ) );
+    if (c.w >= SKY_TEST) { g_outHistory[q] = 0; return; }
+
+    // This frame's term, 3x3 edge-aware (depth within a few percent, normals close), and its spread for the history's clamp.
+    float3 acc = 0, m2 = 0;
+    float wacc = 0;
+    [unroll] for (int dy = -1; dy <= 1; dy++)
+        [unroll] for (int dx = -1; dx <= 1; dx++)
+        {
+            int2 k = clamp( int2( q ) + int2( dx, dy ), 0, _SsgiSize - 1 );
+            float4 pk = g_srcPrep.Load( int3( k, 0 ) );
+            float3 g = g_srcGI.Load( int3( k, 0 ) ).rgb;
+            float w = pk.w >= SKY_TEST ? 0 : exp( -abs( pk.w - c.w ) / ( 0.03 * c.w + 0.05 ) ) * pow( saturate( dot( pk.xyz, c.xyz ) ), 8 );
+            w = ( dx == 0 && dy == 0 ) ? 1 : w;
+            acc += g * w; m2 += g * g * w; wacc += w;
+        }
+    float3 cur = acc / wacc;
+    float3 sd = sqrt( max( 0, m2 / wacc - cur * cur ) );
+    float3 result = cur;
+    float frames = 1;
+
+    if (_SsgiHistoryValid != 0)
+    {
+        float3 P = ViewPos( int2( q ), c.w );
+        float pz;
+        float2 puv = PrevUv( P, pz );
+        if (all( puv > 0 ) && all( puv < 1 ))
+        {
+            // The four working texels round the point in last frame's buffer, each kept if its surface is this one: on the
+            // point's plane (within 3% of the depth and 5 cm) with a normal within about 25 degrees.
+            float3 pPrev = mul( _SsgiReproj, float4( P, 1 ) ).xyz;
+            float3 nPrev = mul( (float3x3)_SsgiReproj, c.xyz );
+            float2 t = ( puv * _SsgiFullSize - 0.5 ) / _SsgiScale;
+            int2 t0 = (int2)floor( t );
+            float2 f = t - t0;
+            float4 h = 0;
+            float hw = 0;
+            [unroll] for (int j = 0; j < 4; j++)
+            {
+                int2 o = int2( j & 1, j >> 1 );
+                int2 k = clamp( t0 + o, 0, _SsgiSize - 1 );
+                float bw = ( o.x ? f.x : 1 - f.x ) * ( o.y ? f.y : 1 - f.y );
+                float4 pp = g_srcPrevPrep.Load( int3( k, 0 ) );
+                if (pp.w >= SKY_TEST) continue;
+                float plane = abs( dot( ViewPos( k, pp.w ) - pPrev, nPrev ) );
+                if (plane < 0.03 * pz + 0.05 && dot( pp.xyz, nPrev ) > 0.9)
+                {
+                    h += g_srcHistory.Load( int3( k, 0 ) ) * bw;
+                    hw += bw;
+                }
+            }
+            if (hw > 0.05)
+            {
+                h /= hw;
+                // Held to this frame's neighbourhood, loosely (the term is noisy): moving lights and objects don't trail long.
+                float3 held = clamp( h.rgb, max( 0, cur - 2.5 * sd - 0.002 ), cur + 2.5 * sd + 0.002 );
+                frames = min( h.a + 1, _SsgiMaxFrames );
+                result = lerp( held, cur, 1.0 / frames );
+            }
+        }
+    }
+    g_outHistory[q] = float4( min( max( result, 0 ), _SsgiMaxValue ), frames );
+}
