@@ -69,6 +69,19 @@ namespace GraphicsOverhaul
         public float EmissionScale = 1f;  // the emission x this (1: the game's look when alone)
         public float EmissionPower = 1f;  // above white, the emission's multiplier ^ this (1: linear)
         public bool LinearIdentity = false;   // the self-test's: the compose and encode write the camera target back untouched
+
+        // ---- step 5 (3): the physical model (strategy.md), behind a switch while it's built and checked ----
+        /// <summary>The linear path's light from sourced curves (USNO 171's clear sky, the full moon's 0.32 lux, the night floor),
+        /// in the lookup's colours and directions, at the compensation curve's exposure. The gamma path and the drawn sky keep
+        /// today's model.</summary>
+        public bool Physical = false;
+        public float NightStops = 5.7f;     // S: a white card under the full moon this many stops under the noon one, on screen
+        public float NoonCardX = 2.73f;     // a white card facing up at noon, in x (today's model's: 0.148 x 18.45)
+        public float MoonPhase = 1f;        // the moon's light x this (1: full)
+        public float FloorLux = 0.0008f;    // the night floor (starlight and airglow), lux on the ground
+        public string PhysRaw { get; private set; } = "";
+        /// <summary>The physical model's white card facing up under the clear sky, in x (the self-test's anchors).</summary>
+        public float PhysCardX { get; private set; }
         /// <summary>Whether the linear path can run now (the AO's compose can, the linear lighting holds its slots).</summary>
         public Func<bool> LinearPossible;
         /// <summary>The sky's light in the curve's units, linear (a white card facing n under the sky alone has x = ShLin(n)).</summary>
@@ -98,6 +111,8 @@ namespace GraphicsOverhaul
         private readonly BaseUnityPlugin _mod;
         private readonly ManualLogSource _log;
         private readonly SkyFeature _sky;
+        /// <summary>The sky's eased haze (the game's fog fill: 0 at a fog end of 2000 m, 1 at 200 m).</summary>
+        internal float Haze => _sky != null ? Mathf.Clamp01(_sky.HazeAmount) : 0f;
         private readonly ConfigEntry<bool> _enabled;
         private readonly ModCameraHook _before, _after;
 
@@ -342,11 +357,13 @@ namespace GraphicsOverhaul
             ground = Saturate(ground, ambSat);
             SkyUpLum = skyUpLum;
             _m = new ModelState { Sky = sky, Ground = ground, SkyUpLum = skyUpLum, SunE = sunE, MoonE = moonE, Through = through, Sat = sat, Exposure = exposure, Valid = true };
+            _p = Physical ? PhysicalState(clear, eUp, sunE, moonE, sunDir, tint, dim, transmit, through, ambSat) : default;
             Expose(1f);
             float shade = _shade, sunlit = _sunlit, moonlit = _moonlit;
 
             Raw = $"exposure {exposure:0.###} dim {dim:0.##} haze {_sky.HazeAmount:0.##} storm {_sky.Storm:0.##} | sun {Lum(sunE):0.###} (up {sunUp:0.##}), moon {Lum(moonE):0.####}, sky up {skyUpLum:0.###} | " +
                   $"curve: shade {shade:0.###}, sunlit {sunlit:0.###}, moonlit {moonlit:0.###}, through {through:0.##}{(mapped ? $" (cloud shadows, pattern {Shadows.Pattern:0.##}{(Shadows.Ready ? "" : ", no map yet")})" : "")} | {cap}{(CaptureUsed ? " (used)" : "")}";
+            if (Physical && _p.Valid) Raw += " | " + PhysRaw;
         }
 
         /// <summary>The model's exposure-free state (Compute, on its clock); Expose takes it to a camera's exposure.</summary>
@@ -393,6 +410,16 @@ namespace GraphicsOverhaul
             ShLin = Add(Scaled(sky, Gray(sLin)), Scaled(ground, Gray(sLin)));
             SunLin = sunE * (kx * SunScale * through);
             MoonLin = moonE * (kx * MoonScale * through);
+            if (Physical && _p.Valid)
+            {
+                // Step 5 (3): the physical model's light at its own exposure (the compensation curve) x the camera's ratio.
+                float kxp = _p.Kx * r;
+                Kx = kxp;
+                float sp = kxp * _p.SkyUpLum / Mathf.Max(1e-30f, Lum(Eval(_p.Sky, Vector3.up)));
+                ShLin = Add(Scaled(_p.Sky, Gray(sp)), Scaled(_p.Ground, Gray(sp)));
+                SunLin = _p.SunE * (kxp * SunScale * through);
+                MoonLin = _p.MoonE * (kxp * MoonScale * through);
+            }
             float shadeTarget = Mathf.Pow(Mathf.Clamp01(shade * AmbientScale), 2.2f);   // the shaded card, linear (the shader gamma-encodes SH)
             float k = Ratio(shadeTarget, Lum(Eval(sky, Vector3.up)));
             var skyK = Scaled(sky, Gray(k));
@@ -413,6 +440,108 @@ namespace GraphicsOverhaul
             _sunCI = Fit(Chroma(sunE, sat) * sunMag, shadeCard, MaxCard) * through;
             _moonCI = Fit(Chroma(moonE, sat) * moonMag, shadeCard, MaxCard) * through;
             _sunCI.a = _moonCI.a = 1f;
+        }
+
+        // ---- step 5 (3)'s physical model ----
+
+        private struct PhysState
+        {
+            public SphericalHarmonicsL2 Sky, Ground;
+            public Color SunE, MoonE;   // the lookup's colours at the sourced luminance (normal incidence, the lookup's units)
+            public float SkyUpLum, Card, Kx, Alpha;
+            public bool Valid;
+        }
+        private PhysState _p;
+
+        /// <summary>The physical model's light: the sourced magnitudes in the lookup's colours and directions, built as Compute
+        /// builds today's (the clear sky, the overcast dome, the floor, the capture, the ground's bounce), and the compensation
+        /// curve's exposure: a white card facing up shows (1 - alpha) of the light's stops under noon taken back, alpha = S over
+        /// the model's own noon-to-full-moon range, so noon holds NoonCardX and the full moon S stops under.</summary>
+        private PhysState PhysicalState(SphericalHarmonicsL2 clear, Color eUp, Color sunE, Color moonE, Vector3 sunDir, Color tint,
+            float dim, float transmit, float through, float ambSat)
+        {
+            float e = Mathf.Asin(Mathf.Clamp(sunDir.y, -1f, 1f)) * Mathf.Rad2Deg;
+            float moonK = MoonFullLux / SunTopLux * MoonPhase;   // the moon opposite the sun, at the same height (as the lookup has it)
+            float hazeDim = 1f - 0.5f * Mathf.Clamp01(_sky.HazeAmount);   // as the lookup dims its sun and moon in haze
+            float sunN = SunNormalLux(e) * hazeDim / LuxPerUnit, moonN = SunNormalLux(-e) * moonK * hazeDim / LuxPerUnit;
+            float skyL = (SkyDiffuseLux(e) + SkyDiffuseLux(-e) * moonK) / LuxPerUnit;   // the clear sky's light from above
+            float floorL = FloorLux / LuxPerUnit;
+            float sunUp = Mathf.Max(0f, sunDir.y), moonUp = Mathf.Max(0f, -sunDir.y);
+            var sunP = Unit(sunE) * sunN;
+            var moonP = Unit(moonE) * moonN;
+            float eUpLum = Lum(eUp);
+            float cs = eUpLum > 1e-12f ? skyL / eUpLum : 0f;
+            var clearP = Scaled(clear, Gray(cs));
+            var eUpP = eUp * cs;
+            float domeE = transmit * (skyL + sunN * sunUp + moonN * moonUp);
+            var dome = Scaled(_domeUnit, tint * (domeE / Mathf.Max(1e-6f, _domeUnitUp)));
+            var floorRad = SkyFeature.NightSky * (floorL / Mathf.Max(1e-12f, Lum(SkyFeature.NightSky) * _upperUnitUp));
+            var sky = Add(Add(Scaled(clearP, Gray(1f - dim)), Scaled(dome, Gray(dim))), Scaled(_upperUnit, floorRad));
+            var skyUp = eUpP * (1f - dim) + tint * (domeE * dim) + floorRad * _upperUnitUp;
+            float skyUpLum = Lum(skyUp);
+            if (CaptureUsed)
+            {
+                float modelUp = Lum(Eval(sky, Vector3.up)), capUp = Lum(Eval(Capture.Sky, Vector3.up));
+                if (modelUp > 0f && capUp > 1e-8f) sky = Scaled(Capture.Sky, Gray(modelUp / capUp));
+            }
+            var groundE = skyUp + (sunP * sunUp + moonP * moonUp) * through;
+            var ground = Scaled(_lowerUnit, groundE * (GroundAlbedo / Mathf.PI));
+            sky = Saturate(sky, ambSat);
+            ground = Saturate(ground, ambSat);
+            float card = CardLux(e, moonK, FloorLux), noon = CardLux(90f, moonK, FloorLux), full = CardLux(-90f, MoonFullLux / SunTopLux, FloorLux);
+            float range = Mathf.Log(noon / full, 2f);
+            float alpha = Mathf.Clamp01(NightStops / Mathf.Max(1f, range));
+            float kxNoon = NoonCardX / (noon / LuxPerUnit);
+            float kx = kxNoon * Mathf.Pow(noon / Mathf.Max(1e-12f, card), 1f - alpha);
+            PhysCardX = kx * card / LuxPerUnit;
+            PhysRaw = $"phys: elev {e:0.0}, card {card:G4} lux, k x{kx / kxNoon:G4} (alpha {alpha:0.####}, range {range:0.##} stops), " +
+                      $"sky up {skyUpLum * LuxPerUnit:G4} lux, sun {sunN * LuxPerUnit:G4}, moon {moonN * LuxPerUnit:G4}, floor {FloorLux:G4}, " +
+                      $"card x {kx * card / LuxPerUnit:G4} (noon {NoonCardX:G4})";
+            return new PhysState { Sky = sky, Ground = ground, SunE = sunP, MoonE = moonP, SkyUpLum = skyUpLum, Card = card, Kx = kx, Alpha = alpha, Valid = true };
+        }
+
+        private const float LuxPerUnit = 6400f, SunTopLux = 133775f, MoonFullLux = 0.32f;
+        // USNO Circular 171's clear sky, diffuse on the ground by the sun's elevation (lux; physical-values.md section 1).
+        private static readonly float[] DifElev = { -18f, -12f, -6f, -4f, -2f, 0f, 6f, 15f, 30f, 60f, 90f };
+        private static readonly float[] DifLux = { 7e-6f, 0.0044f, 3.0f, 24f, 169f, 757f, 3110f, 4850f, 7280f, 12030f, 15350f };
+
+        /// <summary>Kasten and Young's air mass (valid to the horizon).</summary>
+        private static float AirMass(float elevDeg) =>
+            1f / (Mathf.Sin(elevDeg * Mathf.Deg2Rad) + 0.50572f * Mathf.Pow(elevDeg + 6.07995f, -1.6364f));
+
+        /// <summary>The sun's light at normal incidence on the ground, clear sky (lux): one optical depth, 0.204, fitted to USNO
+        /// 171's direct light (90 degrees 109 klux against 108.4, 30: 89 against 88, 15: 61 against 59.9, 6: 20.0 against 20.0).</summary>
+        internal static float SunNormalLux(float elevDeg) =>
+            elevDeg <= -0.83f ? 0f : SunTopLux * Mathf.Exp(-0.204f * AirMass(elevDeg));
+
+        /// <summary>The clear sky's light on the ground (lux): USNO 171's diffuse, interpolated in log, to nautical twilight and on.</summary>
+        internal static float SkyDiffuseLux(float elevDeg)
+        {
+            if (elevDeg <= DifElev[0]) return DifLux[0] * Mathf.Pow(10f, Mathf.Max(-20f, (elevDeg - DifElev[0]) * 0.5f));
+            for (int i = 1; i < DifElev.Length; i++)
+                if (elevDeg <= DifElev[i])
+                {
+                    float t = (elevDeg - DifElev[i - 1]) / (DifElev[i] - DifElev[i - 1]);
+                    return Mathf.Exp(Mathf.Lerp(Mathf.Log(DifLux[i - 1]), Mathf.Log(DifLux[i]), t));
+                }
+            return DifLux[DifLux.Length - 1];
+        }
+
+        /// <summary>A white card facing up under the clear sky (lux): the sun, the sky, the moon opposite at moonK of the sun, the floor.</summary>
+        internal static float CardLux(float elevDeg, float moonK, float floorLux)
+        {
+            return SunNormalLux(elevDeg) * UpOf(elevDeg) + SkyDiffuseLux(elevDeg)
+                 + (SunNormalLux(-elevDeg) * UpOf(-elevDeg) + SkyDiffuseLux(-elevDeg)) * moonK + floorLux;
+        }
+
+        private static float UpOf(float elevDeg) => Mathf.Max(0f, Mathf.Sin(elevDeg * Mathf.Deg2Rad));
+
+        private static Color Unit(Color c)
+        {
+            float l = Lum(c);
+            var u = l > 1e-12f ? c * (1f / l) : Color.white;
+            u.a = 0f;
+            return u;
         }
 
         /// <summary>The surface curve: what a white card shows (gamma) under a total irradiance (the lookup's units).</summary>

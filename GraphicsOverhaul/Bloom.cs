@@ -28,6 +28,21 @@ namespace GraphicsOverhaul
         public float Clamp = 4f;          // the frame value each pixel's contribution is capped at (forward emissives skip the tail)
         public float Diffusion = 7f;      // PPv2's spread, 1 to 10
 
+        // ---- the air's glow (D70: haze and fog widen the glow around lights), on top of the lens's (Intensity, Diffusion) ----
+        public float GlowDistance = 50f;  // a light this far away (m): the air between scatters 1 - exp(-3 x d / the fog end)
+        public float HazeGlow = 0.5f;     // the share of that scattered light in the glow (fog droplets scatter forward, g ~0.85)
+        public float HazeSpread = 2f;     // the air's glow is this many diffusion steps wider than the lens's (each step doubles)
+        /// <summary>The bloom's intensity and diffusion now: the lens's plus the air's, from the sky's haze.</summary>
+        public (float Intensity, float Diffusion, float Air, float FogEnd) Effective()
+        {
+            float end = 2000f - 1800f * _lighting.Haze;   // the game's fog fill inverted (DayNightCycle.cs:684)
+            float f = 1f - Mathf.Exp(-3f * Mathf.Max(0f, GlowDistance) / end);
+            float lens = Mathf.Pow(2f, Intensity / 10f) - 1f, air = Mathf.Max(0f, HazeGlow) * f;
+            float intensity = 10f * Mathf.Log(1f + lens + air, 2f);
+            float diffusion = Mathf.Clamp(Diffusion + HazeSpread * (lens + air > 0f ? air / (lens + air) : 0f), 1f, 10f);
+            return (intensity, diffusion, air, end);
+        }
+
         // ---- the tail above white (GoTail.cginc), in x (the light the encode maps) ----
         public float TailKnee = 3f;       // above the noon white card (x 2.75), so lit diffuse surfaces stay on 1b's curve
         public float TailStrength = 1f;   // a: the log tail's scale (0: no tail)
@@ -92,15 +107,16 @@ namespace GraphicsOverhaul
 
         private void Apply()
         {
-            string key = $"{Intensity}|{Start}|{Knee}|{Clamp}|{Diffusion}|{_quality.Value}";
+            var eff = Effective();
+            string key = $"{eff.Intensity:0.00}|{Start}|{Knee}|{Clamp}|{eff.Diffusion:0.00}|{_quality.Value}";
             if (key == _applied) return;
             _applied = key;
             _bloom.enabled.Override(true);
-            _bloom.intensity.Override(Intensity);
+            _bloom.intensity.Override(eff.Intensity);
             _bloom.threshold.Override(ThresholdParam);
             _bloom.softKnee.Override(Mathf.Clamp01(Knee));
             _bloom.clamp.Override(ClampParam);
-            _bloom.diffusion.Override(Mathf.Clamp(Diffusion, 1f, 10f));
+            _bloom.diffusion.Override(eff.Diffusion);
             _bloom.fastMode.Override(_quality.Value == BloomQuality.Low);
         }
 
@@ -135,6 +151,8 @@ namespace GraphicsOverhaul
                 var cam = ModCameras.All.Count > 0 ? ModCameras.All[0].Camera : null;
                 call.Reply($"Bloom {_quality.Value}{(cam && Ran(cam) ? ", running on player 1's view" : _lighting.Linear ? "" : " (it runs with linear lighting only)")}: " +
                            $"intensity {Intensity:0.##}, start {Start:0.##}, knee {Knee:0.##}, clamp {Clamp:0.##}, diffusion {Diffusion:0.#}; " +
+                           $"with the air's glow (fog end {Effective().FogEnd:0} m, glow {HazeGlow:0.##} at {GlowDistance:0} m, spread {HazeSpread:0.#}): " +
+                           $"intensity {Effective().Intensity:0.##}, diffusion {Effective().Diffusion:0.##}; " +
                            $"tail from x {TailKnee:0.##} (frame {Encode(TailKnee, false):0.###}), strength {TailStrength:0.##}.");
                 return;
             }
