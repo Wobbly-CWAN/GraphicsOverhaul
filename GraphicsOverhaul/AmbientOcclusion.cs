@@ -226,9 +226,10 @@ namespace GraphicsOverhaul
             cb.SetGlobalFloat(IdForce, ForceAo);
             cb.SetGlobalTexture(IdG0, BuiltinRenderTextureType.GBuffer0);
             cb.SetGlobalTexture(IdG2, BuiltinRenderTextureType.GBuffer2);
-            cb.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
+            // With the camera's depth-stencil bound, for the passes' stencil test (geometry only).
+            cb.SetRenderTarget(BuiltinRenderTextureType.CameraTarget, BuiltinRenderTextureType.CameraTarget);
             cb.DrawProcedural(Matrix4x4.identity, _compose, 0, MeshTopology.Triangles, 3);
-            cb.SetRenderTarget(BuiltinRenderTextureType.GBuffer0);
+            cb.SetRenderTarget(BuiltinRenderTextureType.GBuffer0, BuiltinRenderTextureType.CameraTarget);
             cb.DrawProcedural(Matrix4x4.identity, _compose, 1, MeshTopology.Triangles, 3);
             // Leave the camera target bound, as Unity left it: the reflections and the lights draw right after this event.
             cb.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);

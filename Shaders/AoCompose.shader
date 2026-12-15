@@ -13,6 +13,9 @@ Shader "Hidden/GraphicsOverhaul/AoCompose"
     SubShader
     {
         ZTest Always ZWrite Off Cull Off
+        // Geometry only, as the built-in deferred passes do (Internal-DeferredShading's decode pass): the sky's pixels hold
+        // a stale G-buffer at this point, which the skybox overwrites later.
+        Stencil { Ref [_StencilNonBackground] ReadMask [_StencilNonBackground] CompBack Equal CompFront Equal }
 
         CGINCLUDE
         #include "UnityCG.cginc"
@@ -103,6 +106,7 @@ Shader "Hidden/GraphicsOverhaul/AoCompose"
         Pass
         {
             ColorMask R
+            Stencil { Comp Always }   // the whole term, sky included, into the test's own target
             CGPROGRAM
             #pragma vertex vert
             #pragma fragment frag
