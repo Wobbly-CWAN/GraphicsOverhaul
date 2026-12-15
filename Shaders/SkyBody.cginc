@@ -130,11 +130,10 @@ float3 GameSky(v2f i, float3 toCam)
 // Linear radiance to the screen (the game renders in gamma space): an exponential curve, saturation, gamma.
 // The sky capture (SkyCapture.cs) sets this global while it draws: linear radiance in the lookup's units, for the
 // ambient's SH, instead of the screen's colours; no stars and no discs (the sun and moon lights carry those).
-float _GOCapture;
+float _GOCapture;   // the sky capture draws: no stars, no discs (everything else as the screen has it)
 
 float3 ToScreen(float3 L)
 {
-    if (_GOCapture > 0.5) return max(L, 0);
     float3 m = 1.0 - exp(-max(L, 0) * _GOExposure);
     float lum = dot(m, float3(0.2126, 0.7152, 0.0722));
     m = max(0, lerp(lum.xxx, m, _GOSaturation));
@@ -220,7 +219,9 @@ v2c vertCap(uint id : SV_VertexID)
 
 float3 CapDir(float2 uv) { return normalize(_GOCapFwd.xyz + (uv.x * 2 - 1) * _GOCapRight.xyz + (uv.y * 2 - 1) * _GOCapUp.xyz); }
 
-// 1: the sky (and the clouds over it) in linear radiance, with _GOCapture set.
+// 1: the sky and the clouds over it as the screen shows them, without stars and discs (_GOCapture set). The screen's
+// colours, not linear radiance: the sky blends its haze, sea and overcast after its curve, so only this matches the
+// screen (run light1d-b: the sea 0.1 off). SkyCapture.cs inverts the curve for the SH.
 float4 fragCap(v2c i) : SV_Target
 {
     float3 dir = CapDir(i.uv);
@@ -240,13 +241,9 @@ float4 fragCap(v2c i) : SV_Target
     return float4(col, 1);
 }
 
-// 2: a face of the atlas in the screen's colours, into the reflection cube's face.
+// 2: a face of the atlas into the reflection cube's face.
 float4 fragCapScreen(v2c i) : SV_Target
 {
-    float3 L = tex2D(_GOCapAtlas, float2((_GOCapFace + i.uv.x) / 6.0, i.uv.y)).rgb;
-    float3 m = 1.0 - exp(-max(L, 0) * _GOExposure);
-    float lum = dot(m, float3(0.2126, 0.7152, 0.0722));
-    m = max(0, lerp(lum.xxx, m, _GOSaturation));
-    return float4(pow(m, 1.0 / 2.2), 1);
+    return float4(tex2D(_GOCapAtlas, float2((_GOCapFace + i.uv.x) / 6.0, i.uv.y)).rgb, 1);
 }
 #endif

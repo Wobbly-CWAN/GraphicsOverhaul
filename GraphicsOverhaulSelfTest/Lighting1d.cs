@@ -54,13 +54,15 @@ namespace GraphicsOverhaulSelfTest
             _cap1d = ModField("_capture");
             var cloudsOn = ModConfig("Clouds", "Enabled");
             var lightOn = ModConfig("Lighting", "Enabled");
-            bool loaded = _skyMode != null && clouds != null && _light1d != null && _cap1d != null && cloudsOn != null && lightOn != null;
+            var capQ = ModConfig("Lighting", "SkyCapture");
+            bool loaded = _skyMode != null && clouds != null && _light1d != null && _cap1d != null && cloudsOn != null && lightOn != null && capQ != null;
             Check("light-1d: the mod is loaded with its clouds, lighting and sky capture", loaded);
             if (!loaded) yield break;
-            string modeWas = _skyMode.GetSerializedValue(), cloudsWas = cloudsOn.GetSerializedValue(), lightWas = lightOn.GetSerializedValue();
+            string modeWas = _skyMode.GetSerializedValue(), cloudsWas = cloudsOn.GetSerializedValue(), lightWas = lightOn.GetSerializedValue(), capWas = capQ.GetSerializedValue();
             _restore.Add(() =>
             {
-                CapSet("SkyOnly", false); CapSet("FacesPerFrame", 1); CapSet("TimingHook", null); CapSet("Paused", false);
+                CapSet("SkyOnly", false); CapSet("FacesPerFrame", 1); CapSet("TimingHook", null); CapSet("Paused", false); CapSet("IntervalOverride", 0);
+                capQ.SetSerializedValue(capWas);
                 LightSet("UseCapture", true); LightSet("UseCaptureReflection", true);
                 _skyMode.SetSerializedValue(modeWas); cloudsOn.SetSerializedValue(cloudsWas); lightOn.SetSerializedValue(lightWas);
                 Force(clouds, null);
@@ -75,6 +77,8 @@ namespace GraphicsOverhaulSelfTest
             cloudsOn.SetSerializedValue("true");
             yield return SetMode("Overhaul");
             lightOn.SetSerializedValue("true");
+            capQ.SetSerializedValue("Medium");
+            CapSet("IntervalOverride", 1);   // a face every frame, as the checks below assume (Medium renews every other frame)
             yield return ClearWeather();
             var village = IslandSpots[0];
             var sea = SkySpots[1];
@@ -86,6 +90,7 @@ namespace GraphicsOverhaulSelfTest
             yield return Guard("light-1d moods", CapMoods(clouds, village, sea), 600f);
             yield return Guard("light-1d screen", CapScreen(clouds, village, cloudy), 240f);
             yield return Guard("light-1d reflection", CapReflection(clouds, cloudy), 300f);
+            yield return Guard("light-1d levels", CapLevels(capQ, clouds, village, cloudy), 120f);
             yield return Guard("light-1d cost", CapCost(clouds, village, cloudy), 300f);
             yield return Guard("light-1d split", CapSplit(clouds, sea, cloudy), 300f);
             Unpin();
@@ -111,7 +116,7 @@ namespace GraphicsOverhaulSelfTest
                 $"{v1 - v0} new captures in {frames} frames; atlas {(atlas ? $"{atlas.width}x{atlas.height}" : "none")}, cube {(cube ? $"{cube.width}" : "none")}");
             Check("light-1d runs: the clouds are in it and the lighting uses it", CapGet<bool>("HadClouds") && LightGet<bool>("CaptureUsed"),
                 $"clouds {CapGet<bool>("HadClouds")}, used {LightGet<bool>("CaptureUsed")}");
-            if (atlas) yield return SaveAtlas(atlas, "capture-atlas-cloudy-noon", true);
+            if (atlas) yield return SaveAtlas(atlas, "capture-atlas-cloudy-noon", false);   // the screen's colours
         }
 
         /// <summary>The atlas (linear radiance) as a PNG, through the screen's curve roughly (1 - exp(-L)), gamma 2.2.</summary>
@@ -470,6 +475,43 @@ namespace GraphicsOverhaulSelfTest
             }
         }
 
+        // ---- 5b. the setting's levels ----
+
+        private IEnumerator CapLevels(ConfigEntryBase capQ, object clouds, Spot s, float[] mood)
+        {
+            if (ModTime.HasCycle) yield return SetTimeAndWait(90f);
+            yield return MoveTo(s.Stand);
+            yield return Pin(s.Eye, s.Look);
+            Force(clouds, mood);
+            CapSet("IntervalOverride", 0);
+            try
+            {
+                foreach (var level in new[] { "Low", "Medium", "High", "Off" })
+                {
+                    capQ.SetSerializedValue(level);
+                    int v0 = CapGet<int>("Version"), f0 = Time.frameCount;
+                    yield return Wait(3f);   // past the lighting's 2 s freshness limit, for Off
+                    int v1 = CapGet<int>("Version"), frames = Time.frameCount - f0;
+                    var cam = Cam1();
+                    (DefaultReflectionMode Mode, Texture Tex, float Intensity, int Frame) r = default;
+                    bool seen = cam && _refl1d.TryGetValue(cam, out r) && Time.frameCount - r.Frame < 5;
+                    bool used = LightGet<bool>("CaptureUsed"), hadClouds = CapGet<bool>("HadClouds"), reflects = seen && r.Mode == DefaultReflectionMode.Custom;
+                    Info($"light-1d level {level}: {v1 - v0} captures in {frames} frames, clouds in it {hadClouds}, the lighting uses it {used}, the camera reflects it {reflects}");
+                    bool ok = level == "Off" ? v1 == v0 && !used && seen && !reflects
+                        : level == "Low" ? v1 > v0 && !hadClouds && used && reflects
+                        : v1 - v0 >= Mathf.Max(1, frames / (level == "High" ? 18 : 36)) && hadClouds && used && reflects;
+                    Check($"light-1d level {level}: {(level == "Off" ? "no capture; the model's sky light and the game's reflection" : level == "Low" ? "the capture without the clouds, in use" : "the capture with the clouds, in use")}", ok,
+                        $"{v1 - v0} captures in {frames} frames, clouds {hadClouds}, used {used}, reflects {reflects}");
+                }
+            }
+            finally
+            {
+                capQ.SetSerializedValue("Medium");
+                CapSet("IntervalOverride", 1);
+            }
+            yield return Wait(1f);
+        }
+
         // ---- 6. GPU time ----
 
         private IEnumerator CapCost(object clouds, Spot s, float[] mood)
@@ -526,9 +568,10 @@ namespace GraphicsOverhaulSelfTest
             var med = new Dictionary<int, (double gpu, float cpu)>();
             try
             {
-                foreach (var per in new[] { 1, 6, 1, 6 })
+                foreach (var (per, skyOnly) in new[] { (1, false), (6, false), (1, true), (1, false), (6, false), (1, true) })
                 {
                     CapSet("FacesPerFrame", per);
+                    CapSet("SkyOnly", skyOnly);
                     yield return Frames(30);
                     int w0; lock (D3DTimer.Lock) w0 = D3DTimer.Written;
                     var cpu = new List<float>();
@@ -550,18 +593,20 @@ namespace GraphicsOverhaulSelfTest
                     gpu.Sort(); cpu.Sort();
                     double mg = gpu.Count > 0 ? gpu[gpu.Count / 2] : double.NaN;
                     double p90 = gpu.Count > 0 ? gpu[(int)(gpu.Count * 0.9)] : double.NaN;
-                    Info($"light-1d cost, {per} face(s) a frame: GPU median {mg:0.000} ms, 90th percentile {p90:0.000} ms over {gpu.Count} frames; main thread median {cpu[cpu.Count / 2]:0.000} ms");
-                    if (!med.ContainsKey(per) || double.IsNaN(med[per].gpu)) med[per] = (mg, cpu[cpu.Count / 2]);
+                    Info($"light-1d cost, {per} face(s) a frame{(skyOnly ? ", the sky only" : ", with the clouds")}: GPU median {mg:0.000} ms, 90th percentile {p90:0.000} ms over {gpu.Count} frames; main thread median {cpu[cpu.Count / 2]:0.000} ms");
+                    int key = skyOnly ? -per : per;
+                    if (!med.ContainsKey(key) || double.IsNaN(med[key].gpu)) med[key] = (mg, cpu[cpu.Count / 2]);
                 }
             }
             finally
             {
                 QualitySettings.vSyncCount = vs0; Application.targetFrameRate = fps0;
                 CapSet("FacesPerFrame", 1);
+                CapSet("SkyOnly", false);
                 Release();
             }
-            Check("light-1d cost: timed at one face a frame and at six", med.Count == 2 && med.Values.All(m => !double.IsNaN(m.gpu)),
-                string.Join("; ", med.Select(kv => $"{kv.Key}: GPU {kv.Value.gpu:0.000} ms, CPU {kv.Value.cpu:0.000} ms")));
+            Check("light-1d cost: timed at one face a frame and at six, and the sky alone", med.Count == 3 && med.Values.All(m => !double.IsNaN(m.gpu)),
+                string.Join("; ", med.Select(kv => $"{(kv.Key < 0 ? $"{-kv.Key}, the sky only" : $"{kv.Key}, with the clouds")}: GPU {kv.Value.gpu:0.000} ms, CPU {kv.Value.cpu:0.000} ms")));
         }
 
         // ---- 7. split-screen ----

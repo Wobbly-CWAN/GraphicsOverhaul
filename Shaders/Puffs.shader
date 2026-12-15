@@ -153,11 +153,9 @@ Shader "Hidden/GraphicsOverhaul/Puffs"
 
         float3 Misc(int index) { return tex2Dlod(_GOSkyLut, float4(GoMiscUv(index), 0, 0)).rgb; }
 
-        float _GOCapture;   // the sky capture draws (Sky.shader): linear radiance in the lookup's units
 
         float3 ToScreen(float3 L)
         {
-            if (_GOCapture > 0.5) return max(L, 0);
             float3 m = 1.0 - exp(-max(L, 0) * _GOExposure);
             float lum = dot(m, float3(0.2126, 0.7152, 0.0722));
             m = max(0, lerp(lum.xxx, m, _GOSaturation));

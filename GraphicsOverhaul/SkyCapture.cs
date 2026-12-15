@@ -1,7 +1,8 @@
-// Graphics Overhaul: the sky capture (D61 step 2, piece 1d). The mod's sky and clouds, without the sun's and moon's discs,
-// drawn into six small cube faces, in linear radiance (the sky lookup's units): projected to SH for the lighting's ambient
-// (its colour and direction; the brightness stays the light model's), and, in the screen's colours, a cube for the
-// reflections. One world capture shared by every camera, drawn from Update before any camera renders.
+// Graphics Overhaul: the sky capture (D61 step 2, piece 1d). The mod's sky and clouds as the screen shows them, without the
+// sun's and moon's discs, drawn into six small cube faces: copied into a cube for the reflections, and, with the screen's
+// curve undone (back to the sky lookup's linear units), projected to SH for the lighting's ambient (its colour and
+// direction; the brightness stays the light model's). One world capture shared by every camera, drawn from Update before
+// any camera renders.
 using System;
 using BepInEx.Logging;
 using Unity.Collections;
@@ -10,6 +11,10 @@ using UnityEngine.Rendering;
 
 namespace GraphicsOverhaul
 {
+    /// <summary>The sky capture's setting. Off: the light model's sky and the game's reflections. Low: the sky without the
+    /// clouds, a face every 2 frames. Medium: with the clouds, a face every 2 frames. High and Ultra: a face every frame.</summary>
+    public enum SkyCaptureQuality { Off, Low, Medium, High, Ultra }
+
     internal sealed class SkyCapture : IDisposable
     {
         private static readonly int IdCapture = Shader.PropertyToID("_GOCapture");
@@ -21,6 +26,8 @@ namespace GraphicsOverhaul
         private static readonly int IdCapFace = Shader.PropertyToID("_GOCapFace");
         private static readonly int IdCapAtlas = Shader.PropertyToID("_GOCapAtlas");
         private static readonly int IdCloudsOn = Shader.PropertyToID("_GOCloudsOn");
+        private static readonly int IdExposure = Shader.PropertyToID("_GOExposure");
+        private static readonly int IdSaturation = Shader.PropertyToID("_GOSaturation");
         private const int PassCapture = 0, PassScreen = 1;   // SkyCapture.shader
         private const int Down = 3;   // the -Y face: below the horizon, where no cloud is
 
@@ -36,6 +43,7 @@ namespace GraphicsOverhaul
         private readonly ManualLogSource _log;
         private readonly SkyFeature _sky;
         private readonly CloudsFeature _clouds;
+        private readonly BepInEx.Configuration.ConfigEntry<SkyCaptureQuality> _quality;
         private readonly CommandBuffer _cb = new CommandBuffer { name = "GraphicsOverhaul sky capture" };
         private RenderTexture _atlas, _cloudTarget, _cube;
         private Material _mat;
@@ -47,6 +55,8 @@ namespace GraphicsOverhaul
 
         /// <summary>Faces drawn per frame: 1 renews the capture every six frames.</summary>
         public int FacesPerFrame = 1;
+        /// <summary>For the self-test: a face every this many frames instead of the setting's (0: the setting's).</summary>
+        public int IntervalOverride = 0;   // set by reflection
         /// <summary>For the self-test: no capture work at all (the cube and SH keep their last values).</summary>
         public bool Paused = false;   // set by reflection
         /// <summary>For the self-test: the sky alone, without the mod's clouds or the game's cloud cubemap.</summary>
@@ -67,7 +77,7 @@ namespace GraphicsOverhaul
         public float ResultTime { get; private set; } = -1f;
         /// <summary>Whether the clouds were in the last full capture.</summary>
         public bool HadClouds { get; private set; }
-        /// <summary>The six faces side by side in linear radiance, and the reflection cube in the screen's colours.</summary>
+        /// <summary>The six faces side by side and the reflection cube, both in the screen's colours.</summary>
         public RenderTexture Atlas => _atlas;
         public RenderTexture Cube => _cube;
         /// <summary>Main-thread time of the last frame's capture work, in ms.</summary>
@@ -75,11 +85,12 @@ namespace GraphicsOverhaul
 
         private bool _cloudsThisCycle;
 
-        public SkyCapture(ManualLogSource log, SkyFeature sky, CloudsFeature clouds)
+        public SkyCapture(ManualLogSource log, SkyFeature sky, CloudsFeature clouds, BepInEx.Configuration.ConfigEntry<SkyCaptureQuality> quality)
         {
             _log = log;
             _sky = sky;
             _clouds = clouds;
+            _quality = quality;
         }
 
         /// <summary>Called from the plugin's Update after the clouds' and the sky's, before the lighting's. wanted: the
@@ -88,7 +99,10 @@ namespace GraphicsOverhaul
         {
             CpuMs = 0f;
             var sky = _sky.Swapped;
-            if (!wanted || Paused || !sky || !_sky.Overhaul) return;
+            var q = _quality.Value;
+            if (!wanted || Paused || q == SkyCaptureQuality.Off || !sky || !_sky.Overhaul) return;
+            int interval = IntervalOverride > 0 ? IntervalOverride : q >= SkyCaptureQuality.High ? 1 : 2;
+            if (Time.frameCount % interval != 0) return;
             if (!_mat)
             {
                 var shader = _sky.CaptureShader;
@@ -107,9 +121,10 @@ namespace GraphicsOverhaul
             Targets();
             var eye = viewer.transform.position;
             mat.CopyPropertiesFromMaterial(sky);   // the day-night cycle's and the mod's values, this frame's
-            bool modClouds = !SkyOnly && _clouds != null && _clouds.CanCapture;
+            bool modClouds = _clouds != null && _clouds.CanCapture;
             // The sky behind the mod's clouds, as the screen shows it (no game cloud cubemap under them).
             if (modClouds || SkyOnly) mat.SetFloat(IdCloudsOn, 1f);
+            modClouds &= !SkyOnly && q >= SkyCaptureQuality.Medium;   // Low: the sky behind them only
             Timing(true);
             for (int n = 0; n < Mathf.Clamp(FacesPerFrame, 1, 6); n++)
             {
@@ -161,18 +176,20 @@ namespace GraphicsOverhaul
             if (_readPending || !SystemInfo.supportsAsyncGPUReadback) return;
             _readPending = true;
             bool clouds = _cloudsThisCycle;
+            float exposure = Shader.GetGlobalFloat(IdExposure), saturation = Shader.GetGlobalFloat(IdSaturation);
             AsyncGPUReadback.Request(_atlas, 0, TextureFormat.RGBAFloat, r =>
             {
                 _readPending = false;
                 if (r.hasError) return;
-                Project(r.GetData<Color>(), clouds);
+                Project(r.GetData<Color>(), clouds, exposure, saturation);
             });
         }
 
-        /// <summary>The atlas's upper hemisphere to SH and an up card's irradiance. Rows come back in the order the GPU
-        /// stores them, which is the capture pass's v (0 first).</summary>
-        private void Project(NativeArray<Color> px, bool clouds)
+        /// <summary>The atlas's upper hemisphere to SH and an up card's irradiance, in the lookup's linear units (the
+        /// screen's curve undone). Rows come back in the order the GPU stores them, which is the capture pass's v (0 first).</summary>
+        private void Project(NativeArray<Color> px, bool clouds, float exposure, float saturation)
         {
+            if (!(exposure > 0f)) return;
             int w = 6 * Size;
             if (px.Length < w * Size) return;
             Directions();
@@ -184,9 +201,8 @@ namespace GraphicsOverhaul
                 int i = y * w + x;
                 var d = _dirs[i];
                 if (d.y <= 0f) continue;
-                var L = px[i];
-                if (!(L.r >= 0f) || !(L.g >= 0f) || !(L.b >= 0f)) continue;   // NaN and negatives out
-                L.a = 0f;
+                var L = Linear(px[i], exposure, saturation);
+                if (!(L.r >= 0f) || !(L.g >= 0f) || !(L.b >= 0f)) continue;   // NaN out
                 float dw = _weights[i];
                 sh.AddDirectionalLight(d, L, dw);
                 up += L * (d.y * dw);
@@ -196,6 +212,20 @@ namespace GraphicsOverhaul
             HadClouds = clouds;
             ResultTime = Time.unscaledTime;
             Version++;
+        }
+
+        /// <summary>The screen's curve (ToScreen in SkyBody.cginc) undone: gamma, then the saturation (it keeps the
+        /// luminance), then 1 - exp(-L x exposure). Near white is clamped: 0.999 gives 6.9 / exposure.</summary>
+        internal static Color Linear(Color c, float exposure, float saturation)
+        {
+            float r = Mathf.Pow(Mathf.Clamp01(c.r), 2.2f), g = Mathf.Pow(Mathf.Clamp01(c.g), 2.2f), b = Mathf.Pow(Mathf.Clamp01(c.b), 2.2f);
+            if (saturation > 1e-3f)
+            {
+                float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+                r = lum + (r - lum) / saturation; g = lum + (g - lum) / saturation; b = lum + (b - lum) / saturation;
+            }
+            float Inv(float m) => -Mathf.Log(1f - Mathf.Clamp(m, 0f, 0.999f)) / exposure;
+            return new Color(Inv(r), Inv(g), Inv(b), 0f);
         }
 
         /// <summary>Each atlas texel's direction and solid angle (a cube texel at unit distance: (2/Size)^2 / r^3).</summary>
