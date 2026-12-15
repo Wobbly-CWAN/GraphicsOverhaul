@@ -1,7 +1,6 @@
-// Graphics Overhaul self-test, mode light-dusk: the village view the owner's dusk concept was made from, through the evening
-// (times 150 to 178), with the lighting on, the sun's height and the light model's values logged per time. Settles whether
-// our dusk comparison was just later than the concept's, before a golden-hour floor on the sun light's height
-// (OPEN-QUESTIONS Q24).
+// Graphics Overhaul self-test, mode light-dusk: the village view through the evening (times 150 to 178), with the lighting
+// on, the sun's height and the light model's values logged per time, for judging dusk light as the lights are remodelled
+// (D70's step 1g).
 using System.Collections;
 using System.Linq;
 using ModdingToolkit;
