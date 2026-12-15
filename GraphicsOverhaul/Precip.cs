@@ -90,7 +90,10 @@ namespace GraphicsOverhaul
         /// <summary>Rain's near layer has this many times the drops (the near streaks are what reads as rain).</summary>
         public float RainNearDrops = 2f;
         /// <summary>The snow's burst now (0 to 1) on the last camera drawn (the self-test's).</summary>
+        /// <summary>The swirl burst of the camera drawn last (the self-test's); each view keeps its own.</summary>
         public float BurstNow { get; private set; }
+        /// <summary>The swirl burst on this camera's last frame, 0 before it has drawn.</summary>
+        public float BurstOf(Camera cam) => cam && _views.TryGetValue(cam, out var v) ? v.Burst : 0f;
         public float StormVeer = 0.6f, StormGust = 0.45f;
         // The top-down height map is OcclusionFeature's (Occlusion.cs); these forward to it for the self-tests.
         public int MapSkipped => _occ.MapSkipped;
@@ -137,6 +140,7 @@ namespace GraphicsOverhaul
             public bool FogSaved;
             public float FogStartWas, FogEndWas;
             public float Target;
+            public float Burst;
             public int Splashes;
         }
         private readonly Dictionary<Camera, View> _views = new Dictionary<Camera, View>();
@@ -240,7 +244,7 @@ namespace GraphicsOverhaul
                 v.Cb = new CommandBuffer { name = "GraphicsOverhaul precipitation" };
                 v.Props = new MaterialPropertyBlock[3];
                 for (int i = 0; i < 3; i++) v.Props[i] = new MaterialPropertyBlock();
-                cam.AddCommandBuffer(CameraEvent.AfterForwardAlpha, v.Cb);
+                PassOrder.Place(cam, CameraEvent.AfterForwardAlpha, v.Cb, PassOrder.Rank.Precip);
             }
             float now = Time.time;
             float dt = v.LastTime < 0f ? 0f : Mathf.Clamp(now - v.LastTime, 0f, 0.25f);
@@ -276,7 +280,7 @@ namespace GraphicsOverhaul
             var wd = _clouds != null ? _clouds.WindNow : Vector2.zero;
             wd = wd.sqrMagnitude > 1e-6f ? wd.normalized : new Vector2(1f, 0f);
             double tv = Time.timeAsDouble;
-            float veer = StormVeer * v.Storm * (snow ? 0.3f + 0.7f * BurstNow : 1f) * (float)(0.6 * Math.Sin(tv * 0.23 + 0.5) + 0.4 * Math.Sin(tv * 0.71 + 2.1));
+            float veer = StormVeer * v.Storm * (snow ? 0.3f + 0.7f * v.Burst : 1f) * (float)(0.6 * Math.Sin(tv * 0.23 + 0.5) + 0.4 * Math.Sin(tv * 0.71 + 2.1));
             wd = new Vector2(wd.x * Mathf.Cos(veer) - wd.y * Mathf.Sin(veer), wd.x * Mathf.Sin(veer) + wd.y * Mathf.Cos(veer));
             float speed = v.Amount <= 0.01f ? WindCalm : Mathf.Lerp(WindLight, WindHeavy, v.Heavy);
             speed = Mathf.Lerp(speed, snow ? WindBlizzard : WindStorm, v.Storm);
@@ -285,6 +289,7 @@ namespace GraphicsOverhaul
             float slow = 0.5f + 0.5f * (float)(0.55 * Math.Sin(t * 0.11 + 0.3) + 0.3 * Math.Sin(t * 0.047 + 1.9) + 0.15 * Math.Sin(t * 0.23 + 4.1));
             float th = Mathf.Lerp(0.82f, 0.55f, v.Storm);
             float burst = snow ? Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(th, th + 0.15f, slow)) : 0f;
+            v.Burst = burst;   // this view's own: the veer above reads last frame's of this camera, not another's
             BurstNow = burst;
             float eddy = (snow ? Mathf.Lerp(EddyCalm, Mathf.Lerp(EddySnowBurst, EddyBlizzard, v.Storm), burst) : Mathf.Lerp(EddyRainCalm, EddyRainStorm, v.Storm)) * Mathf.Clamp01(v.Amount / 0.35f);
             gust *= 1f + BurstGust * burst;
@@ -456,7 +461,7 @@ namespace GraphicsOverhaul
             _weather.GameShare = 1f;
             foreach (var kv in _views)
             {
-                if (kv.Key && kv.Value.Cb != null) kv.Key.RemoveCommandBuffer(CameraEvent.AfterForwardAlpha, kv.Value.Cb);
+                PassOrder.Remove(kv.Key, CameraEvent.AfterForwardAlpha, kv.Value.Cb);
                 Free(kv.Value);
             }
             _views.Clear();

@@ -352,7 +352,7 @@ namespace GraphicsOverhaul
                 Sky = new CommandBuffer { name = "GraphicsOverhaul clouds" },
                 Buffer = new CommandBuffer { name = "GraphicsOverhaul cloud buffer" },
             };
-            cam.AddCommandBuffer(CameraEvent.AfterSkybox, v.Sky);
+            PassOrder.Place(cam, CameraEvent.AfterSkybox, v.Sky, PassOrder.Rank.Clouds);
             _views[cam] = v;
             return v;
         }
@@ -409,7 +409,7 @@ namespace GraphicsOverhaul
             if (_cloudless) _cloudless.SetFloat(IdCloudsOn, 0f);
             foreach (var kv in _views)
             {
-                if (kv.Key) kv.Key.RemoveCommandBuffer(CameraEvent.AfterSkybox, kv.Value.Sky);
+                PassOrder.Remove(kv.Key, CameraEvent.AfterSkybox, kv.Value.Sky);
                 Free(kv.Value);
             }
             _views.Clear();

@@ -188,7 +188,7 @@ namespace GraphicsOverhaul
             Record(v, cam);
             v.Pending++;
             v.AttachedAt = At;
-            cam.AddCommandBuffer(v.AttachedAt, v.Cb);
+            PassOrder.Place(cam, v.AttachedAt, v.Cb, PassOrder.Rank.ExposureMeter);
             v.Attached = true;
         }
 
@@ -228,7 +228,7 @@ namespace GraphicsOverhaul
         private static void Detach(View v)
         {
             if (!v.Attached) return;
-            if (v.Cam && v.Cb != null) v.Cam.RemoveCommandBuffer(v.AttachedAt, v.Cb);
+            PassOrder.Remove(v.Cam, v.AttachedAt, v.Cb);
             v.Attached = false;
         }
 

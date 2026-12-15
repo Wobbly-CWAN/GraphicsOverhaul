@@ -155,8 +155,7 @@ namespace GraphicsOverhaul
             p.Radiance = new RenderTexture(ww, wh, 0, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear)
                 { name = "GO ssgi radiance", filterMode = FilterMode.Bilinear, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.HideAndDontSave };
             p.Radiance.Create();
-            cam.AddCommandBuffer(CameraEvent.AfterLighting, p.Cb);
-            _ao.MoveEncodeLast(cam);   // the encode turns the linear light to the game's gamma frame: the bounce goes in first
+            PassOrder.Place(cam, CameraEvent.AfterLighting, p.Cb, PassOrder.Rank.Ssgi);
             _cams[cam] = p;
             return p;
         }
@@ -272,7 +271,7 @@ namespace GraphicsOverhaul
 
         private static void Release(PerCamera p)
         {
-            if (p.Cam && p.Cb != null) p.Cam.RemoveCommandBuffer(CameraEvent.AfterLighting, p.Cb);
+            PassOrder.Remove(p.Cam, CameraEvent.AfterLighting, p.Cb);
             p.Cb?.Release();
             foreach (var rt in new[] { p.Prep[0], p.Prep[1], p.Gi, p.Hist[0], p.Hist[1], p.Radiance })
                 if (rt) { rt.Release(); UnityEngine.Object.Destroy(rt); }

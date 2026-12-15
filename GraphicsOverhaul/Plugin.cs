@@ -138,6 +138,7 @@ namespace GraphicsOverhaul
             _snow = new SnowFeature(this, Log, _sky, _weather, _precip, _ao, _snowOn, _precipQuality);
             _precip.State = _wet.State = _snow.State = _state;   // one weather for the drops, the wet ground and the snow
             _wet.Snow = _snow;   // the snow owns the pixels it covers; the wetness leaves them alone
+            PassOrder.Start(this);   // last, so its check runs after every feature recorded
             Log.LogInfo($"Graphics Overhaul {MyPluginInfo.PLUGIN_VERSION} on game {GameInfo.Version} ({GameInfo.Flavour}): sky {(_sky.Ready ? _skyMode.Value.ToString() : "off (no shaders)")}, " +
                         $"clouds {(_clouds.Ready ? (_cloudsOn.Value ? _cloudQuality.Value + " quality" : "off") : "off (no shaders)")}; lighting {(_lightingOn.Value ? "on" : "off")}, " +
                         $"ambient occlusion {(_sky.GtaoCompute && _sky.ComposeShader ? _aoQuality.Value.ToString() : "off (no shaders)")}, sky capture {(_sky.CaptureShader ? _captureQuality.Value.ToString() : "off (no shader)")}, cloud shadows {(_sky.DeferredShader && _sky.ShadowCompute ? _shadowQuality.Value.ToString() : "off (no shaders)")}; preset {_quality.Preset.Value}");
@@ -193,6 +194,7 @@ namespace GraphicsOverhaul
 
         private void OnDestroy()
         {
+            PassOrder.Stop();
             _weather?.Dispose();
             _meter?.Dispose();
             _lampShadows?.Dispose();

@@ -89,7 +89,7 @@ namespace GraphicsOverhaul
             public CommandBuffer Cb, Ssr;
             public RenderTexture Mask, MaskB, Trace, Blur;
             public float Level, LastTime = -1f;
-            public bool Running, SsrRunning, AfterSnow;
+            public bool Running, SsrRunning;
         }
         private readonly Dictionary<Camera, View> _views = new Dictionary<Camera, View>();
 
@@ -121,8 +121,9 @@ namespace GraphicsOverhaul
             _on = on;
             _reflQuality = reflQuality;
             // After the lighting's hook (-10, which sets the SH the G-buffer pass sees and whether the camera is linear), before
-            // the AO's (-5).
-            _before = ModCameras.OnBeforeRender(mod, "wetness", Before, -7);
+            // the AO's (-5), and after the snow's (-7, added later but run in order): it binds the snow's mask, which the snow
+            // may recreate on a resize while it records, so the snow has to have recorded this frame first.
+            _before = ModCameras.OnBeforeRender(mod, "wetness", Before, -6);
             _keep = c => LevelOf(c) > 0.001f || ForceLevel > 0f;   // the map stays current while it dries
             _precip?.KeepMaps.Add(_keep);
         }
@@ -231,19 +232,11 @@ namespace GraphicsOverhaul
             if (v.Cb == null)
             {
                 v.Cb = new CommandBuffer { name = "GraphicsOverhaul wetness" };
-                cam.AddCommandBuffer(CameraEvent.BeforeReflections, v.Cb);
-                _ao?.MoveAfter(cam);   // the AO compose reads the wet surface: its buffer runs after this one
+                PassOrder.Place(cam, CameraEvent.BeforeReflections, v.Cb, PassOrder.Rank.Wetness);
             }
             // The snow owns the pixels it covers: once it runs on this camera, this buffer goes after its, to read its mask
             // and leave those pixels alone (one pass owns a pixel's normal).
             bool snow = Snow != null && Snow.RunningOn(cam) && Snow.MaskOf(cam);
-            if (snow && !v.AfterSnow)
-            {
-                cam.RemoveCommandBuffer(CameraEvent.BeforeReflections, v.Cb);
-                cam.AddCommandBuffer(CameraEvent.BeforeReflections, v.Cb);
-                _ao?.MoveAfter(cam);
-                v.AfterSnow = true;
-            }
             var cb = v.Cb;
             cb.Clear();
 
@@ -318,8 +311,7 @@ namespace GraphicsOverhaul
             if (v.Ssr == null)
             {
                 v.Ssr = new CommandBuffer { name = "GraphicsOverhaul wet reflections" };
-                cam.AddCommandBuffer(CameraEvent.AfterLighting, v.Ssr);
-                _ao?.MoveAfter(cam);   // the linear encode, at the same event, runs after this one
+                PassOrder.Place(cam, CameraEvent.AfterLighting, v.Ssr, PassOrder.Rank.WetReflections);
             }
             int w = cam.pixelWidth, h = cam.pixelHeight, s = Mathf.Max(1, SsrScale[q]);
             int tw = (w + s - 1) / s, th = (h + s - 1) / s;
@@ -388,8 +380,8 @@ namespace GraphicsOverhaul
             _precip?.KeepMaps.Remove(_keep);
             foreach (var kv in _views)
             {
-                if (kv.Key && kv.Value.Cb != null) kv.Key.RemoveCommandBuffer(CameraEvent.BeforeReflections, kv.Value.Cb);
-                if (kv.Key && kv.Value.Ssr != null) kv.Key.RemoveCommandBuffer(CameraEvent.AfterLighting, kv.Value.Ssr);
+                PassOrder.Remove(kv.Key, CameraEvent.BeforeReflections, kv.Value.Cb);
+                PassOrder.Remove(kv.Key, CameraEvent.AfterLighting, kv.Value.Ssr);
                 Free(kv.Value);
             }
             _views.Clear();

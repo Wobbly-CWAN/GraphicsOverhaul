@@ -279,7 +279,7 @@ namespace GraphicsOverhaul
             if (v.ShellCb == null)
             {
                 v.ShellCb = new CommandBuffer { name = "GraphicsOverhaul snow buildup" };
-                cam.AddCommandBuffer(CameraEvent.AfterGBuffer, v.ShellCb);
+                PassOrder.Place(cam, CameraEvent.AfterGBuffer, v.ShellCb, PassOrder.Rank.SnowShells);
             }
             var cb = v.ShellCb;
             cb.Clear();
@@ -366,8 +366,7 @@ namespace GraphicsOverhaul
             if (v.Cb == null)
             {
                 v.Cb = new CommandBuffer { name = "GraphicsOverhaul fresh snow" };
-                cam.AddCommandBuffer(CameraEvent.BeforeReflections, v.Cb);
-                _ao?.MoveAfter(cam);
+                PassOrder.Place(cam, CameraEvent.BeforeReflections, v.Cb, PassOrder.Rank.FreshSnow);
             }
             var cb = v.Cb;
             cb.Clear();
@@ -475,8 +474,8 @@ namespace GraphicsOverhaul
             _precip?.KeepMaps.Remove(_keep);
             foreach (var kv in _views)
             {
-                if (kv.Key && kv.Value.Cb != null) kv.Key.RemoveCommandBuffer(CameraEvent.BeforeReflections, kv.Value.Cb);
-                if (kv.Key && kv.Value.ShellCb != null) kv.Key.RemoveCommandBuffer(CameraEvent.AfterGBuffer, kv.Value.ShellCb);
+                PassOrder.Remove(kv.Key, CameraEvent.BeforeReflections, kv.Value.Cb);
+                PassOrder.Remove(kv.Key, CameraEvent.AfterGBuffer, kv.Value.ShellCb);
                 Free(kv.Value);
             }
             _views.Clear();

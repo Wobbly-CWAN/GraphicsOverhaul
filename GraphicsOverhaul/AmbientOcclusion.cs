@@ -133,26 +133,6 @@ namespace GraphicsOverhaul
             p.Running = true;
         }
 
-        /// <summary>Puts this camera's buffers after any added since: the wetness and the snow change the G-buffer the compose
-        /// reads, and the wet reflections add to the linear light before the encode.</summary>
-        public void MoveAfter(Camera cam)
-        {
-            if (!cam || !_cams.TryGetValue(cam, out var p)) return;
-            cam.RemoveCommandBuffer(CameraEvent.BeforeReflections, p.Cb);
-            cam.AddCommandBuffer(CameraEvent.BeforeReflections, p.Cb);
-            cam.RemoveCommandBuffer(CameraEvent.AfterLighting, p.Encode);
-            cam.AddCommandBuffer(CameraEvent.AfterLighting, p.Encode);
-        }
-
-        /// <summary>Puts this camera's linear encode after any AfterLighting buffer added since (the screen-space GI adds
-        /// linear light into the light buffer there, so it has to run before the encode turns it to gamma).</summary>
-        public void MoveEncodeLast(Camera cam)
-        {
-            if (!cam || !_cams.TryGetValue(cam, out var p)) return;
-            cam.RemoveCommandBuffer(CameraEvent.AfterLighting, p.Encode);
-            cam.AddCommandBuffer(CameraEvent.AfterLighting, p.Encode);
-        }
-
         private PerCamera For(Camera cam)
         {
             int w = cam.pixelWidth, h = cam.pixelHeight;
@@ -167,8 +147,8 @@ namespace GraphicsOverhaul
             p.Spatial = Uav(w, h, GraphicsFormat.R8_UInt, "GO gtao spatial");
             p.Hist[0] = Uav(w, h, GraphicsFormat.R16G16_SFloat, "GO gtao history 0");
             p.Hist[1] = Uav(w, h, GraphicsFormat.R16G16_SFloat, "GO gtao history 1");
-            cam.AddCommandBuffer(CameraEvent.BeforeReflections, p.Cb);
-            cam.AddCommandBuffer(CameraEvent.AfterLighting, p.Encode);
+            PassOrder.Place(cam, CameraEvent.BeforeReflections, p.Cb, PassOrder.Rank.Gtao);
+            PassOrder.Place(cam, CameraEvent.AfterLighting, p.Encode, PassOrder.Rank.Encode);
             _cams[cam] = p;
             return p;
         }
@@ -300,8 +280,8 @@ namespace GraphicsOverhaul
 
         private static void Release(PerCamera p)
         {
-            if (p.Cam && p.Cb != null) p.Cam.RemoveCommandBuffer(CameraEvent.BeforeReflections, p.Cb);
-            if (p.Cam && p.Encode != null) p.Cam.RemoveCommandBuffer(CameraEvent.AfterLighting, p.Encode);
+            PassOrder.Remove(p.Cam, CameraEvent.BeforeReflections, p.Cb);
+            PassOrder.Remove(p.Cam, CameraEvent.AfterLighting, p.Encode);
             p.Cb?.Release();
             p.Encode?.Release();
             foreach (var rt in new[] { p.Depth, p.Edges, p.Ao, p.AoPong, p.Spatial, p.Final, p.Hist[0], p.Hist[1] })
