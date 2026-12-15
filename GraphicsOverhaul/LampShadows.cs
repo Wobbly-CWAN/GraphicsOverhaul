@@ -30,13 +30,32 @@ namespace GraphicsOverhaul
         private float _listedAt = -100f;
         private readonly Dictionary<Camera, Dictionary<Light, float>> _fades = new Dictionary<Camera, Dictionary<Light, float>>();
         private readonly Dictionary<Camera, int> _stepped = new Dictionary<Camera, int>();
-        private struct Saved { public Light L; public LightShadows Shadows; public float Strength, Near; public LightShadowResolution Res; }
+        private struct Saved { public Light L; public LightShadows Shadows; public float Strength, Near, Bias, NormalBias; public LightShadowResolution Res; }
         private readonly List<Saved> _saved = new List<Saved>();
         private readonly Plane[] _planes = new Plane[6];
 
         public float MaxDistance = 60f;    // a light farther than this (to its range's edge) is never shadowed
         public float FadeSeconds = 0.4f;   // a light's shadow and brightness ramp over this when it joins or leaves the set
         public float NearPlane = 0.2f;     // the cube map's near plane (Unity's default): the fixture round the light casts nothing
+        // The owner: "we're still having some issues with light bleed from interior lights ... tiny gaps at the edges through
+        // which light escapes". Unity's defaults (bias 0.05, normal bias 0.4) push a point light's shadow off the surfaces by
+        // up to 0.4 of a cube-map texel along the normal, opening bright seams where walls meet roofs and floors; and shadow
+        // casters draw front faces only, so a wall one sheet thick seen from inside casts nothing. So the shadowed lights get a
+        // tighter bias, and the meshes within their reach cast from both sides while they're shadowed (per camera, put back
+        // after). ForceCasters also makes meshes that cast nothing (Off) cast, both sides, if they're big (any side over
+        // CasterMinSize m): the self-test's switch, to learn whether the houses' walls are among them.
+        public float ShadowBias = 0.01f, NormalBias = 0.1f;
+        public bool TwoSided = true, ForceCasters = false;
+        public float CasterMinSize = 1.5f;
+        private readonly Dictionary<MeshRenderer, ShadowCastingMode> _casterJudged = new Dictionary<MeshRenderer, ShadowCastingMode>();
+        private readonly List<MeshRenderer> _casters = new List<MeshRenderer>();
+        private float _castersListedAt = -100f;
+        private readonly List<(Renderer R, ShadowCastingMode Was)> _castSaved = new List<(Renderer, ShadowCastingMode)>();
+        private readonly Dictionary<Camera, (int Key, List<MeshRenderer> Near)> _nearCasters = new Dictionary<Camera, (int, List<MeshRenderer>)>();
+        /// <summary>The self-test's: meshes in the shadowed lights' reach on the last camera, by what they cast (On, Off, TwoSided,
+        /// ShadowsOnly), and how many were switched to both sides.</summary>
+        public int[] LastCasterModes { get; } = new int[4];
+        public int LastTwoSided { get; private set; }
         /// <summary>The self-test's: the lights shadowed for the last camera, and their strengths.</summary>
         public int LastCount { get; private set; }
 
@@ -104,14 +123,78 @@ namespace GraphicsOverhaul
             {
                 var l = kv.Key;
                 if (!l || !l.isActiveAndEnabled || kv.Value <= 0f) continue;
-                _saved.Add(new Saved { L = l, Shadows = l.shadows, Strength = l.shadowStrength, Near = l.shadowNearPlane, Res = l.shadowResolution });
+                _saved.Add(new Saved { L = l, Shadows = l.shadows, Strength = l.shadowStrength, Near = l.shadowNearPlane, Res = l.shadowResolution, Bias = l.shadowBias, NormalBias = l.shadowNormalBias });
                 l.shadows = LightShadows.Hard;
                 l.shadowStrength = kv.Value;
                 l.shadowNearPlane = NearPlane;
                 l.shadowResolution = res;
+                l.shadowBias = ShadowBias;
+                l.shadowNormalBias = NormalBias;
                 n++;
             }
             LastCount = n;
+            CastBothSides(cam, fades);
+        }
+
+        /// <summary>The meshes within the shadowed lights' reach cast from both sides for this camera (put back in After). The
+        /// list of casters is judged once per renderer; the near set is kept per camera until its lights change.</summary>
+        private void CastBothSides(Camera cam, Dictionary<Light, float> fades)
+        {
+            for (int i = 0; i < 4; i++) LastCasterModes[i] = 0;
+            LastTwoSided = 0;
+            if (!TwoSided && !ForceCasters) return;
+            if (Time.unscaledTime - _castersListedAt > 3f)
+            {
+                _castersListedAt = Time.unscaledTime;
+                _casters.Clear();
+                var all = UnityEngine.Object.FindObjectsByType<MeshRenderer>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+                if (_casterJudged.Count > 2 * all.Length + 1000) _casterJudged.Clear();
+                foreach (var r in all)
+                {
+                    if (!_casterJudged.ContainsKey(r))
+                    {
+                        bool opaque = false;
+                        foreach (var m in r.sharedMaterials) if (m && m.renderQueue < 2450) { opaque = true; break; }
+                        _casterJudged[r] = opaque ? r.shadowCastingMode : (ShadowCastingMode)(-1);
+                    }
+                    if ((int)_casterJudged[r] >= 0 && r.enabled) _casters.Add(r);
+                }
+                _nearCasters.Clear();
+            }
+            int key = 17;
+            foreach (var kv in fades) if (kv.Key && kv.Value > 0f) key = key * 31 + kv.Key.GetInstanceID();
+            if (!_nearCasters.TryGetValue(cam, out var nc) || nc.Key != key)
+            {
+                var near = new List<MeshRenderer>();
+                foreach (var r in _casters)
+                {
+                    if (!r) continue;
+                    var b = r.bounds;
+                    foreach (var kv in fades)
+                    {
+                        var l = kv.Key;
+                        if (!l || kv.Value <= 0f) continue;
+                        if (b.SqrDistance(l.transform.position) <= l.range * l.range) { near.Add(r); break; }
+                    }
+                }
+                _nearCasters[cam] = nc = (key, near);
+            }
+            foreach (var r in nc.Near)
+            {
+                if (!r) continue;
+                var mode = r.shadowCastingMode;
+                if (mode >= ShadowCastingMode.Off && mode <= ShadowCastingMode.ShadowsOnly) LastCasterModes[(int)mode]++;
+                bool flip = TwoSided && mode == ShadowCastingMode.On;
+                if (ForceCasters && mode == ShadowCastingMode.Off)
+                {
+                    var e = r.bounds.size;
+                    flip = Mathf.Max(e.x, Mathf.Max(e.y, e.z)) >= CasterMinSize;
+                }
+                if (!flip) continue;
+                _castSaved.Add((r, mode));
+                r.shadowCastingMode = ShadowCastingMode.TwoSided;
+                LastTwoSided++;
+            }
         }
 
         private void After(ModCamera c)
@@ -124,8 +207,12 @@ namespace GraphicsOverhaul
                 s.L.shadowStrength = s.Strength;
                 s.L.shadowNearPlane = s.Near;
                 s.L.shadowResolution = s.Res;
+                s.L.shadowBias = s.Bias;
+                s.L.shadowNormalBias = s.NormalBias;
             }
             _saved.Clear();
+            for (int i = _castSaved.Count - 1; i >= 0; i--) if (_castSaved[i].R) _castSaved[i].R.shadowCastingMode = _castSaved[i].Was;
+            _castSaved.Clear();
         }
 
         public void Update()
