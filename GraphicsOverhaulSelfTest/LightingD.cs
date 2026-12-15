@@ -112,7 +112,7 @@ namespace GraphicsOverhaulSelfTest
             sun.shadows = s0;
             yield return Frames(15);
             bool show = Rgb4(off) - Rgb4(on) > 0.01f;
-            Check("light-d: the sun's shadows show in the view (the frame brightens with them off)", show, $"{C(on)} -> {C(off)}");
+            Info($"light-d: the frame with the sun's shadows off: {C(on)} -> {C(off)} ({(show ? "shadows show" : "too few shadows at noon to move the mean; the mask tests below show whether the mask is drawn")})");
             ok(show);
         }
 
@@ -153,8 +153,7 @@ namespace GraphicsOverhaulSelfTest
             Shader.SetGlobalFloat(IdMaskGate, 0f);
             var kh = KeptUnclipped(a, z, half);
             Info($"T18 shadows: gate on, mask x0.5: sun kept {KeptText(kh)}");
-            if (shadowsShow) Check("T18 shadows: the test shader's mask scale halves the sun (kept 0.4 to 0.6)", kh.n > 200 && kh.median > 0.4f && kh.median < 0.6f, KeptText(kh));
-            else Info("T18 shadows: inconclusive, no shadows in the view, so the mask may not be drawn at all");
+            Check("T18 shadows: the test shader's mask scale halves the sun (kept 0.4 to 0.6)", kh.n > 200 && kh.median > 0.4f && kh.median < 0.6f, KeptText(kh));
 
             Put();
             yield return BackToBaseline("T18 shadows, put back");
@@ -190,9 +189,44 @@ namespace GraphicsOverhaulSelfTest
             yield return Frames(15);
             yield return FrameRegion(Full, X0, X1, Y0, Y1, c => gm = c);
             yield return Shot("light-d-t18-reflections-magenta");
-            Shader.SetGlobalFloat(IdRefGate, 0f);
             Info($"T18 reflections: gate on, reflection (0.25, 0, 0.25): ground {C(g0)} -> {C(gm)}, magenta {Magenta01(g0):0.000} -> {Magenta01(gm):0.000}");
-            Check("T18 reflections: the test shader's reflection reaches the frame (the ground turns magenta)", Magenta01(gm) - Magenta01(g0) > 0.05f, $"magenta {Magenta01(g0):0.000} -> {Magenta01(gm):0.000}");
+            string how = "set at runtime";
+            if (Magenta01(gm) - Magenta01(g0) <= 0.05f)
+            {
+                // Run 1 (lightd1) saw no change: the slot may keep the shader it built at startup. Try making it rebuild.
+                GraphicsSettings.SetShaderMode(BuiltinShaderType.DeferredReflections, BuiltinShaderMode.Disabled);
+                yield return Frames(5);
+                GraphicsSettings.SetCustomShader(BuiltinShaderType.DeferredReflections, _drTest);
+                GraphicsSettings.SetShaderMode(BuiltinShaderType.DeferredReflections, BuiltinShaderMode.UseCustom);
+                yield return Frames(15);
+                yield return FrameRegion(Full, X0, X1, Y0, Y1, c => gm = c);
+                Info($"T18 reflections: after Disabled then UseCustom again: magenta {Magenta01(gm):0.000}");
+                how = "after a pass through Disabled";
+                var cam = P1Cam?.Camera;
+                if (Magenta01(gm) - Magenta01(g0) <= 0.05f && cam)
+                {
+                    var path0 = cam.renderingPath;
+                    cam.renderingPath = RenderingPath.Forward;
+                    yield return Frames(3);
+                    cam.renderingPath = path0;
+                    yield return Frames(15);
+                    yield return FrameRegion(Full, X0, X1, Y0, Y1, c => gm = c);
+                    Info($"T18 reflections: after the camera's path went Forward and back ({path0}): magenta {Magenta01(gm):0.000}");
+                    how = "after the camera's rendering path was toggled";
+                }
+                if (Magenta01(gm) - Magenta01(g0) <= 0.05f)
+                {
+                    // Does the test shader draw at all? A huge reflection colour would show even through a small weight.
+                    Shader.SetGlobalColor(IdRefColor, new Color(20f, 0f, 20f, 1f));
+                    yield return Frames(15);
+                    yield return FrameRegion(Full, X0, X1, Y0, Y1, c => gm = c);
+                    Info($"T18 reflections: reflection colour (20, 0, 20): magenta {Magenta01(gm):0.000}");
+                    how = "with a huge reflection colour";
+                }
+            }
+            Shader.SetGlobalFloat(IdRefGate, 0f);
+            yield return Shot("light-d-t18-reflections-after");
+            Check("T18 reflections: the test shader's reflection reaches the frame (the ground turns magenta)", Magenta01(gm) - Magenta01(g0) > 0.05f, $"magenta {Magenta01(g0):0.000} -> {Magenta01(gm):0.000}, {how}");
 
             Put();
             yield return BackToBaseline("T18 reflections, put back");
@@ -334,15 +368,15 @@ namespace GraphicsOverhaulSelfTest
             void Add() { if (!on && sun) { sun.AddCommandBuffer(LightEvent.AfterScreenspaceMask, cb); on = true; } }
             void Drop() { if (on && sun) { sun.RemoveCommandBuffer(LightEvent.AfterScreenspaceMask, cb); on = false; } }
             float strength0 = sun.shadowStrength, dist0 = QualitySettings.shadowDistance;
-            _restore.Add(() => { Drop(); cb.Release(); if (sun) sun.shadowStrength = strength0; QualitySettings.shadowDistance = dist0; });
+            _restore.Add(() => { Drop(); cb.Release(); _strengthOn = false; if (sun) sun.shadowStrength = strength0; QualitySettings.shadowDistance = dist0; });
             _probeMat.SetFloat(IdMaskMul, 0.5f);
 
             // Each case: the sun's share as is and with no sun, then with the multiply.
             var cases = new (string name, Action set)[]
             {
                 ("shadows as set", () => { }),
-                ("shadowStrength 0", () => sun.shadowStrength = 0f),
-                ("no casters in range (shadow distance 0.5 m)", () => { sun.shadowStrength = strength0; QualitySettings.shadowDistance = 0.5f; }),
+                ("shadowStrength 0", () => { _strength = 0f; _strengthOn = true; }),
+                ("no casters in range (shadow distance 0.5 m)", () => { _strengthOn = false; QualitySettings.shadowDistance = 0.5f; }),
             };
             foreach (var (name, set) in cases)
             {
@@ -356,13 +390,13 @@ namespace GraphicsOverhaulSelfTest
                 yield return Shot($"light-d-t19-mask-x05-{name.Split(' ')[0]}");
                 Drop();
                 var km = KeptUnclipped(a, z, m);
-                Info($"T19 mask, {name} (strength {sun.shadowStrength}, distance {QualitySettings.shadowDistance}): a x0.5 multiply at AfterScreenspaceMask keeps {KeptText(km)}");
+                Info($"T19 mask, {name} (strength in the hook {(_strengthOn ? _strength.ToString() : "as the game sets it")}, distance {QualitySettings.shadowDistance}): a x0.5 multiply at AfterScreenspaceMask keeps {KeptText(km)}");
                 if (name == "shadows as set")
                     Check("T19: a multiply into the screen-space mask at AfterScreenspaceMask halves the sun (kept 0.4 to 0.6)", km.n > 200 && km.median > 0.4f && km.median < 0.6f, KeptText(km));
                 else
                     Info($"T19 mask, {name}: {(km.median < 0.7f ? "the mask is still drawn and the multiply applies" : "the multiply doesn't apply: no mask is drawn in this case")}");
             }
-            sun.shadowStrength = strength0; QualitySettings.shadowDistance = dist0;
+            _strengthOn = false; QualitySettings.shadowDistance = dist0;
             yield return BackToBaseline("T19 mask");
         }
 
@@ -374,7 +408,7 @@ namespace GraphicsOverhaulSelfTest
             if (!cam) { Check("T15: player 1's camera", false); yield break; }
             int w = cam.pixelWidth, h = cam.pixelHeight;
             var g0 = new RenderTexture(w, h, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear) { name = "GO selftest RT0 copy", hideFlags = HideFlags.HideAndDontSave };
-            var g2 = new RenderTexture(w, h, 0, RenderTextureFormat.ARGB2101010, RenderTextureReadWrite.Linear) { name = "GO selftest RT2 copy", hideFlags = HideFlags.HideAndDontSave };
+            var g2 = new RenderTexture(w, h, 0, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear) { name = "GO selftest RT2 copy", hideFlags = HideFlags.HideAndDontSave };
             g0.Create(); g2.Create();
             var cb = new CommandBuffer { name = "GO selftest G-buffer copies" };
             bool write = false;
@@ -404,13 +438,15 @@ namespace GraphicsOverhaulSelfTest
             yield return new WaitForEndOfFrame();
             var t0 = ReadFloat(g0); var t2 = ReadFloat(g2);
             var p0 = t0.GetPixels(); var p2 = t2.GetPixels();
+            DumpPng(t0, "t15-rt0-copy"); DumpPng(t2, "t15-rt2-copy");
+            Info($"T15: RT0 copy sum {p0.Sum(c => c.r + c.g + c.b):0}, RT2 copy sum {p2.Sum(c => c.r + c.g + c.b):0} over {p0.Length} pixels");
             UnityEngine.Object.Destroy(t0); UnityEngine.Object.Destroy(t2);
             int geo = 0, unit = 0; float ar = 0, ag = 0, ab = 0;
             for (int i = 0; i < p2.Length; i++)
             {
                 var n = new Vector3(p2[i].r * 2 - 1, p2[i].g * 2 - 1, p2[i].b * 2 - 1);
                 float len = n.magnitude;
-                if (p2[i].r + p2[i].g + p2[i].b < 1e-3f) continue;   // cleared (sky)
+                if (p2[i].r + p2[i].g + p2[i].b < 1e-3f && p0[i].r + p0[i].g + p0[i].b < 1e-3f) continue;   // cleared (sky)
                 geo++;
                 if (Mathf.Abs(len - 1f) < 0.05f) unit++;
                 ar += p0[i].r; ag += p0[i].g; ab += p0[i].b;

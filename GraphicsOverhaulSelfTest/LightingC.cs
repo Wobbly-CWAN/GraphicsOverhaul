@@ -136,10 +136,15 @@ namespace GraphicsOverhaulSelfTest
             }
             if (_gtaoOn && Targets(_gtaoTarget, c)) RecordGtao(cam);
             else if (_gtaos.TryGetValue(cam, out var g) && g.Cb != null) g.Cb.Clear();
+            if (_strengthOn && ModTime.Sun) { _sStrength = true; _sStrengthWas = ModTime.Sun.shadowStrength; ModTime.Sun.shadowStrength = _strength; }
         }
+
+        private bool _strengthOn, _sStrength;
+        private float _strength, _sStrengthWas;
 
         private void LightCAfter(ModCamera c)
         {
+            if (_sStrength) { _sStrength = false; if (ModTime.Sun) ModTime.Sun.shadowStrength = _sStrengthWas; }
             if (_sGate) { _sGate = false; Shader.SetGlobalFloat(IdGate, 0f); }
         }
 
