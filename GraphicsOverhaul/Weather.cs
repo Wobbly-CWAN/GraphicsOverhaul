@@ -1,8 +1,12 @@
 // Graphics Overhaul: the weather's sounds follow the weather that's here (lighting step 1f, D69, D71; weather-design.md 3.2b,
 // "Sound"). The game switches its rain loop and its storm sound at once when the weather changes; the mod's weather state
 // changes with inertia, so the sounds follow the state: FMOD's WeatherIntensity from its rain rate, IsStorm from its
-// storminess, the loops' level from both; thunder plays only with lightning a local camera can see, once the state's
-// lightning has built.
+// storminess. The game starts its rain loop 10 s into a change and stops it at once on the way out or in a tunnel
+// (GameplayCameraFX.cs:243-257), which turning it down can't lengthen, so the mod plays its own Amb_2D_Rain and Amb_2D_Snow,
+// one each, and holds the game's (one per view) at volume 0. Its loops' level follows the rain rate, the gust layer (so the
+// wind you hear follows the wind you see, F14) and, in split-screen, how many views are outdoors where each falls (FMOD's
+// parameters are global: an equal-power mix, so one view in a tunnel neither doubles nor mutes the rain). Thunder plays only
+// with lightning a local camera can see, once the state's lightning has built.
 //
 // TOOLKIT-GAP: the toolkit (0.4.3) has no weather or sound API (docs: graphics-overhaul.md, "Still needed", Weather). This file
 // is the mod's only use of game types: public members of Game.dll and Utils.dll (GameLibs, not publicized; strict-check), each
@@ -51,9 +55,18 @@ namespace GraphicsOverhaul
         public float PrecipGate { get; private set; } = 1f;
         /// <summary>The mod holds the sounds to the weather state now (the feature is on and the state is live).</summary>
         public bool Gating { get; private set; }
-        /// <summary>What the mod puts out: WeatherIntensity, and the share of the loops' volume and the particles' rate.</summary>
+        /// <summary>What the mod puts out: WeatherIntensity, and the loops' level from the rain rate (before the views' mix and
+        /// the gusts).</summary>
         public float Intensity { get; private set; }
         public float Volume { get; private set; } = 1f;
+        /// <summary>The mod's own loops' volume now (rain, snow): level x the views' mix x the gusts; 0 when not playing.</summary>
+        public float RainLoop => _ownVol[0];
+        public float SnowLoop => _ownVol[1];
+        /// <summary>The views' equal-power mix for each loop now (rain, snow), 0 to 1.</summary>
+        public float RainMix => _mix[0];
+        public float SnowMix => _mix[1];
+        /// <summary>The loops' volume factor from the gust layer now (1 in calm air).</summary>
+        public float GustVolume { get; private set; } = 1f;
         public int Strikes { get; private set; }
         public int MutedHidden { get; private set; }
         /// <summary>Strikes muted because the state's lightning hadn't built yet.</summary>
@@ -137,6 +150,7 @@ namespace GraphicsOverhaul
                 UpdateGates(drawn, g);
                 ApplyParams();
                 ApplyLoops();
+                ApplyOwnLoops();
                 TrackStrikeSounds();
                 MuteRumbleChannels();
             }
@@ -434,7 +448,7 @@ namespace GraphicsOverhaul
             if (Gating)
             {
                 storm = _discreteStorm ? Mathf.Round(StormGate) : StormGate;
-                intensity = _discreteIntensity ? Mathf.Round(Intensity) : Intensity;
+                intensity = _discreteIntensity ? (Intensity > 0f ? Mathf.Max(1f, Mathf.Round(Intensity)) : 0f) : Intensity;
             }
             else if (!_paramsOwned) return;
             var sys = FMODUnity.RuntimeManager.StudioSystem;
@@ -448,21 +462,122 @@ namespace GraphicsOverhaul
         // has a seek speed, so the game's 1 for the frame before the mod's 0 barely moves it.)
         private static void Set(Studio.System sys, string name, float v) => sys.setParameterByName(name, v);
 
+        /// <summary>The game's loops (one per view, GameplayCameraFX's): held at 0 while the mod plays its own, else let go.</summary>
         private void ApplyLoops()
         {
-            float vol = Gating ? Volume : 1f;
+            float vol = Gating ? 0f : 1f;
             foreach (var d in _loopDesc)
             {
                 if (!d.isValid()) continue;
                 d.getInstanceList(out var list);
                 foreach (var i in list ?? Array.Empty<Studio.EventInstance>())
                 {
+                    if (IsOwn(i)) continue;
                     if (vol >= 1f && !_loopTouched.Contains(i.handle)) continue;
                     i.setVolume(vol);
                     if (vol >= 1f) _loopTouched.Remove(i.handle); else _loopTouched.Add(i.handle);
                 }
             }
         }
+
+        // ---- the mod's own loops ----
+
+        /// <summary>s: a view's cover (an interior, a tunnel) and a change of what falls there ease over about a second.</summary>
+        public float CoverEase = 0.35f;
+        /// <summary>s: a loop stops after its level has been 0 this long (and starts again over 0), so it doesn't flicker.</summary>
+        public float LoopHold = 2f;
+        /// <summary>The share of the gust layer's swing that reaches the loops' volume.</summary>
+        public float GustToVolume = 0.5f;
+
+        private readonly Studio.EventInstance[] _own = new Studio.EventInstance[2];
+        private readonly float[] _ownVol = new float[2], _mix = new float[2], _silentSince = { -1f, -1f };
+        private readonly Dictionary<Camera, (float Rain, float Snow, float Last, Component Tunnel)> _views = new Dictionary<Camera, (float, float, float, Component)>();
+        private readonly List<Camera> _viewsGone = new List<Camera>();
+
+        private bool IsOwn(Studio.EventInstance i) => (_own[0].isValid() && i.handle == _own[0].handle) || (_own[1].isValid() && i.handle == _own[1].handle);
+
+        /// <summary>The mod's rain and snow loops: the state's level, mixed over the views outdoors where each falls, with the
+        /// gusts.</summary>
+        private void ApplyOwnLoops()
+        {
+            float now = Time.unscaledTime;
+            float rainW = 0f, snowW = 0f;
+            int n = 0;
+            foreach (var c in ModCameras.All)
+            {
+                var cam = c.Camera;
+                if (!cam || !cam.isActiveAndEnabled) continue;
+                n++;
+                if (!_views.TryGetValue(cam, out var v)) v = (0f, 0f, -1f, FindTunnel(cam));
+                var kind = At(cam.transform.position);
+                bool covered = c.InAmbientTrigger || InTunnel(v.Tunnel);
+                float dt = v.Last < 0f ? 1e3f : Mathf.Clamp(now - v.Last, 0f, 0.5f);
+                float k = 1f - Mathf.Exp(-dt / CoverEase);
+                v.Rain = Mathf.Lerp(v.Rain, !covered && kind == Precip.Rain ? 1f : 0f, k);
+                v.Snow = Mathf.Lerp(v.Snow, !covered && kind == Precip.Snow ? 1f : 0f, k);
+                v.Last = now;
+                _views[cam] = v;
+                rainW += v.Rain;
+                snowW += v.Snow;
+            }
+            if (_views.Count > n)
+            {
+                _viewsGone.Clear();
+                foreach (var cam in _views.Keys) if (!cam || !cam.isActiveAndEnabled) _viewsGone.Add(cam);
+                foreach (var cam in _viewsGone) _views.Remove(cam);
+            }
+            n = Mathf.Max(1, n);
+            // Equal power: each view outdoors in it adds its share of the power, so two views in rain sound as one.
+            _mix[0] = Mathf.Sqrt(rainW / n);
+            _mix[1] = Mathf.Sqrt(snowW / n);
+            GustVolume = Mathf.Clamp(1f + GustToVolume * (_state.Gust - 1f), 0.6f, 1.4f);
+            for (int l = 0; l < 2; l++)
+            {
+                float vol = Volume * _mix[l] * GustVolume;
+                Play(l, vol, now);
+            }
+        }
+
+        private void Play(int l, float vol, float now)
+        {
+            if (vol <= 1e-3f)
+            {
+                if (_silentSince[l] < 0f) _silentSince[l] = now;
+                if (_own[l].isValid())
+                {
+                    _own[l].setVolume(0f);
+                    if (now - _silentSince[l] > LoopHold) StopOwn(l, true);
+                }
+                _ownVol[l] = 0f;
+                return;
+            }
+            _silentSince[l] = -1f;
+            if (!_own[l].isValid())
+            {
+                var d = _loopDesc[l];
+                if (!d.isValid() || d.createInstance(out _own[l]) != FMOD.RESULT.OK) { _ownVol[l] = 0f; return; }
+                _own[l].setParameterByName("SkipIntroFade", 1f);   // the mod fades it in itself (the game's own local parameter)
+                _own[l].setVolume(vol);
+                _own[l].start();
+            }
+            else _own[l].setVolume(vol);
+            _ownVol[l] = vol;
+        }
+
+        private void StopOwn(int l, bool fade)
+        {
+            if (!_own[l].isValid()) return;
+            _own[l].stop(fade ? Studio.STOP_MODE.ALLOWFADEOUT : Studio.STOP_MODE.IMMEDIATE);
+            _own[l].release();
+            _own[l].clearHandle();
+            _ownVol[l] = 0f;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static Component FindTunnel(Camera cam) => cam.GetComponentInParent<GameplayCameraTunnel>();
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool InTunnel(Component t) => t && ((GameplayCameraTunnel)t).IsInTunnel();
 
         // ---- thunder with no lightning ----
 
@@ -585,11 +700,14 @@ namespace GraphicsOverhaul
                 {
                     if (!d.isValid()) continue;
                     d.getInstanceList(out var list);
-                    foreach (var i in list ?? Array.Empty<Studio.EventInstance>()) if (_loopTouched.Contains(i.handle)) i.setVolume(1f);
+                    foreach (var i in list ?? Array.Empty<Studio.EventInstance>()) if (_loopTouched.Contains(i.handle) && !IsOwn(i)) i.setVolume(1f);
                 }
             }
             catch { }
             _loopTouched.Clear();
+            try { StopOwn(0, true); StopOwn(1, true); } catch { }
+            _views.Clear();
+            _mix[0] = _mix[1] = 0f;
             try { UnmuteRumbles(); } catch { }
             foreach (var kv in _rates) if (kv.Key) { var e = kv.Key.emission; e.rateOverTimeMultiplier = kv.Value; }
             _rates.Clear();

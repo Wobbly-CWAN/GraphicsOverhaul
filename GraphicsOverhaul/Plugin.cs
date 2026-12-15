@@ -57,7 +57,7 @@ namespace GraphicsOverhaul
             _cloudsOn = Config.Bind("Clouds", "Enabled", true,
                 "3D clouds that follow the weather, over the Overhaul sky (instead of the game's flat ones).");
             _weatherSounds = Config.Bind("Weather", "SoundsFollowSky", true,
-                "The rain, snow and storm sounds wait for the sky to look like it (the 3D clouds ease into a new weather over a minute or two), and thunder plays only with lightning in view.");
+                "The rain, snow, wind and storm sounds follow the weather as it changes (gradually, with the sky, the rain and the wind you see), and thunder plays only with lightning in view.");
             _precipQuality = Config.Bind("Weather", "Precipitation", PrecipQuality.Medium,
                 "Rain and snow drawn by the mod, with wind, filling the view to the fog (a blizzard closes the fog in). Game: the game's own particles. Low, Medium, High, Ultra: how many drops.");
             _wetOn = Config.Bind("Weather", "Wetness", true,
