@@ -44,7 +44,9 @@ namespace GraphicsOverhaul
         public float RainNear = 0.8f;
         // Rain's brightness floor: a drop shows the sky round it, never darker than the haze behind it (at dusk the ambient
         // alone drew dark scratches).
-        public float RainOverHaze = 1.15f;
+        public float RainOverHaze = 1.15f, SnowOverHaze = 1.3f;
+        // The soft fade against what's behind (m): small for snow, so flakes near the ground don't fade before they land.
+        public float RainSoft = 0.3f, SnowSoft = 0.05f;
         public float StreakTime = 1f / 45f;                    // s: rain's shutter (the owner: "little streaks"; 1/30 drew 0.3 to 0.5 m lines)
         public float RainAlpha = 0.6f, SnowAlpha = 0.9f;
         public float SnowFlutter = 0.12f;                      // m: the circle a flake flutters round its path
@@ -397,7 +399,7 @@ namespace GraphicsOverhaul
             var turb = new Vector4(eddy, EddyRate * (1f + 0.5f * v.Storm), snow ? EddyVertical : 0f, 1.7f);
             float scale = QualityScale(_quality.Value);
             float pixAt1 = 2f * Mathf.Tan(0.5f * cam.fieldOfView * Mathf.Deg2Rad) / Mathf.Max(1, cam.pixelHeight);
-            var screen = new Vector4(cam.pixelWidth, cam.pixelHeight, pixAt1, 0f);
+            var screen = new Vector4(cam.pixelWidth, cam.pixelHeight, pixAt1, snow ? SnowOverHaze : RainOverHaze);
             float rows = cam.pixelHeight / 1080f;
             var dof = new Vector4(DofFocus, DofAperture * rows, DofKeep, DofMax * rows);
             for (int l = 0; l < LayerBox.Length && l < 3; l++)
@@ -421,7 +423,7 @@ namespace GraphicsOverhaul
                 p.SetVector("_GOPrecipDof", dof);
                 p.SetVector("_GOPrecipFlake", new Vector4(FlakeSpread, FlakeClumps, FlakeClumpSize, FlakeIrregular));
                 p.SetVector("_GOPrecipSize", new Vector4(snow ? SnowWidth : RainWidth, snow ? MinPixels : RainMinPixels, l == 0 ? (snow ? 0.3f : RainNear) : 2f, 17 + l * 101));
-                p.SetVector("_GOPrecipLook", new Vector4(snow ? 1f : 0f, snow ? SnowAlpha : RainAlpha, 0.5f, snow ? SnowFlutter : RainOverHaze));
+                p.SetVector("_GOPrecipLook", new Vector4(snow ? 1f : 0f, snow ? SnowAlpha : RainAlpha, snow ? SnowSoft : RainSoft, snow ? SnowFlutter : 0f));
                 p.SetVector("_GOPrecipAmbUp", ambUp);
                 p.SetVector("_GOPrecipAmbSide", ambSide);
                 p.SetVector("_GOPrecipSun", sunCol);

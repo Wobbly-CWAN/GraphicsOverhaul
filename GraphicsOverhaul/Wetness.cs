@@ -53,7 +53,7 @@ namespace GraphicsOverhaul
         private readonly Dictionary<Camera, View> _views = new Dictionary<Camera, View>();
 
         private static readonly int IdMask = Shader.PropertyToID("_GOWetMask"), IdDepth = Shader.PropertyToID("_GOWetDepth"),
-            IdHeight = Shader.PropertyToID("_GOWetHeight"), IdMap = Shader.PropertyToID("_GOWetMap"), IdCam = Shader.PropertyToID("_GOWetCam"),
+            IdHeight = Shader.PropertyToID("_GOWetHeight"), IdMap = Shader.PropertyToID("_GOWetMap"), IdMapTexel = Shader.PropertyToID("_GOWetMapTexel"), IdCam = Shader.PropertyToID("_GOWetCam"),
             IdRight = Shader.PropertyToID("_GOWetRight"), IdUp = Shader.PropertyToID("_GOWetUp"), IdFwd = Shader.PropertyToID("_GOWetFwd"),
             IdClip = Shader.PropertyToID("_GOWetClip"), IdLevel = Shader.PropertyToID("_GOWetLevel"), IdPuddle = Shader.PropertyToID("_GOWetPuddle"),
             IdRow0 = Shader.PropertyToID("_GOWetRow0Up"),
@@ -161,6 +161,7 @@ namespace GraphicsOverhaul
             {
                 cb.SetGlobalTexture(IdHeight, map);
                 cb.SetGlobalVector(IdMap, box);
+                cb.SetGlobalFloat(IdMapTexel, box.z / Mathf.Max(1, map.width));
             }
             else
             {

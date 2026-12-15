@@ -76,7 +76,7 @@ namespace GraphicsOverhaul
 
         private static readonly int IdMaskA = Shader.PropertyToID("_GOSnowMaskA"), IdMaskB = Shader.PropertyToID("_GOSnowMaskB"),
             IdDepth = Shader.PropertyToID("_GOSnowDepth"), IdHeight = Shader.PropertyToID("_GOSnowHeight"), IdTracks = Shader.PropertyToID("_GOSnowTracks"),
-            IdMap = Shader.PropertyToID("_GOSnowMap"), IdTrackBox = Shader.PropertyToID("_GOSnowTrackBox"), IdCam = Shader.PropertyToID("_GOSnowCam"),
+            IdMap = Shader.PropertyToID("_GOSnowMap"), IdMapTexel = Shader.PropertyToID("_GOSnowMapTexel"), IdTrackBox = Shader.PropertyToID("_GOSnowTrackBox"), IdCam = Shader.PropertyToID("_GOSnowCam"),
             IdRight = Shader.PropertyToID("_GOSnowRight"), IdUp = Shader.PropertyToID("_GOSnowUp"), IdFwd = Shader.PropertyToID("_GOSnowFwd"),
             IdClip = Shader.PropertyToID("_GOSnowClip"), IdRow0 = Shader.PropertyToID("_GOSnowRow0Up"), IdLevel = Shader.PropertyToID("_GOSnowLevel"),
             IdLook = Shader.PropertyToID("_GOSnowLook"), IdRefill = Shader.PropertyToID("_GOSnowRefill"), IdOld = Shader.PropertyToID("_GOSnowOld"),
@@ -297,7 +297,11 @@ namespace GraphicsOverhaul
             cb.SetGlobalTexture(IdG1, BuiltinRenderTextureType.GBuffer1);
             cb.SetGlobalTexture(IdG2, BuiltinRenderTextureType.GBuffer2);
             cb.SetGlobalTexture(IdTracks, v.Tracks);
-            if (_precip != null && _precip.MapOf(cam, out var map, out var mbox)) { cb.SetGlobalTexture(IdHeight, map); cb.SetGlobalVector(IdMap, mbox); }
+            if (_precip != null && _precip.MapOf(cam, out var map, out var mbox))
+            {
+                cb.SetGlobalTexture(IdHeight, map); cb.SetGlobalVector(IdMap, mbox);
+                cb.SetGlobalFloat(IdMapTexel, mbox.z / Mathf.Max(1, map.width));
+            }
             else { cb.SetGlobalTexture(IdHeight, Texture2D.blackTexture); cb.SetGlobalVector(IdMap, Vector4.zero); }
             cb.SetGlobalVector(IdCam, new Vector4(pos.x, pos.y, pos.z, SystemInfo.usesReversedZBuffer ? 1f : 0f));
             var r = tr.right; var u = tr.up; var f = tr.forward;

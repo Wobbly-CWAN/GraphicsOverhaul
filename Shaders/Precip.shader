@@ -25,7 +25,7 @@ Shader "Hidden/GraphicsOverhaul/Precip"
     float4 _GOPrecipSunDir;    // xyz toward it
     float4 _GOPrecipFog;       // x on (1) or off (0), y start (linear), z end (linear), w density (exponential modes; 0 linear)
     float4 _GOPrecipFogColor;
-    float4 _GOPrecipScreen;    // xy the target's size (pixels), z the size of a pixel at 1 m (2 tan(fov / 2) / height)
+    float4 _GOPrecipScreen;    // xy the target's size (pixels), z the size of a pixel at 1 m (2 tan(fov / 2) / height), w the floor over the haze
     // The nearest lamps (Precip.cs picks them per camera).
     #define GO_PRECIP_LIGHTS 16
     float4 _GOPrecipLightPos[GO_PRECIP_LIGHTS];   // xyz position, w 1 / range^2
@@ -106,8 +106,10 @@ Shader "Hidden/GraphicsOverhaul/Precip"
             float glint = pow(saturate(dot(v, _GOPrecipSunDir.xyz)), 12.0);
             // A drop is a small lens: it shows the bright sky above it (the owner's reference: streaks brighter than what's behind).
             col = 1.4 * lerp(_GOPrecipAmbSide.rgb, _GOPrecipAmbUp.rgb, 0.75) + 0.6 * glint * _GOPrecipSun.rgb;
-            col = max(col, _GOPrecipLook.w * _GOPrecipFogColor.rgb);   // never darker than the haze behind it
+
         }
+        // Never darker than the haze behind it (run c: rain at dusk drew dark scratches; blizzard flakes dark dashes on snow).
+        col = max(col, _GOPrecipScreen.w * _GOPrecipFogColor.rgb);
         int nl = (int)_GOPrecipLights.x;
         for (int li = 0; li < nl; li++)
         {
@@ -196,7 +198,7 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 // Under a roof, a bridge or a tree: nothing. Snow fades as it lands (the last 0.15 m).
                 float surface = SurfaceAt(p.xz);
                 if (p.y < surface) return Nothing();
-                float landing = snow ? saturate((p.y - surface) / 0.15) : 1;
+                float landing = 1;   // flakes stay whole until they touch (the owner: they should hit the ground, not fade out)
                 float3 tail = p - back;
                 tail.y = max(tail.y, surface);
 

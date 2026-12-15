@@ -41,6 +41,7 @@ Shader "Hidden/GraphicsOverhaul/Wet"
             Texture2D<float4> _GOGBuf2;       // RT2: world normal x 0.5 + 0.5
             sampler2D _GOWetHeight;           // the precipitation's height map (height + 20000; 0 nothing)
             float4 _GOWetMap;                 // xy the map's low corner (world x, z), z its size, w 1 when there is one
+            float _GOWetMapTexel;             // its texel (m)
             float4 _GOWetCam;                 // xyz the camera's position, w 1 reversed Z
             float4 _GOWetRight, _GOWetUp, _GOWetFwd;   // the camera's axes; w of right tan(half fov x), of up tan(half fov y)
             float4 _GOWetClip;                // x near, y far, z width, w height (pixels)
@@ -55,13 +56,22 @@ Shader "Hidden/GraphicsOverhaul/Wet"
                 f = f * f * (3 - 2 * f);
                 return lerp(lerp(Hash(i), Hash(i + float2(1, 0)), f.x), lerp(Hash(i + float2(0, 1)), Hash(i + float2(1, 1)), f.x), f.y);
             }
+            // The map's top, bilinear between texel centres (a point read stair-stepped on slopes). Nothing drawn reads -1000.
             float Top(float2 xz)
             {
                 if (_GOWetMap.w < 0.5) return -1e4;
                 float2 uv = (xz - _GOWetMap.xy) / _GOWetMap.z;
                 if (any(uv <= 0) || any(uv >= 1)) return -1e4;
-                return tex2Dlod(_GOWetHeight, float4(uv, 0, 0)).r - 20000;
+                float res = _GOWetMap.z / max(1e-3, _GOWetMapTexel);
+                float2 t = uv * res - 0.5, i0 = floor(t), f = t - i0;
+                float2 c = (i0 + 0.5) / res; float d = 1 / res;
+                float h00 = max(tex2Dlod(_GOWetHeight, float4(c, 0, 0)).r - 20000, -1000);
+                float h10 = max(tex2Dlod(_GOWetHeight, float4(c + float2(d, 0), 0, 0)).r - 20000, -1000);
+                float h01 = max(tex2Dlod(_GOWetHeight, float4(c + float2(0, d), 0, 0)).r - 20000, -1000);
+                float h11 = max(tex2Dlod(_GOWetHeight, float4(c + float2(d, d), 0, 0)).r - 20000, -1000);
+                return lerp(lerp(h00, h10, f.x), lerp(h01, h11, f.x), f.y);
             }
+            float Slack(float ny) { return 0.15 + 0.5 * _GOWetMapTexel * min(4, sqrt(saturate(1 - ny * ny)) / max(0.2, ny)); }
             bool InMap(float2 xz)
             {
                 float2 uv = (xz - _GOWetMap.xy) / _GOWetMap.z;
@@ -89,7 +99,7 @@ Shader "Hidden/GraphicsOverhaul/Wet"
                 {
                     float topHere = Top(w.xz);
                     float topOut = Top(w.xz + nrm.xz * 0.6);
-                    float openUp = saturate((w.y - topHere + 0.35) / 0.25);
+                    float openUp = saturate((w.y - topHere + Slack(nrm.y)) / 0.25);
                     float openOut = saturate((w.y - topOut + 0.35) / 0.25);
                     open = lerp(openOut * 0.6, openUp, up);
                 }
