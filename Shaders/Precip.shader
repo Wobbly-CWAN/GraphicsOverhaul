@@ -18,6 +18,8 @@ Shader "Hidden/GraphicsOverhaul/Precip"
     float4 _GOPrecipDisp[4];   // xyz each speed group's displacement (m, kept within the box), w the group's speed factor
     float4 _GOPrecipVel;       // xyz the drops' velocity (m/s), w the streak's time (s: the drop's path over it is drawn)
     float4 _GOPrecipSize;      // x width (m), y the least width (pixels), z near fade (m), w the layer's seed
+    float4 _GOPrecipEdge;      // x the share of the box's half-width over which drops fade out at its sides, y the same at its
+                               // top (the owner saw the near box's side as "a visible seam that travels with the player")
     float4 _GOPrecipLook;      // x kind (0 rain, 1 snow), y alpha, z the soft fade depth (m), w snow's flutter (m) or rain's floor over the haze
     float4 _GOPrecipAmbUp;     // rgb the ambient from above
     float4 _GOPrecipAmbSide;   // rgb the ambient from the side
@@ -195,6 +197,12 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                     p.xz += f0;
                     back.xz += f0 - f1;
                 }
+                // Soft sides and top: each layer thins out toward its box's faces, so the nested boxes add up without a step.
+                float2 boxMid = _GOPrecipBox.xz + 0.5 * S;
+                float side = max(abs(p.x - boxMid.x), abs(p.z - boxMid.y)) / (0.5 * S);
+                float edge = (1 - smoothstep(1 - _GOPrecipEdge.x, 1, side))
+                           * (1 - smoothstep(1 - _GOPrecipEdge.y, 1, (p.y - _GOPrecipBox.y) / S));
+                if (edge <= 0) return Nothing();
                 // Under a roof, a bridge or a tree: nothing. Snow fades as it lands (the last 0.15 m).
                 float surface = SurfaceAt(p.xz);
                 if (p.y < surface) return Nothing();
@@ -245,7 +253,7 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 o.screen = ComputeScreenPos(o.pos);
                 o.depth = c.w;
                 float nearFade = saturate((c.w - _GOPrecipSize.z) / max(1e-3, _GOPrecipSize.z));
-                o.shade = float4(Fogged(Lit(p, snow), c.w), _GOPrecipLook.y * coverage * nearFade * landing);
+                o.shade = float4(Fogged(Lit(p, snow), c.w), _GOPrecipLook.y * coverage * nearFade * landing * edge);
                 return o;
             }
 

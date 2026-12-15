@@ -69,6 +69,10 @@ namespace GraphicsOverhaul
         /// <summary>How much of each box lies below the camera (the rest above): drops under the ground are culled, so a box
         /// centred on the camera wasted half of them.</summary>
         public float BoxBelow = 0.3f;
+        // Each box sits ahead of the camera by this share of its size, along the view flattened to the ground (the owner: "it
+        // should go further in front of the camera. Right now, i'm in a car, and there are no rain effects in front of the
+        // car"): a centred box spends half its drops behind the camera. Its sides and top fade over EdgeSoft and TopSoft.
+        public float BoxAhead = 0.3f, EdgeSoft = 0.35f, TopSoft = 0.2f;
         // The wind's eddies (Precip.shader's Eddies): their reach (m) in calm air, a rain storm and a blizzard, and their rate.
         // A blizzard's wind is gusty and swirls (the owner: "wind strength and direction isn't constant, they change a lot, and
         // you often get the effect of swirls"): the eddies move drops several metres off their line, and the wind's direction
@@ -402,6 +406,8 @@ namespace GraphicsOverhaul
             var screen = new Vector4(cam.pixelWidth, cam.pixelHeight, pixAt1, snow ? SnowOverHaze : RainOverHaze);
             float rows = cam.pixelHeight / 1080f;
             var dof = new Vector4(DofFocus, DofAperture * rows, DofKeep, DofMax * rows);
+            var ahead = cam.transform.forward; ahead.y = 0f;
+            ahead = ahead.magnitude > 0.2f ? ahead.normalized : Vector3.zero;   // looking straight down: centred
             for (int l = 0; l < LayerBox.Length && l < 3; l++)
             {
                 float S = LayerBox[l];
@@ -415,7 +421,9 @@ namespace GraphicsOverhaul
                 int n = Mathf.RoundToInt(LayerDrops[l] * (snow || l > 0 ? 1f : RainNearDrops) * scale * v.Amount);
                 if (n <= 0 || v.Kind == Precip.None) continue;
                 var p = v.Props[l];
-                p.SetVector("_GOPrecipBox", new Vector4(pos.x - S / 2f, pos.y - S * BoxBelow, pos.z - S / 2f, S));
+                var mid = pos + ahead * (S * BoxAhead);
+                p.SetVector("_GOPrecipBox", new Vector4(mid.x - S / 2f, pos.y - S * BoxBelow, mid.z - S / 2f, S));
+                p.SetVector("_GOPrecipEdge", new Vector4(EdgeSoft, TopSoft, 0f, 0f));
                 var disp = new Vector4[4];
                 for (int g = 0; g < 4; g++) { var d = v.Disp[l, g]; disp[g] = new Vector4(d.x, d.y, d.z, GroupSpeed[g]); }
                 p.SetVectorArray("_GOPrecipDisp", disp);
@@ -447,7 +455,8 @@ namespace GraphicsOverhaul
             if (!snow && v.MapReady && splashes > 0 && v.Kind == Precip.Rain)
             {
                 var p = v.Props[0];   // the near layer's: the same light, lamps, fog and map
-                p.SetVector("_GOPrecipSplashBox", new Vector4(pos.x - 0.5f * SplashBox, 0f, pos.z - 0.5f * SplashBox, SplashBox));
+                var smid = pos + ahead * (SplashBox * BoxAhead);
+                p.SetVector("_GOPrecipSplashBox", new Vector4(smid.x - 0.5f * SplashBox, 0f, smid.z - 0.5f * SplashBox, SplashBox));
                 p.SetVector("_GOPrecipSplash", new Vector4(SplashLife, SplashRadius, SplashFade, 0f));
                 if (v.Drops == 0) return;   // the near layer's block wasn't filled
                 if (!HideDrops) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 1, MeshTopology.Triangles, splashes * 6, 1, p);
