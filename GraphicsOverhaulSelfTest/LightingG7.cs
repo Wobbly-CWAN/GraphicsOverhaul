@@ -95,14 +95,17 @@ namespace GraphicsOverhaulSelfTest
             var noise = G7Diff(a, a2);
             var on = G7Diff(a2, b);
             var off = G7Diff(b, c);
-            int allowed = noise.Off + noise.N / 1000;
-            Check("light-g7: with the linear path off, the physical model changes nothing on screen (switched on and back off: no more pixels over 1.5/255 than two plain frames, plus 0.1%)",
-                on.Off <= allowed && off.Off <= allowed,
+            // The frame's own noise (the AO's, dithering) moves a few percent of pixels by 1 to 3/255 from frame to frame; a change in
+            // the gamma path would move most of the frame, or some pixels far more.
+            int allowed = 2 * noise.Off + noise.N / 200;
+            float worstAllowed = Mathf.Max(noise.Worst, 2f / 255f) + 2f / 255f;
+            Check("light-g7: with the linear path off, the physical model changes nothing on screen (switched on and back off: at most twice the plain frames' pixels over 1.5/255 plus 0.5%, none 2/255 past their worst)",
+                on.Off <= allowed && off.Off <= allowed && on.Worst <= worstAllowed && off.Worst <= worstAllowed,
                 $"on: {on.Off} of {on.N} pixels over 1.5/255 (worst {on.Worst * 255f:0.#}/255); off again: {off.Off} (worst {off.Worst * 255f:0.#}/255); two plain frames: {noise.Off} (worst {noise.Worst * 255f:0.#}/255)");
             // The linear path on the physical model.
             LightSet("Linear", true);
             LightSet("Physical", true);
-            float xNoon = float.NaN, xFull = float.NaN;
+            float xNoon = float.NaN, xFull = float.NaN, groundNoon = float.NaN;
             foreach (var e in elevs)
             {
                 yield return SetTimeAndWait(180f - e);
@@ -111,7 +114,7 @@ namespace GraphicsOverhaulSelfTest
                 float elev = sun ? Mathf.Asin(Mathf.Clamp(-sun.transform.forward.y, -1f, 1f)) * Mathf.Rad2Deg : float.NaN;
                 string raw = (string)_light1d.GetType().GetProperty("Raw").GetValue(_light1d);
                 float x = (float)cardX.GetValue(_light1d);
-                if (e == 90f) xNoon = x;
+                if (e == 90f) { xNoon = x; groundNoon = (float)_light1d.GetType().GetProperty("GroundLux").GetValue(_light1d); }
                 if (e == -90f) xFull = x;
                 Info($"g7table case=physical elev={elev:0.0} cardx={x:G4} | {raw}");
                 if (e == 90f || e == 15f || e == 6f || e == 2f || e == -2f || e == -6f || e == -12f || e == -90f)
@@ -156,6 +159,25 @@ namespace GraphicsOverhaulSelfTest
                 ok &= seen.Count == 3 && seen[0].I < seen[1].I && seen[1].I < seen[2].I && seen[0].D < seen[2].D;
                 Check("light-g7: the bloom grows with the fog (the formula at each fog end; clear < light fog < heavy fog)", ok,
                     string.Join("; ", seen.Select(w => $"{w.W}: end {w.End:0} m, intensity {w.I:0.##}, diffusion {w.D:0.##}")));
+                // A storm at noon: the deck lets 8% of the clear light through as sky light and no direct sun (the cloud
+                // shadows' holes aside), so the ground gets far less than clear noon's.
+                int storm = Array.FindIndex(all, w => Expected(WeatherName(w)) == "Storm");
+                if (storm >= 0)
+                {
+                    Force(clouds, null);   // the storm's own clouds (the deck that dims the light)
+                    ws.ServerSetWeatherByIndex(storm, true);
+                    yield return SetTimeAndWait(90f);
+                    yield return Wait(6f);
+                    clouds.GetType().GetMethod("Snap")?.Invoke(clouds, null);
+                    yield return Wait(10f);
+                    float g = (float)_light1d.GetType().GetProperty("GroundLux").GetValue(_light1d);
+                    string raw = (string)_light1d.GetType().GetProperty("Raw").GetValue(_light1d);
+                    Info($"g7storm groundlux={g:G4} clearnoon={groundNoon:G4} | {raw}");
+                    yield return Shot("g7-storm-noon");
+                    Check("light-g7: a storm at noon lights the ground under a third of clear noon's (the physical transmits)",
+                        g > 0f && g < groundNoon / 3f, $"{g:G4} lux against clear noon's {groundNoon:G4}");
+                    Force(clouds, G1Clear);
+                }
                 if (was >= 0) ws.ServerSetWeatherByIndex(was, true);
                 yield return Wait(6f);
             }

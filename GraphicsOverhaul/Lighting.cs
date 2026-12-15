@@ -80,6 +80,13 @@ namespace GraphicsOverhaul
         public float MoonPhase = 1f;        // the moon's light x this (1: full)
         public float FloorLux = 0.0008f;    // the night floor (starlight and airglow), lux on the ground
         public string PhysRaw { get; private set; } = "";
+        public float PhysStormTransmit = 0.08f;      // a storm deck lets 8% of the clear light through as sky light (physical-values.md 3)
+        public float PhysSunUnderOvercast = 0f;      // a full overcast lets no direct sun through (the cloud shadows' holes do)
+        public float PhysGroundAlbedo = 0.2f;
+        /// <summary>The light on level ground (lux): the sky, and the sun and moon through the clouds. The physical model's when
+        /// it's on, else today's model's in the lookup's units x 6,400 (today's night is far brighter than a real one).</summary>
+        public float GroundLux => Physical && _p.Valid ? _p.GroundLux : _groundLux;
+        private float _groundLux;        // grass, roads and roofs (physical-values.md 4; snow is 0.8, with the weather's place)
         /// <summary>The physical model's white card facing up under the clear sky, in x (the self-test's anchors).</summary>
         public float PhysCardX { get; private set; }
         /// <summary>Whether the linear path can run now (the AO's compose can, the linear lighting holds its slots).</summary>
@@ -351,6 +358,7 @@ namespace GraphicsOverhaul
             _through = through;
             // The ambient: the sky above and the ground's bounce below, in the sky's colours, one brightness scale for all.
             var groundE = skyUp + (sunE * sunUp + moonE * moonUp) * through;
+            _groundLux = Lum(groundE) * LuxPerUnit;
             var ground = Scaled(_lowerUnit, groundE * (GroundAlbedo / Mathf.PI));
             float ambSat = Mathf.Lerp(AmbientSaturation, 0.8f, Mathf.Clamp01(_sky.HazeAmount));
             sky = Saturate(sky, ambSat);
@@ -417,8 +425,8 @@ namespace GraphicsOverhaul
                 Kx = kxp;
                 float sp = kxp * _p.SkyUpLum / Mathf.Max(1e-30f, Lum(Eval(_p.Sky, Vector3.up)));
                 ShLin = Add(Scaled(_p.Sky, Gray(sp)), Scaled(_p.Ground, Gray(sp)));
-                SunLin = _p.SunE * (kxp * SunScale * through);
-                MoonLin = _p.MoonE * (kxp * MoonScale * through);
+                SunLin = _p.SunE * (kxp * SunScale * _p.Through);
+                MoonLin = _p.MoonE * (kxp * MoonScale * _p.Through);
             }
             float shadeTarget = Mathf.Pow(Mathf.Clamp01(shade * AmbientScale), 2.2f);   // the shaded card, linear (the shader gamma-encodes SH)
             float k = Ratio(shadeTarget, Lum(Eval(sky, Vector3.up)));
@@ -448,7 +456,7 @@ namespace GraphicsOverhaul
         {
             public SphericalHarmonicsL2 Sky, Ground;
             public Color SunE, MoonE;   // the lookup's colours at the sourced luminance (normal incidence, the lookup's units)
-            public float SkyUpLum, Card, Kx, Alpha;
+            public float SkyUpLum, Card, Kx, Alpha, Through, GroundLux;
             public bool Valid;
         }
         private PhysState _p;
@@ -460,6 +468,8 @@ namespace GraphicsOverhaul
         private PhysState PhysicalState(SphericalHarmonicsL2 clear, Color eUp, Color sunE, Color moonE, Vector3 sunDir, Color tint,
             float dim, float transmit, float through, float ambSat)
         {
+            transmit = Mathf.Lerp(OvercastTransmit, PhysStormTransmit, Mathf.Clamp01(_sky.Storm));
+            if (!(Shadows != null && Shadows.Active)) through = Mathf.Lerp(1f, PhysSunUnderOvercast, dim);
             float e = Mathf.Asin(Mathf.Clamp(sunDir.y, -1f, 1f)) * Mathf.Rad2Deg;
             float moonK = MoonFullLux / SunTopLux * MoonPhase;   // the moon opposite the sun, at the same height (as the lookup has it)
             float hazeDim = 1f - 0.5f * Mathf.Clamp01(_sky.HazeAmount);   // as the lookup dims its sun and moon in haze
@@ -485,7 +495,7 @@ namespace GraphicsOverhaul
                 if (modelUp > 0f && capUp > 1e-8f) sky = Scaled(Capture.Sky, Gray(modelUp / capUp));
             }
             var groundE = skyUp + (sunP * sunUp + moonP * moonUp) * through;
-            var ground = Scaled(_lowerUnit, groundE * (GroundAlbedo / Mathf.PI));
+            var ground = Scaled(_lowerUnit, groundE * (PhysGroundAlbedo / Mathf.PI));
             sky = Saturate(sky, ambSat);
             ground = Saturate(ground, ambSat);
             float card = CardLux(e, moonK, FloorLux), noon = CardLux(90f, moonK, FloorLux), full = CardLux(-90f, MoonFullLux / SunTopLux, FloorLux);
@@ -496,8 +506,8 @@ namespace GraphicsOverhaul
             PhysCardX = kx * card / LuxPerUnit;
             PhysRaw = $"phys: elev {e:0.0}, card {card:G4} lux, k x{kx / kxNoon:G4} (alpha {alpha:0.####}, range {range:0.##} stops), " +
                       $"sky up {skyUpLum * LuxPerUnit:G4} lux, sun {sunN * LuxPerUnit:G4}, moon {moonN * LuxPerUnit:G4}, floor {FloorLux:G4}, " +
-                      $"card x {kx * card / LuxPerUnit:G4} (noon {NoonCardX:G4})";
-            return new PhysState { Sky = sky, Ground = ground, SunE = sunP, MoonE = moonP, SkyUpLum = skyUpLum, Card = card, Kx = kx, Alpha = alpha, Valid = true };
+                      $"card x {kx * card / LuxPerUnit:G4} (noon {NoonCardX:G4}), transmit {transmit:0.###}, through {through:0.###}, ground {Lum(groundE) * LuxPerUnit:G4} lux";
+            return new PhysState { Sky = sky, Ground = ground, SunE = sunP, MoonE = moonP, SkyUpLum = skyUpLum, Card = card, Kx = kx, Alpha = alpha, Through = through, GroundLux = Lum(groundE) * LuxPerUnit, Valid = true };
         }
 
         private const float LuxPerUnit = 6400f, SunTopLux = 133775f, MoonFullLux = 0.32f;
