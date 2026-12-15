@@ -37,6 +37,7 @@ namespace GraphicsOverhaulSelfTest
         public const string Guid = "cwan.graphicsoverhaulselftest";
 
         private ConfigEntry<string> _mode;
+        private ConfigEntry<string> _preset;
         private ConfigEntry<float> _traceScale;
         private readonly List<IDisposable> _undo = new List<IDisposable>();
         private readonly List<Action> _restore = new List<Action>();
@@ -44,6 +45,7 @@ namespace GraphicsOverhaulSelfTest
         private void Awake()
         {
             _mode = Config.Bind("SelfTest", "Mode", "probe", "probe, rig-island, rig-space, rig-arcade or sky");
+            _preset = Config.Bind("SelfTest", "Preset", "Ultra", "the mod's quality preset for the run (the owner plays on Ultra); empty keeps the copy's");
             _traceScale = Config.Bind("SelfTest", "TraceScale", 0f, "judge: force the sphere trace's scale (0.5 runs the edge re-trace on a small window); 0 keeps the mod's");
             if (_mode.Value.StartsWith("light", StringComparison.Ordinal) || _mode.Value.StartsWith("gi-", StringComparison.Ordinal))
             {
@@ -86,6 +88,14 @@ namespace GraphicsOverhaulSelfTest
                 luts.Length == 0 ? "no SimpleLUT found" :
                 string.Join(", ", luts.Select(l => $"'{l.name}' brightness {l.Brightness:0.###} contrast {l.Contrast:0.###}")) +
                 (off.Count > 0 ? "; set both to 0 in the copy's Settings/Graphics.sav" : ""));
+            // The owner plays on Ultra ("let's default every setting to ultra in the tests"): every run starts from that preset,
+            // and a test that varies a setting puts it back to this. The runner restores the copy's config afterwards.
+            if (!string.IsNullOrEmpty(_preset.Value))
+            {
+                var pe = ModConfig("Quality", "Preset");
+                if (pe == null) Info("preset: the mod's Quality.Preset wasn't found; the copy's settings stay");
+                else { pe.SetSerializedValue(_preset.Value); Info($"preset: {pe.GetSerializedValue()}"); }
+            }
             switch (_mode.Value)
             {
                 case "probe": yield return Guard("probe", Probe(), 1100f); break;
