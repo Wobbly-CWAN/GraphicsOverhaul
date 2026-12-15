@@ -98,6 +98,7 @@ namespace GraphicsOverhaul
         public Shader DeferredReflShader { get; private set; }
         /// <summary>The linear lighting's compose and encode (Linear.shader, step 1g's option (B)).</summary>
         public Shader LinearShader { get; private set; }
+        public Shader MeterShader { get; private set; }
         /// <summary>The cloud shadows' map (CloudShadow.compute).</summary>
         public ComputeShader ShadowCompute { get; private set; }
 
@@ -165,6 +166,7 @@ namespace GraphicsOverhaul
                 else if (s.name == "Hidden/GraphicsOverhaul/DeferredShading") DeferredShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/DeferredReflections") DeferredReflShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/Linear") LinearShader = s;
+                else if (s.name == "Hidden/GraphicsOverhaul/Meter") MeterShader = s;
             }
             foreach (var c in _bundle.LoadAllAssets<ComputeShader>())
             {

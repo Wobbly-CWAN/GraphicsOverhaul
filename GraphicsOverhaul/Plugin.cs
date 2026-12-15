@@ -31,6 +31,7 @@ namespace GraphicsOverhaul
         private AmbientOcclusionFeature _ao;
         private LinearLighting _linear;
         private BloomFeature _bloom;
+        private ExposureMeter _meter;
 
         private void Awake()
         {
@@ -80,6 +81,7 @@ namespace GraphicsOverhaul
             _ao.Linear = _linear;
             _lighting.LinearPossible = () => _ao.CanRun && _linear.Slotted;
             _bloom = new BloomFeature(this, Log, _lighting, _bloomQuality);
+            _meter = new ExposureMeter(this, Log, _sky, _lighting);
             Log.LogInfo($"Graphics Overhaul {MyPluginInfo.PLUGIN_VERSION} on game {GameInfo.Version} ({GameInfo.Flavour}): sky {(_sky.Ready ? _skyMode.Value.ToString() : "off (no shaders)")}, " +
                         $"clouds {(_clouds.Ready ? (_cloudsOn.Value ? _cloudQuality.Value + " quality" : "off") : "off (no shaders)")}; lighting {(_lightingOn.Value ? "on" : "off")}, " +
                         $"ambient occlusion {(_sky.GtaoCompute && _sky.ComposeShader ? _aoQuality.Value.ToString() : "off (no shaders)")}, sky capture {(_sky.CaptureShader ? _captureQuality.Value.ToString() : "off (no shader)")}, cloud shadows {(_sky.DeferredShader && _sky.ShadowCompute ? _shadowQuality.Value.ToString() : "off (no shaders)")}; preset {_quality.Preset.Value}");
@@ -116,10 +118,12 @@ namespace GraphicsOverhaul
             _lighting?.Update(); // it reads the sky's lookup and state, and the capture
             _linear?.Update();   // its deferred slots, while the lighting's switch is on
             _ao?.Update();
+            _meter?.Update();
         }
 
         private void OnDestroy()
         {
+            _meter?.Dispose();
             _bloom?.Dispose();
             _linear?.Dispose();
             _ao?.Dispose();

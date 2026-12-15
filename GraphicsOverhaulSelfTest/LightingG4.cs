@@ -8,7 +8,8 @@
 //      with linear lighting off (the game's gamma lighting) the camera's post-processing has no bloom, and the ring round the
 //      brightest card is the same with the bloom setting on and off (a whole-screen compare catches falling holiday snow);
 //   3. a forward emissive (an unlit material: no encode, no tail) beside a deferred one of the same colour: their halos;
-//   4. noon, the village and the snow mountain: the share of the frame over the bloom's start (the sun and highlights only);
+//   4. the share of the frame over the bloom's start: the village at noon, with the sun 6 degrees up and just set, and toward
+//      the low sun; clear, scattered cumulus and a packed sky (the clouds' own tail, Puffs.shader); the snow mountain at noon;
 //   5. shots, bloom off and on: the night village, the sun a few degrees up (the time searched).
 using System;
 using System.Collections;
@@ -105,7 +106,7 @@ namespace GraphicsOverhaulSelfTest
             G4Thresholds();
             yield return Guard("light-g4 cards", G4Cards(), 600f);
             yield return Guard("light-g4 forward", G4Forward(), 400f);
-            yield return Guard("light-g4 noon", G4Noon(), 600f);
+            yield return Guard("light-g4 sky", G4Noon(), 1500f);
             yield return Guard("light-g4 shots", G4Shots(), 400f);
         }
 
@@ -333,39 +334,107 @@ namespace GraphicsOverhaulSelfTest
             finally { LightSet("Linear", false); LightSet("LinearDebug", 0); G4Bloom(true); G3Teardown(); }
         }
 
-        // ---- 4. noon: what passes the bloom's start ----
+        // ---- 4. what passes the bloom's start: noon, the sun 6 degrees up and just set; clear, scattered cumulus, packed ----
+        private static readonly float[] G4Scattered = { 0.38f, 1.05f, 1.0f, 0f, 0f };
+        private static readonly float[] G4Packed = { 0.6f, 1.05f, 0.8f, 0f, 0.9f };
+
+        /// <summary>The first time from 150 on (toward evening, 2 at a time) with the sun under an elevation, and the way to it.</summary>
+        private IEnumerator G4SunTime(float under, Action<float, float, Vector3> done)
+        {
+            for (float t = 150f; t <= 210f; t += 2f)
+            {
+                yield return SetTimeAndWait(t);
+                var sun = ModTime.Sun;
+                if (!sun) break;
+                var toSun = -sun.transform.forward;
+                float elev = Mathf.Asin(Mathf.Clamp(toSun.y, -1f, 1f)) * Mathf.Rad2Deg;
+                if (elev < under) { done(t, elev, toSun); yield break; }
+            }
+            done(-1f, 90f, Vector3.zero);
+        }
+
         private IEnumerator G4Noon()
         {
+            var clouds = ModField("_clouds");
             try
             {
-                foreach (var s in new[] { IslandSpots[0], IslandSpots[4] })
+                var moods = new (string Name, float[] M)[] { ("clear", G1Clear), ("scattered", G4Scattered), ("packed", G4Packed) };
+                float tLow = -1f, eLow = 0f, tSet = -1f, eSet = 0f;
+                Vector3 dLow = Vector3.zero, dSet = Vector3.zero;
+                yield return G4SunTime(8f, (t, e, d) => { tLow = t; eLow = e; dLow = d; });
+                yield return G4SunTime(-1f, (t, e, d) => { tSet = t; eSet = e; dSet = d; });
+                Info($"light-g4 sky: the sun {eLow:0.#} degrees up at {tLow}, {eSet:0.#} at {tSet}");
+                var cases = new List<(string View, Vector3 Stand, Vector3 Eye, Vector3 Look, float Time, bool SunView)>
                 {
-                    yield return SetTimeAndWait(90f);
-                    yield return MoveTo(s.Stand);
-                    yield return Pin(s.Eye, s.Look);
-                    LightSet("Linear", true); LightSet("LinearDebug", 0); G4Bloom(true);
-                    yield return Frames(30);
-                    var cam = G1Cam();
-                    if (!G3Runs(cam, $"light-g4 noon {s.Name}")) continue;
-                    Color[] f = null;
-                    yield return G3Grab(cam, CameraEvent.AfterSkybox, r => f = r);
-                    if (f == null) { Check($"light-g4 noon {s.Name}: the frame is read", false); continue; }
-                    float start = G4Field("Start");
-                    var m = f.Select(p => p.maxColorComponent).OrderBy(v => v).ToArray();
-                    int over = m.Count(v => v > start);
-                    float share = (float)over / m.Length;
-                    string text = $"{over} of {m.Length} pixels over {start} ({share:P2}); the frame's 99th percentile {m[(int)(m.Length * 0.99f)]:0.###}, 99.9th {m[(int)(m.Length * 0.999f)]:0.###}, max {m[m.Length - 1]:0.###}";
-                    Info($"light-g4 noon {s.Name}: {text}");
-                    Check($"light-g4 noon {s.Name}: under 0.5% of the frame passes the bloom's start (lit surfaces, snow and sky stay under it)", share < 0.005f, text);
-                    foreach (var (linear, bloom, name) in new[] { (false, false, "gamma"), (true, false, "linear"), (true, true, "linear-bloom") })
+                    ("village-noon", IslandSpots[0].Stand, IslandSpots[0].Eye, IslandSpots[0].Look, 90f, false),
+                    ("snow-mountain-noon", IslandSpots[4].Stand, IslandSpots[4].Eye, IslandSpots[4].Look, 90f, false),
+                };
+                if (tLow > 0f)
+                {
+                    cases.Add(("village-low-sun", IslandSpots[0].Stand, IslandSpots[0].Eye, IslandSpots[0].Look, tLow, false));
+                    var flat = new Vector3(dLow.x, Mathf.Max(dLow.y, 0.05f), dLow.z).normalized;
+                    cases.Add(("toward-low-sun", IslandSpots[0].Stand, IslandSpots[0].Eye, IslandSpots[0].Eye + flat * 100f, tLow, true));
+                }
+                if (tSet > 0f)
+                {
+                    cases.Add(("village-sun-set", IslandSpots[0].Stand, IslandSpots[0].Eye, IslandSpots[0].Look, tSet, false));
+                    var flat = new Vector3(dSet.x, 0.05f, dSet.z).normalized;
+                    cases.Add(("toward-sun-set", IslandSpots[0].Stand, IslandSpots[0].Eye, IslandSpots[0].Eye + flat * 100f, tSet, true));
+                }
+                float start = G4Field("Start"), knee = G4Field("Knee"), clampAt = G4Field("Clamp");
+                // PPv2's prefilter (Bloom.shader, QuadraticThreshold), in the units it compares in: the threshold Start / (1 - Knee),
+                // its soft knee from Start; what one pixel of brightness br hands the bloom.
+                float thr = start / (1f - knee), kn = thr * knee;
+                float Pick(float br)
+                {
+                    br = Mathf.Min(br, clampAt);
+                    float rq = Mathf.Clamp(br - (thr - kn), 0f, 2f * kn);
+                    return Mathf.Max(0.25f / kn * rq * rq, br - thr);
+                }
+                foreach (var cs in cases)
+                {
+                    yield return SetTimeAndWait(cs.Time);
+                    yield return MoveTo(cs.Stand);
+                    yield return Pin(cs.Eye, cs.Look);
+                    foreach (var md in moods)
                     {
-                        LightSet("Linear", linear); G4Bloom(bloom);
-                        yield return Frames(15);
-                        yield return Shot($"g4-noon-{s.Name}-{name}");
+                        if (cs.View == "snow-mountain-noon" && md.Name != "clear") continue;
+                        Force(clouds, md.M);
+                        LightSet("Linear", true); LightSet("LinearDebug", 0); G4Bloom(true);
+                        yield return Frames(md.M == G1Clear ? 30 : 90);   // the clouds blend toward a forced mood
+                        var cam = G1Cam();
+                        if (!G3Runs(cam, $"light-g4 {cs.View} {md.Name}")) continue;
+                        Color[] f = null;
+                        yield return G3Grab(cam, CameraEvent.AfterSkybox, r => f = r);
+                        if (f == null) { Check($"light-g4 {cs.View}, {md.Name}: the frame is read", false); continue; }
+                        var m = f.Select(p => p.maxColorComponent).OrderBy(v => v).ToArray();
+                        int over = m.Count(v => v > start);
+                        // Where it passes: the top, middle and bottom thirds of the screen (sky, horizon, ground for a level view).
+                        int w = cam.pixelWidth, h = cam.pixelHeight;
+                        int[] third = new int[3];
+                        for (int k = 0; k < f.Length; k++) if (f[k].maxColorComponent > start) third[Mathf.Clamp(k / w * 3 / h, 0, 2)]++;
+                        float share = (float)over / m.Length;
+                        double picked = 0; foreach (var v in m) picked += Pick(v);
+                        float e = (float)(picked / m.Length), limit = cs.SunView ? 0.005f : 0.001f;
+                        string text = $"the bloom picks up {e:0.######} of the frame's brightness (as {e:P3} of it at full strength); " +
+                                      $"{over} of {m.Length} pixels over {start} ({share:P2}; by thirds from the bottom {third[0]}, {third[1]}, {third[2]}); " +
+                                      $"the 99th percentile {m[(int)(m.Length * 0.99f)]:0.###}, 99.9th {m[(int)(m.Length * 0.999f)]:0.###}, max {m[m.Length - 1]:0.###}";
+                        Info($"light-g4 {cs.View}, {md.Name}: {text}");
+                        Check($"light-g4 {cs.View}, {md.Name}: the bloom picks up under {limit:P1} of the frame at full strength", e < limit, text);
+                        yield return Shot($"g4-sky-{cs.View}-{md.Name}-linear-bloom");
+                        if (cs.SunView || md.Name == "clear")
+                        {
+                            G4Bloom(false);
+                            yield return Frames(10);
+                            yield return Shot($"g4-sky-{cs.View}-{md.Name}-linear");
+                            LightSet("Linear", false);
+                            yield return Frames(10);
+                            yield return Shot($"g4-sky-{cs.View}-{md.Name}-gamma");
+                        }
                     }
                 }
             }
-            finally { LightSet("Linear", false); G4Bloom(true); Unpin(); }
+            finally { LightSet("Linear", false); G4Bloom(true); Force(clouds, G1Clear); Unpin(); }
         }
 
         // ---- 5. shots: the night village, the sun low ----

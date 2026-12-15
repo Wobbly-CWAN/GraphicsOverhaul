@@ -1,0 +1,230 @@
+// Graphics Overhaul self-test, mode light-g5: step 1g's option (B), step 4's meter (ExposureMeter.cs), measure-only:
+//   1. a white card filling the view at noon, turned to the sun: coverage near 1, and the surfaces' reading = the card's
+//      own light (x read raw) / the exposure it was drawn with, within 2%;
+//   2. the exposure doubled (SurfaceExposure x 2): the reading stays (within 2%), so a late readback is divided by the
+//      exposure its frame was drawn with; the frame's age when read;
+//   3. the frame is the same with the meter off (its pass hands the camera target back), against the noise between two frames;
+//   4. steady: a teleport and back, and noon to night: every reading finite, coverage in 0 to 1, frames advancing; night
+//      darker than noon;
+//   5. a sea-and-sky view and a view of the sky alone: all, surfaces, sky and coverage, logged (what k does when little of the
+//      view is geometry is decided from these).
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text;
+using ModdingToolkit;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace GraphicsOverhaulSelfTest
+{
+    public partial class SelfTest
+    {
+        private object _g5Meter;
+
+        private sealed class G5Read
+        {
+            public int Frame; public float All, Geo, Sky, Coverage, KSurf, KSky;
+            public bool Valid => Frame > 0;
+            public bool Finite => Valid && !float.IsNaN(All) && !float.IsInfinity(All) && Coverage >= 0f && Coverage <= 1f;
+            public override string ToString() => Valid ? $"frame {Frame}: all {All:0.#####}, surfaces {Geo:0.#####} ({Coverage:P1}), sky {Sky:0.#####}; k {KSurf:0.####} / {KSky:0.####}" : "none";
+        }
+
+        private G5Read G5Of(Camera cam)
+        {
+            var r = _g5Meter.GetType().GetMethod("Of").Invoke(_g5Meter, new object[] { cam });
+            var t = r.GetType();
+            float F(string n) => (float)t.GetProperty(n)?.GetValue(r);
+            float G(string n) => (float)t.GetField(n).GetValue(r);
+            return new G5Read { Frame = (int)t.GetField("Frame").GetValue(r), All = F("All"), Geo = F("Geo"), Sky = F("Sky"), Coverage = G("Coverage"), KSurf = G("KSurf"), KSky = G("KSky") };
+        }
+
+        private void G5Enable(bool on) => _g5Meter.GetType().GetField("Enabled").SetValue(_g5Meter, on);
+
+        /// <summary>A reading from a frame at least this new (waits up to 2 s).</summary>
+        private IEnumerator G5Fresh(Camera cam, Action<G5Read> done)
+        {
+            int from = Time.frameCount;
+            float t0 = Time.realtimeSinceStartup;
+            G5Read r = null;
+            while (Time.realtimeSinceStartup - t0 < 2f)
+            {
+                yield return null;
+                r = G5Of(cam);
+                if (r.Valid && r.Frame >= from) break;
+            }
+            done(r);
+        }
+
+        private IEnumerator LightG5()
+        {
+            _withLook = false;
+            float startTime = ModTime.TimeOfDay;
+            _restore.Insert(0, () => SetTime(startTime));
+            FreezeClock();
+            _skyMode = SkyModeEntry();
+            var clouds = ModField("_clouds");
+            _light1d = ModField("_lighting");
+            _ao1c = ModField("_ao");
+            _g5Meter = ModField("_meter");
+            var cloudsOn = ModConfig("Clouds", "Enabled");
+            var lightOn = ModConfig("Lighting", "Enabled");
+            var aoQ = ModConfig("Lighting", "AmbientOcclusion");
+            bool loaded = _skyMode != null && clouds != null && _light1d != null && _ao1c != null && _g5Meter != null && cloudsOn != null && lightOn != null && aoQ != null;
+            Check("light-g5: the mod is loaded with its lighting, the linear switch and the meter", loaded);
+            if (!loaded) yield break;
+            string modeWas = _skyMode.GetSerializedValue(), cloudsWas = cloudsOn.GetSerializedValue(), lightWas = lightOn.GetSerializedValue(), aoWas = aoQ.GetSerializedValue();
+            float surfWas = (float)_light1d.GetType().GetField("SurfaceExposure").GetValue(_light1d);
+            _restore.Add(() =>
+            {
+                LightSet("Linear", false); LightSet("LinearDebug", 0); LightSet("SurfaceExposure", surfWas);
+                G5Enable(true);
+                AoForce(-1f);
+                _skyMode.SetSerializedValue(modeWas); cloudsOn.SetSerializedValue(cloudsWas); lightOn.SetSerializedValue(lightWas); aoQ.SetSerializedValue(aoWas);
+                Force(clouds, null);
+            });
+            _restore.Insert(0, G3Teardown);
+            cloudsOn.SetSerializedValue("true");
+            yield return SetMode("Overhaul");
+            lightOn.SetSerializedValue("true");
+            if (aoQ.GetSerializedValue() == "Game") aoQ.SetSerializedValue("Medium");
+            ShadowsOff();
+            yield return ClearWeather();
+            Force(clouds, G1Clear);
+            AoForce(1f);
+            LightSet("Linear", true);
+
+            // ---- 1 to 3: the white card ----
+            var shader = Shader.Find("WobblyLife/Default/WobblyDiffuseTexture");
+            try
+            {
+                yield return SetTimeAndWait(90f);
+                yield return MoveTo(IslandSpots[0].Stand);
+                var sun = ModTime.Sun;
+                var toSun = sun ? -sun.transform.forward : Vector3.up;
+                var c = G3RigCentre;
+                yield return Pin(c + toSun * 3f, c);
+                G3Plane(shader, c, toSun, 40f, Color.white);
+                LightSet("LinearDebug", G3NoSpec);
+                yield return Frames(30);
+                var cam = G1Cam();
+                if (!G3Runs(cam, "light-g5 card")) yield break;
+                G5Read r1 = null;
+                yield return G5Fresh(cam, r => r1 = r);
+                int late = r1 != null && r1.Valid ? Time.frameCount - r1.Frame : -1;
+                Color[] x = null;
+                LightSet("LinearDebug", G3Raw | G3NoSpec);
+                yield return Frames(10);
+                yield return G3Grab(cam, CameraEvent.AfterLighting, px => x = px);
+                LightSet("LinearDebug", G3NoSpec);
+                float xc = x != null ? Lum(G1At(x, cam.pixelWidth, cam.pixelHeight, new Vector2(cam.pixelWidth / 2f, cam.pixelHeight / 2f), 4)) : float.NaN;
+                float want = r1 != null ? xc / r1.KSurf : float.NaN;
+                string t1 = $"reading {r1}; the card's x {xc:0.####} / k {r1?.KSurf:0.####} = {want:0.#####}; read {late} frames after it was drawn";
+                Info($"light-g5 card: {t1}");
+                Check("light-g5 card: a reading arrives, finite, with the view all geometry (coverage over 98%)", r1 != null && r1.Finite && r1.Coverage > 0.98f, t1);
+                Check("light-g5 card: the surfaces' reading is the card's light over the exposure it was drawn with (within 2%)",
+                      r1 != null && r1.Valid && Mathf.Abs(r1.Geo - want) <= 0.02f * want, t1);
+
+                // 2. The exposure doubled.
+                LightSet("SurfaceExposure", surfWas * 2f);
+                yield return Frames(15);
+                G5Read r2 = null;
+                yield return G5Fresh(cam, r => r2 = r);
+                LightSet("SurfaceExposure", surfWas);
+                string t2 = $"at x1 {r1}; at x2 {r2}";
+                Info($"light-g5 doubled: {t2}");
+                Check("light-g5: with the exposure doubled the reading stays (within 2%), drawn at twice the exposure",
+                      r2 != null && r2.Valid && r1 != null && Mathf.Abs(r2.Geo - r1.Geo) <= 0.02f * r1.Geo && Mathf.Abs(r2.KSurf - 2f * r1.KSurf) <= 0.01f * r1.KSurf, t2);
+
+                // 3. The frame with the meter off.
+                LightSet("LinearDebug", 0);
+                yield return Frames(15);
+                // Two frames with the meter on (the noise between frames: falling holiday snow, the AO's noise), one with it off.
+                Texture2D a = null, a2 = null, b = null;
+                yield return Capture(t => a = t);
+                yield return Frames(15);
+                yield return Capture(t => a2 = t);
+                G5Enable(false);
+                yield return Frames(15);
+                yield return Capture(t => b = t);
+                G5Enable(true);
+                (int Off, int N, float Worst) Diff(Texture2D p0, Texture2D q0)
+                {
+                    float worst = 0f; int n = 0, off = 0;
+                    for (int yy = 8; yy < p0.height - 8; yy += 6)
+                        for (int xx = 8; xx < p0.width - 8; xx += 6)
+                        {
+                            var p = p0.GetPixel(xx, yy); var q = q0.GetPixel(xx, yy);
+                            float d = Mathf.Max(Mathf.Abs(p.r - q.r), Mathf.Abs(p.g - q.g), Mathf.Abs(p.b - q.b));
+                            worst = Mathf.Max(worst, d); n++;
+                            if (d > 1.5f / 255f) off++;
+                        }
+                    return (off, n, worst);
+                }
+                var noise = Diff(a, a2);
+                var withOff = Diff(a, b);
+                string t3 = $"meter off: {withOff.Off} of {withOff.N} pixels differ by over 1.5/255, the most {withOff.Worst * 255f:0.#}/255; " +
+                            $"two frames with it on: {noise.Off}, the most {noise.Worst * 255f:0.#}/255";
+                Info($"light-g5 meter off: {t3}");
+                Check("light-g5: the frame is the same with the meter off (no more pixels differ than between two frames with it on, plus 0.5%; at most 2/255)",
+                      withOff.N > 0 && withOff.Off <= noise.Off * 1.2f + withOff.N / 200 && withOff.Worst <= 2.5f / 255f, t3);
+                UnityEngine.Object.Destroy(a2);
+                UnityEngine.Object.Destroy(a); UnityEngine.Object.Destroy(b);
+            }
+            finally { LightSet("LinearDebug", 0); LightSet("SurfaceExposure", surfWas); G5Enable(true); G3Teardown(); }
+
+            // ---- 4. steady: a teleport and back, noon to night ----
+            {
+                var log = new StringBuilder();
+                bool finite = true, advancing = true;
+                int lastFrame = 0;
+                G5Read noon = null, night = null;
+                var legs = new (string Name, Spot S, float Time)[]
+                {
+                    ("village noon", IslandSpots[0], 90f), ("jungle noon", IslandSpots[3], 90f), ("village noon again", IslandSpots[0], 90f), ("village night", IslandSpots[0], 270f),
+                };
+                foreach (var leg in legs)
+                {
+                    yield return SetTimeAndWait(leg.Time);
+                    yield return MoveTo(leg.S.Stand);
+                    yield return Pin(leg.S.Eye, leg.S.Look);
+                    for (int k = 0; k < 3; k++)
+                    {
+                        yield return Frames(k == 0 ? 2 : 20);
+                        var cam = G1Cam();
+                        var r = cam ? G5Of(cam) : null;
+                        bool on = cam && G1On(cam);
+                        log.Append($"[{leg.Name} +{(k == 0 ? 2 : 2 + 20 * k)} frames, linear {on}: {r}] ");
+                        if (k > 0 && on) { finite &= r != null && r.Finite; if (r != null && r.Valid) { advancing &= r.Frame >= lastFrame; lastFrame = r.Frame; } }
+                        if (k == 2 && leg.Name == "village noon") noon = r;
+                        if (k == 2 && leg.Name == "village night") night = r;
+                    }
+                }
+                Info($"light-g5 steady: {log}");
+                Check("light-g5: through a teleport and back and noon to night every reading is finite, coverage in 0 to 1, frames advancing", finite && advancing, log.ToString());
+                Check("light-g5: the village reads darker at night than at noon", noon != null && night != null && noon.Valid && night.Valid && night.All < noon.All,
+                      $"noon {noon}; night {night}");
+            }
+
+            // ---- 5. a sea-and-sky view, the sky alone ----
+            {
+                var log = new StringBuilder();
+                yield return SetTimeAndWait(90f);
+                foreach (var (name, s, lookUp) in new[] { ("paradise, toward the sea", IslandSpots[6], false), ("village, the sky overhead", IslandSpots[0], true) })
+                {
+                    yield return MoveTo(s.Stand);
+                    yield return Pin(s.Eye, lookUp ? s.Eye + Vector3.up * 100f + Vector3.forward * 5f : s.Look);
+                    yield return Frames(30);
+                    var cam = G1Cam();
+                    G5Read r = null;
+                    if (cam) yield return G5Fresh(cam, rr => r = rr);
+                    log.Append($"[{name}: {r}] ");
+                    yield return Shot($"g5-{(lookUp ? "sky" : "sea")}");
+                }
+                Info($"light-g5 views: {log}");
+            }
+            Unpin();
+        }
+    }
+}
