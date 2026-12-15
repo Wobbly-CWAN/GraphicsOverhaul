@@ -6,7 +6,7 @@
 // wide; when the drop is thinner than that, its alpha takes the difference (coverage), so far drops don't alias or flicker.
 // Under a roof, a bridge or a tree there is nothing: the top-down height map round the camera (PrecipHeight.shader) gives
 // the highest surface, and a drop below it isn't drawn; snow fades as it lands on it. Rain splashes where it lands (pass 1):
-// rings spreading on the map's surface, each slot at a new place every cycle.
+// a crown that rises and falls, droplets on arcs and a soft ripple, each slot at a new place every cycle.
 // Lit like the forward objects: the camera's ambient probe (from above and from the side), the sun or moon, and the nearest
 // lamps, set per camera by Precip.cs after the lighting has set them; the camera's fog; soft against the scene's depth.
 Shader "Hidden/GraphicsOverhaul/Precip"
@@ -38,10 +38,14 @@ Shader "Hidden/GraphicsOverhaul/Precip"
     // The height map: xy its low corner (world x, z), z its size (m), w 1 when there is one.
     sampler2D _GOPrecipHeight;
     float4 _GOPrecipHeightBox;
-    // Splashes: xyz the box's low corner (y unused), w its size; x how long one shows (s), y its largest radius (m), z the
-    // distance they fade out by (m).
+    // Splashes: xyz the box's low corner (y unused), w its size; x how long an impact shows (s), y the ripple's largest radius
+    // (m), z the distance they fade out by (m), w how long the ripple shows (s).
     float4 _GOPrecipSplashBox;
     float4 _GOPrecipSplash;
+    // x the crown's sheets, y the most droplets per impact, z the crown's radius (m), w how long it shows (s).
+    float4 _GOPrecipSplashCrown;
+    // x and y the droplets' least and greatest launch speed (m/s), z a droplet's width (m), w the crown's height (m).
+    float4 _GOPrecipSplashDrop;
     // The wind's eddies: x their reach (m), y their rate (rad/s), z the share that's up and down, w a seed.
     float4 _GOPrecipTurb;
     // Depth of field, as a lens focused on the player: x the focus (m), y the blur circle's diameter in pixels at 1 m in front
@@ -281,8 +285,12 @@ Shader "Hidden/GraphicsOverhaul/Precip"
             ENDCG
         }
 
-        // Pass 1: rain's splashes. Each slot shows a ring for _GOPrecipSplash.x seconds every 0.6 to 1.4 s, at a new place in
-        // the box each cycle, on the height map's surface; it spreads to _GOPrecipSplash.y and fades.
+        // Pass 1: rain's splashes. A slot is one impact, at a new place in the box each cycle (every 0.6 to 1.4 s), on the
+        // height map's surface where it is flat. It is a fixed number of quads, all from hashes of the slot and the cycle
+        // (nothing is kept): quad 0 a small soft ripple on the ground, quads 1 to N a crown of sheets that rises a few cm and
+        // falls back, the rest secondary droplets (3 to the level's most per impact) on ballistic arcs p0 + v t + g t^2 / 2 that
+        // die when they are back at the surface. Crown sheets and droplets are screen-space capsules like the drops' streaks,
+        // at least 1.5 px wide (thinner: less alpha), so a far splash doesn't shimmer.
         Pass
         {
             ZWrite Off ZTest LEqual Cull Off
@@ -297,7 +305,10 @@ Shader "Hidden/GraphicsOverhaul/Precip"
             {
                 float4 pos : SV_POSITION;
                 float4 shade : COLOR0;   // rgb lit and fogged, a alpha
-                float4 uv : TEXCOORD0;   // xy across the ring's quad (-1 to 1), z age (0 to 1), w the ring's width (quad units)
+                // A capsule: x across it (pixels, signed), y along it from the tail (pixels), z its length, w its half-width.
+                // The ripple: xy across its quad (-1 to 1), z age (0 to 1), w the ring's half-width (quad units).
+                float4 uv : TEXCOORD0;
+                float ripple : TEXCOORD1;   // 1 for the ripple, 0 for a capsule
             };
 
             v2s NothingS()
@@ -307,47 +318,135 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 return o;
             }
 
+            /// One corner of a capsule from pa (tail) to pb (head), wM wide, 0 to 5 over its corners as in the drops' pass.
+            v2s Capsule(uint cid, float3 pa, float3 pb, float wM, float alpha, float3 col)
+            {
+                float4 cH = UnityWorldToClipPos(pb), cT = UnityWorldToClipPos(pa);
+                if (cH.w < 0.1 || cT.w < 0.1) return NothingS();
+                float zMid = 0.5 * (cH.w + cT.w);
+                float wPix = wM / (zMid * _GOPrecipScreen.z);
+                float wDraw = max(wPix, 1.5);
+                float core = 0.5 * wDraw;
+                float hw = core + 1.0;   // room for the soft edge
+                float2 halfPx = 0.5 * _GOPrecipScreen.xy;
+                float2 sH = cH.xy / cH.w * halfPx, sT = cT.xy / cT.w * halfPx;
+                float2 d = sH - sT;
+                float len = length(d);
+                float2 dir = len > 1e-3 ? d / len : float2(0, 1);
+                float2 perp = float2(-dir.y, dir.x);
+                bool head = cid == 1u || cid == 2u;
+                bool left = cid == 0u || cid == 1u;
+                float4 c = head ? cH : cT;
+                float2 s = (head ? sH : sT) + dir * (head ? hw : -hw) + perp * (left ? -hw : hw);
+                v2s o;
+                o.pos = float4(s / halfPx * c.w, c.z, c.w);
+                o.uv = float4(left ? -hw : hw, head ? len + hw : -hw, len, core);
+                o.ripple = 0;
+                o.shade = float4(Fogged(col, c.w), alpha * saturate(wPix / wDraw));
+                return o;
+            }
+
             v2s vertSplash(uint vid : SV_VertexID)
             {
-                uint slot = vid / 6u, corner = vid % 6u;
+                uint nCrown = (uint)_GOPrecipSplashCrown.x, nDrop = (uint)_GOPrecipSplashCrown.y;
+                uint perSlot = 1u + nCrown + nDrop;
+                uint slot = vid / (6u * perSlot), qi = (vid / 6u) % perSlot, corner = vid % 6u;
                 float3 hs = Hash3(slot * 5u + 77u);
                 float period = lerp(0.6, 1.4, hs.z);
                 float tt = _Time.y / period + hs.x * 7.0;
                 float cyc = floor(tt);
-                float life = _GOPrecipSplash.x;
                 float age = frac(tt) * period;
-                if (age > life) return NothingS();
-                float3 hc = Hash3(slot * 7919u + ((uint)cyc) * 104729u + 3u);   // this cycle's place
+                if (age > _GOPrecipSplash.x) return NothingS();
+                uint cy = (uint)cyc;
+                float3 hc = Hash3(slot * 7919u + cy * 104729u + 3u);   // this cycle's place
                 float S = _GOPrecipSplashBox.w;
                 float2 xz = _GOPrecipSplashBox.xz + frac((hc.xy * S - _GOPrecipSplashBox.xz) / S) * S;
                 float y = SurfaceAt(xz);
                 if (y < -1000) return NothingS();
-                float a01 = age / life;
-                float r = lerp(0.03, _GOPrecipSplash.y, sqrt(a01));
-                uint cid = corner < 3u ? corner : corner == 3u ? 0u : corner == 4u ? 2u : 3u;
-                float2 q = float2(cid == 0u || cid == 1u ? -1 : 1, cid == 1u || cid == 2u ? 1 : -1);
-                float3 p = float3(xz.x + q.x * r, y + 0.02, xz.y + q.y * r);
-                float4 c = UnityWorldToClipPos(p);
-                if (c.w < 0.1) return NothingS();
-                float depth = c.w;
-                float fade = saturate((_GOPrecipSplash.z - depth) / (0.3 * _GOPrecipSplash.z));
+                // Only on up-facing open ground: the map's top a few cm from here all round (an edge, a wall's foot, a car's
+                // roof edge would send droplets into the air or through the surface).
+                if (abs(SurfaceAt(xz + float2(0.15, 0)) - y) > 0.06 || abs(SurfaceAt(xz + float2(0, 0.15)) - y) > 0.06
+                    || abs(SurfaceAt(xz - float2(0.15, 0)) - y) > 0.06) return NothingS();
+                float3 base = float3(xz.x, y, xz.y);
+                float4 cc = UnityWorldToClipPos(base + float3(0, 0.05, 0));
+                if (cc.w < 0.1) return NothingS();
+                float fade = saturate((_GOPrecipSplash.z - cc.w) / (0.3 * _GOPrecipSplash.z));
                 if (fade <= 0) return NothingS();
-                // The ring at least a pixel and a half wide.
-                float rPix = r / (depth * _GOPrecipScreen.z);
-                float width = max(0.12, 1.5 / max(1e-3, rPix));
-                v2s o;
-                o.pos = c;
-                o.uv = float4(q, a01, width);
-                o.shade = float4(Fogged(Lit(float3(xz.x, y + 0.05, xz.y), false), depth), _GOPrecipLook.y * 1.6 * fade);
-                return o;
+                uint cid = corner < 3u ? corner : corner == 3u ? 0u : corner == 4u ? 2u : 3u;
+                float alpha = _GOPrecipLook.y * 1.2 * fade;
+                // One light per impact (its centre a little up), whichever quad.
+                float3 lit = Lit(base + float3(0, 0.08, 0), false);
+
+                if (qi == 0u)
+                {
+                    // The ripple: a soft ring, wide for its radius (a third of it at least), gone fast.
+                    float a01 = age / _GOPrecipSplash.w;
+                    if (a01 >= 1) return NothingS();
+                    float r = lerp(0.02, _GOPrecipSplash.y, sqrt(a01));
+                    float2 q = float2(cid == 0u || cid == 1u ? -1 : 1, cid == 1u || cid == 2u ? 1 : -1);
+                    float4 c = UnityWorldToClipPos(float3(xz.x + q.x * r, y + 0.02, xz.y + q.y * r));
+                    if (c.w < 0.1) return NothingS();
+                    float rPix = r / (c.w * _GOPrecipScreen.z);
+                    v2s o;
+                    o.pos = c;
+                    o.uv = float4(q, a01, clamp(2.0 / max(1e-3, rPix), 0.4, 1.0));
+                    o.ripple = 1;
+                    o.shade = float4(Fogged(lit, c.w), _GOPrecipLook.y * fade);
+                    return o;
+                }
+                if (qi <= nCrown)
+                {
+                    // The crown: sheets round the impact, rising and leaning out, then falling back.
+                    float a = age / _GOPrecipSplashCrown.w;
+                    if (a >= 1) return NothingS();
+                    float3 hd = Hash3(slot * 131u + cy * 7919u + qi * 17u + 9u);
+                    float phi = ((qi - 1u) + 0.8 * (hd.x - 0.5)) * 6.2832 / nCrown;
+                    float2 out2 = float2(cos(phi), sin(phi));
+                    float R = _GOPrecipSplashCrown.z * (0.4 + 0.6 * sqrt(a));
+                    float h = _GOPrecipSplashDrop.w * (0.7 + 0.6 * hd.y) * sin(3.1416 * pow(a, 0.6));
+                    float3 pa = base + float3(out2.x, 0, out2.y) * R * 0.8 + float3(0, 0.005, 0);
+                    float3 pb = base + float3(out2.x, 0, out2.y) * R + float3(0, 0.005 + h, 0);
+                    return Capsule(cid, pa, pb, 2.0 * _GOPrecipSplashDrop.z, alpha * (1 - a * a), lit);
+                }
+                // A secondary droplet: how many this impact throws is 3 to the level's most.
+                uint j = qi - 1u - nCrown;
+                float hk = Hash3(slot * 131u + cy * 7919u + 5u).x;
+                uint nk = min(nDrop, 3u + (uint)(hk * ((float)nDrop - 2.0 + 0.999)));
+                if (j >= nk) return NothingS();
+                float3 h1 = Hash3(slot * 131u + cy * 7919u + qi * 17u + 9u);
+                float3 h2 = Hash3(slot * 131u + cy * 7919u + qi * 17u + 10u);
+                float speed = lerp(_GOPrecipSplashDrop.x, _GOPrecipSplashDrop.y, h1.x);
+                float el = radians(lerp(30.0, 70.0, h1.y)), az = h1.z * 6.2832;
+                float3 v0 = speed * float3(cos(el) * cos(az), sin(el), cos(el) * sin(az));
+                float tl = 2.0 * v0.y / 9.81;   // back at the surface
+                float t = age - 0.02 * h2.x;
+                if (t < 0 || t >= tl) return NothingS();
+                float tp = max(0.0, t - 0.022);   // a shutter's time ago: the streak
+                float3 p0 = base + float3(0, 0.005, 0);
+                float3 pb = p0 + v0 * t + float3(0, -0.5 * 9.81 * t * t, 0);
+                float3 pa = p0 + v0 * tp + float3(0, -0.5 * 9.81 * tp * tp, 0);
+                pa.y = max(pa.y, y);
+                return Capsule(cid, pa, pb, _GOPrecipSplashDrop.z, alpha, lit);
             }
 
             float4 fragSplash(v2s i) : SV_Target
             {
-                float d = length(i.uv.xy);
-                float ring = saturate(1 - abs(d - 0.85) / i.uv.w);
-                float core = saturate(1 - d / 0.35) * saturate(1 - i.uv.z / 0.3);   // the drop's first spray
-                float a = i.shade.a * (1 - i.uv.z) * max(ring, 0.7 * core);
+                float a;
+                if (i.ripple > 0.5)
+                {
+                    float d = length(i.uv.xy);
+                    float ring = saturate(1 - abs(d - 0.6) / i.uv.w);
+                    ring = ring * ring * (3 - 2 * ring);
+                    float rim = saturate((1 - d) / 0.2);   // no cut at the quad's edge
+                    float f = 1 - i.uv.z;
+                    a = i.shade.a * f * f * ring * rim * 0.6;
+                }
+                else
+                {
+                    float u = i.uv.y < 0 ? i.uv.y : max(0, i.uv.y - i.uv.z);
+                    float dist = sqrt(u * u + i.uv.x * i.uv.x);
+                    a = i.shade.a * saturate(i.uv.w - dist + 0.5);
+                }
                 if (a < 1.0 / 512) discard;
                 return float4(i.shade.rgb, a);
             }

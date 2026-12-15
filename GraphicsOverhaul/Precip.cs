@@ -117,13 +117,24 @@ namespace GraphicsOverhaul
         // shorter than rain's so flakes read as flakes, not streaks.
         public float FlakeSpread = 0.8f, FlakeClumps = 0.06f, FlakeClumpSize = 2.5f, FlakeIrregular = 1f, SnowStreakTime = 1f / 200f;
         // Rain's splashes: slots in a box round the camera (at Medium; x amount x the level), each showing for SplashLife.
-        public float SplashBox = 24f, SplashLife = 0.3f, SplashRadius = 0.22f, SplashFade = 25f;
+        // An impact shows for SplashLife: a crown of sheets (CrownRadius, CrownHeight m, CrownLife s: real ones are 1 to 3 cm and
+        // 10 to 20 ms, drawn bigger and slower to read), droplets thrown out at DropSpeedMin to DropSpeedMax m/s (30 to 70 degrees
+        // up, so they fly 0.08 to 0.3 s), and a soft ripple (RippleRadius m, RippleLife s). Width of a droplet in m.
+        public float SplashBox = 24f, SplashLife = 0.35f, SplashFade = 25f;
+        public float CrownRadius = 0.045f, CrownHeight = 0.06f, CrownLife = 0.12f, RippleRadius = 0.14f, RippleLife = 0.22f;
+        public float DropSpeedMin = 0.8f, DropSpeedMax = 1.6f, DropWidth = 0.004f;
         public int SplashSlots = 3000;
+        // Quads per impact by level (Low to Ultra): the crown's sheets and the most droplets (each impact throws 3 to that many),
+        // and one for the ripple: 11, 15, 18 and 21 quads. Fewer slots at Low (QualityScale) too.
+        public static int CrownSheets(PrecipQuality q) => q == PrecipQuality.Low ? 6 : q == PrecipQuality.Medium ? 8 : q == PrecipQuality.High ? 10 : 12;
+        public static int MaxDroplets(PrecipQuality q) => q == PrecipQuality.Low ? 4 : q == PrecipQuality.Medium ? 6 : q == PrecipQuality.High ? 7 : 8;
         /// <summary>The self-test's: the amount forced (0 to 1) and the kind ("rain", "snow"), or -1 / null for the weather's.</summary>
         public float ForceAmount = -1f, ForceStorm = -1f;
         public string ForceKind = null;
         /// <summary>The self-test's: everything as now (amount, wind, fog, maps) but no drops or splashes drawn.</summary>
         public bool HideDrops = false;
+        /// <summary>The self-test's: the splashes alone not drawn.</summary>
+        public bool HideSplashes = false;
 
         private static readonly float[] GroupSpeed = { 0.82f, 0.94f, 1.06f, 1.18f };
 
@@ -513,9 +524,12 @@ namespace GraphicsOverhaul
                 var p = v.Props[0];   // the near layer's: the same light, lamps, fog and map
                 var smid = pos + ahead * (SplashBox * BoxAhead);
                 p.SetVector("_GOPrecipSplashBox", new Vector4(smid.x - 0.5f * SplashBox, 0f, smid.z - 0.5f * SplashBox, SplashBox));
-                p.SetVector("_GOPrecipSplash", new Vector4(SplashLife, SplashRadius, SplashFade, 0f));
+                p.SetVector("_GOPrecipSplash", new Vector4(SplashLife, RippleRadius, SplashFade, RippleLife));
+                int sheets = CrownSheets(_quality.Value), flung = MaxDroplets(_quality.Value);
+                p.SetVector("_GOPrecipSplashCrown", new Vector4(sheets, flung, CrownRadius, CrownLife));
+                p.SetVector("_GOPrecipSplashDrop", new Vector4(DropSpeedMin, DropSpeedMax, DropWidth, CrownHeight));
                 if (v.Drops == 0) return;   // the near layer's block wasn't filled
-                if (!HideDrops) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 1, MeshTopology.Triangles, splashes * 6, 1, p);
+                if (!HideDrops && !HideSplashes) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 1, MeshTopology.Triangles, splashes * (1 + sheets + flung) * 6, 1, p);
                 v.Splashes = splashes;
             }
         }

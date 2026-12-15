@@ -93,9 +93,9 @@ namespace GraphicsOverhaulSelfTest
         /// stopped, so nothing else moves: the museum's frames match to the pixel).</summary>
         /// <summary>The share of pixels that change with the drops hidden (time stopped). With maxDist, only pixels whose
         /// surface (a ray per 16-pixel cell) lies within maxDist m: what the camera's height map covers.</summary>
-        private IEnumerator DropsShare(Action<float> done, float maxDist = 0f)
+        private IEnumerator DropsShare(Action<float> done, float maxDist = 0f, string hideField = "HideDrops")
         {
-            var hide = _precip.GetType().GetField("HideDrops");
+            var hide = _precip.GetType().GetField(hideField);
             float ts = Time.timeScale;
             Time.timeScale = 0f;
             hide.SetValue(_precip, false);
@@ -147,6 +147,50 @@ namespace GraphicsOverhaulSelfTest
                         if (ps.name.Contains("Snow Particle") || ps.name.Contains("Light Particle") || ps.name.Contains("Heavy Rain"))
                             list.Add((ps.name, ps.emission.rateOverTimeMultiplier));
             return list;
+        }
+
+        /// <summary>The rain's splashes seen close: 2 m over the street, looking down at it. A frame with the splashes on and one
+        /// with them off (time stopped) must differ; then the frame time per level with and without them.</summary>
+        private IEnumerator SplashClose(string tag, Camera cam, Vector3 eyeWas, Vector3 lookWas, Func<string, Action<float>, IEnumerator> frame)
+        {
+            var c = cam.transform.position;
+            var fwd = cam.transform.forward; fwd.y = 0f;
+            fwd = fwd.sqrMagnitude > 0.01f ? fwd.normalized : Vector3.forward;
+            float gy = Physics.Raycast(c + Vector3.up * 5f, Vector3.down, out var gh, 60f, ~0, QueryTriggerInteraction.Ignore) ? gh.point.y : c.y - 1.7f;
+            var eye = new Vector3(c.x, gy + 2f, c.z);
+            yield return Pin(eye, eye + fwd * 2.5f + Vector3.down * 2f);
+            yield return Wait(1f);
+            var hideF = _precip.GetType().GetField("HideSplashes");
+            hideF.SetValue(_precip, false);
+            yield return Shot($"wxp-splash-{tag}-on");
+            hideF.SetValue(_precip, true);
+            yield return Wait(0.3f);
+            yield return Shot($"wxp-splash-{tag}-off");
+            hideF.SetValue(_precip, false);
+            float share = -1f;
+            yield return DropsShare(f => share = f, 0f, "HideSplashes");
+            Info($"wx-precip splashes {tag}: {share:P3} of the pixels change with the splashes hidden; {PrecipHeight(cam).Splashes} slots");
+            Check($"wx-precip: splashes {tag}: they show in the close view over the street (over 0.01% of the pixels change with them hidden)", share > 0.0001f, $"{share:P4}");
+            var q = ModConfig("Weather", "Precipitation");
+            var vs = QualitySettings.vSyncCount; var fps = Application.targetFrameRate;
+            var rows = new List<string>();
+            foreach (var level in new[] { "Low", "Medium", "High", "Ultra" })
+            {
+                q.SetSerializedValue(level);
+                yield return Wait(1f);
+                float on = 0f, off = 0f;
+                QualitySettings.vSyncCount = 0; Application.targetFrameRate = -1;
+                hideF.SetValue(_precip, false);
+                yield return frame($"splash {tag} {level} on", ms => on = ms);
+                hideF.SetValue(_precip, true);
+                yield return frame($"splash {tag} {level} off", ms => off = ms);
+                hideF.SetValue(_precip, false);
+                QualitySettings.vSyncCount = vs; Application.targetFrameRate = fps;
+                rows.Add($"{level} {on:0.00} ms with, {off:0.00} ms without ({on - off:+0.00;-0.00} ms), {PrecipHeight(cam).Splashes} slots");
+            }
+            Info($"wx-precip splash frame time {tag}: {string.Join("; ", rows)}");
+            q.SetSerializedValue("Medium");
+            yield return Pin(eyeWas, lookWas);
         }
 
         private IEnumerator WxPrecip()
@@ -251,6 +295,11 @@ namespace GraphicsOverhaulSelfTest
                 if (level == "Game" || level == "Ultra") { yield return Wait(0.5f); yield return Shot($"wxp-storm-noon-{level.ToLowerInvariant()}"); }
             }
             Info($"wx-precip frame time in the storm: {string.Join(", ", times.Select(kv => $"{kv.Key} {kv.Value:0.00} ms"))}");
+            if (!winter)
+            {
+                q.SetSerializedValue("Medium");
+                yield return SplashClose("noon", Cam(), view.Eye, view.Look, (label, done) => G13Frame(label, done));
+            }
 
             // (4) The setting at Game: nothing drawn, the game's particles back.
             q.SetSerializedValue("Game");
@@ -274,6 +323,7 @@ namespace GraphicsOverhaulSelfTest
             yield return Wait(0.5f);
             yield return Shot("wxp-storm-night-nolamps");
             gainF.SetValue(_precip, gainWas);
+            if (!winter) yield return SplashClose("night", Cam(), view.Eye, view.Look, (label, done) => G13Frame(label, done));
             yield return SetTimeAndWait(176f);
             yield return Wait(2f);
             yield return Shot("wxp-storm-dusk");
