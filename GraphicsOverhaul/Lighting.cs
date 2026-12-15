@@ -83,6 +83,12 @@ namespace GraphicsOverhaul
         public float PhysStormTransmit = 0.08f;      // a storm deck lets 8% of the clear light through as sky light (physical-values.md 3)
         public float PhysSunUnderOvercast = 0f;      // a full overcast lets no direct sun through (the cloud shadows' holes do)
         public float PhysGroundAlbedo = 0.2f;
+        public float LampLux = 20f;      // a street lamp's pool centre (lux): Portland's residential lamps measured 23.7 (physical-values.md 6)
+        public float LampRef = 0.0427f;  // the median village lamp's value at its pool centre in the shader's units (falloff mode 0; light-g8 a:
+                                         // 16 lit lamps 8.4 m up, two kinds: 0.478 at intensity 1, 0.023 to 0.043 at 0.25 to 0.33)
+        /// <summary>The lamps' scale in the linear shader now: today's LampScale, or on the physical model LampLux at LampRef,
+        /// riding this camera's exposure (Kx).</summary>
+        public float LampScaleNow => Physical && _p.Valid ? LampScale * (LampLux / Mathf.Max(1e-6f, LampRef)) * Kx / LuxPerUnit : LampScale;
         /// <summary>The light on level ground (lux): the sky, and the sun and moon through the clouds. The physical model's when
         /// it's on, else today's model's in the lookup's units x 6,400 (today's night is far brighter than a real one).</summary>
         public float GroundLux => Physical && _p.Valid ? _p.GroundLux : _groundLux;

@@ -182,7 +182,7 @@ namespace GraphicsOverhaul
         private Vector4 LightsParams() => new Vector4(Mathf.Clamp(_lighting.LampFalloff, 0, 2), (_lighting.LinearDebug & 8) != 0 ? 1f : 0f,
                                                       (_lighting.LinearDebug & 4) != 0 ? 1f : 0f, 0f);
 
-        private Vector4 Params() => new Vector4(_lighting.LampScale, _lighting.LinearDebug & 1, _lighting.WhiteLimit, _lighting.LinearIdentity ? 1f : 0f);
+        private Vector4 Params() => new Vector4(_lighting.LampScaleNow, _lighting.LinearDebug & 1, _lighting.WhiteLimit, _lighting.LinearIdentity ? 1f : 0f);
 
         /// <summary>After a camera, for whatever renders next (the camera's own encode already shut it).</summary>
         public static void Shut() => Shader.SetGlobalFloat(IdOn, 0f);
