@@ -112,6 +112,9 @@ namespace GraphicsOverhaul
         /// <summary>The screen-space GI's kernels (Ssgi.compute) and its full-resolution passes (Ssgi.shader).</summary>
         public ComputeShader SsgiCompute { get; private set; }
         public Shader SsgiShader { get; private set; }
+        /// <summary>Texel copies out of a camera's G-buffer and depth through named globals (GBufferCopy.shader), for captures
+        /// that read them back (the self-test's gi-b, the bake's G-buffer cube).</summary>
+        public Shader GBufferCopyShader { get; private set; }
 
         /// <summary>The game's own fog colour as it last set it for a camera, before the mod's fog: with the fog distance it
         /// tells the weathers apart.</summary>
@@ -196,6 +199,7 @@ namespace GraphicsOverhaul
                 else if (s.name == "Hidden/GraphicsOverhaul/Snow") SnowShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/SnowShell") SnowShellShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/Ssgi") SsgiShader = s;
+                else if (s.name == "Hidden/GraphicsOverhaul/GBufferCopy") GBufferCopyShader = s;
             }
             foreach (var c in _bundle.LoadAllAssets<ComputeShader>())
             {

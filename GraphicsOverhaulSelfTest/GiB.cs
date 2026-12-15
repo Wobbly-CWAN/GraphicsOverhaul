@@ -1,18 +1,27 @@
 // Graphics Overhaul self-test, mode gi-b: run B of the lighting strategy (strategy.md section 5), the checks the baked-GI
-// pipeline rests on. C# and Unity's built-in shaders only, plus the mod's own PrecipHeight shader for the height map. Small
+// pipeline rests on. C# and Unity's built-in shaders, plus the mod's own PrecipHeight (the height map) and GBufferCopy. Small
 // and capped: one Camera.Render() a frame for the top-down tiles (1024 squared), two 64 x 64 cube faces a frame for the probe,
 // a frame between every render, and everything changed is put back right after the render that needed it.
 //   1. T14: motion vectors on player 1's camera, copied by a command buffer and read back, still and moving.
 //   2. T8 (P1, P2, P3, P4): top-down captures of 4 tiles of 384 m (two at the village, the farm, one further west, so the
-//      terrain is at LOD 0, 1 and 2): ortho forward with neutral light (albedo), the PrecipHeight replacement (height), and a
-//      near-ortho perspective deferred camera from 50 km (RT0, RT2, depth at AfterGBuffer); LODGroups drawn at lodBias 1, 4
-//      and 8 against the ortho formula; the renderers drawn, by layer and kind, and a draft of the bake's renderer filter.
+//      terrain is at LOD 0, 1 and 2): ortho forward with neutral light (albedo), the PrecipHeight replacement (height; the
+//      real Terrain near the player draws instanced and a replacement shader can't draw it, so its texels wait on the
+//      terrain stamp and are counted apart), and a near-ortho perspective deferred camera from 50 km (RT0, RT2, and depth
+//      by three routes); LODGroups drawn at lodBias 1, 4 and 8 against the ortho formula; the renderers drawn, by layer and
+//      kind, and a draft of the bake's renderer filter.
 //   3. P5: the settle time of ProcessSceneChunkObjects, at the mode's start and after a teleport to the city.
 //   4. T11 (P11): one probe's G-buffer cube by a mod camera (deferred, 90 degrees, 64 x 64, HDR, near 0.05, far 60) in a box
-//      built at y -3000 (depth and face orientation against Physics.Raycast, normals, albedo), then on a city street.
-//   5. P12: RT3 at AfterGBuffer with the ambient zeroed holds emission only (plain walls zero, emitters lit), day and night.
-//   6. P16: the content-hash records (r7-bake.md 3.3) of the loaded chunk scenes and the extras, by day and by night.
+//      built at y -3000 (depth by four routes and face orientation against Physics.Raycast, normals, albedo), then on a
+//      city street.
+//   5. P12: RT3 (the camera target under HDR) at AfterGBuffer with the ambient zeroed holds emission only (plain walls
+//      zero, emitters lit), day and night.
+//   6. P16: the content-hash records (r7-bake.md 3.3) of the loaded chunk scenes and the extras: two day passes 5 s apart,
+//      then by night; and a kept renderer moved 25 cm must change its chunk's hash.
 //   7. P18: skipped (needs a scene change to each arcade map).
+// Copies out of a camera's buffers: a Blit of a built-in identifier that doesn't resolve at that point silently copies the
+// previous Blit's source (run gib-a: ResolvedDepth at AfterGBuffer copied RT2's red channel, GBuffer3 under HDR copied RT2).
+// So every Blit copy here follows a Blit of a sentinel (an unbound source then reads -7 or magenta), RT3 comes from the
+// camera target, and depth goes through the mod's GBufferCopy shader from a named global, set to a sentinel first.
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -43,14 +52,31 @@ namespace GraphicsOverhaulSelfTest
         private readonly List<UnityEngine.Object> _giTrash = new List<UnityEngine.Object>();
         private readonly List<CommandBuffer> _giCbs = new List<CommandBuffer>();
         private Camera _giProbe;
-        private CommandBuffer _giCbG, _giCbL;
-        private RenderTexture[,] _giFaceRt;   // [face, 0 RT0 | 1 RT2 | 2 RT3 | 3 ResolvedDepth | 4 _CameraDepthTexture]
+        private CommandBuffer _giCbG, _giCbR, _giCbL;
+        private CommandBuffer[] _giCbT;        // per face, run right after the face's render: the target's own depth
+        private RenderTexture[,] _giFaceRt;   // [face, GiCopy*]
+        private RenderTexture _giUnboundC, _giUnboundD, _giDecoy;
+        private Material _giCopyMat, _giCopyMatT;
+        private int _giDepthRoute = -1;        // the depth route the box found right, for the street
 
         private const float GiTileSize = 384f, GiGridOrigin = -1536f, GiFarY = 50000f;
         private const int GiRes = 1024, GiN = 64;
         private const float GiNear = 0.05f, GiFar = 60f;
         private const float GiDielectric = 0.220916301f;   // unity_ColorSpaceDielectricSpec.r in gamma space: RT0 = albedo x (1 - this)
         private static readonly Color GiSentinel = new Color(-7f, -7f, -7f, -7f);
+
+        // The depth routes. 0 to 2 read a built-in buffer inside the camera's render; 3 reads the depth of the camera's own
+        // target texture once the render is done. All go through GBufferCopy's pass 0 (Load from a named global).
+        private static readonly string[] GiDepthRoutes =
+            { "ResolvedDepth at AfterGBuffer", "ResolvedDepth at BeforeReflections", "_CameraDepthTexture at BeforeLighting", "the target's depth after the render" };
+        private const int GiRouteCount = 4;
+        // The probe's copies per face: RT0, RT2, RT3 (the camera target), GBuffer3 (for the record: under HDR RT3 is the
+        // camera target and this identifier shouldn't bind), then one per depth route.
+        private const int GiCopyRt0 = 0, GiCopyRt2 = 1, GiCopyRt3 = 2, GiCopyG3 = 3, GiCopyDepth0 = 4, GiCopies = GiCopyDepth0 + GiRouteCount;
+        private static readonly int GiIdCopyDepth = Shader.PropertyToID("_GOCopyDepth");
+        // The G-buffer pass's targets, as Unity leaves them at AfterGBuffer (Snow.cs draws its shells into the same).
+        private static readonly RenderTargetIdentifier[] GiGBufferMrt =
+            { BuiltinRenderTextureType.GBuffer0, BuiltinRenderTextureType.GBuffer1, BuiltinRenderTextureType.GBuffer2, BuiltinRenderTextureType.CameraTarget };
 
         // The cube's faces in Unity's order, each a LookRotation(forward, up) whose image (row 0 at the top) is the D3D cube face.
         private static readonly Vector3[] GiFaceFwd = { Vector3.right, Vector3.left, Vector3.up, Vector3.down, Vector3.forward, Vector3.back };
@@ -104,7 +130,60 @@ namespace GraphicsOverhaulSelfTest
             _giTrash.Clear();
             foreach (var s in UnityEngine.Object.FindObjectsOfType<GiSeen>(true)) if (s) UnityEngine.Object.Destroy(s);
             GiSeen.Target = null;
-            _giProbe = null; _giCbG = null; _giCbL = null; _giFaceRt = null;
+            _giProbe = null; _giCbG = null; _giCbR = null; _giCbL = null; _giCbT = null; _giFaceRt = null;
+            _giUnboundC = null; _giUnboundD = null; _giDecoy = null; _giCopyMat = null; _giCopyMatT = null;
+            _giMoving.Clear();
+        }
+
+        /// <summary>The mod's GBufferCopy shader (texel copies through named globals), or null when this build's bundle lacks it.</summary>
+        private Shader GiCopyShader()
+        {
+            var sky = ModField("_sky");
+            return sky?.GetType().GetProperty("GBufferCopyShader")?.GetValue(sky) as Shader ?? Shader.Find("Hidden/GraphicsOverhaul/GBufferCopy");
+        }
+
+        private Material GiMaterial(Shader s, string name)
+        {
+            if (!s || !s.isSupported) return null;
+            var m = new Material(s) { name = "GO gi-b " + name, hideFlags = HideFlags.HideAndDontSave };
+            _giTrash.Add(m);
+            return m;
+        }
+
+        /// <summary>A Blit of a built-in buffer, after a Blit from the sentinel: a source that doesn't bind at this point then
+        /// leaves the sentinel's value in the copy, not the previous Blit's source (run gib-a).</summary>
+        private static void GiBlitGuarded(CommandBuffer cb, RenderTargetIdentifier src, RenderTexture dst, RenderTexture sentinel, RenderTexture decoy)
+        {
+            cb.Blit(sentinel, decoy);
+            cb.Blit(src, dst);
+        }
+
+        /// <summary>The raw depth of src into dst (same size) through GBufferCopy pass 0, the named global set to the unbound
+        /// sentinel first: an identifier that doesn't bind reads -7 (or 0 if it unbinds the global).</summary>
+        private static void GiCopyDepth(CommandBuffer cb, Material mat, RenderTargetIdentifier src, RenderTexture dst, RenderTexture unbound)
+        {
+            cb.SetGlobalTexture(GiIdCopyDepth, unbound);
+            cb.SetGlobalTexture(GiIdCopyDepth, src);
+            cb.SetRenderTarget(dst);
+            cb.DrawProcedural(Matrix4x4.identity, mat, 0, MeshTopology.Triangles, 3);
+        }
+
+        /// <summary>The depth of a camera's own target texture, once its render is done (its own material: the texture is set
+        /// on the material, as a global can't name a render texture's depth).</summary>
+        private static void GiCopyTargetDepth(CommandBuffer cb, Material mat, RenderTexture target, RenderTexture dst)
+        {
+            mat.SetTexture(GiIdCopyDepth, target, RenderTextureSubElement.Depth);
+            cb.SetRenderTarget(dst);
+            cb.DrawProcedural(Matrix4x4.identity, mat, 0, MeshTopology.Triangles, 3);
+        }
+
+        /// <summary>Share of values at the sentinel (-7: the copy never ran or its source didn't bind) and at exactly 0.</summary>
+        private static (float Unwritten, float Zero) GiDepthState(float[] d)
+        {
+            if (d == null) return (1f, 0f);
+            int u = 0, z = 0;
+            foreach (var v in d) { if (v <= -6f) u++; else if (v == 0f) z++; }
+            return (u / (float)d.Length, z / (float)d.Length);
         }
 
         private RenderTexture GiRt(int w, int h, int depth, RenderTextureFormat fmt, string name)
@@ -220,11 +299,38 @@ namespace GraphicsOverhaulSelfTest
 
         private static readonly HashSet<string> GiStaticLayers = new HashSet<string> { "Terrain", "Building", "World", "WorldLarge", "Road", "MeshDisplacement", "Default", "DynamicObject" };
 
-        /// <summary>What a renderer is by its components (the first match up its parents); layers are separate.</summary>
-        private static string GiKind(Renderer r)
+        // The parts the game turns by script, whatever the time of day or the player does: WindMill's blades (WindMill.cs,
+        // every frame), TownClock's hands (TownClock.cs, from the time of day) and TelephoneBox's rotatingProp (the car keys,
+        // TelephoneBox.cs:94). Found by the components' own fields, so the static parts (tower, clock face, booth) stay in.
+        private static readonly Dictionary<Transform, string> _giMoving = new Dictionary<Transform, string>();
+        private static readonly FieldInfo GiWindBlade = HarmonyLib.AccessTools.Field(typeof(WindMill), "bladeNonPhysics");
+        private static readonly FieldInfo GiWindBody = HarmonyLib.AccessTools.Field(typeof(WindMill), "bladeRigidbody");
+        private static readonly FieldInfo[] GiClockHands = new[] { "secondHands", "minuteHands", "hoursHands" }.Select(n => HarmonyLib.AccessTools.Field(typeof(TownClock), n)).ToArray();
+        private static readonly FieldInfo GiPhoneProp = HarmonyLib.AccessTools.Field(typeof(TelephoneBox), "rotatingProp");
+        private static readonly FieldInfo GiLampLight = HarmonyLib.AccessTools.Field(typeof(LampPost), "light");
+        private static readonly FieldInfo GiLampDefault = HarmonyLib.AccessTools.Field(typeof(LampPost), "defaultLightIntensity");
+        private static readonly FieldInfo GiDynAwake = HarmonyLib.AccessTools.Field(typeof(DynamicLight), "bAwake");
+
+        private static void GiFindMoving()
         {
-            if (r is ParticleSystemRenderer || r is TrailRenderer || r is LineRenderer) return "effect";
-            for (var t = r.transform; t; t = t.parent)
+            _giMoving.Clear();
+            void Add(Transform t, string why) { if (t && !_giMoving.ContainsKey(t)) _giMoving[t] = why; }
+            foreach (var w in UnityEngine.Object.FindObjectsOfType<WindMill>(true))
+            {
+                Add(GiWindBlade?.GetValue(w) as Transform, "WindMill blade");
+                if (GiWindBody?.GetValue(w) is Rigidbody b && b) Add(b.transform, "WindMill blade");
+            }
+            foreach (var c in UnityEngine.Object.FindObjectsOfType<TownClock>(true))
+                foreach (var f in GiClockHands)
+                    if (f?.GetValue(c) is Transform[] hands) foreach (var h in hands) Add(h, "TownClock hand");
+            foreach (var p in UnityEngine.Object.FindObjectsOfType<TelephoneBox>(true)) Add(GiPhoneProp?.GetValue(p) as Transform, "TelephoneBox rotating prop");
+        }
+
+        /// <summary>Why a transform moves at run time, by the components on it and up its parents (the first match from the
+        /// object up), or null: a mover of the bake's filter (world-representation.md 1.4) or a part the game animates.</summary>
+        private static string GiMover(Transform from)
+        {
+            for (var t = from; t; t = t.parent)
             {
                 if (t.GetComponent<PlayerCharacter>()) return "character";
                 if (t.GetComponent<PlayerVehicle>()) return "vehicle";
@@ -233,20 +339,42 @@ namespace GraphicsOverhaulSelfTest
                 if (body && !body.isKinematic) return "physics body";
                 if (t.GetComponent<VanishComponent>()) return "vanish";
                 if (t.GetComponent<PlayerVisibilityRenderer>()) return "player visibility";
+                if (_giMoving.TryGetValue(t, out var why)) return "animated (" + why + ")";
+                if (t.GetComponent<Animator>()) return "animated (Animator)";
             }
+            return null;
+        }
+
+        /// <summary>What a renderer is by its components (see GiMover); layers are separate.</summary>
+        private static string GiKind(Renderer r)
+        {
+            if (r is ParticleSystemRenderer || r is TrailRenderer || r is LineRenderer) return "effect";
+            var m = GiMover(r.transform);
+            if (m != null) return m;
             if (r.gameObject.name.IndexOf("Cone", StringComparison.OrdinalIgnoreCase) >= 0) return "cone (light fake?)";
             if (r is SkinnedMeshRenderer) return "skinned";
             if (r is MeshRenderer) return "static mesh";
             return r.GetType().Name;
         }
 
-        /// <summary>Null when the draft filter keeps the renderer, else why it's dropped.</summary>
+        /// <summary>Null when the draft filter keeps the renderer, else why it's dropped. Static meshes on the static layers
+        /// only: skinned meshes follow a rig (characters, clothes), animated parts move by themselves, and both would put
+        /// a moment's pose into the capture and the hash.</summary>
         private static string GiDrop(Renderer r, out string kind)
         {
             kind = GiKind(r);
             string layer = LayerMask.LayerToName(r.gameObject.layer);
             if (!GiStaticLayers.Contains(layer)) return "layer " + (layer.Length > 0 ? layer : r.gameObject.layer.ToString());
-            return kind == "static mesh" || kind == "skinned" ? null : kind;
+            return kind == "static mesh" ? null : kind;
+        }
+
+        /// <summary>True when the renderer is part of a prop that breaks in play (DestructibleStaticProp swaps in a physics
+        /// copy and destroys itself; Fence destroys itself), so it can be gone from a later pass without any day/night cause.</summary>
+        private static bool GiBreakable(Transform from)
+        {
+            for (var t = from; t; t = t.parent)
+                if (t.GetComponent<DestructibleStaticProp>() || t.GetComponent<Fence>()) return true;
+            return false;
         }
 
         // ================================================================== P5: settle time
@@ -484,9 +612,25 @@ namespace GraphicsOverhaulSelfTest
             public float DefMs, Coverage = -1f, Land = -1f, LodChanged = -1f;
             public int[] Visible = new int[3], MatchBias = new int[3], MatchPlain = new int[3];
             public int Eligible, Full, GroupsOff, Candidates, Drawn, Building, TerrainLayer, Terrains;
+            // P1 split: the share of texels over a Terrain component, the map's coverage there (meshes on top of it only:
+            // the instanced terrain itself doesn't draw) and elsewhere; the Terrains' flags; the coverage over them with
+            // drawInstanced off for one render (village only, -1 when not tried).
+            public float TerrainShare = -1f, CovTerrain = -1f, CovOff = -1f, CovTerrainPlain = -1f;
+            public string TerrainFlags = "";
             public string DefPath;
-            public float DefGeometry = -1f, DefRt0Lost = -1f, DefDepthLost = -1f, HeightDiff = float.NaN, HeightDiffFlipped = float.NaN, HeightDiffP90 = float.NaN, AlbedoDiff = float.NaN;
+            public float DefGeometry = -1f, DefRt0Lost = -1f, DefRt2Lost = -1f, AlbedoDiff = float.NaN;
+            // P3 per depth route (GiTopRoutes): unwritten (sentinel) and zero shares, geometry, the height error's median,
+            // p90 and median read upside down; Best the route the check judges (-1: none written).
+            public float[] DzLost = new float[GiTopRoutes.Length], DzZero = new float[GiTopRoutes.Length], DzGeo = new float[GiTopRoutes.Length];
+            public float[] DzDiff = new float[GiTopRoutes.Length], DzP90 = new float[GiTopRoutes.Length], DzFlip = new float[GiTopRoutes.Length];
+            public int Best = -1;
+            public float DefDepthLost => Best >= 0 ? DzLost[Best] : 1f;
+            public float HeightDiff => Best >= 0 ? DzDiff[Best] : float.NaN;
         }
+
+        // The top-down deferred camera's depth routes (indices into GiDepthRoutes; it has no depth texture mode, so no
+        // _CameraDepthTexture route).
+        private static readonly int[] GiTopRoutes = { 0, 1, 3 };
 
         private Shader GiHeightShader()
         {
@@ -555,6 +699,7 @@ namespace GraphicsOverhaulSelfTest
             if (!cam1) { Check("gi-b T8: player 1's camera", false); yield break; }
             int mask = cam1.cullingMask;
             var hs = GiHeightShader();
+            GiFindMoving();
             var combined = new HashSet<Renderer>();
             var originals = new HashSet<Renderer>();
             foreach (var hc in UnityEngine.Object.FindObjectsOfType<WobblyHLODController>())
@@ -605,28 +750,67 @@ namespace GraphicsOverhaulSelfTest
             var dTarget = GiRt(GiRes, GiRes, 24, RenderTextureFormat.ARGBHalf, "deferred target");
             var d0 = GiRt(GiRes, GiRes, 0, RenderTextureFormat.ARGB32, "deferred RT0");
             var d2 = GiRt(GiRes, GiRes, 0, RenderTextureFormat.ARGB32, "deferred RT2");
-            var dz = GiRt(GiRes, GiRes, 0, RenderTextureFormat.RFloat, "deferred depth");
+            var dz = GiTopRoutes.Select(k => GiRt(GiRes, GiRes, 0, RenderTextureFormat.RFloat, "deferred depth, " + GiDepthRoutes[k])).ToArray();
+            var magenta = GiRt(4, 4, 0, RenderTextureFormat.ARGB32, "unbound colour sentinel (magenta)");
+            var decoy = GiRt(4, 4, 0, RenderTextureFormat.ARGB32, "decoy");
+            var unbound = GiRt(GiRes, GiRes, 0, RenderTextureFormat.RFloat, "unbound depth sentinel");
+            GiClear(magenta, Color.magenta); GiClear(unbound, GiSentinel);
+            var copyShader = GiCopyShader();
+            var copyMat = GiMaterial(copyShader, "top-down depth copy");
+            var copyMatT = GiMaterial(copyShader, "top-down target depth copy");
             dc.targetTexture = dTarget;
+            // At AfterGBuffer: RT0 and RT2 (guarded Blits), depth route 0; the G-buffer's targets put back after.
             var dcb = new CommandBuffer { name = "GO gi-b top-down G-buffer copies" };
             _giCbs.Add(dcb);
-            dcb.Blit(BuiltinRenderTextureType.GBuffer0, d0);
-            dcb.Blit(BuiltinRenderTextureType.GBuffer2, d2);
-            dcb.Blit(BuiltinRenderTextureType.ResolvedDepth, dz);
+            GiBlitGuarded(dcb, BuiltinRenderTextureType.GBuffer0, d0, magenta, decoy);
+            GiBlitGuarded(dcb, BuiltinRenderTextureType.GBuffer2, d2, magenta, decoy);
+            if (copyMat) GiCopyDepth(dcb, copyMat, BuiltinRenderTextureType.ResolvedDepth, dz[0], unbound);
+            dcb.SetRenderTarget(GiGBufferMrt, BuiltinRenderTextureType.CameraTarget);
             dc.AddCommandBuffer(CameraEvent.AfterGBuffer, dcb);
+            // At BeforeReflections: depth route 1 (where the mod's own passes read ResolvedDepth); the camera target put back.
+            var dcbR = new CommandBuffer { name = "GO gi-b top-down depth at BeforeReflections" };
+            _giCbs.Add(dcbR);
+            if (copyMat) GiCopyDepth(dcbR, copyMat, BuiltinRenderTextureType.ResolvedDepth, dz[1], unbound);
+            dcbR.SetRenderTarget(BuiltinRenderTextureType.CameraTarget, BuiltinRenderTextureType.CameraTarget);
+            dc.AddCommandBuffer(CameraEvent.BeforeReflections, dcbR);
+            // After the render: the target's own depth (route 3), run by GiOneTile right after the render.
+            CommandBuffer dcbT = null;
+            if (copyMatT)
+            {
+                dcbT = new CommandBuffer { name = "GO gi-b top-down target depth" };
+                _giCbs.Add(dcbT);
+                GiCopyTargetDepth(dcbT, copyMatT, dTarget, dz[2]);
+            }
+            Info($"gi-b T8: the near-ortho deferred camera's depth by {string.Join(", ", GiTopRoutes.Select(k => GiDepthRoutes[k]))}; " +
+                 (copyMat ? "through the mod's GBufferCopy shader" : "the mod's GBufferCopy shader is missing from this build's bundle (rebuild Shaders/Built): no depth routes"));
 
             var results = new List<GiTileResult>();
             foreach (var t in GiTiles)
             {
                 GiTileResult r = null;
-                yield return Guard($"gi-b T8 tile {t.Name}", GiOneTile(t, oc, dc, albedo, height, d0, d2, dz, mask, hs, combined, originals, x => r = x), 140f);
+                yield return Guard($"gi-b T8 tile {t.Name}", GiOneTile(t, oc, dc, albedo, height, d0, d2, dz, dcbT, mask, hs, combined, originals, x => r = x), 140f);
                 if (r != null) results.Add(r);
                 yield return null;
             }
 
             var v = results.FirstOrDefault(r => r.Name == "village");
-            Check("gi-b T8/P1: every tile renders top-down (forward and the height pass), CPU ms logged, and the village's height map covers 99% of its texels",
-                  results.Count == GiTiles.Length && v != null && (!hs || v.Coverage >= 0.99f),
-                  string.Join("; ", results.Select(r => $"{r.Name}: forward {r.FwdMs[1]:0.0} ms, height {r.HeightMs[1]:0.0} ms, deferred {r.DefMs:0.0} ms, coverage {r.Coverage:P1}, land {r.Land:P1}")));
+            // P1, split: the meshes (every texel away from the Terrain components) and the terrain (the texels over them).
+            var offTiles = results.Where(r => r.TerrainShare >= 0f && r.TerrainShare < 0.99f).ToList();
+            Check("gi-b T8/P1: every tile renders top-down (forward and the height pass), CPU ms logged, and away from the Terrain components (meshes only, " +
+                  "terrain LOD 1 and 2 included) every tile's height map covers 99% of its texels",
+                  results.Count == GiTiles.Length && (!hs || (offTiles.Count > 0 && offTiles.All(r => r.CovOff >= 0.99f))),
+                  string.Join("; ", results.Select(r => $"{r.Name}: forward {r.FwdMs[1]:0.0} ms, height {r.HeightMs[1]:0.0} ms, deferred {r.DefMs:0.0} ms, " +
+                                                        $"{(1f - r.TerrainShare):P1} of the texels away from Terrain components, covered {(r.TerrainShare >= 0.999f ? "(none there)" : r.CovOff.ToString("P1"))}; " +
+                                                        $"land {r.Land:P1}")));
+            var onTiles = results.Where(r => r.TerrainShare > 0.01f).ToList();
+            string gap = string.Join("; ", onTiles.Select(r => $"{r.Name}: {r.TerrainShare:P1} of the texels over {r.Terrains} Terrain ({r.TerrainFlags}), " +
+                                                               $"covered by meshes on top {r.CovTerrain:P1}, so {(1f - r.CovTerrain) * r.TerrainShare:P1} of the tile waits on the stamp" +
+                                                               (r.CovTerrainPlain >= 0f ? $"; with drawInstanced off for one render, covered {r.CovTerrainPlain:P1}" : "")));
+            Info($"gi-b T8/P1 terrain: {(onTiles.Count == 0 ? "no tile over a Terrain component" : gap)}");
+            if (hs && onTiles.Count > 0)
+                Skip("gi-b T8/P1 terrain: the height map covers the texels over the Terrain components (the real terrain near players, LOD 0)",
+                     "waiting on the terrain stamp from the heightmap, designed, not built: the terrain draws instanced (WobblyTerrain.cs:442) and a replacement " +
+                     $"shader can't draw it; uncovered now {string.Join(", ", onTiles.Select(r => $"{r.Name} {(1f - r.CovTerrain) * r.TerrainShare:P1}"))} of the tile (gi-b T8/P1 terrain line)");
             Check("gi-b T8/P1: the village tile draws buildings (Building layer) and terrain-layer meshes",
                   v != null && v.Building > 0 && v.TerrainLayer > 0, v == null ? "no village tile" : $"Building {v.Building}, Terrain layer {v.TerrainLayer}, Terrain components over it {v.Terrains}");
             var lodTiles = results.Where(r => r.Eligible >= 10).ToList();
@@ -642,15 +826,20 @@ namespace GraphicsOverhaulSelfTest
                   string.Join("; ", fitTiles.Select(r => $"{r.Name} with {string.Join("/", r.MatchBias)} without {string.Join("/", r.MatchPlain)} of {r.Full}")));
             Check("gi-b T8/P4: the village tile's render was censused (over 100 renderers drawn; the lists are in the log)", v != null && v.Drawn > 100,
                   v == null ? "no village tile" : $"{v.Drawn} drawn of {v.Candidates} candidates");
-            Check("gi-b T8/P3: a near-ortho perspective camera 50 km up renders deferred, its AfterGBuffer copies hold the village tile (RT0 and depth written, geometry on half the texels), " +
-                  "and its depth gives the height map's heights the same way up (median within 1 m)",
-                  v != null && v.DefPath == "DeferredShading" && v.DefRt0Lost < 0.01f && v.DefDepthLost < 0.01f && v.DefGeometry >= 0.5f && v.HeightDiff <= 1f,
-                  string.Join("; ", results.Select(r => $"{r.Name}: path {r.DefPath}, RT0 unwritten {r.DefRt0Lost:P1}, depth unwritten {r.DefDepthLost:P1}, geometry {r.DefGeometry:P1}, " +
-                                                        $"height against the map: median {r.HeightDiff:0.00} m (p90 {r.HeightDiffP90:0.00}), upside down {r.HeightDiffFlipped:0.00} m; forward albedo against RT0 {r.AlbedoDiff:0.000}")));
+            // P3: judged on the route whose heights fit best (the log has every route); the bake reads depth the same way.
+            string Routes(GiTileResult r) => string.Join(", ", Enumerable.Range(0, GiTopRoutes.Length).Select(k =>
+                $"{GiDepthRoutes[GiTopRoutes[k]]}: unwritten {r.DzLost[k]:P1}, median {r.DzDiff[k]:0.00} m (p90 {r.DzP90[k]:0.00}, upside down {r.DzFlip[k]:0.00})"));
+            Check("gi-b T8/P3: a near-ortho perspective camera 50 km up renders deferred, its G-buffer copies hold the village tile (RT0 and RT2 copied, depth " +
+                  "written by one route or more, geometry on half the texels), and that depth gives the height map's heights the same way up (median within 1 m)",
+                  v != null && v.DefPath == "DeferredShading" && v.DefRt0Lost < 0.01f && v.DefRt2Lost < 0.01f && v.Best >= 0 && v.DefDepthLost < 0.01f && v.DefGeometry >= 0.5f && v.HeightDiff <= 1f,
+                  string.Join("; ", results.Select(r => $"{r.Name}: path {r.DefPath}, RT0 unwritten {r.DefRt0Lost:P1}, RT2 unwritten {r.DefRt2Lost:P1}; " +
+                                                        $"best depth route {(r.Best >= 0 ? GiDepthRoutes[GiTopRoutes[r.Best]] : "none")}, geometry {r.DefGeometry:P1}; " +
+                                                        $"height against the map by route: {Routes(r)}; forward albedo against RT0 {r.AlbedoDiff:0.000}")));
         }
 
         private IEnumerator GiOneTile((string Name, int Ix, int Iz) t, Camera oc, Camera dc, RenderTexture albedo, RenderTexture height, RenderTexture d0, RenderTexture d2,
-                                      RenderTexture dz, int mask, Shader hs, HashSet<Renderer> combined, HashSet<Renderer> originals, Action<GiTileResult> done)
+                                      RenderTexture[] dz, CommandBuffer dzAfter, int mask, Shader hs, HashSet<Renderer> combined, HashSet<Renderer> originals,
+                                      Action<GiTileResult> done)
         {
             var res = new GiTileResult { Name = t.Name };
             float x0 = GiGridOrigin + t.Ix * GiTileSize, z0 = GiGridOrigin + t.Iz * GiTileSize;
@@ -658,7 +847,20 @@ namespace GraphicsOverhaulSelfTest
             var rect = new Rect(x0, z0, GiTileSize, GiTileSize);
             oc.transform.SetPositionAndRotation(new Vector3(cx, 1000f, cz), Quaternion.Euler(90f, 0f, 0f));
             dc.transform.SetPositionAndRotation(new Vector3(cx, GiFarY, cz), Quaternion.Euler(90f, 0f, 0f));
-            res.Terrains = Terrain.activeTerrains.Count(tr => tr && tr.terrainData && new Rect(tr.GetPosition().x, tr.GetPosition().z, tr.terrainData.size.x, tr.terrainData.size.z).Overlaps(rect));
+            var terrains = Terrain.activeTerrains.Where(tr => tr && tr.terrainData && new Rect(tr.GetPosition().x, tr.GetPosition().z, tr.terrainData.size.x, tr.terrainData.size.z).Overlaps(rect)).ToList();
+            res.Terrains = terrains.Count;
+            res.TerrainFlags = string.Join(", ", terrains.Select(tr => $"'{tr.name}' drawInstanced {tr.drawInstanced}, drawHeightmap {tr.drawHeightmap}"));
+            // The texels over a Terrain component's rectangle (row 0 the tile's south edge, as the readback stores the camera's
+            // image: its up is +z). The tiles here lie wholly inside one 500 m Terrain or outside all, so this doesn't hang on it.
+            int n = GiRes, nn = n * n;
+            var onTerrain = new bool[nn];
+            foreach (var tr in terrains)
+            {
+                var tp = tr.GetPosition(); var ts = tr.terrainData.size;
+                int xa = Mathf.Clamp(Mathf.FloorToInt((tp.x - x0) / GiTileSize * n), 0, n), xb = Mathf.Clamp(Mathf.CeilToInt((tp.x + ts.x - x0) / GiTileSize * n), 0, n);
+                int ya = Mathf.Clamp(Mathf.FloorToInt((tp.z - z0) / GiTileSize * n), 0, n), yb = Mathf.Clamp(Mathf.CeilToInt((tp.z + ts.z - z0) / GiTileSize * n), 0, n);
+                for (int y = ya; y < yb; y++) for (int x = xa; x < xb; x++) onTerrain[y * n + x] = true;
+            }
 
             // The census: every renderer that could be drawn here carries a GiSeen for this tile's renders.
             var cands = new List<Renderer>();
@@ -676,7 +878,6 @@ namespace GraphicsOverhaulSelfTest
             var seen = new HashSet<Renderer>[3];
             var heights = new float[3][];
             Color32[] fwd = null, g0 = null, g2 = null;
-            float[] gz = null;
             try
             {
                 foreach (var r in cands)
@@ -712,26 +913,63 @@ namespace GraphicsOverhaulSelfTest
                 GiSeen.Target = null;
                 foreach (var s in added) if (s) UnityEngine.Object.Destroy(s);
             }
-            // The deferred near-ortho capture at Ultra's lodBias 4: RT0 and RT2 cleared to magenta, depth to the sentinel, first.
-            GiClear(d0, Color.magenta); GiClear(d2, Color.magenta); GiClear(dz, GiSentinel);
+            // The terrain gap's cause, tried once at the village: the same height render with the Terrains drawn the classic way
+            // (drawInstanced off for one frame and one render, put back right after; the game sets it on at load).
+            float[] hPlain = null;
+            var inst = terrains.Where(tr => tr.drawInstanced).ToList();
+            if (hs && height && t.Name == "village" && inst.Count > 0)
+            {
+                bool back = false;
+                void Undo() { if (back) return; back = true; foreach (var tr in inst) if (tr) tr.drawInstanced = true; }
+                _restore.Add(Undo);
+                try
+                {
+                    foreach (var tr in inst) tr.drawInstanced = false;
+                    yield return null;
+                    oc.targetTexture = height;
+                    GiRenderTop(oc, 4f, false, hs);
+                    oc.targetTexture = null;
+                }
+                finally { Undo(); }
+                yield return GiReadF(height, a => hPlain = a);
+                yield return null;
+            }
+            // The deferred near-ortho capture at Ultra's lodBias 4: RT0 and RT2 cleared to magenta, each depth route to the
+            // sentinel, first; the target's own depth copied right after the render.
+            GiClear(d0, Color.magenta); GiClear(d2, Color.magenta);
+            foreach (var z in dz) GiClear(z, GiSentinel);
             res.DefMs = GiRenderTop(dc, 4f, false, null);
+            if (dzAfter != null) Graphics.ExecuteCommandBuffer(dzAfter);
             res.DefPath = dc.actualRenderingPath.ToString();
-            yield return GiReadBatch(new List<(RenderTexture Rt, TextureFormat Fmt, Action<AsyncGPUReadbackRequest, bool> Take)>
+            var gzs = new float[dz.Length][];
+            var jobs = new List<(RenderTexture Rt, TextureFormat Fmt, Action<AsyncGPUReadbackRequest, bool> Take)>
             {
                 (d0, TextureFormat.RGBA32, (r, ok) => g0 = ok ? r.GetData<Color32>().ToArray() : null),
                 (d2, TextureFormat.RGBA32, (r, ok) => g2 = ok ? r.GetData<Color32>().ToArray() : null),
-                GiJobF(dz, a => gz = a),
-            });
+            };
+            for (int k = 0; k < dz.Length; k++) { int kk = k; jobs.Add(GiJobF(dz[k], a => gzs[kk] = a)); }
+            yield return GiReadBatch(jobs);
 
-            int n = GiRes, nn = n * n;
             float H(float[] a, int i) => a == null || a[i] < 1f ? float.NaN : a[i] - 20000f;   // the map stores height + 20000, 0 = nothing
-            // P1: coverage and land.
+            // P1: coverage and land, over the Terrain components and away from them.
             var h4 = heights[1];
             if (h4 != null)
             {
-                int cov = 0, land = 0;
-                for (int i = 0; i < nn; i++) { float hv = H(h4, i); if (float.IsNaN(hv)) continue; cov++; if (hv > 1f) land++; }
+                int cov = 0, land = 0, on = 0, covOn = 0, covOnPlain = 0;
+                for (int i = 0; i < nn; i++)
+                {
+                    if (onTerrain[i]) { on++; if (hPlain != null && !float.IsNaN(H(hPlain, i))) covOnPlain++; }
+                    float hv = H(h4, i);
+                    if (float.IsNaN(hv)) continue;
+                    cov++;
+                    if (hv > 1f) land++;
+                    if (onTerrain[i]) covOn++;
+                }
                 res.Coverage = cov / (float)nn; res.Land = land / (float)nn;
+                res.TerrainShare = on / (float)nn;
+                res.CovTerrain = on > 0 ? covOn / (float)on : -1f;
+                res.CovOff = on < nn ? (cov - covOn) / (float)(nn - on) : -1f;
+                if (hPlain != null && on > 0) res.CovTerrainPlain = covOnPlain / (float)on;
             }
             // P2: the height map at lodBias 1 against 8.
             if (heights[0] != null && heights[2] != null)
@@ -782,28 +1020,40 @@ namespace GraphicsOverhaulSelfTest
             }
             string Hist(int k) => $"none {hist[k, 0]}, LOD0 {hist[k, 1]}, LOD1 {hist[k, 2]}, LOD2 {hist[k, 3]}, LOD3 {hist[k, 4]}, more {hist[k, 5]}";
 
-            // P3: the deferred capture against the forward maps.
-            int nGeo = 0, lost0 = 0, lostZ = 0;
-            float[] dh = new float[nn];
+            // P3: the deferred capture against the forward maps, per depth route. The eye depth (reversed Z: 1 at near, 0 at
+            // far) is the distance down from the camera, so the height is GiFarY minus it; at near 49,300 and far 50,200 a
+            // 24-bit depth resolves well under a millimetre.
+            int lost0 = 0, lost2 = 0;
             for (int i = 0; i < nn; i++)
             {
-                dh[i] = float.NaN;
                 if (g0 != null && g0[i].r == 255 && g0[i].g == 0 && g0[i].b == 255) lost0++;
-                if (gz == null) continue;
-                float raw = gz[i];
-                if (raw <= -6f) { lostZ++; continue; }
-                float z = GiEyeDepth(raw, dc.nearClipPlane, dc.farClipPlane);
-                if (z >= dc.farClipPlane - 1f) continue;
-                dh[i] = GiFarY - z;
-                nGeo++;
+                if (g2 != null && g2[i].r == 255 && g2[i].g == 0 && g2[i].b == 255) lost2++;
             }
-            res.DefGeometry = gz == null ? -1f : nGeo / (float)nn;
             res.DefRt0Lost = g0 == null ? 1f : lost0 / (float)nn;
-            res.DefDepthLost = gz == null ? 1f : lostZ / (float)nn;
-            if (h4 != null && gz != null)
+            res.DefRt2Lost = g2 == null ? 1f : lost2 / (float)nn;
+            float[] bestDh = null;
+            for (int k = 0; k < dz.Length; k++)
             {
+                var gz = gzs[k];
+                var st = GiDepthState(gz);
+                res.DzLost[k] = st.Unwritten; res.DzZero[k] = st.Zero;
+                res.DzDiff[k] = res.DzP90[k] = res.DzFlip[k] = float.NaN;
+                if (gz == null) continue;
+                int nGeo = 0;
+                var dh = new float[nn];
+                for (int i = 0; i < nn; i++)
+                {
+                    dh[i] = float.NaN;
+                    float raw = gz[i];
+                    if (raw <= -6f) continue;
+                    float z = GiEyeDepth(raw, dc.nearClipPlane, dc.farClipPlane);
+                    if (z >= dc.farClipPlane - 1f) continue;
+                    dh[i] = GiFarY - z;
+                    nGeo++;
+                }
+                res.DzGeo[k] = nGeo / (float)nn;
+                if (h4 == null) continue;
                 var direct = new List<float>(); var flipped = new List<float>();
-                double ad = 0; int an = 0;
                 for (int y = 0; y < n; y += 2)
                     for (int x = 0; x < n; x += 2)
                     {
@@ -812,15 +1062,24 @@ namespace GraphicsOverhaulSelfTest
                         if (float.IsNaN(hm)) continue;
                         if (!float.IsNaN(dh[i])) direct.Add(Mathf.Abs(dh[i] - hm));
                         if (!float.IsNaN(dh[j])) flipped.Add(Mathf.Abs(dh[j] - hm));
-                        if (!float.IsNaN(dh[i]) && fwd != null && g0 != null)
-                        {
-                            ad += (Mathf.Abs(fwd[i].r - g0[i].r) + Mathf.Abs(fwd[i].g - g0[i].g) + Mathf.Abs(fwd[i].b - g0[i].b)) / (3.0 * 255.0);
-                            an++;
-                        }
                     }
                 var sd = GiStats(direct);
-                res.HeightDiff = sd.Median; res.HeightDiffP90 = sd.P90;
-                res.HeightDiffFlipped = GiStats(flipped).Median;
+                res.DzDiff[k] = sd.Median; res.DzP90[k] = sd.P90;
+                res.DzFlip[k] = GiStats(flipped).Median;
+                if (st.Unwritten < 0.01f && sd.N > 0 && (res.Best < 0 || !(res.DzDiff[res.Best] <= sd.Median))) { res.Best = k; bestDh = dh; }
+            }
+            res.DefGeometry = res.Best >= 0 ? res.DzGeo[res.Best] : -1f;
+            if (bestDh != null && fwd != null && g0 != null)
+            {
+                double ad = 0; int an = 0;
+                for (int y = 0; y < n; y += 2)
+                    for (int x = 0; x < n; x += 2)
+                    {
+                        int i = y * n + x;
+                        if (float.IsNaN(bestDh[i]) || (h4 != null && float.IsNaN(H(h4, i)))) continue;
+                        ad += (Mathf.Abs(fwd[i].r - g0[i].r) + Mathf.Abs(fwd[i].g - g0[i].g) + Mathf.Abs(fwd[i].b - g0[i].b)) / (3.0 * 255.0);
+                        an++;
+                    }
                 res.AlbedoDiff = an > 0 ? (float)(ad / an) : float.NaN;
             }
 
@@ -845,17 +1104,27 @@ namespace GraphicsOverhaulSelfTest
             var chrLayers = new HashSet<string> { "Ragdoll", "OnlyRagdoll", "Player1", "Player2", "Player3", "Player4" };
             Info($"gi-b T8 {t.Name} ({x0:0},{z0:0} to {x0 + GiTileSize:0},{z0 + GiTileSize:0}): CPU ms forward at lodBias 1/4/8 {string.Join("/", res.FwdMs.Select(m => m.ToString("0.0")))}, " +
                  $"height {string.Join("/", res.HeightMs.Select(m => m.ToString("0.0")))}, deferred near-ortho {res.DefMs:0.0} ({res.DefPath}); height map coverage {res.Coverage:P1}, land (above 1 m) {res.Land:P1}; " +
-                 $"Terrain components over it {res.Terrains}; texels changed between lodBias 1 and 8 (over 0.5 m) {res.LodChanged:P2}");
+                 $"Terrain components over it {res.Terrains}{(res.Terrains > 0 ? $" ({res.TerrainFlags})" : "")}; texels changed between lodBias 1 and 8 (over 0.5 m) {res.LodChanged:P2}");
+            Info($"gi-b T8 {t.Name} P1 coverage: {res.TerrainShare:P1} of the texels over a Terrain component, covered {(res.CovTerrain >= 0f ? res.CovTerrain.ToString("P1") : "-")} there " +
+                 $"(meshes on top: roads, buildings; the instanced terrain itself draws nothing under the replacement shader); away from them {(res.CovOff >= 0f ? res.CovOff.ToString("P1") : "- (no such texels)")}" +
+                 (res.CovTerrainPlain >= 0f ? $"; with drawInstanced off for one render the Terrain texels are covered {res.CovTerrainPlain:P1}" : ""));
             Info($"gi-b T8 {t.Name} P2: {res.Eligible} LODGroups inside ({res.Full} with every level drawable; {res.GroupsOff} disabled, HLOD combined showing); drawn LOD at lodBias 1: {Hist(0)}; 4: {Hist(1)}; 8: {Hist(2)}; " +
                  $"of the {res.Full}, the formula with lodBias predicts {string.Join("/", res.MatchBias)}, without {string.Join("/", res.MatchPlain)}" + (misses.Count > 0 ? $"; neither: {string.Join("; ", misses)}" : ""));
-            Info($"gi-b T8 {t.Name} P3: deferred path {res.DefPath}, geometry {res.DefGeometry:P1}, RT0 unwritten {res.DefRt0Lost:P2}, depth unwritten {res.DefDepthLost:P2}; height from its depth against the map: " +
-                 $"median {res.HeightDiff:0.00} m, p90 {res.HeightDiffP90:0.00} m, read upside down {res.HeightDiffFlipped:0.00} m; mean |forward neutral albedo - RT0| {res.AlbedoDiff:0.000}");
+            Info($"gi-b T8 {t.Name} P3: deferred path {res.DefPath}, RT0 unwritten {res.DefRt0Lost:P2}, RT2 unwritten {res.DefRt2Lost:P2} (magenta: the Blit's source didn't bind); " +
+                 "height from the depth against the map (where the map has one), by route: " +
+                 string.Join("; ", Enumerable.Range(0, dz.Length).Select(k => $"{GiDepthRoutes[GiTopRoutes[k]]}: unwritten {res.DzLost[k]:P1} (the identifier didn't bind), zero {res.DzZero[k]:P1}, " +
+                                                                              $"geometry {res.DzGeo[k]:P1}, median {res.DzDiff[k]:0.00} m, p90 {res.DzP90[k]:0.00} m, upside down {res.DzFlip[k]:0.00} m")) +
+                 $"; best {(res.Best >= 0 ? GiDepthRoutes[GiTopRoutes[res.Best]] : "none")}; mean |forward neutral albedo - RT0| there {res.AlbedoDiff:0.000}");
             Info($"gi-b T8 {t.Name} P4: drawn {drawn.Count} of {cands.Count} candidates; by layer: {Tally(cls.Select(c => c.Layer))}; by kind: {Tally(cls.Select(c => c.Kind))}; " +
                  $"HLOD combined {cls.Count(c => combined.Contains(c.R))}, HLOD originals {cls.Count(c => originals.Contains(c.R))}");
             Info($"gi-b T8 {t.Name} P4 vehicles (component or layer) {Listing(cls.Where(c => c.Kind == "vehicle" || vehLayers.Contains(c.Layer)))}");
             Info($"gi-b T8 {t.Name} P4 characters (component or layer) {Listing(cls.Where(c => c.Kind == "character" || chrLayers.Contains(c.Layer)))}");
             Info($"gi-b T8 {t.Name} P4 physics props (DynamicObject, WorldDynamicObject or a moving Rigidbody) {Listing(cls.Where(c => c.Kind == "dynamic object" || c.Kind == "physics body"), 15)}");
             Info($"gi-b T8 {t.Name} P4 other movers and fakes: vanish, player-visibility (telephone-box interiors), cones, effects, skinned {Listing(cls.Where(c => c.Kind == "vanish" || c.Kind == "player visibility" || c.Kind.StartsWith("cone") || c.Kind == "effect" || c.Kind == "skinned"), 12)}");
+            var animated = cls.Where(c => c.Kind.StartsWith("animated")).ToList();
+            Info($"gi-b T8 {t.Name} P4 animated parts (WindMill blades, TownClock hands, TelephoneBox props, under an Animator), {animated.Count} by kind and name: " +
+                 string.Join(", ", animated.GroupBy(c => $"{c.Kind} '{Regex.Replace(c.R.gameObject.name, @"[\s_]*(\(\d+\)|\d+)$", "")}'")
+                     .OrderByDescending(g => g.Max(c => c.R.bounds.size.magnitude)).Take(15).Select(g => $"{g.Key} {g.Count()} (largest {g.Max(c => c.R.bounds.size.magnitude):0.0} m)")));
             var dynStatic = cls.Where(c => c.Layer == "DynamicObject" && c.Kind == "static mesh").ToList();
             Info($"gi-b T8 {t.Name} P4 static meshes on the DynamicObject layer (combines to add back), {dynStatic.Count} by name: " +
                  string.Join(", ", dynStatic.GroupBy(c => Regex.Replace(c.R.gameObject.name, @"[\s_]*(\(\d+\)|\d+)$", ""))
@@ -889,6 +1158,24 @@ namespace GraphicsOverhaulSelfTest
             }
             if (g0 != null) SavePng(file + "-rt0-deferred", n, n, g0.Select(c => new Color32(c.r, c.g, c.b, 255)).ToArray());
             if (g2 != null && t.Name == "village") SavePng(file + "-rt2-deferred", n, n, g2.Select(c => new Color32(c.r, c.g, c.b, 255)).ToArray());
+            if (hPlain != null)
+                SavePng(file + "-height-terrain-not-instanced", n, n, Enumerable.Range(0, nn).Select(i =>
+                {
+                    float hv = H(hPlain, i);
+                    return float.IsNaN(hv) ? new Color32(255, 0, 255, 255) : (Color32)new Color(Mathf.Clamp01((hv + 20f) / 500f), Mathf.Clamp01((hv + 20f) / 500f), Mathf.Clamp01((hv + 20f) / 500f), 1f);
+                }).ToArray());
+            if (res.Best >= 0 && gzs[res.Best] != null)
+            {
+                // The best route's heights, on the map's scale (magenta: no geometry), to set beside the height map.
+                var gz = gzs[res.Best];
+                SavePng(file + "-height-from-deferred-depth", n, n, gz.Select(raw =>
+                {
+                    float z = raw <= -6f ? float.PositiveInfinity : GiEyeDepth(raw, dc.nearClipPlane, dc.farClipPlane);
+                    if (z >= dc.farClipPlane - 1f) return new Color32(255, 0, 255, 255);
+                    float g = Mathf.Clamp01((GiFarY - z + 20f) / 500f);
+                    return (Color32)new Color(g, g, g, 1f);
+                }).ToArray());
+            }
             done(res);
         }
 
@@ -902,12 +1189,16 @@ namespace GraphicsOverhaulSelfTest
 
         // ================================================================== P16: the hash's inputs
 
-        private sealed class GiRec { public string Rb, Mb; public bool Kept; }
+        /// <summary>One record: the text hashed two ways (Renderer.bounds, mesh bounds through the transform), whether the
+        /// draft filter keeps it and why not, the object it came from (to tell, later, whether it's been destroyed) and
+        /// whether it's part of a prop that breaks in play.</summary>
+        private sealed class GiRec { public string Rb, Mb, Drop; public bool Kept, Breakable; public Component Obj; }
 
         private sealed class GiSnap
         {
             public readonly Dictionary<string, List<GiRec>> Chunks = new Dictionary<string, List<GiRec>>();
             public readonly Dictionary<string, List<GiRec>> Extras = new Dictionary<string, List<GiRec>>();
+            public readonly Dictionary<string, Scene> Scenes = new Dictionary<string, Scene>();
             public string Holiday;
         }
 
@@ -923,10 +1214,27 @@ namespace GraphicsOverhaulSelfTest
             return b;
         }
 
+        /// <summary>A light's intensity as authored, whatever the time of day the scene loaded at: LampPost fades its light
+        /// up from 0 at night (LampPost.cs FadeLight) and DynamicLight re-reads the light's value whenever the chunk manager
+        /// enables it, so the light's current value isn't stable, nor is DynamicLight's before its Awake (0 for a lamp that
+        /// never lit). So: the LampPost's defaultLightIntensity (read in its Awake, before any fade), else DynamicLight's
+        /// actualIntensity once it's awake (read in its Awake), else the light's own (a light that never woke is untouched).</summary>
+        private static (float Value, string From) GiAuthoredIntensity(Light l)
+        {
+            for (var t = l.transform; t; t = t.parent)
+            {
+                var lp = t.GetComponent<LampPost>();
+                if (lp && GiLampLight?.GetValue(lp) as Light == l && GiLampDefault?.GetValue(lp) is float d && d > 0f) return (d, "LampPost");
+            }
+            var dl = l.GetComponent<DynamicLight>();
+            if (dl && GiDynAwake?.GetValue(dl) is bool awake && awake && GiDynActual?.GetValue(dl) is float a) return (a, "DynamicLight");
+            return (l.intensity, "light");
+        }
+
         /// <summary>r7-bake.md 3.3's records for one scene, active or not: per renderer the path, name, mesh name, vertex and
         /// sub-mesh counts and layer, with its bounds rounded to 5 cm two ways (Renderer.bounds, and the mesh's own bounds through
         /// the transform, which doesn't depend on the object being active); per light its path, type, range, spot angle, colour,
-        /// intensity (DynamicLight's own value when there is one) and position.</summary>
+        /// authored intensity (GiAuthoredIntensity) and position. A light on a mover (GiMover) is left out as its renderers are.</summary>
         private static List<GiRec> GiRecords(Scene sc)
         {
             var list = new List<GiRec>();
@@ -951,24 +1259,24 @@ namespace GraphicsOverhaulSelfTest
                     }
                     else local = r.localBounds;
                     string head = $"R|{GiPath(r.transform)}|{r.gameObject.name}|{mesh}|{vc}|{smc}|{r.gameObject.layer}";
+                    string drop = GiDrop(r, out _);
                     list.Add(new GiRec
                     {
                         Rb = head + "|" + GiR5(r.bounds),
                         Mb = head + "|" + (local.HasValue ? GiR5(GiWorldAabb(local.Value, r.transform.localToWorldMatrix)) : "-"),
-                        Kept = GiDrop(r, out _) == null,
+                        Kept = drop == null, Drop = drop, Obj = r, Breakable = GiBreakable(r.transform),
                     });
                 }
                 foreach (var l in root.GetComponentsInChildren<Light>(true))
                 {
                     if (!l) continue;
-                    float inten = l.intensity;
-                    var dl = l.GetComponent<DynamicLight>();
-                    if (dl && GiDynActual != null) inten = (float)GiDynActual.GetValue(dl);
+                    var inten = GiAuthoredIntensity(l);
                     var c = l.color; var p = l.transform.position;
                     string rec = $"L|{GiPath(l.transform)}|{l.type}|{Mathf.RoundToInt(l.range * 20f)}|{Mathf.RoundToInt(l.spotAngle * 10f)}|" +
-                                 $"{Mathf.RoundToInt(c.r * 255f)},{Mathf.RoundToInt(c.g * 255f)},{Mathf.RoundToInt(c.b * 255f)}|{Mathf.RoundToInt(inten * 100f)}|" +
+                                 $"{Mathf.RoundToInt(c.r * 255f)},{Mathf.RoundToInt(c.g * 255f)},{Mathf.RoundToInt(c.b * 255f)}|{Mathf.RoundToInt(inten.Value * 100f)}|" +
                                  $"{Mathf.RoundToInt(p.x * 20f)},{Mathf.RoundToInt(p.y * 20f)},{Mathf.RoundToInt(p.z * 20f)}";
-                    list.Add(new GiRec { Rb = rec, Mb = rec, Kept = true });
+                    string drop = GiMover(l.transform);
+                    list.Add(new GiRec { Rb = rec, Mb = rec, Kept = drop == null, Drop = drop == null ? null : "light on " + drop, Obj = l, Breakable = GiBreakable(l.transform) });
                 }
             }
             return list;
@@ -988,6 +1296,7 @@ namespace GraphicsOverhaulSelfTest
 
         private IEnumerator GiGather(WorldManager wm, Action<GiSnap> done)
         {
+            GiFindMoving();
             var snap = new GiSnap();
             var over = HolidaySceneOverride.GetStaticOverrideHoliday();
             snap.Holiday = $"H|{WobblyHolidayScriptableObject.GetCurrentHoliday()}|{(over.HasValue ? over.Value.ToString() : "none")}";
@@ -997,8 +1306,8 @@ namespace GraphicsOverhaulSelfTest
                 var sc = wm.GetSceneByChunk(c);
                 if (sc.IsValid() && sc.isLoaded && !chunks.Contains(sc)) chunks.Add(sc);
             }
-            foreach (var sc in chunks) { snap.Chunks[sc.name] = GiRecords(sc); yield return null; }
-            foreach (var sc in GiExtraScenes(wm)) { snap.Extras[sc.name] = GiRecords(sc); yield return null; }
+            foreach (var sc in chunks) { snap.Chunks[sc.name] = GiRecords(sc); snap.Scenes[sc.name] = sc; yield return null; }
+            foreach (var sc in GiExtraScenes(wm)) { snap.Extras[sc.name] = GiRecords(sc); snap.Scenes[sc.name] = sc; yield return null; }
             done(snap);
         }
 
@@ -1022,8 +1331,50 @@ namespace GraphicsOverhaulSelfTest
             return h;
         }
 
-        private static IEnumerable<string> GiPick(GiSnap s, IEnumerable<string> keys, Dictionary<string, List<GiRec>> part, bool kept, bool mesh) =>
-            keys.SelectMany(k => part[k]).Where(r => !kept || r.Kept).Select(r => mesh ? r.Mb : r.Rb).Concat(new[] { s.Holiday });
+        /// <summary>The records of the given scenes (kept ones only when asked; leaving out those skip names), plus the holiday.</summary>
+        private static IEnumerable<string> GiPick(GiSnap s, IEnumerable<string> keys, Dictionary<string, List<GiRec>> part, bool kept, bool mesh, Func<GiRec, bool> skip = null) =>
+            keys.SelectMany(k => part[k]).Where(r => (!kept || r.Kept) && (skip == null || !skip(r))).Select(r => mesh ? r.Mb : r.Rb).Concat(new[] { s.Holiday });
+
+        /// <summary>Compares two passes over the scenes in both: per variant (filtered or all, mesh bounds or Renderer.bounds)
+        /// the two hashes and, when they differ, the records only in one or the other. skipA leaves records of the first pass
+        /// out (breakables destroyed by the second). Returns whether the filtered mesh-bounds hashes match, and the log lines.</summary>
+        private static (bool Same, List<string> Lines, List<string> Differ) GiCompare(string tag, string an, string bn, GiSnap a, GiSnap b, Func<GiRec, bool> skipA)
+        {
+            var chunkKeys = a.Chunks.Keys.Intersect(b.Chunks.Keys).OrderBy(k => k).ToList();
+            var extraKeys = a.Extras.Keys.Intersect(b.Extras.Keys).OrderBy(k => k).ToList();
+            var lines = new List<string>();
+            var differ = new List<string>();
+            if (chunkKeys.Count != a.Chunks.Count || chunkKeys.Count != b.Chunks.Count)
+                lines.Add($"{tag}: the loaded chunk scenes changed between the passes ({a.Chunks.Count} {an}, {b.Chunks.Count} {bn}, {chunkKeys.Count} in both); only those in both are compared");
+            bool same = false;
+            foreach (var (kept, mesh) in new[] { (true, true), (true, false), (false, true), (false, false) })
+            {
+                string label = $"{(kept ? "filtered" : "all renderers")}, {(mesh ? "mesh bounds" : "Renderer.bounds")}";
+                IEnumerable<string> Pa(IEnumerable<string> keys, Dictionary<string, List<GiRec>> part) => GiPick(a, keys, part, kept, mesh, skipA);
+                IEnumerable<string> Pb(IEnumerable<string> keys, Dictionary<string, List<GiRec>> part) => GiPick(b, keys, part, kept, mesh);
+                ulong ca = GiHashOf(Pa(chunkKeys, a.Chunks)), cb = GiHashOf(Pb(chunkKeys, b.Chunks));
+                ulong ea = GiHashOf(Pa(extraKeys, a.Extras)), eb = GiHashOf(Pb(extraKeys, b.Extras));
+                string line = $"{tag} {label}: chunks {an} {ca:x16} {bn} {cb:x16} {(ca == cb ? "match" : "DIFFER")}; extras {an} {ea:x16} {bn} {eb:x16} {(ea == eb ? "match" : "DIFFER")}";
+                if (ca != cb || ea != eb)
+                {
+                    var sa = new HashSet<string>(Pa(chunkKeys, a.Chunks).Concat(Pa(extraKeys, a.Extras)));
+                    var sb = new HashSet<string>(Pb(chunkKeys, b.Chunks).Concat(Pb(extraKeys, b.Extras)));
+                    var onlyA = sa.Where(x => !sb.Contains(x)).ToList();
+                    var onlyB = sb.Where(x => !sa.Contains(x)).ToList();
+                    line += $"; {onlyA.Count} records only {an}, {onlyB.Count} only {bn}; first {an}: {string.Join(" || ", onlyA.Take(10).Select(x => GiShort(x, 160)))}" +
+                            $"; first {bn}: {string.Join(" || ", onlyB.Take(10).Select(x => GiShort(x, 160)))}";
+                }
+                if (kept && mesh)
+                {
+                    same = ca == cb && ea == eb;
+                    differ = chunkKeys.Where(k => GiHashOf(Pa(new[] { k }, a.Chunks)) != GiHashOf(Pb(new[] { k }, b.Chunks)))
+                        .Concat(extraKeys.Where(k => GiHashOf(Pa(new[] { k }, a.Extras)) != GiHashOf(Pb(new[] { k }, b.Extras)))).ToList();
+                    if (differ.Count > 0) line += $"; scenes that differ: {string.Join(", ", differ.Take(16))}";
+                }
+                lines.Add(line);
+            }
+            return (same, lines, differ);
+        }
 
         private IEnumerator GiHash()
         {
@@ -1032,7 +1383,7 @@ namespace GraphicsOverhaulSelfTest
             if (!ModTime.HasCycle) { Skip("gi-b P16", "no day-night cycle here"); yield break; }
             yield return SetTimeAndWait(90f);
             yield return WaitFor(() => GiPending().Pending == 0, 30f);
-            GiSnap day = null, night = null;
+            GiSnap day = null, again = null, night = null;
             yield return GiGather(wm, s => day = s);
             void Log(string when, GiSnap s)
             {
@@ -1042,42 +1393,73 @@ namespace GraphicsOverhaulSelfTest
                      $"FNV-1a 64 filtered, mesh bounds: chunks {GiHashOf(GiPick(s, ck, s.Chunks, true, true)):x16}, extras {GiHashOf(GiPick(s, ek, s.Extras, true, true)):x16}");
             }
             Log("day (time 90)", day);
+            var all = day.Chunks.Values.Concat(day.Extras.Values).SelectMany(x => x).ToList();
+            Info("gi-b P16 the draft filter drops, by reason (day): " + string.Join(", ", all.Where(r => !r.Kept).GroupBy(r => r.Drop).OrderByDescending(g => g.Count()).Select(g => $"{g.Key} {g.Count()}")));
+            Info("gi-b P16 animated parts dropped (day), by kind and name with the largest: " +
+                 string.Join(", ", all.Where(r => !r.Kept && r.Drop.StartsWith("animated") && r.Obj is Renderer).Select(r => (R: (Renderer)r.Obj, r.Drop))
+                     .Where(x => x.R).GroupBy(x => $"{x.Drop} '{Regex.Replace(x.R.gameObject.name, @"[\s_]*(\(\d+\)|\d+)$", "")}'")
+                     .OrderByDescending(g => g.Max(x => x.R.bounds.size.magnitude)).Take(20)
+                     .Select(g => $"{g.Key} {g.Count()} ({g.Max(x => x.R.bounds.size.magnitude):0.0} m, e.g. {GiShort(GiPath(g.First().R.transform), 60)})")));
+            Info("gi-b P16 lights' intensity read from (day): " + string.Join(", ", day.Chunks.Values.Concat(day.Extras.Values).SelectMany(x => x).Where(r => r.Obj is Light l && l)
+                     .GroupBy(r => GiAuthoredIntensity((Light)r.Obj).From).Select(g => $"{g.Key} {g.Count()}")));
+
+            // Two day passes 5 s apart (the clock frozen): what moves by itself. The filter must leave none of it in.
+            yield return Wait(5f);
+            yield return GiGather(wm, s => again = s);
+            Log("day again (5 s on, the clock frozen)", again);
+            int brokenSoon = day.Chunks.Values.Concat(day.Extras.Values).SelectMany(x => x).Count(r => r.Breakable && !r.Obj);
+            var still = GiCompare("gi-b P16 day against day 5 s on", "first", "then", day, again, r => r.Breakable && !r.Obj);
+            foreach (var l in still.Lines) Info(l);
+            Check("gi-b P16: nothing the draft filter keeps moves by itself: two day passes 5 s apart (the clock frozen) hash the same (filtered, mesh bounds; breakables broken in play set apart)",
+                  still.Same, $"{brokenSoon} breakables broken in between; " +
+                              (still.Same ? "match" : $"differ in {string.Join(", ", still.Differ.Take(8))}; the records are in the log (what moves there needs a rule)"));
+
+            // By night, 20 s after the change. A breakable prop (DestructibleStaticProp, Fence) destroyed in between was broken
+            // in play (a car), not by the night: it's set apart and listed. The hash runs when a chunk loads, with every one whole.
             yield return SetTimeAndWait(225f);
             yield return Wait(20f);
             yield return GiGather(wm, s => night = s);
             Log("night (time 225, 20 s on)", night);
+            var broken = day.Chunks.Values.Concat(day.Extras.Values).SelectMany(x => x).Where(r => r.Breakable && !r.Obj).ToList();
+            Info($"gi-b P16 breakables destroyed between day and night (broken in play, not by the night; set apart): {broken.Count}" +
+                 (broken.Count > 0 ? ": " + string.Join(" || ", broken.Take(8).Select(r => GiShort(r.Mb, 140))) : ""));
+            var dn = GiCompare("gi-b P16 day against night", "by day", "by night", day, night, r => r.Breakable && !r.Obj);
+            foreach (var l in dn.Lines) Info(l);
+            Check("gi-b P16: the content-hash records (filtered, mesh bounds, lights at their authored intensity, the holiday) of the loaded chunk scenes and of the extras " +
+                  "hash the same by day and by night, 20 s after the change (breakables broken in play set apart)",
+                  dn.Same, $"{day.Chunks.Count} chunk scenes, {day.Extras.Count} extras, {broken.Count} breakables broken in between; " +
+                            (dn.Same ? "match" : $"differ in {string.Join(", ", dn.Differ.Take(8))}; the records are in the log"));
 
-            var chunkKeys = day.Chunks.Keys.Intersect(night.Chunks.Keys).OrderBy(k => k).ToList();
-            var extraKeys = day.Extras.Keys.Intersect(night.Extras.Keys).OrderBy(k => k).ToList();
-            if (chunkKeys.Count != day.Chunks.Count || chunkKeys.Count != night.Chunks.Count)
-                Info($"gi-b P16: the loaded chunk scenes changed between the passes ({day.Chunks.Count} by day, {night.Chunks.Count} by night, {chunkKeys.Count} in both); only those in both are compared");
-            bool mainOk = false;
-            foreach (var (kept, mesh) in new[] { (true, true), (true, false), (false, true), (false, false) })
+            // A real change still shows: a kept static mesh in a chunk moved 25 cm (5 steps of the 5 cm grid), the chunk
+            // re-hashed in the same frame, then put back exactly and hashed again.
+            GiRec pick = null; string pickScene = null;
+            foreach (var kv in night.Chunks.OrderBy(k => k.Key))
             {
-                string label = $"{(kept ? "filtered" : "all renderers")}, {(mesh ? "mesh bounds" : "Renderer.bounds")}";
-                ulong cd = GiHashOf(GiPick(day, chunkKeys, day.Chunks, kept, mesh)), cn = GiHashOf(GiPick(night, chunkKeys, night.Chunks, kept, mesh));
-                ulong ed = GiHashOf(GiPick(day, extraKeys, day.Extras, kept, mesh)), en = GiHashOf(GiPick(night, extraKeys, night.Extras, kept, mesh));
-                string line = $"gi-b P16 {label}: chunks day {cd:x16} night {cn:x16} {(cd == cn ? "match" : "DIFFER")}; extras day {ed:x16} night {en:x16} {(ed == en ? "match" : "DIFFER")}";
-                if (cd != cn || ed != en)
-                {
-                    var a = new HashSet<string>(GiPick(day, chunkKeys, day.Chunks, kept, mesh).Concat(GiPick(day, extraKeys, day.Extras, kept, mesh)));
-                    var b = new HashSet<string>(GiPick(night, chunkKeys, night.Chunks, kept, mesh).Concat(GiPick(night, extraKeys, night.Extras, kept, mesh)));
-                    var onlyDay = a.Where(x => !b.Contains(x)).ToList();
-                    var onlyNight = b.Where(x => !a.Contains(x)).ToList();
-                    line += $"; {onlyDay.Count} records only by day, {onlyNight.Count} only by night; first by day: {string.Join(" || ", onlyDay.Take(10).Select(x => GiShort(x, 160)))}" +
-                            $"; first by night: {string.Join(" || ", onlyNight.Take(10).Select(x => GiShort(x, 160)))}";
-                }
-                if (kept && mesh)
-                {
-                    mainOk = cd == cn && ed == en;
-                    var differ = chunkKeys.Where(k => GiHashOf(GiPick(day, new[] { k }, day.Chunks, true, true)) != GiHashOf(GiPick(night, new[] { k }, night.Chunks, true, true))).ToList();
-                    if (differ.Count > 0) line += $"; chunk scenes that differ: {string.Join(", ", differ.Take(16))}";
-                }
-                Info(line);
+                pick = kv.Value.FirstOrDefault(r => r.Kept && r.Obj is MeshRenderer mr && mr && mr.gameObject.activeInHierarchy && !r.Breakable &&
+                                                    mr.bounds.size.magnitude > 2f && (mr.gameObject.layer == LayerMask.NameToLayer("World") || mr.gameObject.layer == LayerMask.NameToLayer("Building")));
+                if (pick != null) { pickScene = kv.Key; break; }
             }
-            Check("gi-b P16: the content-hash records (filtered, mesh bounds, lights, the holiday) of the loaded chunk scenes and of the extras hash the same by day and by night, 20 s after the change",
-                  mainOk, $"{chunkKeys.Count} chunk scenes, {extraKeys.Count} extras; the differing records are in the log");
-            Info("gi-b P16: not covered here: the same chunk across two loads, the holiday on and off, before and after MeshCombiner (each needs a scene reload)");
+            if (pick == null) Check("gi-b P16: a kept renderer moved 25 cm changes its chunk's hash", false, "no kept World or Building mesh in the loaded chunks to move");
+            else
+            {
+                var sc = night.Scenes[pickScene];
+                var tr = ((Renderer)pick.Obj).transform;
+                ulong H() => GiHashOf(GiRecords(sc).Where(r => r.Kept).Select(r => r.Mb).Concat(new[] { night.Holiday }));
+                var lp0 = tr.localPosition;
+                ulong before, moved, back;
+                try
+                {
+                    before = H();
+                    tr.position += new Vector3(0.25f, 0f, 0f);
+                    moved = H();
+                }
+                finally { tr.localPosition = lp0; }
+                back = H();
+                Check("gi-b P16: a real change still shows: a kept renderer moved 25 cm changes its chunk's hash, and put back it hashes as before",
+                      moved != before && back == before, $"'{GiShort(GiPath(tr), 80)}' in {pickScene}: before {before:x16}, moved {moved:x16}, put back {back:x16}");
+            }
+            Info("gi-b P16: not covered here: the same chunk across two loads (by day and by night: LampPost and DynamicLight state at load), the holiday on and off, " +
+                 "before and after MeshCombiner (each needs a scene reload)");
         }
 
         // ================================================================== T11 and P12: the probe's G-buffer cube
@@ -1085,11 +1467,13 @@ namespace GraphicsOverhaulSelfTest
         private sealed class GiCube
         {
             public Vector3 Pos;
-            public readonly Color[][] Rt0 = new Color[6][], Rt2 = new Color[6][], Rt3 = new Color[6][];
-            public readonly float[][] Dr = new float[6][], Dt = new float[6][];   // ResolvedDepth at AfterGBuffer, _CameraDepthTexture at BeforeLighting
+            // RT0, RT2, RT3 (the camera target at AfterGBuffer) and GBuffer3 (for the record), per face.
+            public readonly Color[][] Rt0 = new Color[6][], Rt2 = new Color[6][], Rt3 = new Color[6][], G3 = new Color[6][];
+            public readonly float[][][] Dz = Enumerable.Range(0, GiRouteCount).Select(_ => new float[6][]).ToArray();   // [route][face]
             public readonly float[] Ms = new float[6];
-            public float[][] Depth;
-            public string DepthFrom = "none";
+            public int Route = -1;
+            public float[][] Depth => Route >= 0 ? Dz[Route] : null;
+            public string DepthFrom => Route >= 0 ? GiDepthRoutes[Route] : "none";
         }
 
         private sealed class GiRays { public float[] Dist; public Vector3[] Normal; public Collider[] Col; }
@@ -1113,15 +1497,28 @@ namespace GraphicsOverhaulSelfTest
             c.depthTextureMode = DepthTextureMode.Depth;
             c.targetTexture = GiRt(GiN, GiN, 24, RenderTextureFormat.ARGBHalf, "probe target");
             c.aspect = 1f;
-            _giFaceRt = new RenderTexture[6, 5];
+            _giFaceRt = new RenderTexture[6, GiCopies];
             for (int f = 0; f < 6; f++)
-                for (int k = 0; k < 5; k++)
-                    _giFaceRt[f, k] = GiRt(GiN, GiN, 0, k < 3 ? RenderTextureFormat.ARGBHalf : RenderTextureFormat.RFloat, $"probe face {f} copy {k}");
+                for (int k = 0; k < GiCopies; k++)
+                    _giFaceRt[f, k] = GiRt(GiN, GiN, 0, k < GiCopyDepth0 ? RenderTextureFormat.ARGBHalf : RenderTextureFormat.RFloat, $"probe face {f} copy {k}");
+            _giUnboundC = GiRt(4, 4, 0, RenderTextureFormat.ARGBHalf, "unbound colour sentinel");
+            _giDecoy = GiRt(4, 4, 0, RenderTextureFormat.ARGBHalf, "decoy");
+            _giUnboundD = GiRt(GiN, GiN, 0, RenderTextureFormat.RFloat, "unbound depth sentinel");
+            GiClear(_giUnboundC, GiSentinel); GiClear(_giUnboundD, GiSentinel);
+            var cs = GiCopyShader();
+            _giCopyMat = GiMaterial(cs, "probe depth copy");
+            _giCopyMatT = GiMaterial(cs, "probe target depth copy");
             _giCbG = new CommandBuffer { name = "GO gi-b probe G-buffer copies" };
+            _giCbR = new CommandBuffer { name = "GO gi-b probe depth at BeforeReflections" };
             _giCbL = new CommandBuffer { name = "GO gi-b probe depth texture copy" };
-            _giCbs.Add(_giCbG); _giCbs.Add(_giCbL);
+            _giCbs.Add(_giCbG); _giCbs.Add(_giCbR); _giCbs.Add(_giCbL);
+            _giCbT = new CommandBuffer[6];
+            for (int f = 0; f < 6; f++) { _giCbT[f] = new CommandBuffer { name = $"GO gi-b probe target depth, face {f}" }; _giCbs.Add(_giCbT[f]); }
             c.AddCommandBuffer(CameraEvent.AfterGBuffer, _giCbG);
+            c.AddCommandBuffer(CameraEvent.BeforeReflections, _giCbR);
             c.AddCommandBuffer(CameraEvent.BeforeLighting, _giCbL);
+            Info($"gi-b T11: the probe camera: deferred, allowHDR {c.allowHDR}, target {c.targetTexture.format} with a {c.targetTexture.depth}-bit depth; " +
+                 $"depth by {string.Join(", ", GiDepthRoutes)}; {(_giCopyMat ? "through the mod's GBufferCopy shader" : "the mod's GBufferCopy shader is missing from this build's bundle (rebuild Shaders/Built): no depth routes")}");
             _giProbe = c;
             return c;
         }
@@ -1163,28 +1560,42 @@ namespace GraphicsOverhaulSelfTest
             return (float)sw.Elapsed.TotalMilliseconds;
         }
 
-        /// <summary>The six faces (or one), two renders a frame, each face's copies cleared to the sentinel first; then read back.</summary>
+        /// <summary>The six faces (or one), two renders a frame, each face's copies cleared to the sentinel first; then read back.
+        /// At AfterGBuffer RT0, RT2, RT3 (the camera target) and GBuffer3 by guarded Blits, and depth route 0; route 1 at
+        /// BeforeReflections, route 2 at BeforeLighting, route 3 from the target once the face is rendered.</summary>
         private IEnumerator GiCaptureCube(Vector3 pos, int mask, bool zero, GiCube cube, int onlyFace = -1)
         {
             var c = GiProbeCam();
             c.cullingMask = mask;
             c.transform.position = pos;
             cube.Pos = pos;
-            int depthTex = Shader.PropertyToID("_CameraDepthTexture");
+            var depthTex = new RenderTargetIdentifier(Shader.PropertyToID("_CameraDepthTexture"));
             int inFrame = 0;
             for (int f = 0; f < 6; f++)
             {
                 if (onlyFace >= 0 && f != onlyFace) continue;
                 c.transform.rotation = Quaternion.LookRotation(GiFaceFwd[f], GiFaceUp[f]);
                 _giCbG.Clear();
-                _giCbG.Blit(BuiltinRenderTextureType.GBuffer0, _giFaceRt[f, 0]);
-                _giCbG.Blit(BuiltinRenderTextureType.GBuffer2, _giFaceRt[f, 1]);
-                _giCbG.Blit(BuiltinRenderTextureType.GBuffer3, _giFaceRt[f, 2]);
-                _giCbG.Blit(BuiltinRenderTextureType.ResolvedDepth, _giFaceRt[f, 3]);
-                _giCbL.Clear();
-                _giCbL.Blit(new RenderTargetIdentifier(depthTex), _giFaceRt[f, 4]);
-                for (int k = 0; k < 5; k++) GiClear(_giFaceRt[f, k], GiSentinel);
+                GiBlitGuarded(_giCbG, BuiltinRenderTextureType.GBuffer0, _giFaceRt[f, GiCopyRt0], _giUnboundC, _giDecoy);
+                GiBlitGuarded(_giCbG, BuiltinRenderTextureType.GBuffer2, _giFaceRt[f, GiCopyRt2], _giUnboundC, _giDecoy);
+                GiBlitGuarded(_giCbG, BuiltinRenderTextureType.CameraTarget, _giFaceRt[f, GiCopyRt3], _giUnboundC, _giDecoy);
+                GiBlitGuarded(_giCbG, BuiltinRenderTextureType.GBuffer3, _giFaceRt[f, GiCopyG3], _giUnboundC, _giDecoy);
+                _giCbR.Clear(); _giCbL.Clear(); _giCbT[f].Clear();
+                if (_giCopyMat)
+                {
+                    GiCopyDepth(_giCbG, _giCopyMat, BuiltinRenderTextureType.ResolvedDepth, _giFaceRt[f, GiCopyDepth0], _giUnboundD);
+                    GiCopyDepth(_giCbR, _giCopyMat, BuiltinRenderTextureType.ResolvedDepth, _giFaceRt[f, GiCopyDepth0 + 1], _giUnboundD);
+                    GiCopyDepth(_giCbL, _giCopyMat, depthTex, _giFaceRt[f, GiCopyDepth0 + 2], _giUnboundD);
+                    GiCopyTargetDepth(_giCbT[f], _giCopyMatT, c.targetTexture, _giFaceRt[f, GiCopyDepth0 + 3]);
+                }
+                // Put back the targets Unity had at each point: the G-buffer's after AfterGBuffer (its depth resolve and the
+                // reflections follow), the camera target after the other two.
+                _giCbG.SetRenderTarget(GiGBufferMrt, BuiltinRenderTextureType.CameraTarget);
+                _giCbR.SetRenderTarget(BuiltinRenderTextureType.CameraTarget, BuiltinRenderTextureType.CameraTarget);
+                _giCbL.SetRenderTarget(BuiltinRenderTextureType.CameraTarget, BuiltinRenderTextureType.CameraTarget);
+                for (int k = 0; k < GiCopies; k++) GiClear(_giFaceRt[f, k], GiSentinel);
                 cube.Ms[f] = GiRenderProbe(c, zero);
+                if (_giCopyMat) Graphics.ExecuteCommandBuffer(_giCbT[f]);
                 if (++inFrame == 2) { inFrame = 0; yield return null; }
             }
             yield return null;
@@ -1193,17 +1604,36 @@ namespace GraphicsOverhaulSelfTest
             {
                 if (onlyFace >= 0 && f != onlyFace) continue;
                 int ff = f;
-                jobs.Add(GiJobC(_giFaceRt[f, 0], a => cube.Rt0[ff] = a));
-                jobs.Add(GiJobC(_giFaceRt[f, 1], a => cube.Rt2[ff] = a));
-                jobs.Add(GiJobC(_giFaceRt[f, 2], a => cube.Rt3[ff] = a));
-                jobs.Add(GiJobF(_giFaceRt[f, 3], a => cube.Dr[ff] = a));
-                jobs.Add(GiJobF(_giFaceRt[f, 4], a => cube.Dt[ff] = a));
+                jobs.Add(GiJobC(_giFaceRt[f, GiCopyRt0], a => cube.Rt0[ff] = a));
+                jobs.Add(GiJobC(_giFaceRt[f, GiCopyRt2], a => cube.Rt2[ff] = a));
+                jobs.Add(GiJobC(_giFaceRt[f, GiCopyRt3], a => cube.Rt3[ff] = a));
+                jobs.Add(GiJobC(_giFaceRt[f, GiCopyG3], a => cube.G3[ff] = a));
+                for (int r = 0; r < GiRouteCount; r++) { int rr = r; jobs.Add(GiJobF(_giFaceRt[f, GiCopyDepth0 + r], a => cube.Dz[rr][ff] = a)); }
             }
             yield return GiReadBatch(jobs);
-            bool Written(float[][] d) => Enumerable.Range(0, 6).Where(f => onlyFace < 0 || f == onlyFace).All(f => d[f] != null && d[f].All(v => v > -6f));
-            if (Written(cube.Dr)) { cube.Depth = cube.Dr; cube.DepthFrom = "ResolvedDepth at AfterGBuffer"; }
-            else if (Written(cube.Dt)) { cube.Depth = cube.Dt; cube.DepthFrom = "_CameraDepthTexture at BeforeLighting"; }
+            // Unless the caller judges the routes (the box does, against rays): the route the box found right, else the first
+            // with every texel written and not all zero.
+            IEnumerable<int> faces = Enumerable.Range(0, 6).Where(f => onlyFace < 0 || f == onlyFace);
+            bool Usable(int r) => faces.All(f => cube.Dz[r][f] != null && cube.Dz[r][f].All(v => v > -6f)) && faces.Any(f => cube.Dz[r][f].Any(v => v != 0f));
+            if (_giDepthRoute >= 0 && Usable(_giDepthRoute)) cube.Route = _giDepthRoute;
+            else cube.Route = Enumerable.Range(0, GiRouteCount).Where(Usable).DefaultIfEmpty(-1).First();
         }
+
+        /// <summary>Per face, the share of texels of copy a that equal copy b's (within 1e-3 on r, g and b): a Blit whose source
+        /// didn't bind holds the previous Blit's source.</summary>
+        private static string GiSameAs(Color[][] a, Color[][] b)
+        {
+            return string.Join("/", Enumerable.Range(0, 6).Select(f =>
+            {
+                if (a[f] == null || b[f] == null) return "-";
+                int same = 0;
+                for (int i = 0; i < a[f].Length; i++)
+                    if (Mathf.Abs(a[f][i].r - b[f][i].r) < 1e-3f && Mathf.Abs(a[f][i].g - b[f][i].g) < 1e-3f && Mathf.Abs(a[f][i].b - b[f][i].b) < 1e-3f) same++;
+                return (same / (float)a[f].Length).ToString("0.00");
+            }));
+        }
+
+        private static string GiUnwrittenC(Color[][] a) => string.Join("/", a.Select(x => x == null ? "-" : (x.Count(c => c.r <= -6f) / (float)x.Length).ToString("0.00")));
 
         private static GiRays GiCastFace(Vector3 pos, int f, int n, float maxDist, int mask)
         {
@@ -1276,7 +1706,7 @@ namespace GraphicsOverhaulSelfTest
                         void Put(int row, Color32 v) => px[(row * n + y) * w + f * n + x] = v;
                         Put(3, c.Rt0[f] == null ? new Color32(255, 0, 255, 255) : (Color32)Clamp01(c.Rt0[f][i]));
                         Put(2, c.Rt2[f] == null ? new Color32(255, 0, 255, 255) : (Color32)Clamp01(c.Rt2[f][i]));
-                        Put(1, c.Rt3[f] == null ? new Color32(255, 0, 255, 255) : GiTone(new Color(Mathf.Max(0f, c.Rt3[f][i].r), Mathf.Max(0f, c.Rt3[f][i].g), Mathf.Max(0f, c.Rt3[f][i].b))));
+                        Put(1, c.Rt3[f] == null || c.Rt3[f][i].r <= -6f ? new Color32(255, 0, 255, 255) : GiTone(new Color(Mathf.Max(0f, c.Rt3[f][i].r), Mathf.Max(0f, c.Rt3[f][i].g), Mathf.Max(0f, c.Rt3[f][i].b))));
                         var d = c.Depth?[f];
                         if (d == null || d[i] <= -6f) Put(0, new Color32(255, 0, 255, 255));
                         else
@@ -1372,35 +1802,70 @@ namespace GraphicsOverhaulSelfTest
                 yield return GiCaptureCube(o, mask, true, day);
                 var rays = new GiRays[6];
                 for (int f = 0; f < 6; f++) { rays[f] = GiCastFace(o, f, GiN, GiFar * 2f, ~0); yield return null; }
-                Info($"gi-b T11 box: {GiMs(day)}; depth read from {day.DepthFrom} (ResolvedDepth written {day.Dr.All(d => d != null && d.All(v => v > -6f))}, _CameraDepthTexture written {day.Dt.All(d => d != null && d.All(v => v > -6f))})");
-                bool copied = day.Depth != null && Enumerable.Range(0, 6).All(f => day.Rt0[f] != null && day.Rt2[f] != null && day.Rt3[f] != null &&
-                                                                                  day.Rt0[f].All(c => c.r > -6f) && day.Rt2[f].All(c => c.r > -6f) && day.Rt3[f].All(c => c.r > -6f));
-                Check("gi-b T11 box: the G-buffer copies at AfterGBuffer (RT0, RT2, RT3) and a depth copy run for a mod camera with a 64x64 target (no sentinel left)", copied,
-                      $"depth from {day.DepthFrom}");
-                GiSheet("gib-t11-box-day", day);
-                if (!copied || day.Depth == null) yield break;
+                bool colourCopied = Enumerable.Range(0, 6).All(f => day.Rt0[f] != null && day.Rt2[f] != null && day.Rt3[f] != null &&
+                                                                    day.Rt0[f].All(c => c.r > -6f) && day.Rt2[f].All(c => c.r > -6f) && day.Rt3[f].All(c => c.r > -6f));
 
-                // Orientation and depth: every texel against its ray.
-                var share = new float[GiMaps.Length, 6];
-                var err = new float[6];
-                for (int f = 0; f < 6; f++)
-                    for (int m = 0; m < GiMaps.Length; m++)
-                    {
-                        var a = GiAgree(day.Depth[f], rays[f], GiN, GiMaps[m].Map);
-                        share[m, f] = a.Share;
-                        if (m == 0) err[f] = a.MedianErr;
-                    }
-                string Shares(int m) => string.Join("/", Enumerable.Range(0, 6).Select(f => share[m, f].ToString("0.000")));
-                Info("gi-b T11 box: share of texels whose unprojected depth lands on the ray's hit within one texel, per face +X/-X/+Y/-Y/+Z/-Z: " +
-                     string.Join("; ", GiMaps.Select((mp, m) => $"{mp.Name} {Shares(m)}")) + $"; median error as stored {string.Join("/", err.Select(e => e.ToString("0.0000")))} m");
-                int toldUp = Enumerable.Range(0, 6).Count(f => share[1, f] < 0.8f), toldMirror = Enumerable.Range(0, 6).Count(f => share[2, f] < 0.8f);
-                Check("gi-b T11 box: every face's depth, unprojected, lands where Physics.Raycast hits the box within one texel (98% of texels per face), and the upside-down and mirrored readings fail on 2 faces or more",
-                      Enumerable.Range(0, 6).All(f => share[0, f] >= 0.98f) && toldUp >= 2 && toldMirror >= 2,
-                      $"as stored {Shares(0)}; upside down {Shares(1)} (fails on {toldUp}); mirrored {Shares(2)} (fails on {toldMirror}); transposed {Shares(3)}");
+                // Orientation and depth: every texel against its ray, for every depth route. The route judged is the one whose
+                // worst face agrees best as stored (ties to the earlier route).
+                var share = new float[GiRouteCount, GiMaps.Length, 6];
+                var err = new float[GiRouteCount, 6];
+                var state = new (float Unwritten, float Zero)[GiRouteCount];
+                int best = -1;
+                for (int r = 0; r < GiRouteCount; r++)
+                {
+                    var st = Enumerable.Range(0, 6).Select(f => GiDepthState(day.Dz[r][f])).ToArray();
+                    state[r] = (st.Average(x => x.Unwritten), st.Average(x => x.Zero));
+                    for (int f = 0; f < 6; f++)
+                        for (int m = 0; m < GiMaps.Length; m++)
+                        {
+                            var a = GiAgree(day.Dz[r][f], rays[f], GiN, GiMaps[m].Map);
+                            share[r, m, f] = a.Share;
+                            if (m == 0) err[r, f] = a.MedianErr;
+                        }
+                    float worst = Enumerable.Range(0, 6).Min(f => share[r, 0, f]);
+                    if (state[r].Unwritten < 0.01f && (best < 0 || worst > Enumerable.Range(0, 6).Min(f => share[best, 0, f]))) best = r;
+                }
+                day.Route = best;
+                if (best >= 0 && Enumerable.Range(0, 6).All(f => share[best, 0, f] >= 0.98f)) _giDepthRoute = best;
+                string Shares(int r, int m) => string.Join("/", Enumerable.Range(0, 6).Select(f => share[r, m, f].ToString("0.000")));
+                Info($"gi-b T11 box: {GiMs(day)}; RT0/RT2/RT3 copies unwritten (the sentinel: the Blit's source didn't bind) per face {GiUnwrittenC(day.Rt0)} | {GiUnwrittenC(day.Rt2)} | {GiUnwrittenC(day.Rt3)}");
+                for (int r = 0; r < GiRouteCount; r++)
+                    Info($"gi-b T11 box depth, {GiDepthRoutes[r]}: unwritten {state[r].Unwritten:P1} (the identifier didn't bind), zero {state[r].Zero:P1} (nothing there, or unbound); " +
+                         "share of texels whose unprojected depth lands on the ray's hit within one texel, per face +X/-X/+Y/-Y/+Z/-Z: " +
+                         string.Join("; ", GiMaps.Select((mp, m) => $"{mp.Name} {Shares(r, m)}")) +
+                         $"; median error as stored {string.Join("/", Enumerable.Range(0, 6).Select(f => err[r, f].ToString("0.0000")))} m");
+                Check("gi-b T11 box: the G-buffer copies at AfterGBuffer (RT0, RT2, RT3 from the camera target) and a depth copy run for a mod camera with a 64x64 target (no sentinel left)",
+                      colourCopied && best >= 0,
+                      $"RT0/RT2/RT3 unwritten {GiUnwrittenC(day.Rt0)} | {GiUnwrittenC(day.Rt2)} | {GiUnwrittenC(day.Rt3)}; depth routes written: " +
+                      string.Join(", ", Enumerable.Range(0, GiRouteCount).Select(r => $"{GiDepthRoutes[r]} {(state[r].Unwritten < 0.01f ? "yes" : $"no ({state[r].Unwritten:P0} unwritten)")}")));
+                GiSheet("gib-t11-box-day", day);
+                if (!colourCopied) yield break;
+                if (best >= 0)
+                {
+                    int toldUp = Enumerable.Range(0, 6).Count(f => share[best, 1, f] < 0.8f), toldMirror = Enumerable.Range(0, 6).Count(f => share[best, 2, f] < 0.8f);
+                    Check("gi-b T11 box: every face's depth (the best route), unprojected, lands where Physics.Raycast hits the box within one texel (98% of texels per face), " +
+                          "and the upside-down and mirrored readings fail on 2 faces or more",
+                          Enumerable.Range(0, 6).All(f => share[best, 0, f] >= 0.98f) && toldUp >= 2 && toldMirror >= 2,
+                          $"route {GiDepthRoutes[best]}: as stored {Shares(best, 0)}; upside down {Shares(best, 1)} (fails on {toldUp}); mirrored {Shares(best, 2)} (fails on {toldMirror}); " +
+                          $"transposed {Shares(best, 3)}; the other routes in the log");
+                }
+                else Check("gi-b T11 box: every face's depth, unprojected, lands where Physics.Raycast hits the box within one texel (98% of texels per face)", false,
+                           "no depth route wrote its copy (every one left the sentinel: none of the identifiers bound, or the GBufferCopy shader is missing)");
+
+                // The texels away from any silhouette: the rays through the texel and its four neighbours hit the same collider,
+                // so the raster and the ray agree on what's there (run gib-a's normals: 24,575 of 24,576 agree, the one at an
+                // edge). The walls' RT3 maximum is taken there, so an emitter's edge texel isn't counted as the wall's.
+                bool Inside(GiRays ry, int i)
+                {
+                    int x = i % GiN, y = i / GiN;
+                    if (x == 0 || y == 0 || x == GiN - 1 || y == GiN - 1) return false;
+                    var c = ry.Col[i];
+                    return c && ry.Col[i - 1] == c && ry.Col[i + 1] == c && ry.Col[i - GiN] == c && ry.Col[i + GiN] == c;
+                }
 
                 // Normals, albedo, emission, by the ray's collider (read as stored).
                 int nHit = 0, nGood = 0;
-                var wallSum = new Color[6]; var wallN = new int[6]; var wallMax3 = new float[6];
+                var wallSum = new Color[6]; var wallN = new int[6]; var wallMax3 = new float[6]; var wallMin3 = Enumerable.Repeat(float.MaxValue, 6).ToArray(); var wallIn = new int[6];
                 var emSum = new float[emitters.Count]; var emN = new int[emitters.Count];
                 for (int f = 0; f < 6; f++)
                     for (int i = 0; i < GiN * GiN; i++)
@@ -1411,12 +1876,13 @@ namespace GraphicsOverhaulSelfTest
                         var g2 = day.Rt2[f][i];
                         var nn = new Vector3(g2.r * 2f - 1f, g2.g * 2f - 1f, g2.b * 2f - 1f);
                         if (nn.sqrMagnitude > 0.25f && Vector3.Dot(nn.normalized, rays[f].Normal[i]) >= 0.95f) nGood++;
+                        int w = Array.IndexOf(walls, col);
+                        if (w >= 0) { wallSum[w] += day.Rt0[f][i]; wallN[w]++; }
                         var g3 = day.Rt3[f][i];
                         float e3 = Mathf.Max(g3.r, Mathf.Max(g3.g, g3.b));
-                        int w = Array.IndexOf(walls, col);
-                        if (w >= 0) { wallSum[w] += day.Rt0[f][i]; wallN[w]++; wallMax3[w] = Mathf.Max(wallMax3[w], e3); }
                         int e = emitters.FindIndex(x => x.Col == col);
                         if (e >= 0) { emSum[e] += e3; emN[e]++; }
+                        if (w >= 0 && Inside(rays[f], i)) { wallMax3[w] = Mathf.Max(wallMax3[w], e3); wallMin3[w] = Mathf.Min(wallMin3[w], Mathf.Min(g3.r, Mathf.Min(g3.g, g3.b))); wallIn[w]++; }
                     }
                 Check("gi-b T11 box: RT2 holds the surfaces' normals (decoded within 18 degrees of the ray's hit normal on 95% of texels)", nHit > 0 && nGood >= 0.95f * nHit, $"{nGood} of {nHit}");
                 var ratios = new float[6];
@@ -1432,19 +1898,29 @@ namespace GraphicsOverhaulSelfTest
                 Check($"gi-b T11 box: RT0 is each wall's albedo times 1 - the gamma dielectric ({1f - GiDielectric:0.000}) within 0.03, the same on every wall",
                       Enumerable.Range(0, 6).All(w => wallN[w] >= 20 && Mathf.Abs(ratios[w] - (1f - GiDielectric)) <= 0.03f), albedoText.ToString());
 
-                // P12 by day, and the same +X face with the game's ambient left on, for contrast.
+                // P12 by day, and the same +X face with the game's ambient left on, for contrast (on the same texels).
                 var amb = new GiCube();
                 yield return GiCaptureCube(o, mask, false, amb, 0);
-                float ambWall = 0f; int ambN = 0;
-                if (amb.Rt3[0] != null)
+                float WallMean(GiCube cu)
+                {
+                    float sum = 0f; int k = 0;
+                    if (cu.Rt3[0] == null) return float.NaN;
                     for (int i = 0; i < GiN * GiN; i++)
-                        if (Array.IndexOf(walls, rays[0].Col[i]) >= 0) { var g3 = amb.Rt3[0][i]; ambWall += (g3.r + g3.g + g3.b) / 3f; ambN++; }
+                        if (Array.IndexOf(walls, rays[0].Col[i]) >= 0 && Inside(rays[0], i)) { var g3 = cu.Rt3[0][i]; sum += (g3.r + g3.g + g3.b) / 3f; k++; }
+                    return k > 0 ? sum / k : float.NaN;
+                }
+                bool ldr = wallIn.All(k => k > 0) && wallMin3.All(v => v >= 0.99f);
                 string emText = string.Join(", ", emitters.Select((x, e) => $"{x.Label} mean {(emN[e] > 0 ? emSum[e] / emN[e] : float.NaN):0.###} on {emN[e]} texels"));
-                string p12 = $"walls' RT3 max {string.Join("/", wallMax3.Select(v => v.ToString("0.0000")))}; emitters: {(emitters.Count == 0 ? "none" : emText)}; " +
-                             $"with the game's ambient left on, the +X face's walls read RT3 {(ambN > 0 ? ambWall / ambN : float.NaN):0.0000} (ambient {RenderSettings.ambientMode} {C(RenderSettings.ambientSkyColor)})";
+                string p12 = $"walls' RT3 max {string.Join("/", wallMax3.Select(v => v.ToString("0.0000")))} on {string.Join("/", wallIn)} texels away from the edges; " +
+                             $"emitters: {(emitters.Count == 0 ? "none" : emText)}; the +X face's walls read RT3 {WallMean(day):0.0000} zeroed, {WallMean(amb):0.0000} with the game's ambient left on " +
+                             $"(ambient {RenderSettings.ambientMode} {C(RenderSettings.ambientSkyColor)}: the zeroing works if the first is 0 and the second isn't)" +
+                             (ldr ? "; every wall reads 1.0 or more on every channel: RT3 looks LDR-encoded (exp2(-x): 1 is no light), the probe camera isn't HDR" : "");
                 Info($"gi-b P12 day: {p12}");
-                Check("gi-b P12 (day): with the ambient zeroed, RT3 at AfterGBuffer is zero on the plain walls (max 0.004) and lit on an emitter (mean 0.05 or more)",
-                      wallMax3.All(v => v <= 0.004f) && Enumerable.Range(0, emitters.Count).Any(e => emN[e] > 0 && emSum[e] / emN[e] >= 0.05f), p12);
+                Info($"gi-b P12 copies, per face: RT3 (camera target) equal to the RT2 copy on {GiSameAs(day.Rt3, day.Rt2)} of the texels (near 1: the camera target didn't bind); " +
+                     $"GBuffer3, for the record: unwritten {GiUnwrittenC(day.G3)} (1: the identifier doesn't bind; under HDR RT3 is the camera target), equal to the RT2 copy on {GiSameAs(day.G3, day.Rt2)}, " +
+                     $"equal to the camera target's on {GiSameAs(day.G3, day.Rt3)}");
+                Check("gi-b P12 (day): with the ambient zeroed, RT3 (the camera target) at AfterGBuffer is zero on the plain walls (max 0.004 away from the edges) and lit on an emitter (mean 0.05 or more)",
+                      wallIn.All(k => k > 0) && wallMax3.All(v => v <= 0.004f) && Enumerable.Range(0, emitters.Count).Any(e => emN[e] > 0 && emSum[e] / emN[e] >= 0.05f), p12);
 
                 // P12 by night.
                 yield return SetTimeAndWait(225f);
@@ -1462,7 +1938,7 @@ namespace GraphicsOverhaulSelfTest
                         var g3 = night.Rt3[f][i];
                         float e3 = Mathf.Max(g3.r, Mathf.Max(g3.g, g3.b));
                         int w = Array.IndexOf(walls, col);
-                        if (w >= 0) nMax3[w] = Mathf.Max(nMax3[w], e3);
+                        if (w >= 0 && Inside(rays[f], i)) nMax3[w] = Mathf.Max(nMax3[w], e3);
                         int e = emitters.FindIndex(x => x.Col == col);
                         if (e >= 0) { nemSum[e] += e3; nemN[e]++; }
                     }
@@ -1470,7 +1946,7 @@ namespace GraphicsOverhaulSelfTest
                 string p12n = $"walls' RT3 max {string.Join("/", nMax3.Select(v => v.ToString("0.0000")))}; emitters: " +
                               string.Join(", ", emitters.Select((x, e) => $"{x.Label} mean {(nemN[e] > 0 ? nemSum[e] / nemN[e] : float.NaN):0.###}")) + $"; {GiMs(night)}";
                 Info($"gi-b P12 night: {p12n}");
-                Check("gi-b P12 (night, time 225): with the ambient zeroed, RT3 is still zero on the plain walls and lit on an emitter",
+                Check("gi-b P12 (night, time 225): with the ambient zeroed, RT3 (the camera target) is still zero on the plain walls (away from the edges) and lit on an emitter",
                       night.Rt3.All(a => a != null) && nMax3.All(v => v <= 0.004f) && Enumerable.Range(0, emitters.Count).Any(e => nemN[e] > 0 && nemSum[e] / nemN[e] >= 0.05f), p12n);
             }
             finally
