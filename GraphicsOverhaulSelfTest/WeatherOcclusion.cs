@@ -102,13 +102,30 @@ namespace GraphicsOverhaulSelfTest
 
             // Against the colliders.
             var c = cam.transform.position;
-            int n = 0, close = 0; float worst = 0f; string worstAt = "";
+            int n = 0, close = 0, invisible = 0; float worst = 0f; string worstAt = "";
+            bool Drawn(Collider col)
+            {
+                if (!col || (cam.cullingMask & (1 << col.gameObject.layer)) == 0) return false;
+                foreach (var r in col.GetComponentsInParent<Renderer>()) if (r.enabled && r.gameObject.activeInHierarchy) return true;
+                foreach (var r in col.GetComponentsInChildren<Renderer>()) if (r.enabled) return true;
+                return false;
+            }
             for (int i = -7; i <= 7; i++)
                 for (int j = -7; j <= 7; j++)
                 {
                     float x = c.x + i * 4f + 0.13f, z = c.z + j * 4f + 0.11f;
-                    if (!Physics.Raycast(new Vector3(x, c.y + 400f, z), Vector3.down, out var hit, 2000f, ~0, QueryTriggerInteraction.Ignore)) continue;
-                    if (hit.rigidbody) continue;   // bodies are left out of the field on purpose
+                    // The highest collider that is drawn: an invisible one (a ceiling over the mountain, a blocker) stops nothing
+                    // that falls, so the field leaves it out.
+                    var hits = Physics.RaycastAll(new Vector3(x, c.y + 400f, z), Vector3.down, 2000f, ~0, QueryTriggerInteraction.Ignore);
+                    RaycastHit hit = default; bool any = false;
+                    foreach (var h in hits)
+                    {
+                        if (h.rigidbody && !h.rigidbody.isKinematic) continue;   // bodies are left out of the field on purpose
+                        if (!Drawn(h.collider)) { invisible++; continue; }
+                        if (!any || h.point.y > hit.point.y) { hit = h; any = true; }
+                    }
+                    if (!any) continue;
+                    if (hit.rigidbody) continue;
                     float m = At(x, z);
                     if (float.IsNaN(m)) continue;
                     n++;
@@ -117,7 +134,7 @@ namespace GraphicsOverhaulSelfTest
                     else if (d > worst) { worst = d; worstAt = $"({x:0},{z:0}) field {m:0.0}, collider {hit.point.y:0.0} ({hit.collider.name})"; }
                 }
             Check($"wx-occ {spot.Name}: the field agrees with the colliders (within 0.75 m at 90% of points)", n > 50 && close >= 0.9f * n,
-                $"{close}/{n}; worst {worst:0.0} m {worstAt}");
+                $"{close}/{n}; worst {worst:0.0} m {worstAt}; invisible colliders passed over {invisible}");
 
             // The terrain stamp.
             int tn = 0, tok = 0; float tworst = 0f;
@@ -134,11 +151,15 @@ namespace GraphicsOverhaulSelfTest
                     float m = At(x, z);
                     if (float.IsNaN(m)) continue;
                     tn++;
-                    if (m >= th - 0.3f) tok++; else tworst = Mathf.Max(tworst, th - m);
+                    // Under the terrain by up to a 2 m texel's slope is the point sampling (harmless: under lets the sky in);
+                    // over it would hide the ground from the sky.
+                    float steep = t.terrainData.GetSteepness((x - tp.x) / sz.x, (z - tp.z) / sz.z);
+                    float tol = 0.3f + Mathf.Tan(Mathf.Min(steep, 75f) * Mathf.Deg2Rad) * 1.5f;
+                    if (m >= th - tol) tok++; else tworst = Mathf.Max(tworst, th - m);
                 }
             }
             if (tn == 0) Skip($"wx-occ {spot.Name}: the terrain stamp", "no loaded terrain under the square");
-            else Check($"wx-occ {spot.Name}: the field is at or over the terrain (98% of points)", tok >= 0.98f * tn, $"{tok}/{tn}, worst {tworst:0.00} m under");
+            else Check($"wx-occ {spot.Name}: the field is at or over the terrain, or under it by a coarse texel's slope (98% of points)", tok >= 0.98f * tn, $"{tok}/{tn}, worst {tworst:0.00} m under");
 
             // Bodies.
             var dyn = OccPair("DynOf", cam);
@@ -168,13 +189,14 @@ namespace GraphicsOverhaulSelfTest
                     !float.IsNaN(got) && Mathf.Abs(got - b.max.y) < 0.5f, $"layer {got:0.00}, its bounds' top {b.max.y:0.00}; bodies in the layer {OccGet<int>("DynBodies")}");
             }
 
-            // Turning draws nothing new; standing still for the same time is the baseline.
+            // Turning draws nothing new (tiles drawn because they were missing; the age refresh runs either way); standing still
+            // for the same time is the baseline.
             var still = new List<double>();
-            int d0 = OccGet<int>("FineDrawn") + OccGet<int>("CoarseDrawn");
+            int d0 = OccGet<int>("NewDrawn");
             yield return OccTimed(4f, still);
-            int stillDraws = OccGet<int>("FineDrawn") + OccGet<int>("CoarseDrawn") - d0;
+            int stillDraws = OccGet<int>("NewDrawn") - d0;
             var turning = new List<double>();
-            d0 = OccGet<int>("FineDrawn") + OccGet<int>("CoarseDrawn");
+            d0 = OccGet<int>("NewDrawn");
             for (float t = 0f; t < 4f; t += Time.unscaledDeltaTime)
             {
                 float a = t / 4f * 360f * Mathf.Deg2Rad;
@@ -182,8 +204,8 @@ namespace GraphicsOverhaulSelfTest
                 yield return null;
                 turning.Add(OccGet<double>("LastUpdateMs"));
             }
-            int turnDraws = OccGet<int>("FineDrawn") + OccGet<int>("CoarseDrawn") - d0;
-            Check($"wx-occ {spot.Name}: a full turn draws no more tiles than standing still (+2)", turnDraws <= stillDraws + 2,
+            int turnDraws = OccGet<int>("NewDrawn") - d0;
+            Check($"wx-occ {spot.Name}: a full turn draws no more new tiles than standing still (+2)", turnDraws <= stillDraws + 2,
                 $"turning {turnDraws}, still {stillDraws}");
             Info($"wx-occ {spot.Name}: main-thread time still: {Stats(still)}; turning: {Stats(turning)}");
             yield return Pin(spot.Eye, spot.Look);

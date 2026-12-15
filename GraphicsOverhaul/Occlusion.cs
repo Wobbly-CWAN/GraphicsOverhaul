@@ -57,6 +57,8 @@ namespace GraphicsOverhaul
         /// <summary>The self-test's: tiles drawn since load, fine and coarse, and the bodies in the last dynamic layer.</summary>
         public int FineDrawn { get; private set; }
         public int CoarseDrawn { get; private set; }
+        /// <summary>Tiles drawn because they were missing (came into range), not refreshed for their age.</summary>
+        public int NewDrawn { get; private set; }
         public int DynBodies { get; private set; }
         /// <summary>The self-test's: every kept camera has the field, whoever asks; and the last update's main-thread time (ms).</summary>
         public bool ForceKeep = false;
@@ -131,8 +133,10 @@ namespace GraphicsOverhaul
         private int _waterLayer = -2;
         private Camera _heightCam;
         private Material _tools;
-        private Mesh _cube;
         private readonly Matrix4x4[] _parked = new Matrix4x4[1023], _moving = new Matrix4x4[1023];
+        private ComputeBuffer _parkedBuf, _movingBuf;
+        private readonly MaterialPropertyBlock _parkedMpb = new MaterialPropertyBlock(), _movingMpb = new MaterialPropertyBlock();
+        private static readonly int IdBodies = Shader.PropertyToID("_GOOccBodies");
         private readonly CommandBuffer _cb = new CommandBuffer { name = "GraphicsOverhaul occlusion" };
         private readonly MaterialPropertyBlock _mpb = new MaterialPropertyBlock();
         private bool _failed;
@@ -389,12 +393,13 @@ namespace GraphicsOverhaul
                 for (int i = 0; i < _indexPx.Length; i++) _indexPx[i] = new Color(-1f, -1f, 0f, 0f);
                 _indexDirty = true;
             }
-            if (!_tools) _tools = new Material(_sky.OcclusionToolsShader) { hideFlags = HideFlags.HideAndDontSave, enableInstancing = true };
-            if (!_cube)
+            if (!_tools) _tools = new Material(_sky.OcclusionToolsShader) { hideFlags = HideFlags.HideAndDontSave };
+            if (_parkedBuf == null)
             {
-                var go = GameObject.CreatePrimitive(PrimitiveType.Cube);
-                _cube = go.GetComponent<MeshFilter>().sharedMesh;
-                UnityEngine.Object.Destroy(go);
+                _parkedBuf = new ComputeBuffer(_parked.Length, 64);
+                _movingBuf = new ComputeBuffer(_moving.Length, 64);
+                _parkedMpb.SetBuffer(IdBodies, _parkedBuf);
+                _movingMpb.SetBuffer(IdBodies, _movingBuf);
             }
             if (!_heightCam)
             {
@@ -464,6 +469,7 @@ namespace GraphicsOverhaul
                     int si = Allocate(now);
                     if (si < 0) break;
                     DrawTile(m.Key, si, now, mask);
+                    NewDrawn++;
                     if (m.Key.Layer == 0) fine++; else { coarseFree = false; _coarseAt = now; }
                 }
             }
@@ -715,8 +721,9 @@ namespace GraphicsOverhaul
             _cb.SetRenderTarget(v.Dyn);
             _cb.ClearRenderTarget(false, true, new Color(-1e4f, -1e4f, -1e4f, -1e4f));
             _cb.SetViewProjectionMatrices(view, proj);
-            if (np > 0) _cb.DrawMeshInstanced(_cube, 0, _tools, PassParked, _parked, np);
-            if (nm > 0) _cb.DrawMeshInstanced(_cube, 0, _tools, PassMoving, _moving, nm);
+            // The data goes in through the buffer itself, so each camera's draw reads its own bodies.
+            if (np > 0) { _cb.SetBufferData(_parkedBuf, _parked, 0, 0, np); _cb.DrawProcedural(Matrix4x4.identity, _tools, PassParked, MeshTopology.Triangles, 36, np, _parkedMpb); }
+            if (nm > 0) { _cb.SetBufferData(_movingBuf, _moving, 0, 0, nm); _cb.DrawProcedural(Matrix4x4.identity, _tools, PassMoving, MeshTopology.Triangles, 36, nm, _movingMpb); }
             Graphics.ExecuteCommandBuffer(_cb);
             _cb.Clear();
             v.DynBox = new Vector4(cx - half, cz - half, DynSide, 1f);
@@ -739,6 +746,7 @@ namespace GraphicsOverhaul
             if (_compose) { _compose.Release(); UnityEngine.Object.Destroy(_compose); }
             if (_index) UnityEngine.Object.Destroy(_index);
             if (_tools) UnityEngine.Object.Destroy(_tools);
+            _parkedBuf?.Release(); _movingBuf?.Release();
             if (_heightCam) UnityEngine.Object.Destroy(_heightCam.gameObject);
             _cb.Release();
         }

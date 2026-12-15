@@ -43,14 +43,18 @@ Shader "Hidden/GraphicsOverhaul/OcclusionTools"
     }
 
     // ---- bodies
-    struct appBox { float4 vertex : POSITION; UNITY_VERTEX_INPUT_INSTANCE_ID };
+    // A body's box: a unit cube (36 vertices made here) placed by its matrix from the buffer, one instance per body. Drawn
+    // procedurally: an instanced draw would need the instancing variant, which the bundle build strips.
+    StructuredBuffer<float4x4> _GOOccBodies;
     struct v2b { float4 pos : SV_POSITION; nointerpolation float2 tb : TEXCOORD0; };
-    v2b vertBox(appBox v)
+    v2b vertBox(uint vid : SV_VertexID, uint iid : SV_InstanceID)
     {
-        UNITY_SETUP_INSTANCE_ID(v);
+        static const uint corner[36] = { 0,1,3, 0,3,2, 4,6,7, 4,7,5, 0,4,5, 0,5,1, 2,3,7, 2,7,6, 0,2,6, 0,6,4, 1,5,7, 1,7,3 };
+        uint c = corner[vid];
+        float3 vtx = float3(c & 1, (c >> 1) & 1, (c >> 2) & 1) - 0.5;
         v2b o;
-        float4x4 m = unity_ObjectToWorld;
-        o.pos = mul(UNITY_MATRIX_VP, mul(m, float4(v.vertex.xyz, 1)));
+        float4x4 m = _GOOccBodies[iid];
+        o.pos = mul(UNITY_MATRIX_VP, mul(m, float4(vtx, 1)));
         float half_ = 0.5 * (abs(m._m10) + abs(m._m11) + abs(m._m12));   // the unit box's half height in the world
         o.tb = float2(m._m13 + half_, -(m._m13 - half_));
         return o;
@@ -95,7 +99,6 @@ Shader "Hidden/GraphicsOverhaul/OcclusionTools"
             CGPROGRAM
             #pragma vertex vertBox
             #pragma fragment fragParked
-            #pragma multi_compile_instancing
             #pragma target 4.5
             ENDCG
         }
@@ -108,7 +111,6 @@ Shader "Hidden/GraphicsOverhaul/OcclusionTools"
             CGPROGRAM
             #pragma vertex vertBox
             #pragma fragment fragMoving
-            #pragma multi_compile_instancing
             #pragma target 4.5
             ENDCG
         }
