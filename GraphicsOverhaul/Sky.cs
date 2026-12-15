@@ -80,7 +80,10 @@ namespace GraphicsOverhaul
         /// <summary>How packed into an overcast the clouds are, 0 to 1 (set by the clouds): it greys the haze, so the lookup
         /// is redrawn when it changes.</summary>
         public float Overcast;
-        private float _lutOvercast = float.NaN, _lutStorm = float.NaN;
+        private float _lutOvercast = float.NaN, _lutStorm = float.NaN, _lutMoon = float.NaN;
+        /// <summary>The self-test's: the moon's light into the lookup times this (1: today's, brighter than real; about 1e-4 is
+        /// the full moon's 0.32 lux).</summary>
+        internal float MoonLightScale = 1f;
         private static readonly int IdOvercast = Shader.PropertyToID("_GOOvercast");
 
         /// <summary>The cloud shaders, from the same bundle (null when missing).</summary>
@@ -241,13 +244,14 @@ namespace GraphicsOverhaul
             Shader.SetGlobalFloat(IdOvercast, Overcast);
             Shader.SetGlobalFloat(IdStorm, Storm);   // the lookup's wet grey
             if (float.IsNaN(_lutSunY) || Mathf.Abs(sun.y - _lutSunY) > 0.001f || Mathf.Abs(_haze - _lutHaze) > 0.01f
-                || Mathf.Abs(Overcast - _lutOvercast) > 0.01f || Mathf.Abs(Storm - _lutStorm) > 0.01f)
+                || Mathf.Abs(Overcast - _lutOvercast) > 0.01f || Mathf.Abs(Storm - _lutStorm) > 0.01f || MoonLightScale != _lutMoon)
             {
                 _lutMat.SetVector(IdSunDir, sun);
                 _lutMat.SetFloat(IdMieScale, 1f + 19f * Mathf.Pow(_haze, 1.5f));   // thicker air: a whiter sky, a wider glow
                 _lutMat.SetFloat(IdMieG, 0.8f - 0.15f * _haze);
                 _lutMat.SetVector(IdSunLight, SunLight * (1f - 0.5f * _haze));      // the overcast dims the light
-                _lutMat.SetVector(IdMoonLight, MoonLight * (1f - 0.5f * _haze));
+                _lutMat.SetVector(IdMoonLight, MoonLight * (MoonLightScale * (1f - 0.5f * _haze)));
+                _lutMoon = MoonLightScale;
                 Graphics.Blit(null, _lut, _lutMat);
                 CountRedraw();
                 _lutSunY = sun.y;

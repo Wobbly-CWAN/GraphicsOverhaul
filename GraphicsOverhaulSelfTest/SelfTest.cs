@@ -114,6 +114,7 @@ namespace GraphicsOverhaulSelfTest
                 case "light-g5": yield return Guard("light-g5", LightG5(), 1800f); break;
                 case "light-g5-sweep": yield return Guard("light-g5-sweep", LightG5Sweep(), 3000f); break;
                 case "light-g5-late": yield return Guard("light-g5-late", LightG5Sweep(true), 1200f); break;
+                case "light-g7": yield return Guard("light-g7", LightG7(), 900f); break;
                 case "light-g6": yield return Guard("light-g6", LightG6(), 2400f); break;
                 case "light-t10": yield return Guard("light-t10", LightT10(), 1500f); break;
                 case "explore":   // the owner plays: no checks, nothing touched; the run ends when the game is closed
