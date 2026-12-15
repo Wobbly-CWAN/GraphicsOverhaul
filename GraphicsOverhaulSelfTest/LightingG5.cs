@@ -226,5 +226,80 @@ namespace GraphicsOverhaulSelfTest
             }
             Unpin();
         }
+
+        // ---- light-g5-sweep: the meter's reading beside today's exposure, measure-only (strategy.md, step 5's order (1)) ----
+        // Every game weather (the clouds snapped to it) x the sky's times and midnight x the village and the jungle: one line
+        // each, "g5sweep" then key=value pairs, with the model's own line (its sun, sky and curve). Nothing is checked but that
+        // the readings arrive.
+        private IEnumerator LightG5Sweep()
+        {
+            _withLook = false;
+            float startTime = ModTime.TimeOfDay;
+            _restore.Insert(0, () => SetTime(startTime));
+            FreezeClock();
+            _skyMode = SkyModeEntry();
+            var clouds = ModField("_clouds");
+            _light1d = ModField("_lighting");
+            _ao1c = ModField("_ao");
+            _g5Meter = ModField("_meter");
+            var cloudsOn = ModConfig("Clouds", "Enabled");
+            var lightOn = ModConfig("Lighting", "Enabled");
+            var aoQ = ModConfig("Lighting", "AmbientOcclusion");
+            bool loaded = _skyMode != null && clouds != null && _light1d != null && _g5Meter != null && cloudsOn != null && lightOn != null && aoQ != null;
+            Check("light-g5-sweep: the mod is loaded with its lighting and the meter", loaded);
+            if (!loaded) yield break;
+            if (!UnitySingleton<WeatherSystem>.InstanceExists) { Check("light-g5-sweep: a weather system", false); yield break; }
+            string modeWas = _skyMode.GetSerializedValue(), cloudsWas = cloudsOn.GetSerializedValue(), lightWas = lightOn.GetSerializedValue(), aoWas = aoQ.GetSerializedValue();
+            var ws = UnitySingleton<WeatherSystem>.Instance;
+            var all = ws.GetAllWeatherData() ?? new WeatherData[0];
+            int was = Array.IndexOf(all, ws.GetCurrentWeatherData());
+            _restore.Add(() =>
+            {
+                LightSet("Linear", false);
+                _skyMode.SetSerializedValue(modeWas); cloudsOn.SetSerializedValue(cloudsWas); lightOn.SetSerializedValue(lightWas); aoQ.SetSerializedValue(aoWas);
+                Force(clouds, null);
+                if (was >= 0 && UnitySingleton<WeatherSystem>.InstanceExists) UnitySingleton<WeatherSystem>.Instance.ServerSetWeatherByIndex(was, true);
+            });
+            cloudsOn.SetSerializedValue("true");
+            yield return SetMode("Overhaul");
+            lightOn.SetSerializedValue("true");
+            if (aoQ.GetSerializedValue() == "Game") aoQ.SetSerializedValue("Medium");
+            LightSet("Linear", true);
+            Force(clouds, null);
+            var times = SkyTimes.Concat(new[] { 270f }).ToArray();
+            var views = new (string Name, Spot S)[] { ("village", IslandSpots[0]), ("jungle", IslandSpots[3]) };
+            int got = 0, wanted = 0;
+            foreach (var wName in new[] { "Clear", "LightFog", "HeavyFog", "Rain", "Storm" })
+            {
+                int pick = Array.FindIndex(all, w => Expected(WeatherName(w)) == wName);
+                if (pick < 0) { Info($"light-g5-sweep: no '{wName}' weather here"); continue; }
+                ws.ServerSetWeatherByIndex(pick, true);
+                yield return Wait(6f);
+                clouds.GetType().GetMethod("Snap")?.Invoke(clouds, null);
+                foreach (var view in views)
+                {
+                    yield return MoveTo(view.S.Stand);
+                    yield return Pin(view.S.Eye, view.S.Look);
+                    foreach (var t in times)
+                    {
+                        yield return SetTimeAndWait(t);
+                        clouds.GetType().GetMethod("Snap")?.Invoke(clouds, null);
+                        yield return Frames(20);
+                        var cam = G1Cam();
+                        wanted++;
+                        G5Read r = null;
+                        bool on = cam && G1On(cam);
+                        if (cam) yield return G5Fresh(cam, rr => r = rr);
+                        if (r != null && r.Valid) got++;
+                        var sun = ModTime.Sun;
+                        float elev = sun ? Mathf.Asin(Mathf.Clamp(-sun.transform.forward.y, -1f, 1f)) * Mathf.Rad2Deg : float.NaN;
+                        string raw = (string)_light1d.GetType().GetProperty("Raw").GetValue(_light1d);
+                        Info($"g5sweep weather={wName} view={view.Name} time={t:0} elev={elev:0.0} linear={on} all={r?.All:0.######} geo={r?.Geo:0.######} sky={r?.Sky:0.######} cov={r?.Coverage:0.###} ksurf={r?.KSurf:0.####} ksky={r?.KSky:0.####} | {raw}");
+                    }
+                }
+            }
+            Check("light-g5-sweep: a reading at nine in ten points or more", wanted > 0 && got >= wanted * 0.9f, $"{got} of {wanted}");
+            Unpin();
+        }
     }
 }
