@@ -117,6 +117,9 @@ namespace GraphicsOverhaul
         /// it's on, else today's model's in the lookup's units x 6,400 (today's night is far brighter than a real one).</summary>
         public float GroundLux => Physical && _p.Valid ? _p.GroundLux : _groundLux;
         private float _groundLux;        // grass, roads and roofs (physical-values.md 4; snow is 0.8, with the weather's place)
+        /// <summary>The physical model's white card facing up under the clear sky now (lux; 0 when the physical model is off):
+        /// the meter's reference for what a clear day or night at this hour would show.</summary>
+        public float ClearCardLux => Physical && _p.Valid ? _p.Card : 0f;
         /// <summary>The physical model's white card facing up under the clear sky, in x (the self-test's anchors).</summary>
         public float PhysCardX { get; private set; }
         /// <summary>Whether the linear path can run now (the AO's compose can, the linear lighting holds its slots).</summary>

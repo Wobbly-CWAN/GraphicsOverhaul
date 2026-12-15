@@ -76,9 +76,52 @@ namespace GraphicsOverhaul
             if (stops == null) _forced.Remove(cam); else _forced[cam] = stops.Value;
         }
 
-        /// <summary>The camera's exposure as a ratio to the time of day's (the lighting reads it in its hook). Only a forced
-        /// value for now: the meter's own say (beta) comes after the checks (strategy.md, step 5's order).</summary>
-        public float Scale(Camera cam) => cam && _forced.TryGetValue(cam, out var st) ? Mathf.Pow(2f, st) : 1f;
+        // ---- step 5 (4): the meter's say (strategy.md), on the physical model only ----
+        /// <summary>The meter moves the exposure: off, the compensation curve's alone.</summary>
+        public bool Say = true;
+        public float Beta = 0.5f;          // log2 r = -Beta x log2 q (0: no say, 1: every scene shown alike)
+        public float UpStops = 1.5f;       // at most this many stops brighter than the curve (a storm, an overcast, a dark street)
+        public float DownStops = 0f;       // at most this many darker: 0, the curve's look (the owner's S 6.7 nights, 1.2's snow) is
+                                           // the darkest (light-g12 a: the lamps lift a night village's average 9x, snow 2.4x)
+        public float DeadbandStops = 1f;   // q within this many stops of 1 moves nothing (the village against the city at noon)
+        public float Albedo = 0.1f;        // the scene's mean reflectance the curve was made for: q = geometry / (this x the clear card);
+                                           // 0.1: q 1 on 1.1's village at clear noon (light-g12 a: 0.54 at 0.18)
+        public float BrightenSeconds = 1.5f, DarkenSeconds = 0.7f;   // the easing's time constants (an eye opens slower than it closes)
+        public float MinCoverage = 0.1f, FullCoverage = 0.25f;       // the say fades out as the frame's geometry falls under these
+        private struct SayState { public float LogR, Target, Q; public int Frame; public float Time; }
+        private readonly Dictionary<Camera, SayState> _say = new Dictionary<Camera, SayState>();
+        /// <summary>The meter's say for a camera now: stops, the target, and q (the scene against the clear sky's card).</summary>
+        public (float Stops, float Target, float Q) SayOf(Camera cam) => cam && _say.TryGetValue(cam, out var s) ? (s.LogR, s.Target, s.Q) : (0f, 0f, float.NaN);
+
+        /// <summary>The camera's exposure as a ratio to the time of day's (the lighting reads it in its hook, once per camera
+        /// per frame): a forced value (the self-test's), else the meter's say on the physical model, else 1.</summary>
+        public float Scale(Camera cam)
+        {
+            if (!cam) return 1f;
+            if (_forced.TryGetValue(cam, out var st)) return Mathf.Pow(2f, st);
+            float card = _lighting.ClearCardLux;
+            if (!Say || card <= 0f || Beta <= 0f) { _say.Remove(cam); return 1f; }
+            _say.TryGetValue(cam, out var s);
+            int frame = Time.frameCount;
+            if (s.Frame == frame) return Mathf.Pow(2f, s.LogR);
+            float now = Time.unscaledTime, dt = s.Frame == 0 ? 0f : Mathf.Clamp(now - s.Time, 0f, 0.25f);
+            // The target from the latest reading, if it's recent (no reading for half a second: back to the curve's).
+            float target = 0f, q = float.NaN;
+            if (_views.TryGetValue(cam, out var v) && v.Last.Valid && frame - v.Last.Frame < 30 && !float.IsNaN(v.Last.LogGeo))
+            {
+                float want = Albedo * card / 6400f / Mathf.PI;   // a surface of the mean reflectance under the clear sky, in the meter's units
+                q = v.Last.Geo / Mathf.Max(1e-12f, want);
+                float w = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(MinCoverage, FullCoverage, v.Last.Coverage));
+                float l = Mathf.Log(Mathf.Max(1e-9f, q), 2f);
+                l = Mathf.Sign(l) * Mathf.Max(0f, Mathf.Abs(l) - DeadbandStops);
+                target = Mathf.Clamp(-Beta * l, -DownStops, UpStops) * w;
+            }
+            float tau = target > s.LogR ? BrightenSeconds : DarkenSeconds;
+            s.LogR = s.Frame == 0 ? target : s.LogR + (target - s.LogR) * (1f - Mathf.Exp(-dt / Mathf.Max(0.01f, tau)));
+            s.Target = target; s.Q = q; s.Frame = frame; s.Time = now;
+            _say[cam] = s;
+            return Mathf.Pow(2f, s.LogR);
+        }
 
         public ExposureMeter(BaseUnityPlugin mod, ManualLogSource log, SkyFeature sky, LightingFeature lighting)
         {
@@ -91,10 +134,11 @@ namespace GraphicsOverhaul
             // Added last, so it reads after the clouds' composite at the same event.
             Camera.onPreRender += PreRender;
             Camera.onPostRender += PostRender;
-            ModConsole.Add(mod, "exposure", "exposure: the meter's reading for player 1's view (measure-only).", call =>
+            ModConsole.Add(mod, "exposure", "exposure: the meter's reading and its say for player 1's view.", call =>
             {
                 var cam = ModCameras.All.Count > 0 ? ModCameras.All[0].Camera : null;
-                call.Reply(cam ? $"Meter: {Of(cam)}" : "No camera.");
+                var say = SayOf(cam);
+                call.Reply(cam ? $"Meter: {Of(cam)}; say {say.Stops:+0.00;-0.00} stops (target {say.Target:+0.00;-0.00}, q {say.Q:0.###})" : "No camera.");
             });
         }
 
@@ -211,6 +255,7 @@ namespace GraphicsOverhaul
             foreach (var kv in _views) if (!kv.Key) (gone ??= new List<Camera>()).Add(kv.Key);
             if (gone != null) foreach (var c in gone) { Release(_views[c]); _views.Remove(c); }
             if (_forced.Count > 0) foreach (var c in new List<Camera>(_forced.Keys)) if (!c) _forced.Remove(c);
+            if (_say.Count > 0) foreach (var c in new List<Camera>(_say.Keys)) if (!c) _say.Remove(c);
         }
 
         private static void Release(View v)
