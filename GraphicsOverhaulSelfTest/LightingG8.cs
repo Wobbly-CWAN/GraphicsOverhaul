@@ -90,6 +90,36 @@ namespace GraphicsOverhaulSelfTest
                 Info($"g8emit material='{kv.Key}' renderers={kv.Value.N} emission=({e.r:0.###},{e.g:0.###},{e.b:0.###}) map={kv.Value.Map} shader={kv.Value.Shader} em={em:G4}");
             }
             Check("light-g8: emissive materials near the village", groups.Count > 0, $"{groups.Count} materials");
+            // The night's own glows: what EnableAtNight and DayNightSwitch turn on, and the lamp posts' lit material.
+            string Describe(Material m)
+            {
+                if (!m) return "null";
+                string P(string n) => m.HasProperty(n) ? (m.GetColor(n) is Color c ? $"({c.r:0.###},{c.g:0.###},{c.b:0.###})" : "?") : "-";
+                string T(string n) => m.HasProperty(n) && m.GetTexture(n) ? m.GetTexture(n).name : "-";
+                return $"'{m.name}' shader={(m.shader ? m.shader.name : "?")} color={P("_Color")} emission={P("_EmissionColor")} keyword={m.IsKeywordEnabled("_EMISSION")} main={T("_MainTex")} emap={T("_EmissionMap")}";
+            }
+            var nightMats = new Dictionary<string, (int N, string Desc, string From)>();
+            void Add(Renderer r, string from)
+            {
+                foreach (var m in r.sharedMaterials)
+                {
+                    if (!m) continue;
+                    nightMats.TryGetValue(m.name, out var g);
+                    nightMats[m.name] = (g.N + 1, Describe(m), from);
+                }
+            }
+            foreach (var t in new[] { "EnableAtNight", "DayNightSwitch" })
+            {
+                var type = typeof(LampPost).Assembly.GetType(t);
+                if (type == null) { Info($"g8night no type {t}"); continue; }
+                foreach (var o in UnityEngine.Object.FindObjectsOfType(type))
+                    foreach (var r in ((Component)o).GetComponentsInChildren<Renderer>(true)) Add(r, t);
+            }
+            var lightMatF = typeof(LampPost).GetField("lightMaterial", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            foreach (var post in posts)
+                if (lightMatF?.GetValue(post) is Material lm) { nightMats.TryGetValue(lm.name, out var g); nightMats[lm.name] = (g.N + 1, Describe(lm), "LampPost.lightMaterial"); }
+            foreach (var kv in nightMats.OrderByDescending(k => k.Value.N).Take(30))
+                Info($"g8night from={kv.Value.From} renderers={kv.Value.N} {kv.Value.Desc}");
 
             // The night on the physical model with the lamps on lux (LampLux at LampRef), beside today's linear look.
             _light1d = ModField("_lighting");
