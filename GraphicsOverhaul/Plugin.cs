@@ -20,6 +20,8 @@ namespace GraphicsOverhaul
         private ConfigEntry<CloudQuality> _cloudQuality;
         private CloudsFeature _clouds;
         private QualityPresets _quality;
+        private ConfigEntry<bool> _lightingOn;
+        private LightingFeature _lighting;
 
         private void Awake()
         {
@@ -27,6 +29,8 @@ namespace GraphicsOverhaul
                 "Overhaul: the new sky. Game: the game's own sky. Port: the game's sky drawn by the mod's copy of its shader (for testing).");
             _cloudsOn = Config.Bind("Clouds", "Enabled", true,
                 "3D clouds that follow the weather, over the Overhaul sky (instead of the game's flat ones).");
+            _lightingOn = Config.Bind("Lighting", "Enabled", true,
+                "The world lit by the new sky: the sun, the moon and the sky's light take the sky's colours (warm at dusk, dark at night), and packed clouds soften the light.");
             _cloudQuality = Config.Bind("Clouds", "Quality", CloudQuality.Medium,
                 "Low: softer cloud edges, about half the cost (older graphics cards, like a GTX 1050 Ti). Medium: sharp edges (cards like an RTX 3060 Ti). High: the clouds at full resolution everywhere (the fastest cards). To save more, turn Enabled off: the new sky stays, with the game's own clouds.");
             // Granular quality settings under one preset (D66). Each costly part adds its setting here; the cost marks come from
@@ -38,6 +42,7 @@ namespace GraphicsOverhaul
 
             _sky = new SkyFeature(this, Log, _skyMode);
             _clouds = new CloudsFeature(this, Log, _sky, _cloudsOn, _cloudQuality);
+            _lighting = new LightingFeature(this, Log, _sky, _lightingOn);
             Log.LogInfo($"Graphics Overhaul {MyPluginInfo.PLUGIN_VERSION} on game {GameInfo.Version} ({GameInfo.Flavour}): sky {(_sky.Ready ? _skyMode.Value.ToString() : "off (no shaders)")}, " +
                         $"clouds {(_clouds.Ready ? (_cloudsOn.Value ? _cloudQuality.Value + " quality" : "off") : "off (no shaders)")}; preset {_quality.Preset.Value}");
         }
@@ -51,6 +56,8 @@ namespace GraphicsOverhaul
                       "Settings marked (heavy) cost the most frame time. Changing one yourself makes the preset Custom.");
             page.Header("Sky");
             page.Choice("Sky", _skyMode, new[] { SkyMode.Overhaul, SkyMode.Game }, m => m == SkyMode.Overhaul ? "New sky" : m == SkyMode.Game ? "Game's sky" : m.ToString());
+            page.Header("Lighting");
+            page.Toggle("Lit by the sky", _lightingOn);
             page.Header("Clouds");
             page.Toggle("3D clouds", _cloudsOn);
             page.Choice(_quality.Label(_cloudQuality, "Cloud quality"), _cloudQuality, new[] { CloudQuality.Low, CloudQuality.Medium, CloudQuality.High });
@@ -60,10 +67,12 @@ namespace GraphicsOverhaul
         {
             _clouds?.Update();   // first: the clouds set the sky's storminess
             _sky?.Update();
+            _lighting?.Update(); // last: it reads the sky's lookup and state
         }
 
         private void OnDestroy()
         {
+            _lighting?.Dispose();
             _clouds?.Dispose();
             _sky?.Dispose();
         }

@@ -96,7 +96,21 @@ namespace GraphicsOverhaul
         public bool Overhaul => _swapped && _mode.Value == SkyMode.Overhaul;
 
         /// <summary>Sky.shader's _GONightSky default, added to the haze as the shader adds it.</summary>
-        private static readonly Color NightSky = new Color(0.002f, 0.0035f, 0.009f, 0f);   // owner: darker at night
+        internal static readonly Color NightSky = new Color(0.002f, 0.0035f, 0.009f, 0f);   // owner: darker at night
+
+        // ---- for the lighting (Lighting.cs), which reads the same lookup so the world is lit in the sky's colours ----
+        /// <summary>The sky lookup (SkyCommon.cginc's layout), or null before the first draw.</summary>
+        internal RenderTexture Lut => _lut && _lut.IsCreated() ? _lut : null;
+        /// <summary>Set by the lighting for the camera being drawn: it owns the sun, the moon and the ambient, so the clouds'
+        /// old even dimming (CloudsFeature.Shade) stands aside.</summary>
+        internal bool LightOwned;
+        /// <summary>Goes up each time the lookup is redrawn.</summary>
+        internal int LutVersion => _lutVersion;
+        /// <summary>The direction towards the sun the lookup was last drawn for (its azimuth is applied when reading).</summary>
+        internal Vector3 SunDir { get; private set; } = Vector3.up;
+        /// <summary>The sky's exposure and saturation this frame (ToScreen's arguments).</summary>
+        internal float ExposureNow => _exposure;
+        internal float SaturationNow => _saturation;
 
         public SkyFeature(BaseUnityPlugin mod, ManualLogSource log, ConfigEntry<SkyMode> mode)
         {
@@ -179,6 +193,7 @@ namespace GraphicsOverhaul
                 _lutSunY = float.NaN;
             }
             var sun = SunDirection();
+            SunDir = sun;
             // The weather: the game's fog distance as haze, 0 in clear air (fog from 2000 m) to 1 in thick fog or rain (200 m).
             // The game eases its fog distance between weathers, so the haze eases too.
             _haze = Mathf.Clamp01(_swapped.GetFloat(IdFogFill));

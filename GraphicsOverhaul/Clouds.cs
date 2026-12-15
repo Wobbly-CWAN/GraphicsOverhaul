@@ -226,7 +226,7 @@ namespace GraphicsOverhaul
             view.Sky.DrawMesh(_triangle, Matrix4x4.identity, _composite, 0, 0);
             sky.SetFloat(IdCloudsOn, 1f);
             _cloudless = sky;
-            if (!c.InAmbientTrigger) Shade();
+            if (!c.InAmbientTrigger && !_sky.LightOwned) Shade();   // the lighting (Lighting.cs) owns the sun and ambient when it's on
             _drawMs += (float)sw.Elapsed.TotalMilliseconds;
         }
 
