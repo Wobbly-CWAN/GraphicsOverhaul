@@ -97,6 +97,10 @@ namespace GraphicsOverhaulSelfTest
             yield return Wait(4f);   // the renderer list (every 3 s)
             Info($"wx-snow buildup: {S.GetProperty("ShellCandidates").GetValue(snow)} renderers listed in {(float)S.GetProperty("ShellListMs").GetValue(snow):0.0} ms, {S.GetProperty("ShellsDrawn").GetValue(snow)} drawn");
             Check("wx-snow: the buildup draws nearby renderers", (int)S.GetProperty("ShellsDrawn").GetValue(snow) > 0, $"{S.GetProperty("ShellsDrawn").GetValue(snow)}");
+            yield return Wait(3.5f);   // a later listing: only new renderers are judged
+            float listMs = (float)S.GetProperty("ShellListMs").GetValue(snow);
+            Info($"wx-snow buildup: a later listing took {listMs:0.00} ms");
+            Check("wx-snow: a later renderer listing takes under 2 ms (no hitch every 3 s)", listMs < 2f, $"{listMs:0.00} ms");
             yield return FramePair(() => Depth(0f), () => Depth(depthWas), r => pc = r);
             Info($"wx-snow buildup, village: {pc.Changed:P2} of the pixels change");
             Check("wx-snow: the buildup changes the village (over 0.3% of the pixels)", pc.Changed > 0.003f, $"{pc.Changed:P2}");

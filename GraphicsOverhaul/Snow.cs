@@ -234,22 +234,38 @@ namespace GraphicsOverhaul
             }
         }
 
+        // Each renderer is judged once (layer, mesh, an opaque material) and remembered: wx-snow on 1.2 found 3579 renderers,
+        // and judging all of them every 3 s took 5.3 ms, a hitch. Now only the new ones are judged.
+        private readonly Dictionary<MeshRenderer, bool> _shellJudged = new Dictionary<MeshRenderer, bool>();
+        private int _shellSkip = -1;
+
         private void ListShells()
         {
             _shellListed = Time.unscaledTime;
             var sw = System.Diagnostics.Stopwatch.StartNew();
             _shellCands.Clear();
-            int skip = 0;
-            foreach (var name in ShellSkipLayers) { int l = LayerMask.NameToLayer(name); if (l >= 0) skip |= 1 << l; }
-            foreach (var r in UnityEngine.Object.FindObjectsOfType<MeshRenderer>())
+            if (_shellSkip < 0)
             {
-                if (!r.enabled || (skip & (1 << r.gameObject.layer)) != 0) continue;
-                var mf = r.GetComponent<MeshFilter>();
-                if (!mf || !mf.sharedMesh) continue;
-                var mats = r.sharedMaterials;
-                bool opaque = false;
-                foreach (var m in mats) if (m && m.renderQueue < 2450) { opaque = true; break; }
-                if (opaque) _shellCands.Add(r);
+                _shellSkip = 0;
+                foreach (var name in ShellSkipLayers) { int l = LayerMask.NameToLayer(name); if (l >= 0) _shellSkip |= 1 << l; }
+            }
+            var all = UnityEngine.Object.FindObjectsByType<MeshRenderer>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+            if (_shellJudged.Count > 2 * all.Length + 1000)   // renderers destroyed with their scene: start afresh
+                _shellJudged.Clear();
+            foreach (var r in all)
+            {
+                if (!_shellJudged.TryGetValue(r, out bool ok))
+                {
+                    ok = false;
+                    if ((_shellSkip & (1 << r.gameObject.layer)) == 0)
+                    {
+                        var mf = r.GetComponent<MeshFilter>();
+                        if (mf && mf.sharedMesh)
+                            foreach (var m in r.sharedMaterials) if (m && m.renderQueue < 2450) { ok = true; break; }
+                    }
+                    _shellJudged[r] = ok;
+                }
+                if (ok && r.enabled) _shellCands.Add(r);
             }
             ShellListMs = (float)sw.Elapsed.TotalMilliseconds;
         }
