@@ -212,6 +212,31 @@ namespace GraphicsOverhaulSelfTest
                 float got = ix >= 0 && iz >= 0 && ix < dr && iz < dr ? d[iz * dr + ix] : float.NaN;
                 Check($"wx-occ {spot.Name}: the nearest body ({near.name}, {nd:0} m) is in the dynamic layer at its top (within 0.5 m)",
                     !float.IsNaN(got) && Mathf.Abs(got - b.max.y) < 0.5f, $"layer {got:0.00}, its bounds' top {b.max.y:0.00}; bodies in the layer {OccGet<int>("DynBodies")}");
+
+                // Driven 12 m at 8 m/s it counts as moving (the layer's B) where it is, and the static top under where it stood
+                // doesn't change (bodies are left out of it).
+                if (spot.Name == IslandSpots[0].Name)
+                {
+                    var start = near.position;
+                    var dest = start + Vector3.ProjectOnPlane(cam.transform.right, Vector3.up).normalized * 12f;
+                    float movingSeen, staticBefore = At(start.x, start.z);
+                    yield return DriveBody(near, dest, 8f);
+                    // Read straight after the drive, inside the 1 s hold.
+                    dyn = OccPair("DynOf", cam);
+                    var mov = ReadChannel(dyn.Map, 2);
+                    var nb = near.GetComponentsInChildren<Renderer>();
+                    var bb = nb[0].bounds; foreach (var r in nb) bb.Encapsulate(r.bounds);
+                    int mx = Mathf.FloorToInt((bb.center.x - dyn.Box.x) / dyn.Box.z * dr), mz = Mathf.FloorToInt((bb.center.z - dyn.Box.y) / dyn.Box.z * dr);
+                    movingSeen = mx >= 0 && mz >= 0 && mx < dr && mz < dr ? mov[mz * dr + mx] : float.NaN;
+                    Check($"wx-occ {spot.Name}: a body driven 12 m at 8 m/s is in the moving channel at its top", !float.IsNaN(movingSeen) && Mathf.Abs(movingSeen - bb.max.y) < 0.5f,
+                        $"{near.name}: moving channel {movingSeen:0.00}, its top {bb.max.y:0.00}");
+                    yield return Wait(10f);   // a refresh of the tile under where it stood
+                    hm = OccPair("HeightOf", cam);
+                    top = ReadChannel(hm.Map, 0);
+                    float staticAfter = At(start.x, start.z);
+                    Check($"wx-occ {spot.Name}: where the body stood, the static top is the same after it left (bodies stay out of it)",
+                        !float.IsNaN(staticBefore) && !float.IsNaN(staticAfter) && Mathf.Abs(staticAfter - staticBefore) < 0.3f, $"before {staticBefore:0.00}, after {staticAfter:0.00}");
+                }
             }
 
             // Turning draws nothing new (tiles drawn because they were missing; the age refresh runs either way); standing still

@@ -50,6 +50,31 @@ namespace GraphicsOverhaulSelfTest
             return (stand, s.Eye + dy, s.Look + dy);
         }
 
+        /// <summary>A rig ability (weather-design.md P0): drive a body along a straight line at a set speed, kinematically (no
+        /// driver, no physics in the way), then leave it where it ended, kinematic as before. For the moving-body tests (the
+        /// dynamic layer, snow and water on cars, tracks). onStep gets the fraction done after each physics step.</summary>
+        private IEnumerator DriveBody(Rigidbody rb, Vector3 to, float speed, Action<float> onStep = null)
+        {
+            if (!rb) yield break;
+            bool wasKinematic = rb.isKinematic;
+            var from = rb.position;
+            float len = Vector3.Distance(from, to);
+            rb.isKinematic = true;
+            _restore.Add(() => { if (rb) rb.isKinematic = wasKinematic; });
+            var turn = (to - from).sqrMagnitude > 1e-4f ? Quaternion.LookRotation(new Vector3(to.x - from.x, 0f, to.z - from.z).normalized + new Vector3(0f, 1e-4f, 0f)) : rb.rotation;
+            float t0 = Time.fixedTime;
+            while (rb)
+            {
+                yield return new WaitForFixedUpdate();
+                float f = len < 1e-3f ? 1f : Mathf.Clamp01((Time.fixedTime - t0) * speed / len);
+                rb.MovePosition(Vector3.Lerp(from, to, f));
+                rb.MoveRotation(turn);
+                onStep?.Invoke(f);
+                if (f >= 1f) break;
+            }
+            if (rb) rb.isKinematic = wasKinematic;
+        }
+
         private GameObject _focusGo;
         private bool _withLook = true;   // after each vanilla shot, the same view with the quick look (Look.cs)
 
