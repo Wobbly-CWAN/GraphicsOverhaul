@@ -272,6 +272,19 @@ namespace GraphicsOverhaul
         public void Record(CommandBuffer cb, Camera cam, Vector3 eye, RenderTargetIdentifier output, int w, int h) =>
             Record(cb, CloudView.Of(cam, eye), output, w, h);
 
+        /// <summary>The density field's parameters as the shaders take them (_GOPuffA to D, PuffGen.cginc), shared with the
+        /// cloud shadows' map so the two read the same field.</summary>
+        public void FieldVectors(out Vector4 a, out Vector4 b, out Vector4 c, out Vector4 d)
+        {
+            // Storms sit lower and tower higher (cumulonimbus); an overcast is flat.
+            float baseH = BaseHeight * Mathf.Lerp(1f, 0.75f, Mathf.Clamp01(Storm * 2f));
+            float tower = TowerHeight * Height * Mathf.Lerp(1f, 0.35f, Overcast * (1f - Storm)) * Mathf.Lerp(1f, 2.8f, Storm);   // tallest: storms
+            a = new Vector4(Spacing, NoiseScale, Threshold, Softness);
+            b = new Vector4(baseH, tower, 0f, Seed);
+            c = new Vector4(Drift.x, Drift.y, PhaseBig, PhasePuff);
+            d = new Vector4(Size, Storm, Overcast, Dark);
+        }
+
         /// <summary>maxLevel: the finest detail generated (2 the screen's; the sky capture's small faces use 0, the big
         /// spheres only).</summary>
         public void Record(CommandBuffer cb, CloudView view, RenderTargetIdentifier output, int w, int h, int maxLevel = 2)
@@ -289,9 +302,6 @@ namespace GraphicsOverhaul
             var vp = view.ViewProj;
             float ty = view.TanY, tx = view.TanX;
             float focal = h / (2f * ty), focalT = focal * th / h;
-            // Storms sit lower and tower higher (cumulonimbus); an overcast is flat.
-            float baseH = BaseHeight * Mathf.Lerp(1f, 0.75f, Mathf.Clamp01(Storm * 2f));
-            float tower = TowerHeight * Height * Mathf.Lerp(1f, 0.35f, Overcast * (1f - Storm)) * Mathf.Lerp(1f, 2.8f, Storm);   // tallest: storms
             var drift = new Vector2(eye.x - Drift.x, eye.z - Drift.y);
             int ci = Mathf.RoundToInt(drift.x / Spacing), cj = Mathf.RoundToInt(drift.y / Spacing);
             int nN = Mathf.CeilToInt(NearRange / Spacing), nM = Mathf.CeilToInt(MidRange / Spacing), nF = Mathf.CeilToInt(FarRange / Spacing);
@@ -305,10 +315,11 @@ namespace GraphicsOverhaul
             cb.SetComputeMatrixParam(cs, IdInvViewProj, vp.inverse);
             Set(IdEye, eye);
             Set(IdSunDir, sun);
-            Set(IdA, new Vector4(Spacing, NoiseScale, Threshold, Softness));
-            Set(IdB, new Vector4(baseH, tower, 0f, Seed));
-            Set(IdC, new Vector4(Drift.x, Drift.y, PhaseBig, PhasePuff));
-            Set(IdD, new Vector4(Size, Storm, Overcast, Dark));
+            FieldVectors(out var fa, out var fb, out var fc, out var fd);
+            Set(IdA, fa);
+            Set(IdB, fb);
+            Set(IdC, fc);
+            Set(IdD, fd);
             Set(IdFade, new Vector4(nM * Spacing * 0.95f, nN * Spacing * 0.95f, nF * Spacing, 0f));
             cb.SetGlobalVector(IdBufSize, new Vector4(w, h, focal, 0f));          // the light pass: the buffer
             cb.SetComputeVectorParam(cs, IdBufSize, new Vector4(tw, th, focalT, 0f));   // the compute passes: the trace

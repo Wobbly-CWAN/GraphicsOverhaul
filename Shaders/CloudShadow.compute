@@ -1,0 +1,56 @@
+// Graphics Overhaul: the clouds' shadow map (the lighting plan's step 1e, from research item R4's prototype). The clouds'
+// transmittance along the active light, exp(-tau), on a square grid at y = 0 centred under the camera's projection along
+// the light: any point below the cloud base reads it by projecting along the light (the same ray, the same clouds).
+// It's marched through the density field that places the cloud spheres (PuffGen.cginc's flow noise), not the spheres:
+// at each step the field's density m and the column's height from MakeSite's formulas (the low body's top at
+// base + 1.3 r0, plus the tower a deep site lifts); inside the column the step adds sigma x m x its length.
+// One dispatch fills a band of rows (CloudShadows.cs keeps the GPU work per frame under a budget) into the back map.
+#pragma kernel CSShadow
+#include "HLSLSupport.cginc"
+#include "PuffGen.cginc"
+
+RWTexture2D<float> _GOShadowOut;
+float4 _GOShadowArea;    // x, z of the centre (m), half-extent (m), texels per side
+float4 _GOShadowLight;   // toward the light (normalised), w extinction per metre at density 1
+float4 _GOShadowSteps;   // x fewest steps, y most steps, z first row of this band, w the field's support widened (threshold down)
+
+float ColumnTop(float m, float D)
+{
+    float S = _GOPuffA.x;
+    float r0 = S * (0.42 + 0.7 * m) * sqrt(m) * lerp(1.0, _GOPuffD.x, 0.5) * smoothstep(0.0, 0.12, m);
+    float core = smoothstep(_GOPuffA.z, _GOPuffA.z + 0.35, D);
+    float lift = _GOPuffB.y * core * sqrt(core);
+    return _GOPuffB.x + 1.3 * r0 + lift;
+}
+
+[numthreads(8, 8, 1)]
+void CSShadow(uint3 id : SV_DispatchThreadID)
+{
+    uint n = (uint)_GOShadowArea.w;
+    uint row = id.y + (uint)_GOShadowSteps.z;
+    if (id.x >= n || row >= n) return;
+    float2 uv = (float2(id.x, row) + 0.5) / n * 2.0 - 1.0;
+    float3 p = float3(_GOShadowArea.x + uv.x * _GOShadowArea.z, 0.0, _GOShadowArea.y + uv.y * _GOShadowArea.z);
+    float3 L = _GOShadowLight.xyz;
+    float tau = 0.0;
+    if (L.y > 0.02)
+    {
+        float base = _GOPuffB.x;
+        float top = base + _GOPuffA.x * 1.4 + _GOPuffB.y;   // the highest a column can reach
+        float t0 = base / L.y, t1 = top / L.y;
+        int steps = (int)clamp(_GOShadowSteps.x / max(L.y, 0.05), _GOShadowSteps.x, _GOShadowSteps.y);
+        float ds = (t1 - t0) / steps;
+        uint seed = (uint)_GOPuffB.w;
+        float thr = _GOPuffA.z - _GOShadowSteps.w;
+        [loop] for (int k = 0; k < steps; k++)
+        {
+            float3 s = p + L * (t0 + (k + 0.5) * ds);
+            float2 pd = s.xz - _GOPuffC.xy;   // the drifting frame
+            float Draw = FbmRaw(pd / _GOPuffA.y, _GOPuffC.z, seed, 3);
+            float m = smoothstep(thr, thr + _GOPuffA.w, Draw);
+            if (m < 0.002) continue;
+            if (s.y <= ColumnTop(m, saturate(Draw + _GOShadowSteps.w))) tau += _GOShadowLight.w * m * ds;
+        }
+    }
+    _GOShadowOut[uint2(id.x, row)] = exp(-tau);
+}

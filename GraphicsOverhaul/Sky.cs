@@ -92,6 +92,10 @@ namespace GraphicsOverhaul
         public Shader ComposeShader { get; private set; }
         /// <summary>The sky capture's passes (SkyCapture.shader), kept out of the sky's own material.</summary>
         public Shader CaptureShader { get; private set; }
+        /// <summary>Unity's deferred lighting shader with the cloud shadows' term (DeferredShading.shader).</summary>
+        public Shader DeferredShader { get; private set; }
+        /// <summary>The cloud shadows' map (CloudShadow.compute).</summary>
+        public ComputeShader ShadowCompute { get; private set; }
 
         /// <summary>The game's own fog colour as it last set it for a camera, before the mod's fog: with the fog distance it
         /// tells the weathers apart.</summary>
@@ -154,11 +158,13 @@ namespace GraphicsOverhaul
                 else if (s.name == "Hidden/GraphicsOverhaul/Puffs") PuffShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/AoCompose") ComposeShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/SkyCapture") CaptureShader = s;
+                else if (s.name == "Hidden/GraphicsOverhaul/DeferredShading") DeferredShader = s;
             }
             foreach (var c in _bundle.LoadAllAssets<ComputeShader>())
             {
                 if (c.name == "PuffTrace") PuffTrace = c;
                 else if (c.name == "Gtao") GtaoCompute = c;
+                else if (c.name == "CloudShadow") ShadowCompute = c;
             }
             if (!Ready)
             {

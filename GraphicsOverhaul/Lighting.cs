@@ -93,6 +93,9 @@ namespace GraphicsOverhaul
         /// <summary>The ambient's colour and direction from the capture (the sky with its clouds); its brightness stays the
         /// model's. Off: the model's own sky (the lookup, and an overcast dome).</summary>
         public bool UseCapture = true;
+        /// <summary>The cloud shadows (step 1e): while Active, their area average replaces the packed-cloud cut on the direct
+        /// light, and each lit camera opens their gate.</summary>
+        public CloudShadows Shadows;
         /// <summary>The sky reflection from the capture's cube, fading out indoors.</summary>
         public bool UseCaptureReflection = true;
         /// <summary>A capture older than this (seconds) is stale: the model's own sky is used.</summary>
@@ -295,7 +298,10 @@ namespace GraphicsOverhaul
             float shade = Curve(skyUpLum, exposure);
             float sunlit = Curve(skyUpLum + Lum(sunE), exposure);
             float moonlit = Curve(skyUpLum + Lum(moonE), exposure);
-            float through = Mathf.Lerp(1f, SunUnderOvercast, dim);   // the clouds take the direct light, after the curve
+            // The clouds take the direct light, after the curve: the shadow map's average round the camera when it runs (its
+            // pattern goes on per pixel), else a cut by how packed the clouds are.
+            bool mapped = Shadows != null && Shadows.Active;
+            float through = mapped ? Shadows.Avg : Mathf.Lerp(1f, SunUnderOvercast, dim);
             float sunMag = Mathf.Max(0f, sunlit - shade) * through * SunBoost * SunScale;
             float moonMag = Mathf.Max(0f, moonlit - shade) * through * SunBoost * MoonScale;
 
@@ -324,7 +330,7 @@ namespace GraphicsOverhaul
             _moonCI = Fit(Chroma(moonE, sat) * moonMag, shadeCard, MaxCard);
 
             Raw = $"exposure {exposure:0.###} dim {dim:0.##} haze {_sky.HazeAmount:0.##} storm {_sky.Storm:0.##} | sun {Lum(sunE):0.###} (up {sunUp:0.##}), moon {Lum(moonE):0.####}, sky up {skyUpLum:0.###} | " +
-                  $"curve: shade {shade:0.###}, sunlit {sunlit:0.###}, moonlit {moonlit:0.###}, through {through:0.##} | {cap}{(CaptureUsed ? " (used)" : "")}";
+                  $"curve: shade {shade:0.###}, sunlit {sunlit:0.###}, moonlit {moonlit:0.###}, through {through:0.##}{(mapped ? $" (cloud shadows, pattern {Shadows.Pattern:0.##}{(Shadows.Ready ? "" : ", no map yet")})" : "")} | {cap}{(CaptureUsed ? " (used)" : "")}";
         }
 
         /// <summary>The surface curve: what a white card shows (gamma) under a total irradiance (the lookup's units).</summary>
@@ -448,6 +454,7 @@ namespace GraphicsOverhaul
 
             SetLight(v.Sun, _sunCI, w);
             SetLight(v.Moon, _moonCI, w);
+            if (Shadows != null && Shadows.Ready) Shadows.Bind();
 
             // The game's ambient (a flat colour, in the game's gamma space) as SH, blended out as the lighting fades in.
             var probe = _sh;
@@ -463,6 +470,7 @@ namespace GraphicsOverhaul
 
         private void After(ModCamera c)
         {
+            CloudShadows.Unbind();
             var cam = c.Camera;
             _sky.LightOwned = false;
             if (!cam || !_views.TryGetValue(cam, out var v)) return;

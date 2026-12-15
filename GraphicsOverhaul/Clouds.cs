@@ -195,6 +195,11 @@ namespace GraphicsOverhaul
         /// <summary>The clouds for one face of the sky capture (SkyCapture.cs), into target, with the screen's renderer and
         /// mood. Recorded into cb, which the capture runs from Update, before any camera draws: the renderer's buffers and
         /// globals are rebuilt by each camera's own record after it. False when the clouds aren't drawn.</summary>
+        /// <summary>The density field's values as the shaders take them (the cloud shadows' map reads the same field).</summary>
+        internal void FieldVectors(out Vector4 a, out Vector4 b, out Vector4 c, out Vector4 d) => _puffs.FieldVectors(out a, out b, out c, out d);
+        /// <summary>How far the clouds have drifted with the wind, metres.</summary>
+        internal Vector2 Drift => _puffs.Drift;
+
         /// <summary>The mod draws the clouds, so the capture can record them.</summary>
         internal bool CanCapture => _active && _puffs != null;
 
