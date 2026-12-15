@@ -92,6 +92,9 @@ namespace GraphicsOverhaul
         public float ForceSnow = -1f;
         /// <summary>A camera's snow cover now (0 to 1, eased; -1 before its first frame outdoors).</summary>
         public float SnowOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.Snow : -1f;
+        /// <summary>Whether the lighting has a camera indoors now (its ambient area or the indoor flag for buildings without
+        /// one; eased, so true from halfway through the fade). False while the lighting is off.</summary>
+        public bool IndoorsOf(Camera c) => Active && c && _views.TryGetValue(c, out var v) && v.Outdoor >= 0f && v.Outdoor < 0.5f;
         public float LampLux = 20f;      // a street lamp's pool centre (lux): Portland's residential lamps measured 23.7 (physical-values.md 6)
         public float LampRef = 0.0427f;  // the median village lamp's value at its pool centre in the shader's units (falloff mode 0; light-g8 a:
                                          // 16 lit lamps 8.4 m up, two kinds: 0.478 at intensity 1, 0.023 to 0.043 at 0.25 to 0.33)

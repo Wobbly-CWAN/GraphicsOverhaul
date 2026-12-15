@@ -4,6 +4,9 @@
 // the camera), indoors (nothing), the setting at Game (nothing drawn, the game's particles back). Frame time per level in
 // the storm, starting at Low (a new shader: small first). Sheets: each weather at noon, the storm at night, three frames of
 // the storm a tenth of a second apart; on 1.1 also the snow mountain in a storm (a blizzard in summer's snow area).
+// The owner's "make sure particles don't appear indoors, and they still have the ground hit effect": the height map round
+// the camera matches the scene's colliders, rain splashes on it, and indoors the frame is the same with the drops hidden
+// (checked against the storm outside, where hiding them changes it).
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -29,6 +32,82 @@ namespace GraphicsOverhaulSelfTest
         {
             var s = PrecipState(cam);
             return $"kind {s.Kind}, amount {s.Amount:0.###}, storm {s.Storm:0.###}, wind {s.Wind:0.#} m/s, drops {s.Drops}, fog end {s.FogEnd:0}";
+        }
+
+        private (Vector4 Box, RenderTexture Map, int Splashes) PrecipHeight(Camera cam)
+        {
+            var t = _precip.GetType().GetMethod("HeightOf").Invoke(_precip, new object[] { cam });
+            var tt = t.GetType();
+            return ((Vector4)tt.GetField("Item1").GetValue(t), (RenderTexture)tt.GetField("Item2").GetValue(t), (int)tt.GetField("Item3").GetValue(t));
+        }
+
+        /// <summary>The height map's heights, read back (row-major, the map's resolution).</summary>
+        private static float[] ReadMap(RenderTexture rt)
+        {
+            var was = RenderTexture.active;
+            RenderTexture.active = rt;
+            var tex = new Texture2D(rt.width, rt.height, TextureFormat.RGBAFloat, false);
+            tex.ReadPixels(new Rect(0, 0, rt.width, rt.height), 0, 0);
+            tex.Apply();
+            RenderTexture.active = was;
+            var px = tex.GetPixels();
+            UnityEngine.Object.Destroy(tex);
+            var h = new float[px.Length];
+            for (int i = 0; i < px.Length; i++) h[i] = px[i].r - 20000f;
+            return h;
+        }
+
+        private static float MapAt(float[] h, int res, Vector4 box, float x, float z)
+        {
+            int ix = Mathf.FloorToInt((x - box.x) / box.z * res), iz = Mathf.FloorToInt((z - box.y) / box.z * res);
+            if (ix < 0 || iz < 0 || ix >= res || iz >= res) return float.NaN;
+            return h[iz * res + ix];
+        }
+
+        /// <summary>The map against the colliders: on a grid round the camera, the highest collider straight down from high
+        /// above and the map there. Returns (points compared, points within 0.75 m).</summary>
+        private (int Count, int Close, string Worst) MapAgainstColliders(Camera cam)
+        {
+            var hm = PrecipHeight(cam);
+            if (hm.Box.w < 0.5f || !hm.Map) return (0, 0, "no map");
+            var h = ReadMap(hm.Map);
+            int res = hm.Map.width, n = 0, close = 0;
+            float worst = 0f; string worstAt = "";
+            var c = cam.transform.position;
+            for (int i = -3; i <= 3; i++)
+                for (int j = -3; j <= 3; j++)
+                {
+                    float x = c.x + i * 3.1f, z = c.z + j * 3.1f;
+                    if (!Physics.Raycast(new Vector3(x, c.y + 250f, z), Vector3.down, out var hit, 1000f, ~0, QueryTriggerInteraction.Ignore)) continue;
+                    float m = MapAt(h, res, hm.Box, x, z);
+                    if (float.IsNaN(m) || m < -1000f) continue;
+                    n++;
+                    float d = Mathf.Abs(m - hit.point.y);
+                    if (d <= 0.75f) close++;
+                    else if (d > worst) { worst = d; worstAt = $"({x:0},{z:0}) map {m:0.0} collider {hit.point.y:0.0} ({hit.collider.name})"; }
+                }
+            return (n, close, worstAt);
+        }
+
+        /// <summary>The share of pixels whose brightness changes by over 0.03 between the frame with the drops and without.</summary>
+        private IEnumerator DropsShare(Action<float> done)
+        {
+            var hide = _precip.GetType().GetField("HideDrops");
+            float ts = Time.timeScale;
+            Time.timeScale = 0f;
+            hide.SetValue(_precip, false);
+            yield return null; yield return null;
+            yield return G13Grab();
+            var a = G13Lum(_g13Grab);
+            hide.SetValue(_precip, true);
+            yield return null; yield return null;
+            yield return G13Grab();
+            var b = G13Lum(_g13Grab);
+            hide.SetValue(_precip, false);
+            Time.timeScale = ts;
+            int changed = 0;
+            for (int i = 0; i < a.Length && i < b.Length; i++) if (Mathf.Abs(a[i] - b[i]) > 0.03f) changed++;
+            done(a.Length > 0 ? (float)changed / a.Length : -1f);
         }
 
         /// <summary>The game's rain and snow systems under this camera's effect root, with their rates now.</summary>
@@ -99,9 +178,11 @@ namespace GraphicsOverhaulSelfTest
             yield return Until(() => PrecipState(Cam()).Amount > 0.3f, 60f);
             yield return Wait(3f);
             var s1 = PrecipState(Cam());
+            float target1 = (float)_precip.GetType().GetMethod("TargetOf").Invoke(_precip, new object[] { Cam() });
             var rates = GameParticleRates(Cam());
             Info($"wx-precip light: {PrecipText(Cam())}; the game's systems: {string.Join(", ", rates.Select(r => $"{r.Name} {r.Rate:0.#}"))}");
-            Check($"wx-precip: light weather: {kindHere.ToLowerInvariant()} drawn (amount near 0.35)", s1.Kind == kindHere && s1.Drops > 0 && Mathf.Abs(s1.Amount - 0.35f) < 0.05f, PrecipText(Cam()));
+            // The amount follows the weather's intensity (0.35 at full light rain; the game ramps its intensity in slowly).
+            Check($"wx-precip: light weather: {kindHere.ToLowerInvariant()} drawn, the amount following the weather (at most 0.35)", s1.Kind == kindHere && s1.Drops > 0 && target1 > 0f && target1 <= 0.351f && Mathf.Abs(s1.Amount - target1) < 0.05f, $"{PrecipText(Cam())}, heading for {target1:0.###}");
             Check("wx-precip: light weather: the game's rain and snow at rate 0", rates.Count > 0 && rates.All(r => r.Rate < 1e-3f), string.Join(", ", rates.Select(r => $"{r.Name} {r.Rate:0.#}")));
             Check("wx-precip: light weather: a light wind (1.5 to 5 m/s)", s1.Wind > 1.5f && s1.Wind < 5f, $"{s1.Wind:0.##}");
             q.SetSerializedValue("Medium");
@@ -120,6 +201,17 @@ namespace GraphicsOverhaulSelfTest
             if (winter) Check("wx-precip: blizzard: the fog closes in on the camera (end at most 110 m)", s2.FogEnd > 0f && s2.FogEnd <= 110f, $"{s2.FogEnd:0}");
             else Check("wx-precip: rain storm: the fog is the game's", Mathf.Abs(s2.FogEnd - RenderSettings.fogEndDistance) < 1f, $"{s2.FogEnd:0} against {RenderSettings.fogEndDistance:0}");
             yield return Shot("wxp-storm-noon-medium");
+            // The height map and the splashes; outside in the storm, hiding the drops changes the frame (the indoor check's control).
+            var mc = MapAgainstColliders(Cam());
+            Info($"wx-precip the height map against the colliders: {mc.Close} of {mc.Count} within 0.75 m; worst {mc.Worst}");
+            Check("wx-precip: storm: the height map matches the scene's colliders (at least 70% of a grid round the camera within 0.75 m)", mc.Count >= 20 && mc.Close >= 0.7f * mc.Count, $"{mc.Close} of {mc.Count}; worst {mc.Worst}");
+            int splashes = PrecipHeight(Cam()).Splashes;
+            if (winter) Check("wx-precip: blizzard: no splashes (snow settles)", splashes == 0, $"{splashes}");
+            else Check("wx-precip: rain storm: the drops splash on the ground", splashes > 500, $"{splashes}");
+            float outside = -1f;
+            yield return DropsShare(f => outside = f);
+            Info($"wx-precip storm outside: {outside:P2} of the pixels change with the drops hidden");
+            Check("wx-precip: storm outside: the drops show (over 2% of the pixels change with them hidden)", outside > 0.02f, $"{outside:P2}");
             for (int f = 0; f < 3; f++) { yield return Wait(0.1f); yield return Shot($"wxp-storm-noon-seq{f}"); }
 
             // Frame time per level in the storm (vsync off).
@@ -172,9 +264,20 @@ namespace GraphicsOverhaulSelfTest
                 yield return MoveTo(stand, ground: false);
                 yield return Pin(inside.Eye, inside.Look);
                 yield return Wait(4f);
-                var si = PrecipState(Cam());
-                Info($"wx-precip indoors ({inside.Name}): {PrecipText(Cam())}");
-                Check($"wx-precip: indoors ({inside.Name}) nothing is drawn", si.Drops == 0, PrecipText(Cam()));
+                Info($"wx-precip indoors ({inside.Name}): {PrecipText(Cam())}, in an ambient area {ModCameras.All.FirstOrDefault(m => m.Camera == Cam())?.InAmbientTrigger}");
+                var hm = PrecipHeight(Cam());
+                if (hm.Box.w > 0.5f && hm.Map)
+                {
+                    var cp = Cam().transform.position;
+                    float roof = MapAt(ReadMap(hm.Map), hm.Map.width, hm.Box, cp.x, cp.z);
+                    Info($"wx-precip indoors: the map over the camera {roof:0.0} (camera at {cp.y:0.0})");
+                    Check($"wx-precip: indoors ({inside.Name}): the height map has the roof over the camera", roof > cp.y + 1f, $"map {roof:0.0}, camera {cp.y:0.0}");
+                }
+                float inShare = -1f;
+                yield return DropsShare(f => inShare = f);
+                Info($"wx-precip indoors: {inShare:P3} of the pixels change with the drops hidden");
+                Check($"wx-precip: indoors ({inside.Name}) no drops show (under 0.1% of the pixels change with them hidden)", inShare >= 0f && inShare < 0.001f, $"{inShare:P3}");
+                yield return Shot("wxp-indoors");
             }
 
             // (6) 1.1: the snow mountain in a storm is a blizzard.
