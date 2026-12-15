@@ -39,7 +39,7 @@ namespace GraphicsOverhaul
         public float RainWidth = 0.003f, SnowWidth = 0.012f;   // m: a raindrop 1 to 4 mm, a snowflake aggregate 0.5 to 2 cm
         public float MinPixels = 1f;                           // the least width drawn (thinner: less alpha, so no flicker)
         public float StreakTime = 1f / 30f;                    // s: rain's shutter (the owner's reference: long thin streaks)
-        public float RainAlpha = 0.35f, SnowAlpha = 0.9f;
+        public float RainAlpha = 0.6f, SnowAlpha = 0.9f;
         public float SnowFlutter = 0.12f;                      // m: the circle a flake flutters round its path
         public float WindCalm = 1.5f, WindLight = 3f, WindHeavy = 6f, WindStorm = 12f, WindBlizzard = 18f;   // m/s at the surface
         public float Gust = 0.25f;                             // the gusts' share (more in a storm)
@@ -63,6 +63,14 @@ namespace GraphicsOverhaul
         // are light, but not that well for rain which is heavy"), so it sways with the gusts as a whole.
         public float EddyCalm = 0.15f, EddyBlizzard = 4f, EddyRate = 1.1f, EddyVertical = 0.35f;
         public float EddyRainCalm = 0.05f, EddyRainStorm = 0.3f;
+        // Snow swirls in bursts (the owner: "swirling shouldn't be on all the time, but only some times when it gets more
+        // intense"): a slow irregular envelope (periods of about 25 to 130 s) passes a threshold now and then (in a blizzard
+        // more often), and then the wind picks up and the eddies swell; between bursts snow just drifts (EddyCalm).
+        public float EddySnowBurst = 1.2f, BurstGust = 0.4f;
+        /// <summary>Rain's near layer has this many times the drops (the near streaks are what reads as rain).</summary>
+        public float RainNearDrops = 2f;
+        /// <summary>The snow's burst now (0 to 1) on the last camera drawn (the self-test's).</summary>
+        public float BurstNow { get; private set; }
         public float StormVeer = 0.6f, StormGust = 0.45f;
         // The top-down height map round each camera (roofs, bridges, trees keep the drops out; splashes land on it).
         // Per level (Low to Ultra): the map's side (m) at a quarter metre a texel. Drops past it aren't kept out.
@@ -320,13 +328,18 @@ namespace GraphicsOverhaul
             var wd = _clouds != null ? _clouds.WindNow : Vector2.zero;
             wd = wd.sqrMagnitude > 1e-6f ? wd.normalized : new Vector2(1f, 0f);
             double tv = Time.timeAsDouble;
-            float veer = StormVeer * v.Storm * (float)(0.6 * Math.Sin(tv * 0.23 + 0.5) + 0.4 * Math.Sin(tv * 0.71 + 2.1));
+            float veer = StormVeer * v.Storm * (snow ? 0.3f + 0.7f * BurstNow : 1f) * (float)(0.6 * Math.Sin(tv * 0.23 + 0.5) + 0.4 * Math.Sin(tv * 0.71 + 2.1));
             wd = new Vector2(wd.x * Mathf.Cos(veer) - wd.y * Mathf.Sin(veer), wd.x * Mathf.Sin(veer) + wd.y * Mathf.Cos(veer));
             float speed = v.Amount <= 0.01f ? WindCalm : Mathf.Lerp(WindLight, WindHeavy, v.Heavy);
             speed = Mathf.Lerp(speed, snow ? WindBlizzard : WindStorm, v.Storm);
             double t = Time.timeAsDouble;
             float gust = 1f + (Gust + StormGust * v.Storm) * (float)(0.6 * Math.Sin(t * 0.37) * Math.Sin(t * 0.11 + 1.3) + 0.4 * Math.Sin(t * 1.7 + 0.4));
-            float eddy = (snow ? Mathf.Lerp(EddyCalm, EddyBlizzard, v.Storm) : Mathf.Lerp(EddyRainCalm, EddyRainStorm, v.Storm)) * Mathf.Clamp01(v.Amount / 0.35f);
+            float slow = 0.5f + 0.5f * (float)(0.55 * Math.Sin(t * 0.11 + 0.3) + 0.3 * Math.Sin(t * 0.047 + 1.9) + 0.15 * Math.Sin(t * 0.23 + 4.1));
+            float th = Mathf.Lerp(0.82f, 0.55f, v.Storm);
+            float burst = snow ? Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(th, th + 0.15f, slow)) : 0f;
+            BurstNow = burst;
+            float eddy = (snow ? Mathf.Lerp(EddyCalm, Mathf.Lerp(EddySnowBurst, EddyBlizzard, v.Storm), burst) : Mathf.Lerp(EddyRainCalm, EddyRainStorm, v.Storm)) * Mathf.Clamp01(v.Amount / 0.35f);
+            gust *= 1f + BurstGust * burst;
             float windNow = speed * gust;
             v.Wind = v.Wind < 0f ? windNow : Mathf.Lerp(v.Wind, windNow, 1f - Mathf.Exp(-dt / 0.8f));
             float fall = snow ? SnowFall : Mathf.Lerp(RainFallLight, RainFallHeavy, v.Heavy);
@@ -376,7 +389,7 @@ namespace GraphicsOverhaul
                     v.Disp[l, g] = d;
                 }
                 if (_quality.Value == PrecipQuality.Low && l == 2) continue;   // Low: no far layer
-                int n = Mathf.RoundToInt(LayerDrops[l] * scale * v.Amount);
+                int n = Mathf.RoundToInt(LayerDrops[l] * (snow || l > 0 ? 1f : RainNearDrops) * scale * v.Amount);
                 if (n <= 0 || v.Kind == Precip.None) continue;
                 var p = v.Props[l];
                 p.SetVector("_GOPrecipBox", new Vector4(pos.x - S / 2f, pos.y - S / 2f, pos.z - S / 2f, S));

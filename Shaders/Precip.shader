@@ -104,7 +104,8 @@ Shader "Hidden/GraphicsOverhaul/Precip"
         else
         {
             float glint = pow(saturate(dot(v, _GOPrecipSunDir.xyz)), 12.0);
-            col = 1.1 * lerp(_GOPrecipAmbSide.rgb, _GOPrecipAmbUp.rgb, 0.5) + 0.6 * glint * _GOPrecipSun.rgb;
+            // A drop is a small lens: it shows the bright sky above it (the owner's reference: streaks brighter than what's behind).
+            col = 1.4 * lerp(_GOPrecipAmbSide.rgb, _GOPrecipAmbUp.rgb, 0.75) + 0.6 * glint * _GOPrecipSun.rgb;
         }
         int nl = (int)_GOPrecipLights.x;
         for (int li = 0; li < nl; li++)
