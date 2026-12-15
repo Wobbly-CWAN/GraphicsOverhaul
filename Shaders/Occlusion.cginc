@@ -19,7 +19,12 @@ float4 _GOOccLayer;       // x a fine tile's side (m), y a coarse tile's, z a fi
 float4 _GOOccOn;          // x 1 when the field is kept for this camera
 sampler2D _GOOccDyn;      // the camera's dynamic layer: r top, g minus bottom (every body); b, a the same for bodies moving now
 float4 _GOOccDynBox;      // xy its low corner (x, z), z its side (m), w 1 when there is one
-float4 _GOOccKind;        // x what falls where the camera is: 0 nothing, 1 rain, 2 snow (W1b: per texel)
+float4 _GOOccKind;        // x what falls where the camera is: 0 nothing, 1 rain, 2 snow
+// The game's weather volumes near the camera (WeatherTrigger, the Weather layer), as boxes: per box 4 entries, (centre, kind
+// 0 nothing 1 rain 2 snow), then each axis (unit) with its half size (m). A collider that isn't a box comes as its bounds.
+#define GO_WX_BOXES 64
+float4 _GOWxBox[GO_WX_BOXES * 4];
+float4 _GOWxInfo;         // x how many boxes, y the scene's default kind, z the sleet band's width (m)
 
 bool GO_HasMap() { return _GOOccOn.x > 0.5; }
 
@@ -141,10 +146,54 @@ float GO_OnMover(float3 w)
     return d.b > -9000 && w.y <= d.b + 0.1 && w.y >= -d.a - 0.1 ? 1 : 0;
 }
 
-/// What falls at a point: 0 nothing, 1 rain, 2 snow.
-float GO_Kind(float3 w) { return _GOOccKind.x; }
+/// How far outside a weather box a point is (m; negative inside).
+float GO_BoxDist(int i, float3 w)
+{
+    float3 d = w - _GOWxBox[i * 4].xyz;
+    float3 a = abs(float3(dot(d, _GOWxBox[i * 4 + 1].xyz), dot(d, _GOWxBox[i * 4 + 2].xyz), dot(d, _GOWxBox[i * 4 + 3].xyz)))
+             - float3(_GOWxBox[i * 4 + 1].w, _GOWxBox[i * 4 + 2].w, _GOWxBox[i * 4 + 3].w);
+    return max(a.x, max(a.y, a.z));
+}
 
-/// How much of a point is in the sleet band between rain and snow, 0 to 1 (none until W1b).
-float GO_Sleet(float3 w) { return 0; }
+/// What falls at a point, as the game decides it for its own rain (the scene's default, then a weather volume within 0.5 m;
+/// one that says nothing falls wins): x the snow's share (0 rain, 1 snow), y whether anything falls (0 to 1). Real rain and snow
+/// don't meet at a line: across a volume's edge the share changes over the sleet band (centred on the edge). With ground set,
+/// what lies on the ground: a no-weather volume (an interior, the temple, the mountain base) keeps the default there, since the
+/// game marks them so no rain falls in them, not for what's outside.
+float2 GO_FallAt(float3 w, bool ground)
+{
+    float def = _GOWxInfo.y;
+    float snow = def > 1.5 ? 1 : 0, falls = def > 0.5 ? 1 : 0;
+    float band = max(1, _GOWxInfo.z);
+    int n = (int)_GOWxInfo.x;
+    for (int i = 0; i < n; i++)
+    {
+        float k = _GOWxBox[i * 4].w;
+        float d = GO_BoxDist(i, w);
+        if (k < 0.5)
+        {
+            if (!ground && d <= 0.5) falls = 0;   // nothing falls in it: a hard edge (walls)
+            continue;
+        }
+        float wgt = saturate(0.5 - d / band);
+        snow = lerp(snow, k > 1.5 ? 1 : 0, wgt);
+        falls = max(falls, wgt);
+    }
+    return float2(snow, falls);
+}
+
+/// What falls at a point: 0 nothing, 1 rain, 2 snow (the larger share).
+float GO_Kind(float3 w)
+{
+    float2 f = GO_FallAt(w, false);
+    return f.y < 0.5 ? 0 : f.x > 0.5 ? 2 : 1;
+}
+
+/// How much of a point is in the sleet band between rain and snow, 0 to 1 (1 halfway across).
+float GO_Sleet(float3 w)
+{
+    float2 f = GO_FallAt(w, false);
+    return f.y * (1 - abs(2 * f.x - 1));
+}
 
 #endif

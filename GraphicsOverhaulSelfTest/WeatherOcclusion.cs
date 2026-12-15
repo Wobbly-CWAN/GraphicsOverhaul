@@ -86,6 +86,20 @@ namespace GraphicsOverhaulSelfTest
                 return v <= 0f ? float.NaN : v - 20000f;
             }
 
+            // What lies on the ground: the field's answer (from the game's weather volumes, per point) at the stand against the
+            // mod's own (WeatherFeature.GroundAt, the game's rule at one point).
+            {
+                var snowShare = ReadChannel(hm.Map, 2);
+                var st = spot.Stand;
+                int sx = Mathf.FloorToInt((st.x - hm.Box.x) / hm.Box.z * res), sz = Mathf.FloorToInt((st.z - hm.Box.y) / hm.Box.z * res);
+                float share = sx >= 0 && sz >= 0 && sx < res && sz < res ? snowShare[sz * res + sx] : float.NaN;
+                var wf = ModField("_weather");
+                var ground = wf?.GetType().GetMethod("GroundAt")?.Invoke(wf, new object[] { st + Vector3.up * 0.5f })?.ToString() ?? "?";
+                bool agree = ground == "Snow" ? share > 0.5f : ground == "Rain" ? share < 0.5f : true;
+                Check($"wx-occ {spot.Name}: what lies on the ground agrees with the game's rule at the stand", agree && !float.IsNaN(share),
+                    $"field snow share {share:0.00}, game {ground}; weather volumes {OccGet<int>("WxBoxes")} ({OccGet<string>("WxTypes")})");
+            }
+
             // Against the colliders.
             var c = cam.transform.position;
             int n = 0, close = 0; float worst = 0f; string worstAt = "";
@@ -187,6 +201,7 @@ namespace GraphicsOverhaulSelfTest
 
             yield return OccPlace(IslandSpots[0], cam);       // the village
             yield return OccPlace(IslandSpots[4], cam);       // the snow mountain: terrain everywhere
+            yield return OccPlace(IslandSpots[3], cam);       // the jungle: its own rain zone
 
             // The museum: its roof is in the field over its floor (the museum keeps the outdoor light, so the field alone keeps
             // the snow and the wet out).

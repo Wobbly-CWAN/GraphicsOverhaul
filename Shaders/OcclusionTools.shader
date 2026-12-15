@@ -4,7 +4,8 @@
 //   instanced, which a replacement shader can't follow), the highest kept; the mesh-only channel (G) is left alone.
 // 1 bodies, parked: every body's oriented box from above into the camera's dynamic layer: R its top, G minus its bottom.
 // 2 bodies, moving: the same, and into B and A as well, so the surface passes can leave a moving body's own pixels alone.
-// 3 compose: the field round a camera as one plain map (the self-test's: the old map's form, height + 20000, 0 nothing).
+// 3 compose: the field round a camera as one plain map (the self-test's: the old map's form, height + 20000, 0 nothing; G the
+//   meshes' top the same way; B the snow's share of what lies on the ground there, A whether anything does).
 Shader "Hidden/GraphicsOverhaul/OcclusionTools"
 {
     CGINCLUDE
@@ -63,7 +64,8 @@ Shader "Hidden/GraphicsOverhaul/OcclusionTools"
     {
         float2 xz = _GOComposeBox.xy + i.uv * _GOComposeBox.z;
         float t = GO_TopPoint(xz);
-        return float4(t < -9000 ? 0 : t + 20000, GO_MeshTopPoint(xz) < -9000 ? 0 : GO_MeshTopPoint(xz) + 20000, 0, 1);
+        float2 f = GO_FallAt(float3(xz.x, t < -9000 ? 0 : t + 0.3, xz.y), true);   // what lies on the ground there
+        return float4(t < -9000 ? 0 : t + 20000, GO_MeshTopPoint(xz) < -9000 ? 0 : GO_MeshTopPoint(xz) + 20000, f.x, f.y);
     }
     ENDCG
 

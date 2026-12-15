@@ -16,6 +16,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
@@ -69,6 +70,18 @@ namespace GraphicsOverhaul
         /// <summary>What falls at a point (the plugin sets it to the weather state's rule): the shaders' GO_Kind, per camera
         /// until W1b records it per texel.</summary>
         public Func<Vector3, Precip> KindAt;
+
+        // ---- what falls where: the game's weather volumes as boxes for the shaders (Occlusion.cginc GO_FallAt)
+        public float WxListEvery = 5f, SleetBand = 20f, WxReach = 800f;
+        public const int WxMax = 64;
+        private struct WxBox { public Vector3 C, A0, A1, A2, H; public float Kind; }
+        private readonly List<WxBox> _wx = new List<WxBox>();
+        private float _wxAt = -100f;
+        private readonly Vector4[] _wxArr = new Vector4[WxMax * 4];
+        private readonly float[] _wxDist = new float[WxMax];
+        /// <summary>The self-test's: the weather volumes found and their colliders' kinds ("BoxCollider 12, MeshCollider 1").</summary>
+        public int WxBoxes => _wx.Count;
+        public string WxTypes { get; private set; } = "";
 
         private struct Key : IEquatable<Key>
         {
@@ -130,7 +143,8 @@ namespace GraphicsOverhaul
             IdOn = Shader.PropertyToID("_GOOccOn"), IdDyn = Shader.PropertyToID("_GOOccDyn"), IdDynBox = Shader.PropertyToID("_GOOccDynBox"),
             IdKind = Shader.PropertyToID("_GOOccKind"), IdTerrainHeight = Shader.PropertyToID("_GOTerrainHeight"),
             IdTerrainPos = Shader.PropertyToID("_GOTerrainPos"), IdTerrainSize = Shader.PropertyToID("_GOTerrainSize"),
-            IdTileBox = Shader.PropertyToID("_GOTileBox"), IdComposeBox = Shader.PropertyToID("_GOComposeBox");
+            IdTileBox = Shader.PropertyToID("_GOTileBox"), IdComposeBox = Shader.PropertyToID("_GOComposeBox"),
+            IdWxBox = Shader.PropertyToID("_GOWxBox"), IdWxInfo = Shader.PropertyToID("_GOWxInfo");
         private const int PassStamp = 0, PassParked = 1, PassMoving = 2, PassCompose = 3;
 
         public bool Failed => _failed;
@@ -166,7 +180,8 @@ namespace GraphicsOverhaul
 
         private RenderTexture _compose;
         /// <summary>The field round a camera as one plain map (the self-test's): a 128 m square at 0.25 m, R the top + 20000, G
-        /// the meshes' top + 20000, 0 nothing; its box (x, z of the low corner, side, 1), zero when there's no field.</summary>
+        /// the meshes' top + 20000, 0 nothing; B the snow's share of what lies on the ground, A whether anything does; its box
+        /// (x, z of the low corner, side, 1), zero when there's no field.</summary>
         /// <summary>The self-test's: a camera's dynamic layer and its box.</summary>
         public (Vector4 Box, RenderTexture Map) DynOf(Camera c) =>
             c && _views.TryGetValue(c, out var v) && v.DynReady ? (v.DynBox, v.Dyn) : (Vector4.zero, null);
@@ -176,12 +191,13 @@ namespace GraphicsOverhaul
             if (!On(c) || !_tools) return (Vector4.zero, null);
             if (!_compose)
             {
-                _compose = new RenderTexture(512, 512, 0, RenderTextureFormat.RGFloat)
+                _compose = new RenderTexture(512, 512, 0, RenderTextureFormat.ARGBFloat)
                 { name = "GraphicsOverhaul occlusion view", filterMode = FilterMode.Point, hideFlags = HideFlags.HideAndDontSave };
                 _compose.Create();
             }
             var p = c.transform.position;
             var box = new Vector4(Mathf.Round(p.x / 4f) * 4f - 64f, Mathf.Round(p.z / 4f) * 4f - 64f, 128f, 1f);
+            BindWeather(p);
             _cb.Clear();
             Globals(_cb, c);
             _cb.SetGlobalVector(IdComposeBox, box);
@@ -213,6 +229,85 @@ namespace GraphicsOverhaul
             }
             var kind = KindAt != null && cam ? KindAt(cam.transform.position) : Precip.None;
             Shader.SetGlobalVector(IdKind, new Vector4(kind == Precip.Rain ? 1f : kind == Precip.Snow ? 2f : 0f, 0f, 0f, 0f));
+            if (cam) BindWeather(cam.transform.position);
+        }
+
+        // The nearest weather boxes (up to WxMax within WxReach) and the scene's default, for GO_FallAt.
+        private void BindWeather(Vector3 p)
+        {
+            int n = 0;
+            foreach (var b in _wx)
+            {
+                float d = Mathf.Max(0f, Vector3.Distance(p, b.C) - b.H.magnitude);
+                if (d > WxReach) continue;
+                int at = n < WxMax ? n++ : -1;
+                if (at < 0)
+                {
+                    // Full: replace the farthest if this one is nearer.
+                    int far = 0;
+                    for (int i = 1; i < WxMax; i++) if (_wxDist[i] > _wxDist[far]) far = i;
+                    if (d >= _wxDist[far]) continue;
+                    at = far;
+                }
+                _wxDist[at] = d;
+                _wxArr[at * 4] = new Vector4(b.C.x, b.C.y, b.C.z, b.Kind);
+                _wxArr[at * 4 + 1] = new Vector4(b.A0.x, b.A0.y, b.A0.z, b.H.x);
+                _wxArr[at * 4 + 2] = new Vector4(b.A1.x, b.A1.y, b.A1.z, b.H.y);
+                _wxArr[at * 4 + 3] = new Vector4(b.A2.x, b.A2.y, b.A2.z, b.H.z);
+            }
+            Shader.SetGlobalVectorArray(IdWxBox, _wxArr);
+            Shader.SetGlobalVector(IdWxInfo, new Vector4(n, DefaultKind(), SleetBand, 0f));
+        }
+
+        private static float Code(WeatherRainingType t) => t == WeatherRainingType.Rain ? 1f : t == WeatherRainingType.Snow ? 2f : 0f;
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static float DefaultKind() =>
+            UnitySingleton<WeatherSystem>.InstanceExists ? Code(UnitySingleton<WeatherSystem>.Instance.GetDefaultRainingType()) : 0f;
+
+        // Every WxListEvery s: the game's weather volumes as boxes (a box collider as itself, any other collider as its bounds).
+        private void ListWeather(float now)
+        {
+            _wxAt = now;
+            _wx.Clear();
+            var types = new Dictionary<string, int>();
+            try { ListWeatherGame(types); }
+            catch (Exception e) { _log.LogWarning($"Occlusion: the weather volumes couldn't be listed ({e.Message})"); }
+            var parts = new List<string>();
+            foreach (var kv in types) parts.Add($"{kv.Key} {kv.Value}");
+            WxTypes = string.Join(", ", parts);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void ListWeatherGame(Dictionary<string, int> types)
+        {
+            foreach (var wt in UnityEngine.Object.FindObjectsByType<WeatherTrigger>(FindObjectsInactive.Exclude, FindObjectsSortMode.None))
+            {
+                if (!wt) continue;
+                float kind = Code(wt.GetWeatherRainingType());
+                foreach (var col in wt.GetComponentsInChildren<Collider>())
+                {
+                    if (!col || !col.enabled) continue;
+                    var tn = col.GetType().Name;
+                    types[tn] = types.TryGetValue(tn, out int c) ? c + 1 : 1;
+                    if (col is BoxCollider bc)
+                    {
+                        var t = bc.transform;
+                        var ls = t.lossyScale;
+                        _wx.Add(new WxBox
+                        {
+                            C = t.TransformPoint(bc.center), A0 = t.right, A1 = t.up, A2 = t.forward,
+                            H = new Vector3(Mathf.Abs(bc.size.x * ls.x), Mathf.Abs(bc.size.y * ls.y), Mathf.Abs(bc.size.z * ls.z)) * 0.5f,
+                            Kind = kind,
+                        });
+                    }
+                    else
+                    {
+                        var b = col.bounds;
+                        _wx.Add(new WxBox { C = b.center, A0 = Vector3.right, A1 = Vector3.up, A2 = Vector3.forward, H = b.extents, Kind = kind });
+                    }
+                }
+            }
         }
 
         // The same, into a command buffer (the compose pass).
@@ -236,8 +331,9 @@ namespace GraphicsOverhaul
             List<Camera> gone = null;
             foreach (var kv in _views) if (!kv.Key) (gone ??= new List<Camera>()).Add(kv.Key);
             if (gone != null) foreach (var c in gone) { Free(_views[c]); _views.Remove(c); }
-            if (_failed || !_sky.PrecipHeightShader || !_sky.OcclusionToolsShader) return;
             float now = Time.unscaledTime;
+            if (now - _wxAt > WxListEvery) ListWeather(now);
+            if (_failed || !_sky.PrecipHeightShader || !_sky.OcclusionToolsShader) return;
             bool any = false;
             int mask = 0;
             foreach (var mc in ModCameras.All)
