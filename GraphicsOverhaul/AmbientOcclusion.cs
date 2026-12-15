@@ -26,7 +26,8 @@ namespace GraphicsOverhaul
     internal sealed class AmbientOcclusionFeature : IDisposable
     {
         // Tunables, from contact sheets.
-        public float Radius = 1f;            // metres (XeGTAO's EffectRadius; the game's people are about 1.5 m tall)
+        public float Radius = 2f;            // metres (XeGTAO's EffectRadius; people are about 1.5 m tall). Run light1c-b: 1 m gave
+                                             // contact shadows only, 2 m adds the soft corner and eave shading, 3 m shows grain on open snow
         public float FinalPower = 2.2f;      // XeGTAO's FinalValuePower: the visibility's contrast (it sits inside the gamma encode)
         public float Strength = 1f;          // 0 to 1, a lerp from no occlusion
         public float ForceAo = -1f;          // the self-test's: at 0 or more, the compose pass uses this AO everywhere
