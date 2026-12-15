@@ -19,6 +19,7 @@ namespace GraphicsOverhaul
         private ConfigEntry<bool> _cloudsOn;
         private ConfigEntry<CloudQuality> _cloudQuality;
         private CloudsFeature _clouds;
+        private QualityPresets _quality;
 
         private void Awake()
         {
@@ -28,10 +29,31 @@ namespace GraphicsOverhaul
                 "3D clouds that follow the weather, over the Overhaul sky (instead of the game's flat ones).");
             _cloudQuality = Config.Bind("Clouds", "Quality", CloudQuality.Medium,
                 "Low: softer cloud edges, about half the cost (older graphics cards, like a GTX 1050 Ti). Medium: sharp edges (cards like an RTX 3060 Ti). High: the clouds at full resolution everywhere (the fastest cards). To save more, turn Enabled off: the new sky stays, with the game's own clouds.");
+            // Granular quality settings under one preset (D66). Each costly part adds its setting here; the cost marks come from
+            // measurements (clouds, RTX 3060 Ti at 3440x1440: about 0.5 ms at Low, 1 ms at Medium, 3-4 ms at High).
+            _quality = new QualityPresets(Config, Log);
+            _quality.Add(_cloudQuality, heavy: true, low: CloudQuality.Low, medium: CloudQuality.Medium, high: CloudQuality.High, ultra: CloudQuality.High);
+            _quality.Reconcile();
+            ModSettings.AddPage(this, "Graphics Overhaul", BuildPage);
+
             _sky = new SkyFeature(this, Log, _skyMode);
             _clouds = new CloudsFeature(this, Log, _sky, _cloudsOn, _cloudQuality);
             Log.LogInfo($"Graphics Overhaul {MyPluginInfo.PLUGIN_VERSION} on game {GameInfo.Version} ({GameInfo.Flavour}): sky {(_sky.Ready ? _skyMode.Value.ToString() : "off (no shaders)")}, " +
-                        $"clouds {(_clouds.Ready ? (_cloudsOn.Value ? _cloudQuality.Value + " quality" : "off") : "off (no shaders)")}");
+                        $"clouds {(_clouds.Ready ? (_cloudsOn.Value ? _cloudQuality.Value + " quality" : "off") : "off (no shaders)")}; preset {_quality.Preset.Value}");
+        }
+
+        /// <summary>The mod's page in the toolkit's Mods window (main menu, "All worlds"). Plain ASCII labels: the game's font.</summary>
+        private void BuildPage(SettingsPage page)
+        {
+            page.Header("Quality");
+            page.Choice("Preset", _quality.Preset, new[] { QualityPreset.Low, QualityPreset.Medium, QualityPreset.High, QualityPreset.Ultra, QualityPreset.Custom });
+            page.Note("Low suits older cards (a GTX 1050 Ti), Medium cards like an RTX 3060 Ti, High the fastest cards; Ultra turns everything up. " +
+                      "Settings marked (heavy) cost the most frame time. Changing one yourself makes the preset Custom.");
+            page.Header("Sky");
+            page.Choice("Sky", _skyMode, new[] { SkyMode.Overhaul, SkyMode.Game }, m => m == SkyMode.Overhaul ? "New sky" : m == SkyMode.Game ? "Game's sky" : m.ToString());
+            page.Header("Clouds");
+            page.Toggle("3D clouds", _cloudsOn);
+            page.Choice(_quality.Label(_cloudQuality, "Cloud quality"), _cloudQuality, new[] { CloudQuality.Low, CloudQuality.Medium, CloudQuality.High });
         }
 
         private void Update()

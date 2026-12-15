@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- A settings page in game: main menu (or pause) > Mods > All worlds > Graphics Overhaul.
+- `Quality.Preset`: `Low`, `Medium` (default), `High` or `Ultra` sets every quality setting at once; changing one yourself makes it `Custom`. Settings marked "(heavy)" cost the most frame time. So far the clouds' quality is the only one; each new feature adds its own. A 0.1 player's cloud quality picks the matching preset.
+
 ## 0.1.1
 
 - The older ray-marched clouds are gone, with their `Clouds.Renderer` setting: the sphere clouds are the only ones.

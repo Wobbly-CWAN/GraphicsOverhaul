@@ -36,11 +36,12 @@ Screenshots from game 1.1, Medium quality.
 
 More of the clouds (how much cloud, which kind of sky, the wind) can be changed live from the console; see [Console](#console).
 
-In `BepInEx/config/cwan.graphicsoverhaul.cfg`, or in game with a configuration manager:
+In game: main menu (or pause) > Mods > All worlds > Graphics Overhaul. Or in `BepInEx/config/cwan.graphicsoverhaul.cfg`:
 
 | Setting | Default | What it does |
 |---|---|---|
-| `Clouds.Quality` | `Medium` | `Low` for older graphics cards (a GTX 1050 Ti): softer cloud edges, about half the cost. `Medium` for cards like an RTX 3060 Ti. `High` draws the clouds at full resolution everywhere, for the fastest cards. |
+| `Quality.Preset` | `Medium` | Sets every quality setting at once: `Low` for older graphics cards (a GTX 1050 Ti), `Medium` for cards like an RTX 3060 Ti, `High` for the fastest cards, `Ultra` for everything at its maximum. Changing a quality setting yourself makes it `Custom`. |
+| `Clouds.Quality` (heavy) | `Medium` | `Low` for older graphics cards (a GTX 1050 Ti): softer cloud edges, about half the cost. `Medium` for cards like an RTX 3060 Ti. `High` draws the clouds at full resolution everywhere, for the fastest cards. |
 | `Clouds.Enabled` | `true` | Off: the new sky with the game's own flat clouds. |
 | `Sky.Mode` | `Overhaul` | `Game` turns the mod off. |
 

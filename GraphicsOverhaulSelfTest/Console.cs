@@ -13,6 +13,7 @@ namespace GraphicsOverhaulSelfTest
     {
         private IEnumerator ConsoleTest()
         {
+            PresetChecks();
             ForceHdr();
             float startTime = ModdingToolkit.ModTime.TimeOfDay;
             _restore.Insert(0, () => SetTime(startTime));
@@ -96,6 +97,41 @@ namespace GraphicsOverhaulSelfTest
             finally { Application.logMessageReceived -= grab; }
             foreach (var g in got) Info("  " + g);
             return got;
+        }
+    
+        /// <summary>D66's presets: a preset sets each quality setting, a setting changed by hand makes it Custom, and the
+        /// settings as found are put back.</summary>
+        private void PresetChecks()
+        {
+            var preset = ModConfig("Quality", "Preset");
+            var cq = ModConfig("Clouds", "Quality");
+            Check("presets: the Quality.Preset and Clouds.Quality settings exist", preset != null && cq != null);
+            if (preset == null || cq == null) return;
+            string pWas = preset.GetSerializedValue(), qWas = cq.GetSerializedValue();
+            Info($"presets: found preset {pWas}, cloud quality {qWas}");
+            try
+            {
+                foreach (var (p, q) in new[] { ("Low", "Low"), ("Ultra", "High"), ("High", "High"), ("Medium", "Medium") })
+                {
+                    preset.SetSerializedValue(p);
+                    Check($"presets: {p} sets the cloud quality to {q}", cq.GetSerializedValue() == q && preset.GetSerializedValue() == p,
+                        $"preset {preset.GetSerializedValue()}, cloud quality {cq.GetSerializedValue()}");
+                }
+                cq.SetSerializedValue("High");
+                Check("presets: changing the cloud quality by hand makes the preset Custom", preset.GetSerializedValue() == "Custom",
+                    $"preset {preset.GetSerializedValue()}, cloud quality {cq.GetSerializedValue()}");
+                preset.SetSerializedValue("Custom");
+                Check("presets: choosing Custom leaves the settings alone", cq.GetSerializedValue() == "High", $"cloud quality {cq.GetSerializedValue()}");
+                preset.SetSerializedValue("Low");
+                Check("presets: a preset after Custom sets the settings again", cq.GetSerializedValue() == "Low", $"cloud quality {cq.GetSerializedValue()}");
+            }
+            finally
+            {
+                // The order matters: the quality first (it may turn the preset Custom), then the preset as found.
+                cq.SetSerializedValue(qWas);
+                preset.SetSerializedValue(pWas);
+                Info($"presets: put back preset {preset.GetSerializedValue()}, cloud quality {cq.GetSerializedValue()}");
+            }
         }
     }
 }
