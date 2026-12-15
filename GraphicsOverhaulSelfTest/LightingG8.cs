@@ -141,6 +141,12 @@ namespace GraphicsOverhaulSelfTest
                 float now = (float)_light1d.GetType().GetProperty("LampScaleNow").GetValue(_light1d);
                 float kx = (float)_light1d.GetType().GetProperty("Kx").GetValue(_light1d);
                 Info($"g8phys lampscalenow={now:G4} kx={kx:G4} | {(string)_light1d.GetType().GetProperty("Raw").GetValue(_light1d)}");
+                float es = (float)_light1d.GetType().GetProperty("EmissionScaleNow").GetValue(_light1d);
+                var lumF = _light1d.GetType().GetMethod("EmissionLum");
+                float wl = (float)lumF.Invoke(null, new object[] { new Color(1.478f, 1.292f, 0.594f), 1f });
+                Info($"g8emitnow scale={es:G4} window={wl:G4} windowx={wl * es:G4} headx={(float)lumF.Invoke(null, new object[] { new Color(7.655f, 8f, 2.165f), 1f }) * es:G4}");
+                Check("light-g8: on the physical model a home window is WindowCd (6 cd/m2: x = Kx pi 6 / 6400)",
+                    Mathf.Abs(wl - 2.439f) < 0.01f && Mathf.Abs(wl * es / (kx * Mathf.PI * 6f / 6400f) - 1f) < 0.02f, $"window {wl:G4} at scale 1, x {wl * es:G4} against {kx * Mathf.PI * 6f / 6400f:G4}");
                 Check("light-g8: on the physical model the median lamp's pool centre is LampLux (its value x the scale = 20 lux in x)",
                     Mathf.Abs(0.0427f * now / (kx * 20f / 6400f) - 1f) < 0.02f, $"scale {now:G4}, Kx {kx:G4}");
                 yield return Shot("g8-physical-night");

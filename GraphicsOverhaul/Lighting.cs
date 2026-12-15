@@ -88,6 +88,22 @@ namespace GraphicsOverhaul
                                          // 16 lit lamps 8.4 m up, two kinds: 0.478 at intensity 1, 0.023 to 0.043 at 0.25 to 0.33)
         /// <summary>The lamps' scale in the linear shader now: today's LampScale, or on the physical model LampLux at LampRef,
         /// riding this camera's exposure (Kx).</summary>
+        public float WindowCd = 6f;      // a lit home window (cd/m2): measured district average, Výškovice (physical-values.md 7)
+        /// <summary>The home window's emission (`Room_Night_Light`, light-g8 c): the anchor every emission keeps its game ratio to.</summary>
+        public static readonly Color WindowEmission = new Color(1.478f, 1.292f, 0.594f);
+        /// <summary>The emission's scale in the compose now: today's EmissionScale, or on the physical model the home window at
+        /// WindowCd (a Lambertian surface of luminance L lights the curve like a white card under pi x L lux), riding Kx.</summary>
+        public float EmissionScaleNow => Physical && _p.Valid
+            ? EmissionScale * (Mathf.PI * WindowCd / LuxPerUnit) * Kx / Mathf.Max(1e-6f, EmissionLum(WindowEmission, EmissionPower))
+            : EmissionScale;
+        /// <summary>The compose's emission at scale 1 (Linear.shader), as luminance: the encode's inverse of the chroma (clamped
+        /// at 0.98) x the HDR multiplier ^ power.</summary>
+        public static float EmissionLum(Color e, float power)
+        {
+            float m = Mathf.Max(e.r, Mathf.Max(e.g, e.b)), d = Mathf.Max(1f, m);
+            float Inv(float c) => -Mathf.Log(1f - Mathf.Pow(Mathf.Min(Mathf.Max(0f, c / d), 0.98f), 2.2f));
+            return (0.2126f * Inv(e.r) + 0.7152f * Inv(e.g) + 0.0722f * Inv(e.b)) * Mathf.Pow(d, power);
+        }
         public float LampScaleNow => Physical && _p.Valid ? LampScale * (LampLux / Mathf.Max(1e-6f, LampRef)) * Kx / LuxPerUnit : LampScale;
         /// <summary>The light on level ground (lux): the sky, and the sun and moon through the clouds. The physical model's when
         /// it's on, else today's model's in the lookup's units x 6,400 (today's night is far brighter than a real one).</summary>

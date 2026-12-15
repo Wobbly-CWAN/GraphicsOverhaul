@@ -145,7 +145,7 @@ namespace GraphicsOverhaul
             cb.SetGlobalVector(IdMoonFwd, moon ? (Vector4)moon.transform.forward : Vector4.zero);
             cb.SetGlobalVector(IdParams, Params());
             cb.SetGlobalVector(IdLights, LightsParams());
-            cb.SetGlobalVector(IdEmit, new Vector4(_lighting.EmissionScale, _lighting.EmissionPower, 0.98f, 0f));
+            cb.SetGlobalVector(IdEmit, new Vector4(_lighting.EmissionScaleNow, _lighting.EmissionPower, 0.98f, 0f));
             cb.SetGlobalTexture(IdG0, BuiltinRenderTextureType.GBuffer0);
             cb.SetGlobalTexture(IdG1, BuiltinRenderTextureType.GBuffer1);
             cb.SetGlobalTexture(IdG2, BuiltinRenderTextureType.GBuffer2);
@@ -167,7 +167,7 @@ namespace GraphicsOverhaul
             var mat = Mat();
             cb.SetGlobalVector(IdParams, Params());
             cb.SetGlobalVector(IdLights, LightsParams());
-            cb.SetGlobalVector(IdEmit, new Vector4(_lighting.EmissionScale, _lighting.EmissionPower, 0.98f, 0f));
+            cb.SetGlobalVector(IdEmit, new Vector4(_lighting.EmissionScaleNow, _lighting.EmissionPower, 0.98f, 0f));
             cb.SetGlobalTexture(IdDepth, BuiltinRenderTextureType.ResolvedDepth);
             cb.GetTemporaryRT(IdTmp, -1, -1, 0, FilterMode.Point, RenderTextureFormat.ARGBHalf);
             cb.Blit(BuiltinRenderTextureType.CameraTarget, IdTmp);
