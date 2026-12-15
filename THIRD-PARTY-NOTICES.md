@@ -32,7 +32,7 @@ SOFTWARE.
 
 ## Unity built-in shaders
 
-The deferred lighting shader (`Shaders/DeferredShading.shader`, compiled into the shader bundle) is Unity's `Internal-DeferredShading` from Unity 2022.3.62f2's built-in shader source, with the cloud shadows' term added.
+The deferred lighting and reflection shaders (`Shaders/DeferredShading.shader` and `Shaders/DeferredReflections.shader`, compiled into the shader bundle) are Unity's `Internal-DeferredShading` and `Internal-DeferredReflections` from Unity 2022.3.62f2's built-in shader source, with the cloud shadows' term and a linear lighting path added.
 
 ```
 Copyright (c) 2016 Unity Technologies
