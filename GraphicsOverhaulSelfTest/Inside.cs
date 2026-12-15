@@ -4,8 +4,8 @@
 // (outside would get darker). Going outside same"). Finds a house interior near the village by the game's own roof test (four
 // rays 31 degrees up, all hitting Building or Road), then, at night and at noon with the physical model, holds the camera
 // outside, inside, outside, logging every quarter second the lighting's outdoor share (1: its own light), how far inside it
-// is, and the exposure meter's stops. Then the sealed temple and cave (the game hides the sun there) against the museum (it
-// keeps the sun).
+// is, and the exposure meter's stops. Then the loaded ambient areas whose rule hides the sun (found, not named) against the
+// museum (it keeps the sun).
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -68,7 +68,17 @@ namespace GraphicsOverhaulSelfTest
             if (!found) yield break;
             Info($"inside: the house point {house}");
             yield return MoveTo(house + Vector3.up * 0.2f, ground: false);
-            Vector3 lookIn = house + Vector3.ProjectOnPlane(village.Look - village.Eye, Vector3.up).normalized * 5f + Vector3.down * 0.5f;
+            // Look along the room's longest open span (the first run stared at a wall a hand's width away, so the meter read
+            // one lit wall, not a room).
+            Vector3 bestDir = Vector3.forward; float bestLen = -1f;
+            for (int k = 0; k < 16; k++)
+            {
+                var d = Quaternion.Euler(0, k * 22.5f, 0) * Vector3.forward;
+                float len = Physics.Raycast(house, d, out var hd, 30f, ~0, QueryTriggerInteraction.Ignore) ? hd.distance : 30f;
+                if (len > bestLen) { bestLen = len; bestDir = d; }
+            }
+            Vector3 lookIn = house + bestDir * Mathf.Max(2f, bestLen) + Vector3.down * 0.4f;
+            Info($"inside: looking along the room's longest span, {bestLen:0.0} m");
 
             foreach (var (label, time) in new[] { ("night", 225f), ("noon", 90f) })
             {
@@ -104,21 +114,88 @@ namespace GraphicsOverhaulSelfTest
                 Check($"inside {label}: smoothly (under 0.6 stops per quarter second)", maxStep < 0.6f, $"{maxStep:0.00}");
             }
 
-            // Sealed spaces hand over; the museum (the sun kept) doesn't.
+            // Sealed spaces hand over; the museum (the sun kept) doesn't. The sealed ones are found, not named: every loaded ambient
+            // area whose rule hides the sun (the game's own flags, as GameplayCameraAmbient reads them), the eye put inside it
+            // where the game's test finds that area first. The first run's "temple" was the entrance room, which keeps the sun.
             yield return SetTimeAndWait(90f);
             Unpin();
-            foreach (var s in InteriorSpots)
+            var museum = InteriorSpots.FirstOrDefault(sp => sp.Name == "museum");
+            if (museum != null)
             {
-                yield return MoveTo(s.Stand, ground: false);
-                yield return Pin(s.Eye, s.Look);
+                yield return MoveTo(museum.Stand, ground: false);
+                yield return Pin(museum.Eye, museum.Look);
                 yield return Wait(5f);
                 float o = Outdoor();
-                Info($"inside {s.Name}: outdoor share {o:0.00}, inside {InsideShare():0.00}, stops {Stops():+0.00;-0.00}");
-                yield return Shot($"in-{s.Name}");
-                if (s.Name == "museum") Check("inside: the museum (the game keeps the sun) keeps the lighting", o > 0.99f, $"{o:0.00}");
-                else Check($"inside: the {s.Name} (sealed: the game hides the sun) hands the light to the game", o < 0.01f, $"{o:0.00}");
+                Info($"inside museum: outdoor share {o:0.00}, inside {InsideShare():0.00}, stops {Stops():+0.00;-0.00}, area {AreaAt(museum.Eye)}");
+                yield return Shot("in-museum");
+                Check("inside: the museum (the game keeps the sun) keeps the lighting", o > 0.99f, $"{o:0.00}");
                 Unpin();
             }
+            var picks = SealedPoints(village.Stand);
+            if (picks.Count == 0)
+            {
+                // Nothing sealed loaded near the village: the jungle temple's entrance, whose underground halls hide the sun.
+                yield return MoveTo(new Vector3(1161, 29, 853), ground: false);
+                yield return Wait(4f);
+                picks = SealedPoints(new Vector3(1161, 29, 853));
+            }
+            Check("inside: a loaded ambient area that hides the sun is found", picks.Count > 0, picks.Count > 0 ? string.Join(", ", picks.Select(pk => pk.Name)) : "none");
+            foreach (var (name, eye) in picks.Take(2))
+            {
+                yield return Pin(eye, eye + Vector3.forward * 5f);
+                yield return Wait(5f);
+                float o = Outdoor();
+                Info($"inside sealed {name} at {eye}: outdoor share {o:0.00}, inside {InsideShare():0.00}, stops {Stops():+0.00;-0.00}");
+                yield return Shot($"in-sealed-{name}");
+                Check($"inside: the sealed {name} (the game hides the sun) hands the light to the game", o < 0.01f, $"{o:0.00}");
+                Unpin();
+            }
+        }
+
+        private static bool HidesSun(AmbientTrigger t)
+        {
+            bool kept = t.IsUseDayNightCycleLight();
+            if (QualitySettings.shadows == ShadowQuality.Disable) { if (t.IsForceDayNightCycleLightOffForDisabledShadows()) kept = false; }
+            else if (t.IsOverrideDisableDayNightCycleLightForDisabledShadows()) kept = true;
+            return !kept;
+        }
+
+        /// <summary>The ambient area the game's camera test would find at a point (the first under a 1 cm sphere).</summary>
+        private static AmbientTrigger AreaFirstAt(Vector3 p)
+        {
+            var buf = new Collider[64];
+            int n = Physics.OverlapSphereNonAlloc(p, 0.01f, buf, int.MaxValue, QueryTriggerInteraction.Collide);
+            for (int i = 0; i < n; i++) if (buf[i]) { var t = buf[i].GetComponentInParent<AmbientTrigger>(); if (t) return t; }
+            return null;
+        }
+
+        private static string AreaAt(Vector3 p)
+        {
+            var t = AreaFirstAt(p);
+            return t ? $"{t.name} ({(HidesSun(t) ? "hides the sun" : "keeps the sun")})" : "none";
+        }
+
+        /// <summary>Loaded ambient areas that hide the sun, nearest first, each with a point inside where the game's test finds it.</summary>
+        private static List<(string Name, Vector3 Eye)> SealedPoints(Vector3 near)
+        {
+            var list = new List<(string, Vector3, float)>();
+            foreach (var t in UnityEngine.Object.FindObjectsOfType<AmbientTrigger>())
+            {
+                if (!t || !HidesSun(t)) continue;
+                foreach (var c in t.GetComponentsInChildren<Collider>())
+                {
+                    if (!c || !c.isTrigger || !c.enabled) continue;
+                    var b = c.bounds;
+                    Vector3 found = Vector3.zero; bool ok = false;
+                    foreach (var f in new[] { 0.5f, 0.3f, 0.7f })
+                    {
+                        var q = new Vector3(b.center.x, Mathf.Lerp(b.min.y, b.max.y, f), b.center.z);
+                        if (AreaFirstAt(q) == t) { found = q; ok = true; break; }
+                    }
+                    if (ok) { list.Add((t.name, found, (found - near).sqrMagnitude)); break; }
+                }
+            }
+            return list.OrderBy(e => e.Item3).Select(e => (e.Item1, e.Item2)).ToList();
         }
     }
 }
