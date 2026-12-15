@@ -180,7 +180,7 @@ namespace GraphicsOverhaul
         }
 
         private Vector4 LightsParams() => new Vector4(Mathf.Clamp(_lighting.LampFalloff, 0, 2), (_lighting.LinearDebug & 8) != 0 ? 1f : 0f,
-                                                      (_lighting.LinearDebug & 4) != 0 ? 1f : 0f, 0f);
+                                                      (_lighting.LinearDebug & 4) != 0 ? 1f : 0f, _lighting.PointScaleNow);
 
         private Vector4 Params() => new Vector4(_lighting.LampScaleNow, _lighting.LinearDebug & 1, _lighting.WhiteLimit, _lighting.LinearIdentity ? 1f : 0f);
 

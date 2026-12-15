@@ -63,7 +63,8 @@ float4 _GOSunLin, _GOMoonLin; // rgb: the sun's and moon's linear, pre-exposed c
 float4 _GOSunFwd, _GOMoonFwd; // xyz: their lights' forward directions
 float4 _GOLinParams;          // x lamp scale, y debug flags (1: no specular), z the albedo's white limit (linear)
 float4 _GOLinLights;          // x the other lights' falloff (0, 1, 2 above), y 1: the self-test's probe (every other light
-                              // writes its terms, r falloff x cookie x shadow, g falloff, b cookie x shadow; the sun and moon 0)
+                              // writes its terms, r falloff x cookie x shadow, g falloff, b cookie x shadow; the sun and moon 0),
+                              // w the point lights' scale (the game's indoor and decor lights: Lighting.PointScaleNow)
 
 // The ratio for a point: its ray toward the light meets y = 0 where the map was marched from, so the same clouds.
 float CloudShadowRatio(float3 wpos)
@@ -163,7 +164,11 @@ float4 CalculateLinear (unity_v2f_deferred i)
     }
     else if (mode > 0.5) lc = pow(max(_LightColor.rgb * falloff * cookie, 0), 2.2);
     else lc = pow(max(_LightColor.rgb, 0), 2.2) * falloff * cookie;
+    #if defined (POINT) || defined (POINT_COOKIE)
+    lc *= _GOLinLights.w * shadow;
+    #else
     lc *= _GOLinParams.x * shadow;
+    #endif
 #endif
 
     float4 g0 = tex2D (_CameraGBufferTexture0, uv);

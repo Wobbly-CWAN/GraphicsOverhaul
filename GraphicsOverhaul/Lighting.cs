@@ -75,7 +75,8 @@ namespace GraphicsOverhaul
         /// in the lookup's colours and directions, at the compensation curve's exposure. The gamma path and the drawn sky keep
         /// today's model.</summary>
         public bool Physical = false;
-        public float NightStops = 5.7f;     // S: a white card under the full moon this many stops under the noon one, on screen
+        public float NightStops = 6.7f;     // S: a white card under the full moon this many stops under the noon one, on screen
+                                            // (the owner's call 7 on light-g9's sheets: the physical model at 6.7 looks best)
         public float NoonCardX = 2.73f;     // a white card facing up at noon, in x (today's model's: 0.148 x 18.45)
         public float MoonPhase = 1f;        // the moon's light x this (1: full)
         public float FloorLux = 0.0008f;    // the night floor (starlight and airglow), lux on the ground
@@ -105,6 +106,13 @@ namespace GraphicsOverhaul
             return (0.2126f * Inv(e.r) + 0.7152f * Inv(e.g) + 0.0722f * Inv(e.b)) * Mathf.Pow(d, power);
         }
         public float LampScaleNow => Physical && _p.Valid ? LampScale * (LampLux / Mathf.Max(1e-6f, LampRef)) * Kx / LuxPerUnit : LampScale;
+        /// <summary>The point lights on the physical lamp scale too. Off: they keep today's (LampScale). The game's point lights
+        /// are its indoor and decor lights (furniture lamps, room and garage lights; the street lamps and car lights are spots,
+        /// light-g11), with no shadows: at the street lamps' scale they shine through walls and roofs (the owner, on light-g9's
+        /// sheets: a garage's roof edge and the grass by a house lit from inside).</summary>
+        public bool PointLampsPhysical = false;
+        /// <summary>The point lights' scale in the linear shader now.</summary>
+        public float PointScaleNow => PointLampsPhysical ? LampScaleNow : LampScale;
         /// <summary>The light on level ground (lux): the sky, and the sun and moon through the clouds. The physical model's when
         /// it's on, else today's model's in the lookup's units x 6,400 (today's night is far brighter than a real one).</summary>
         public float GroundLux => Physical && _p.Valid ? _p.GroundLux : _groundLux;
