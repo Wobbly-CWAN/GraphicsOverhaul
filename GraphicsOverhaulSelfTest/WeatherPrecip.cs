@@ -294,7 +294,19 @@ namespace GraphicsOverhaulSelfTest
                     Info($"wx-precip the snow volume after the move: inside {(p?.ToString() ?? "none")}");
                     if (p != null)
                     {
-                        yield return Pin(p.Value, p.Value + new Vector3(0f, -15f, -60f));
+                        // Look the most open way (run c's fixed view faced a slope a few metres off): of 16 headings tilted
+                        // 8 degrees down from 2 m up, the one whose ray runs furthest.
+                        var eye = p.Value + Vector3.up * 2f;
+                        Vector3 bestDir = new Vector3(0f, -0.25f, -1f).normalized; float bestRun = -1f;
+                        for (int k = 0; k < 16; k++)
+                        {
+                            float yaw = k * 22.5f * Mathf.Deg2Rad;
+                            var dir = Quaternion.AngleAxis(8f, Vector3.Cross(Vector3.up, new Vector3(Mathf.Sin(yaw), 0f, Mathf.Cos(yaw)))) * new Vector3(Mathf.Sin(yaw), 0f, Mathf.Cos(yaw));
+                            float run = Physics.Raycast(eye, dir, out var hh, 200f, ~0, QueryTriggerInteraction.Ignore) ? hh.distance : 200f;
+                            if (run > bestRun) { bestRun = run; bestDir = dir; }
+                        }
+                        Info($"wx-precip snow mountain view: {bestRun:0} m open");
+                        yield return Pin(eye, eye + bestDir * 30f);
                         yield return Until(() => PrecipState(Cam()).Kind == "Snow" && PrecipState(Cam()).Amount > 0.9f, 20f);
                         yield return Wait(2f);
                         var sm = PrecipState(Cam());
