@@ -98,5 +98,21 @@ Shader "Hidden/GraphicsOverhaul/AoCompose"
             }
             ENDCG
         }
+
+        // 2 (the self-test's): the raw AO term into a float target, which can be read back (R8_UINT can't)
+        Pass
+        {
+            ColorMask R
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma target 5.0
+
+            float4 frag(v2f i) : SV_Target
+            {
+                return float4(min(1.0, _GOAo.Load(int3(int2(i.pos.xy), 0)) / 255.0), 0, 0, 1);
+            }
+            ENDCG
+        }
     }
 }

@@ -193,16 +193,19 @@ namespace GraphicsOverhaul
             cb.SetComputeTextureParam(cs, kMain, "g_outWorkingEdges", p.Edges);
             cb.DispatchCompute(cs, kMain, (w + 7) / 8, (h + 7) / 8, 1);
 
-            // Denoise: one pass on Low and Medium, two on High and Ultra (the last one undoes the working term's scale).
+            // Denoise: 2 passes on Low and Medium, 3 on High and Ultra (the last one undoes the working term's scale). XeGTAO's
+            // default of 1 leans on TAA, which the game doesn't have: with 1, Low was grainy on walls (run light1c-a).
             int kDen = cs.FindKernel("CSDenoisePass"), kLast = cs.FindKernel("CSDenoiseLastPass");
+            int passes = q >= AoQuality.High ? 3 : 2;
             var src = p.Ao;
-            if (q >= AoQuality.High)
+            for (int i = 0; i < passes - 1; i++)
             {
-                cb.SetComputeTextureParam(cs, kDen, "g_srcWorkingAOTerm", p.Ao);
+                var dst = src == p.Ao ? p.AoPong : p.Ao;
+                cb.SetComputeTextureParam(cs, kDen, "g_srcWorkingAOTerm", src);
                 cb.SetComputeTextureParam(cs, kDen, "g_srcWorkingEdges", p.Edges);
-                cb.SetComputeTextureParam(cs, kDen, "g_outFinalAOTerm", p.AoPong);
+                cb.SetComputeTextureParam(cs, kDen, "g_outFinalAOTerm", dst);
                 cb.DispatchCompute(cs, kDen, (w + 15) / 16, (h + 7) / 8, 1);
-                src = p.AoPong;
+                src = dst;
             }
             cb.SetComputeTextureParam(cs, kLast, "g_srcWorkingAOTerm", src);
             cb.SetComputeTextureParam(cs, kLast, "g_srcWorkingEdges", p.Edges);

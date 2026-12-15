@@ -76,12 +76,13 @@ namespace GraphicsOverhaulSelfTest
 
             var village = IslandSpots[0];
             var street = IslandSpots[1];
+            var close = Over("village-close", new Vector3(293, 31, 10), 9f, new Vector3(240, 26, -40));   // street: a quest marker bobs in front
             var sea = SkySpots[1];
             var cloudy = CloudMoods.First(m => m.Name == "cloudy").Mood;
             var overcast = CloudMoods.First(m => m.Name == "overcast").Mood;
             var views = new List<(string Name, Spot Where, float Time, float[] Mood, bool Levels)>
             {
-                ("street-noon", street, 90f, cloudy, true),
+                ("close-noon", close, 90f, cloudy, true),
                 ("village-noon", village, 90f, cloudy, false),
                 ("sea-noon", sea, 90f, cloudy, false),
                 ("village-overcast", village, 90f, overcast, false),
@@ -93,7 +94,7 @@ namespace GraphicsOverhaulSelfTest
                 var view = views[v];
                 yield return Guard($"light-1c {view.Name}", AoView(clouds, $"l1c{v + 1:00}-{view.Name}", view.Where, view.Time, view.Mood, view.Levels), 240f);
             }
-            yield return Guard("light-1c cost", AoCost(clouds, street, cloudy), 300f);
+            yield return Guard("light-1c cost", AoCost(clouds, close, cloudy), 400f);
             yield return Guard("light-1c interiors", AoInteriors(), 300f);
             yield return Guard("light-1c split", AoSplit(clouds, sea, cloudy), 300f);
             Unpin();
@@ -153,36 +154,68 @@ namespace GraphicsOverhaulSelfTest
                         yield return Shot($"{name}-{tag}-gtao-{q.ToLowerInvariant()}");
                     }
                     _aoQ1c.SetSerializedValue("Medium");
+                    // the radius (metres; the default 1): what reads as soft corner shading at this scale
+                    var rad = _ao1c.GetType().GetField("Radius");
+                    float radWas = (float)rad.GetValue(_ao1c);
+                    try
+                    {
+                        foreach (var (r, tag) in new[] { (2f, "f"), (3f, "g") })
+                        {
+                            rad.SetValue(_ao1c, r);
+                            yield return Frames(20);
+                            AoStats rs = null;
+                            yield return ReadAoTerm(Cam1(), $"ao-{name}-medium-radius{r:0}", x => rs = x);
+                            Info($"light-1c {name} Medium radius {r:0} m: the term's mean {(rs != null && rs.Ok ? rs.Mean.ToString("0.###") : "?")}, under 0.7 {(rs != null && rs.Ok ? rs.Below07.ToString("P2") : "?")}");
+                            yield return Hold($"{name}: GTAO MEDIUM, RADIUS {r:0} M");
+                            yield return Shot($"{name}-{tag}-gtao-medium-radius{r:0}");
+                        }
+                    }
+                    finally { rad.SetValue(_ao1c, radWas); }
                 }
             }
             finally { AoForce(-1f); _aoQ1c.SetSerializedValue("Medium"); }
         }
 
-        /// <summary>Reads the camera's final AO term back, saves it as a grey PNG and reports its spread.</summary>
+        /// <summary>Reads the camera's final AO term back (through the compose shader's pass 2 into a float target: R8_UINT
+        /// doesn't read back), saves it as a grey PNG and reports its spread.</summary>
         private IEnumerator ReadAoTerm(Camera cam, string file, Action<AoStats> done)
         {
-            var rt = AoFinal(cam);
-            if (!rt || !rt.IsCreated()) { done(null); yield break; }
-            var req = AsyncGPUReadback.Request(rt);
-            while (!req.done) yield return null;
-            if (req.hasError) { Info($"light-1c: the AO term ({rt.graphicsFormat}) didn't read back"); done(null); yield break; }
-            var data = req.GetData<byte>();
-            int w = rt.width, h = rt.height, n = w * h;
-            if (data.Length < n) { Info($"light-1c: the AO term read back {data.Length} bytes for {n} pixels"); done(null); yield break; }
+            var fin = AoFinal(cam);
+            var mat = _ao1c.GetType().GetField("_compose", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)?.GetValue(_ao1c) as Material;
+            if (!fin || !fin.IsCreated() || !mat) { Info($"light-1c: no AO term or compose material to read ({(fin ? "term" : "no term")}, {(mat ? "material" : "no material")})"); done(null); yield break; }
+            int w = fin.width, h = fin.height, n = w * h;
+            var rt = new RenderTexture(w, h, 0, RenderTextureFormat.RFloat) { name = "GO 1c ao read", hideFlags = HideFlags.HideAndDontSave };
+            rt.Create();
+            float[] data;
+            try
+            {
+                var cb = new CommandBuffer { name = "GO 1c ao read" };
+                cb.SetRenderTarget(rt);
+                cb.SetGlobalTexture("_GOAo", fin);
+                cb.DrawProcedural(Matrix4x4.identity, mat, 2, MeshTopology.Triangles, 3);
+                Graphics.ExecuteCommandBuffer(cb);
+                cb.Release();
+                var req = AsyncGPUReadback.Request(rt);
+                while (!req.done) yield return null;
+                if (req.hasError) { Info("light-1c: the AO term's float copy didn't read back"); done(null); yield break; }
+                data = req.GetData<float>().ToArray();
+            }
+            finally { rt.Release(); UnityEngine.Object.Destroy(rt); }
+            if (data.Length < n) { Info($"light-1c: the AO term read back {data.Length} values for {n} pixels"); done(null); yield break; }
             var st = new AoStats { Ok = true, W = w, H = h, Min = 1f, Max = 0f };
             double sum = 0; int b7 = 0, b5 = 0;
             var px = new Color32[n];
             for (int y = 0; y < h; y++)
                 for (int x = 0; x < w; x++)
                 {
-                    float v = Mathf.Min(1f, data[y * w + x] / 255f);
+                    float v = Mathf.Clamp01(data[y * w + x]);
                     sum += v;
                     if (v < st.Min) st.Min = v;
                     if (v > st.Max) st.Max = v;
                     if (v < 0.7f) b7++;
                     if (v < 0.5f) b5++;
                     byte g = (byte)Mathf.RoundToInt(v * 255f);
-                    px[(h - 1 - y) * w + x] = new Color32(g, g, g, 255);   // the term's row 0 is the screen's top
+                    px[y * w + x] = new Color32(g, g, g, 255);   // drawn into a render texture: rows as the residual's (which come out upright)
                 }
             st.Mean = (float)(sum / n); st.Below07 = b7 / (float)n; st.Below05 = b5 / (float)n;
             SavePng(file, w, h, px);
@@ -369,9 +402,11 @@ namespace GraphicsOverhaulSelfTest
             int vs0 = QualitySettings.vSyncCount, fps0 = Application.targetFrameRate;
             QualitySettings.vSyncCount = 0; Application.targetFrameRate = -1;
             var med = new Dictionary<string, (double ao, double post, float frame)>();
+            var allAo = new Dictionary<string, List<double>>(); var allPost = new Dictionary<string, List<double>>(); var allFrame = new Dictionary<string, List<float>>();
             try
             {
-                foreach (var q in new[] { "Game", "Low", "Medium", "High", "Ultra" })
+                // Two interleaved rounds: at 720p the GPU is mostly idle, so its clock moves; one level at a time skews.
+                foreach (var q in new[] { "Game", "Low", "Medium", "High", "Ultra", "Game", "Low", "Medium", "High", "Ultra" })
                 {
                     _aoQ1c.SetSerializedValue(q);
                     yield return Frames(30);
@@ -392,9 +427,10 @@ namespace GraphicsOverhaulSelfTest
                             aoT.Add((t1 - t0) / freq * 1000.0); postT.Add((t2 - t0) / freq * 1000.0);
                         }
                     }
+                    if (!allAo.ContainsKey(q)) { allAo[q] = new List<double>(); allPost[q] = new List<double>(); allFrame[q] = new List<float>(); }
+                    allAo[q].AddRange(aoT); allPost[q].AddRange(postT); allFrame[q].AddRange(dts);
                     aoT.Sort(); postT.Sort(); dts.Sort();
                     double ma = aoT.Count > 0 ? aoT[aoT.Count / 2] : double.NaN, mp = postT.Count > 0 ? postT[postT.Count / 2] : double.NaN;
-                    med[q] = (ma, mp, dts[dts.Count / 2]);
                     Info($"light-1c cost {q}: {aoT.Count} timed frames at {cam.pixelWidth}x{cam.pixelHeight}; the G-buffer's end to BeforeReflections {ma:0.000} ms, to the frame's end {mp:0.000} ms; frame median {dts[dts.Count / 2]:0.00} ms; GTAO running {AoRunning(cam)}");
                 }
             }
@@ -402,6 +438,12 @@ namespace GraphicsOverhaulSelfTest
             {
                 QualitySettings.vSyncCount = vs0; Application.targetFrameRate = fps0;
                 _aoQ1c.SetSerializedValue("Medium");
+            }
+            foreach (var q in allAo.Keys)
+            {
+                var a = allAo[q].OrderBy(x => x).ToList(); var b = allPost[q].OrderBy(x => x).ToList(); var f = allFrame[q].OrderBy(x => x).ToList();
+                med[q] = (a.Count > 0 ? a[a.Count / 2] : double.NaN, b.Count > 0 ? b[b.Count / 2] : double.NaN, f.Count > 0 ? f[f.Count / 2] : float.NaN);
+                Info($"light-1c cost {q}, both rounds: BeforeReflections {med[q].ao:0.000} ms, to the frame's end {med[q].post:0.000} ms over {a.Count} frames");
             }
             if (med.TryGetValue("Game", out var g))
                 Info("light-1c cost against the game's AO (the G-buffer's end to the frame's end): " +
