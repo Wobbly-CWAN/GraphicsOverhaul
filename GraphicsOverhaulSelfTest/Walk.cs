@@ -119,26 +119,12 @@ namespace GraphicsOverhaulSelfTest
             }
             void At(float t) { if (!frozen) { FreezeClock(); frozen = true; } var c = DayNightCycle.InstanceExists ? DayNightCycle.Instance : null; if (c) c.SetSpeed(0f); SetTime(t); }
             void Go(Spot s) => StartCoroutine(MoveTo(s.Interior ? Floor(s) : s.Stand, ground: !s.Interior));
-            // An interior's stand is where its ambient area is, which may be under the floor (the museum's put the player
-            // under the map). So look for a floor near it: rays down from heights above the stand, keeping the lowest hit
-            // with 2 m of headroom (a ray from above the roof lands on the roof, which has open sky above it, so also no roof
-            // within 30 m over it: that's inside).
+            // An interior's stand is where its ambient area is, which may be under the floor: its real floor (Rig.cs).
             Vector3 Floor(Spot s)
             {
-                const int mask = ~((1 << 2) | (1 << 5));   // not Ignore Raycast, not UI
-                Vector3? best = null;
-                for (float h = 0.5f; h <= 30f; h += 1f)
-                {
-                    var from = new Vector3(s.Stand.x, s.Stand.y + h, s.Stand.z);
-                    if (!Physics.Raycast(from, Vector3.down, out var hit, h + 6f, mask, QueryTriggerInteraction.Ignore)) continue;
-                    if (hit.rigidbody && !hit.rigidbody.isKinematic) continue;
-                    var p = hit.point + Vector3.up * 0.1f;
-                    if (Physics.Raycast(p, Vector3.up, 2f, mask, QueryTriggerInteraction.Ignore)) continue;           // no headroom
-                    if (!Physics.Raycast(p + Vector3.up * 2f, Vector3.up, 30f, mask, QueryTriggerInteraction.Ignore)) continue;   // open sky: a roof
-                    if (best == null || p.y < best.Value.y) best = p;
-                }
-                if (best == null) { Say($"{s.Name}: no floor found near its stand"); return s.Stand; }
-                return best.Value + Vector3.up * 0.4f;
+                var f = InteriorFloor(s);
+                if (f == null) { Say($"{s.Name}: no floor found near its stand"); return s.Stand; }
+                return f.Value + Vector3.up * 0.4f;
             }
             string Cycle(string sec, string key)
             {

@@ -308,7 +308,7 @@ Shader "Hidden/GraphicsOverhaul/Wet"
             {
                 float topHere = Top(w.xz);
                 float topOut = Top(w.xz + n.xz * 0.6);
-                float openUp = saturate((w.y - topHere + Slack(n.y)) / 0.25);
+                float openUp = GO_Open(w, n.y);   // each texel answers, then they blend (no leak under roof edges)
                 float openOut = saturate((w.y - topOut + 0.35) / 0.25);
                 open = lerp(openOut * 0.6, openUp, up);
                 // Standing water only on the surface the map sees from above (it leaves out cars and people, so their

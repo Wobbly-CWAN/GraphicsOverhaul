@@ -596,8 +596,9 @@ namespace GraphicsOverhaulSelfTest
             // Indoors: a strike outside the museum while the camera is in it.
             var museum = InteriorSpots.First(s => s.Name == "museum");
             ws.ServerSetWeatherByIndex(stormIdx, true);
-            yield return MoveTo(museum.Stand, ground: false);
-            yield return Pin(museum.Eye, museum.Look);
+            var mv = InteriorView(museum);   // on its real floor (the stand is under it)
+            yield return MoveTo(mv.Stand, ground: false);
+            yield return Pin(mv.Eye, mv.Look);
             yield return Wait(2f);
             var outside = WxGround(museum.Stand + new Vector3(40f, 0f, 25f));
             bool vIn = WxVisible(outside, out string whoIn);

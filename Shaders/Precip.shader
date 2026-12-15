@@ -92,7 +92,7 @@ Shader "Hidden/GraphicsOverhaul/Precip"
     /// The height map's surface at a point, or far below (-1e4 or less) outside the map (open sky) or where nothing was drawn.
     float SurfaceAt(float2 xz)
     {
-        return GO_TopPoint(xz);   // where the sky reaches (Occlusion.cginc)
+        return GO_SurfacePoint(xz);   // where the sky reaches, a body's roof included (Occlusion.cginc)
     }
 
     /// The light on a drop or splash at p: the ambient, the sun or moon, the nearest lamps; snow scatters all round, rain

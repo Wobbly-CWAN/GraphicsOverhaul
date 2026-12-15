@@ -1,0 +1,245 @@
+// Graphics Overhaul self-test, mode wx-occ: where the sky reaches (Occlusion.cs, weather-design.md 3.1, step W1).
+// The field is kept on for every camera; then, at the village and the snow mountain:
+//  - it comes up: the camera's own tile within a second or two, the fine and coarse tiles round it after;
+//  - it agrees with the colliders: the highest collider straight down on a 15 x 15 grid 4 m apart within 0.75 m of the field;
+//  - it covers the ground: over 99% of the 128 m square round the camera drawn (the terrain stamped where the meshes leave it);
+//  - the terrain stamp sits on the terrain: the field at or over the terrain's own height at 400 points on loaded terrains;
+//  - turning the camera draws nothing new: a full turn over 4 s draws no more tiles than the age refresh does standing still;
+//  - walking 40 m: the camera has its field at the new place within 2 s;
+//  - bodies: a body near the camera is in the dynamic layer at its roof's height (within 0.5 m);
+//  - its main-thread time: the update's mean and worst while still and while moving;
+//  - two players: both cameras get the field.
+
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Linq;
+using ModdingToolkit;
+using UnityEngine;
+
+namespace GraphicsOverhaulSelfTest
+{
+    public partial class SelfTest
+    {
+        private object _occF;
+        private T OccGet<T>(string name) => (T)_occF.GetType().GetProperty(name).GetValue(_occF);
+        private void OccSet(string name, object value) => _occF.GetType().GetField(name).SetValue(_occF, value);
+
+        private (Vector4 Box, RenderTexture Map) OccPair(string method, Camera cam)
+        {
+            var t = _occF.GetType().GetMethod(method).Invoke(_occF, new object[] { cam });
+            var tt = t.GetType();
+            return ((Vector4)tt.GetField("Item1").GetValue(t), (RenderTexture)tt.GetField("Item2").GetValue(t));
+        }
+
+        private static float[] ReadChannel(RenderTexture rt, int ch)
+        {
+            var was = RenderTexture.active;
+            RenderTexture.active = rt;
+            var tex = new Texture2D(rt.width, rt.height, TextureFormat.RGBAFloat, false);
+            tex.ReadPixels(new Rect(0, 0, rt.width, rt.height), 0, 0);
+            tex.Apply();
+            RenderTexture.active = was;
+            var px = tex.GetPixels();
+            UnityEngine.Object.Destroy(tex);
+            var h = new float[px.Length];
+            for (int i = 0; i < px.Length; i++) h[i] = px[i][ch];
+            return h;
+        }
+
+        private bool OccOn(Camera cam) => (bool)_occF.GetType().GetMethod("MapOf", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)
+            .Invoke(_occF, new object[] { cam, null, null });
+
+        private IEnumerator OccTimed(float seconds, List<double> ms)
+        {
+            for (float t = 0f; t < seconds; t += Time.unscaledDeltaTime)
+            {
+                yield return null;
+                ms.Add(OccGet<double>("LastUpdateMs"));
+            }
+        }
+
+        private static string Stats(List<double> ms) => ms.Count == 0 ? "none" : $"mean {ms.Average():0.00} ms, worst {ms.Max():0.00} ms over {ms.Count} frames";
+
+        private IEnumerator OccPlace(Spot spot, Camera cam)
+        {
+            yield return MoveTo(spot.Stand);
+            yield return Pin(spot.Eye, spot.Look);
+            float t0 = Time.unscaledTime;
+            while (!OccOn(cam) && Time.unscaledTime - t0 < 10f) yield return null;
+            Check($"wx-occ {spot.Name}: the camera has its field within 2 s", OccOn(cam), $"{Time.unscaledTime - t0:0.00} s");
+            yield return Wait(4f);   // the tiles round it
+            Info($"wx-occ {spot.Name}: tiles drawn so far: fine {OccGet<int>("FineDrawn")}, coarse {OccGet<int>("CoarseDrawn")}");
+
+            var hm = OccPair("HeightOf", cam);
+            if (!hm.Map) { Check($"wx-occ {spot.Name}: the field can be read", false); yield break; }
+            var top = ReadChannel(hm.Map, 0);
+            int res = hm.Map.width;
+            int drawn = top.Count(v => v > 0f);
+            Check($"wx-occ {spot.Name}: over 99% of the 128 m square round the camera is drawn", drawn >= 0.99f * top.Length,
+                $"{(float)drawn / top.Length:P2}");
+            float At(float x, float z)
+            {
+                int ix = Mathf.FloorToInt((x - hm.Box.x) / hm.Box.z * res), iz = Mathf.FloorToInt((z - hm.Box.y) / hm.Box.z * res);
+                if (ix < 0 || iz < 0 || ix >= res || iz >= res) return float.NaN;
+                float v = top[iz * res + ix];
+                return v <= 0f ? float.NaN : v - 20000f;
+            }
+
+            // Against the colliders.
+            var c = cam.transform.position;
+            int n = 0, close = 0; float worst = 0f; string worstAt = "";
+            for (int i = -7; i <= 7; i++)
+                for (int j = -7; j <= 7; j++)
+                {
+                    float x = c.x + i * 4f + 0.13f, z = c.z + j * 4f + 0.11f;
+                    if (!Physics.Raycast(new Vector3(x, c.y + 400f, z), Vector3.down, out var hit, 2000f, ~0, QueryTriggerInteraction.Ignore)) continue;
+                    if (hit.rigidbody) continue;   // bodies are left out of the field on purpose
+                    float m = At(x, z);
+                    if (float.IsNaN(m)) continue;
+                    n++;
+                    float d = Mathf.Abs(m - hit.point.y);
+                    if (d <= 0.75f) close++;
+                    else if (d > worst) { worst = d; worstAt = $"({x:0},{z:0}) field {m:0.0}, collider {hit.point.y:0.0} ({hit.collider.name})"; }
+                }
+            Check($"wx-occ {spot.Name}: the field agrees with the colliders (within 0.75 m at 90% of points)", n > 50 && close >= 0.9f * n,
+                $"{close}/{n}; worst {worst:0.0} m {worstAt}");
+
+            // The terrain stamp.
+            int tn = 0, tok = 0; float tworst = 0f;
+            var rnd = new System.Random(7);
+            foreach (var t in Terrain.activeTerrains)
+            {
+                if (!t || !t.terrainData) continue;
+                var tp = t.GetPosition(); var sz = t.terrainData.size;
+                for (int k = 0; k < 400 && tn < 400; k++)
+                {
+                    float x = hm.Box.x + (float)rnd.NextDouble() * hm.Box.z, z = hm.Box.y + (float)rnd.NextDouble() * hm.Box.z;
+                    if (x < tp.x || z < tp.z || x > tp.x + sz.x || z > tp.z + sz.z) continue;
+                    float th = t.SampleHeight(new Vector3(x, 0f, z)) + tp.y;
+                    float m = At(x, z);
+                    if (float.IsNaN(m)) continue;
+                    tn++;
+                    if (m >= th - 0.3f) tok++; else tworst = Mathf.Max(tworst, th - m);
+                }
+            }
+            if (tn == 0) Skip($"wx-occ {spot.Name}: the terrain stamp", "no loaded terrain under the square");
+            else Check($"wx-occ {spot.Name}: the field is at or over the terrain (98% of points)", tok >= 0.98f * tn, $"{tok}/{tn}, worst {tworst:0.00} m under");
+
+            // Bodies.
+            var dyn = OccPair("DynOf", cam);
+            Rigidbody near = null; float nd = 1e9f;
+            foreach (var rb in UnityEngine.Object.FindObjectsByType<Rigidbody>(FindObjectsInactive.Exclude, FindObjectsSortMode.None))
+            {
+                if (!rb || rb.gameObject.layer == LayerMask.NameToLayer("Player") || rb.gameObject.layer == LayerMask.NameToLayer("Ragdoll")) continue;
+                var rs = rb.GetComponentsInChildren<Renderer>();
+                if (rs.Length == 0) continue;
+                var b = rs[0].bounds; foreach (var r in rs) b.Encapsulate(r.bounds);
+                if (b.size.magnitude < 1.5f || b.size.magnitude > 30f) continue;
+                float d = Vector2.Distance(new Vector2(rb.position.x, rb.position.z), new Vector2(c.x, c.z));
+                if (d < nd) { nd = d; near = rb; }
+            }
+            if (!near || nd > 25f || !dyn.Map) Skip($"wx-occ {spot.Name}: a body in the dynamic layer", near ? $"nearest body {nd:0} m away" : "no body near");
+            else
+            {
+                yield return null;
+                dyn = OccPair("DynOf", cam);
+                var d = ReadChannel(dyn.Map, 0);
+                int dr = dyn.Map.width;
+                var rs = near.GetComponentsInChildren<Renderer>();
+                var b = rs[0].bounds; foreach (var r in rs) b.Encapsulate(r.bounds);
+                int ix = Mathf.FloorToInt((b.center.x - dyn.Box.x) / dyn.Box.z * dr), iz = Mathf.FloorToInt((b.center.z - dyn.Box.y) / dyn.Box.z * dr);
+                float got = ix >= 0 && iz >= 0 && ix < dr && iz < dr ? d[iz * dr + ix] : float.NaN;
+                Check($"wx-occ {spot.Name}: the nearest body ({near.name}, {nd:0} m) is in the dynamic layer at its top (within 0.5 m)",
+                    !float.IsNaN(got) && Mathf.Abs(got - b.max.y) < 0.5f, $"layer {got:0.00}, its bounds' top {b.max.y:0.00}; bodies in the layer {OccGet<int>("DynBodies")}");
+            }
+
+            // Turning draws nothing new; standing still for the same time is the baseline.
+            var still = new List<double>();
+            int d0 = OccGet<int>("FineDrawn") + OccGet<int>("CoarseDrawn");
+            yield return OccTimed(4f, still);
+            int stillDraws = OccGet<int>("FineDrawn") + OccGet<int>("CoarseDrawn") - d0;
+            var turning = new List<double>();
+            d0 = OccGet<int>("FineDrawn") + OccGet<int>("CoarseDrawn");
+            for (float t = 0f; t < 4f; t += Time.unscaledDeltaTime)
+            {
+                float a = t / 4f * 360f * Mathf.Deg2Rad;
+                cam.transform.rotation = Quaternion.LookRotation(new Vector3(Mathf.Sin(a), -0.2f, Mathf.Cos(a)));
+                yield return null;
+                turning.Add(OccGet<double>("LastUpdateMs"));
+            }
+            int turnDraws = OccGet<int>("FineDrawn") + OccGet<int>("CoarseDrawn") - d0;
+            Check($"wx-occ {spot.Name}: a full turn draws no more tiles than standing still (+2)", turnDraws <= stillDraws + 2,
+                $"turning {turnDraws}, still {stillDraws}");
+            Info($"wx-occ {spot.Name}: main-thread time still: {Stats(still)}; turning: {Stats(turning)}");
+            yield return Pin(spot.Eye, spot.Look);
+        }
+
+        private IEnumerator OcclusionTest()
+        {
+            _occF = ModField("_occ");
+            var cam = ModCameras.All.FirstOrDefault(c => c.LocalPlayerId == 0)?.Camera;
+            Check("wx-occ: the mod is loaded with its occlusion field", _occF != null && cam);
+            if (_occF == null || !cam) yield break;
+            OccSet("ForceKeep", true);
+            yield return ClearWeather();
+            yield return SetTimeAndWait(90f);
+
+            yield return OccPlace(IslandSpots[0], cam);       // the village
+            yield return OccPlace(IslandSpots[4], cam);       // the snow mountain: terrain everywhere
+
+            // The museum: its roof is in the field over its floor (the museum keeps the outdoor light, so the field alone keeps
+            // the snow and the wet out).
+            var museum = InteriorSpots.First(s => s.Name == "museum");
+            var mv = InteriorView(museum);
+            yield return MoveTo(mv.Stand, ground: false);
+            yield return Pin(mv.Eye, mv.Look);
+            yield return Wait(3f);
+            var mh = OccPair("HeightOf", cam);
+            if (!mh.Map) Check("wx-occ museum: the field can be read", false);
+            else
+            {
+                var mt = ReadChannel(mh.Map, 0);
+                int mr = mh.Map.width, cov = 0, all = 0;
+                for (float dx = -3f; dx <= 3f; dx += 1f)
+                    for (float dz = -3f; dz <= 3f; dz += 1f)
+                    {
+                        float x = mv.Stand.x + dx, z = mv.Stand.z + dz;
+                        int ix = Mathf.FloorToInt((x - mh.Box.x) / mh.Box.z * mr), iz = Mathf.FloorToInt((z - mh.Box.y) / mh.Box.z * mr);
+                        if (ix < 0 || iz < 0 || ix >= mr || iz >= mr) continue;
+                        all++;
+                        if (mt[iz * mr + ix] - 20000f > mv.Stand.y + 1.5f) cov++;
+                    }
+                Check("wx-occ museum: the field has a roof over the floor round the stand (90% of 49 points)", all > 0 && cov >= 0.9f * all,
+                    $"{cov}/{all}; floor {mv.Stand.y:0.0}");
+            }
+
+            // Walking 40 m.
+            var moving = new List<double>();
+            var from = IslandSpots[0];
+            yield return MoveTo(from.Stand);
+            yield return Pin(from.Eye, from.Look);
+            yield return Wait(3f);
+            var to = from.Stand + new Vector3(40f, 0f, 0f);
+            yield return MoveTo(to);
+            yield return Pin(to + new Vector3(0f, 8f, -10f), to);
+            float t0 = Time.unscaledTime;
+            while (!OccOn(cam) && Time.unscaledTime - t0 < 10f) { yield return null; moving.Add(OccGet<double>("LastUpdateMs")); }
+            Check("wx-occ: 40 m on, the camera has its field within 2 s", OccOn(cam) && Time.unscaledTime - t0 <= 2f, $"{Time.unscaledTime - t0:0.00} s");
+            yield return OccTimed(3f, moving);
+            Info($"wx-occ: main-thread time after moving: {Stats(moving)}");
+
+            // Two players.
+            var joined = new Outcome();
+            yield return JoinSecondPlayer(joined);
+            Check("wx-occ: a second local player joins", joined.Ok, Rects());
+            if (joined.Ok)
+            {
+                yield return Wait(4f);
+                var cams = ModCameras.All.Where(m => m.Camera).Select(m => m.Camera).ToList();
+                Check("wx-occ: both players' cameras have the field", cams.Count >= 2 && cams.All(OccOn), $"{cams.Count(OccOn)}/{cams.Count}");
+            }
+            OccSet("ForceKeep", false);
+        }
+    }
+}

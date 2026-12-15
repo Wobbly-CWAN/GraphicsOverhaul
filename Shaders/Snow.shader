@@ -103,7 +103,7 @@ Shader "Hidden/GraphicsOverhaul/Snow"
 
             float up = smoothstep(0.35, 0.75, n.y);
             if (up <= 0) return float4(g0.rgb, 0);
-            float open = InMap(w.xz) ? saturate((w.y - Top(w.xz) + Slack(n.y)) / 0.25) : (GO_HasMap() ? 1 : 0);   // no map: no fresh cover (safe)
+            float open = GO_Open(w, n.y) * (1 - GO_OnMover(w));   // where the sky reaches; a moving body keeps its own (W3b)
             float fresh = _GOSnowLevel.x * open * up;
             // Snow already in the textures: bright and nearly grey (RT0 is albedo x 0.78 for the gamma dielectric).
             float omr = 1 - max(g1.r, max(g1.g, g1.b));

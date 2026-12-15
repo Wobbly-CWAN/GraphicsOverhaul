@@ -222,10 +222,9 @@ namespace GraphicsOverhaulSelfTest
             if (inside != null)
             {
                 Unpin();
-                var stand = inside.Stand;
-                if (Physics.Raycast(inside.Eye, Vector3.down, out var floor, 30f, ~0, QueryTriggerInteraction.Ignore)) stand = floor.point;
-                yield return MoveTo(stand, ground: false);
-                yield return Pin(inside.Eye, inside.Look);
+                var iv = InteriorView(inside);   // on its real floor (the stand is under it)
+                yield return MoveTo(iv.Stand, ground: false);
+                yield return Pin(iv.Eye, iv.Look);
                 Cover(1f);
                 yield return Wait(3f);
                 yield return FramePair(() => SetOn(false), () => SetOn(true), r => pc = r);

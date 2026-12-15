@@ -1,9 +1,18 @@
-// Graphics Overhaul: where the sky reaches, as one feature every weather effect reads (weather-design.md 3.1).
-// Today's form, moved out of the precipitation unchanged (step P0): a top-down height map round each camera, the opaque
-// scene's highest surface (and the Water layer's) drawn from above with a replacement shader, re-centred on a 4 m snap every
-// half second. Bodies that have moved since they were first seen, and characters, are left out. W1 replaces this with
-// world-anchored tiles shared by every camera (static top and dynamic cover, the terrain stamped from its heightmap); the
-// readers (Shaders/Occlusion.cginc in the shaders, MapOf here) stay.
+// Graphics Overhaul: where the sky reaches, as one feature every weather effect reads (weather-design.md 3.1, step W1).
+//
+// Square tiles of the highest surface, anchored to the world and shared by every camera, in one atlas:
+//  - fine: FineTile m at 0.25 m a texel, within FineRadius of each camera that needs them;
+//  - coarse: CoarseTile m at 2 m a texel, within CoarseRadius (the far drop boxes, the far wet ground).
+// A tile is drawn once when it comes into range, nearest first, a few a frame at most; then redrawn now and then, oldest first
+// (the game switches chunk objects on and combines them over seconds after load, and doors and props change). Turning the
+// camera redraws nothing. Each tile: the opaque meshes from above with a replacement shader (both texture names the game uses
+// declared, so leaves cut out right), the Water layer, then every loaded terrain stamped from its own heightmap (the game draws
+// its terrains instanced, which a replacement shader can't follow). Bodies (anything with a rigidbody under 30 m, parked or
+// driving) and characters are left out of it.
+// Per camera, a dynamic layer redrawn every frame: every body near it as its oriented box from above (top and bottom; the
+// moving ones again apart). Drops stop on car roofs; the surface passes leave a moving body's own pixels alone; a car driving
+// through leaves the ground under it as it was.
+// The readers: Shaders/Occlusion.cginc in the shaders (globals bound per camera before it renders), MapOf and HeightOf here.
 
 using System;
 using System.Collections.Generic;
@@ -12,6 +21,7 @@ using BepInEx.Configuration;
 using BepInEx.Logging;
 using ModdingToolkit;
 using UnityEngine;
+using UnityEngine.Rendering;
 
 namespace GraphicsOverhaul
 {
@@ -21,179 +31,433 @@ namespace GraphicsOverhaul
         private readonly SkyFeature _sky;
         private readonly ConfigEntry<PrecipQuality> _quality;
 
-        // Per level (Low to Ultra): the map's side (m) at a quarter metre a texel. Past it, everything is open.
-        public float[] MapSizes = { 48f, 64f, 96f, 128f };
-        public float MapSnap = 4f, MapEvery = 0.5f, MapTexel = 0.25f;
-        // What the map leaves out: anything that has moved since it was first seen (cars being driven, knocked props) and the
-        // characters. The owner, on the dry rectangle under a moving police car: "it should only affect static cars that are
-        // not driving, not cars that are driving on the street". A body parked since the scene loaded keeps the ground under it
-        // dry (and snow-free); one that has moved never does, so no dry patch pops in when a car stops.
-        public bool MapSkipMovers = true;
-        public float MoverSpeed = 0.3f, MoverListEvery = 3f;
-        /// <summary>The self-test's: the renderers the last map left out.</summary>
-        public int MapSkipped { get; private set; }
+        // ---- the tiles
+        public float FineTile = 32f, CoarseTile = 256f;
+        public const int TileTexels = 128, AtlasTiles = 16, IndexSide = 64;
+        /// <summary>Per level (Low to Ultra): how far round each camera the fine tiles reach (m).</summary>
+        public float[] FineRadius = { 32f, 48f, 64f, 64f };
+        public float CoarseRadius = 512f;
+        /// <summary>At most this many fine tiles drawn a frame, and a coarse one every CoarseEvery s.</summary>
+        public int FinePerFrame = 1;
+        public float CoarseEvery = 0.25f;
+        /// <summary>A drawn tile in range is redrawn once it's this old (s), oldest first, one a frame at most.</summary>
+        public float RefreshFine = 8f, RefreshCoarse = 60f;
+        /// <summary>The level-of-detail bias for tile renders: at the default, small LOD groups drop out of a wide view from above.</summary>
+        public float TileLodBias = 4f;
+        public float BuildHeight = 3000f;
 
-        /// <summary>Who needs a camera's map kept current (the drops while something falls, the wetness while it dries, the
+        // ---- bodies
+        /// <summary>Leave bodies out of the static top (they go in the dynamic layer). False: they're drawn in, the old way.</summary>
+        public bool MapSkipMovers = true;
+        public float BodyMaxSize = 30f, BodyMinSize = 0.3f, MoverSpeed = 0.5f, MovingHold = 1f, MoverListEvery = 3f;
+        public float DynSide = 64f;
+        /// <summary>The self-test's: the renderers the last tile render left out.</summary>
+        public int MapSkipped { get; private set; }
+        /// <summary>The self-test's: tiles drawn since load, fine and coarse, and the bodies in the last dynamic layer.</summary>
+        public int FineDrawn { get; private set; }
+        public int CoarseDrawn { get; private set; }
+        public int DynBodies { get; private set; }
+        /// <summary>The self-test's: every kept camera has the field, whoever asks; and the last update's main-thread time (ms).</summary>
+        public bool ForceKeep = false;
+        public double LastUpdateMs { get; private set; }
+        private readonly System.Diagnostics.Stopwatch _watch = new System.Diagnostics.Stopwatch();
+
+        /// <summary>Who needs a camera's field kept current (the drops while something falls, the wetness while it dries, the
         /// snow while it lies, the lamp guard); any of them asking is enough.</summary>
         public readonly List<Func<Camera, bool>> KeepMaps = new List<Func<Camera, bool>>();
 
+        /// <summary>What falls at a point (the plugin sets it to the weather state's rule): the shaders' GO_Kind, per camera
+        /// until W1b records it per texel.</summary>
+        public Func<Vector3, Precip> KindAt;
+
+        private struct Key : IEquatable<Key>
+        {
+            public int Layer, X, Z;
+            public bool Equals(Key o) => Layer == o.Layer && X == o.X && Z == o.Z;
+            public override bool Equals(object o) => o is Key k && Equals(k);
+            public override int GetHashCode() => (Layer * 73856093) ^ (X * 19349663) ^ (Z * 83492791);
+        }
+        private sealed class Slot
+        {
+            public Key Key;
+            public bool Used;
+            public float DrawnAt, WantedAt;
+        }
+        private readonly Slot[] _slots = new Slot[AtlasTiles * AtlasTiles];
+        private readonly Dictionary<Key, int> _where = new Dictionary<Key, int>();
+        private RenderTexture _atlas;
+        private Texture2D _index;
+        private Color[] _indexPx;
+        private bool _indexDirty;
+        private float _coarseAt = -100f;
+        private readonly List<(Key Key, float Dist)> _missing = new List<(Key, float)>();
+
         private sealed class View
         {
-            public RenderTexture Height;
-            public Vector2 Center;
-            public float At = -100f;
-            public bool Ready;
-            public Vector4 Box;
+            public bool Kept;
+            public RenderTexture Dyn;
+            public Vector4 DynBox;
+            public bool DynReady;
         }
         private readonly Dictionary<Camera, View> _views = new Dictionary<Camera, View>();
-        private readonly List<Rigidbody> _bodies = new List<Rigidbody>();
-        private readonly HashSet<Rigidbody> _moved = new HashSet<Rigidbody>();
-        private readonly Dictionary<Rigidbody, Renderer[]> _bodyRenderers = new Dictionary<Rigidbody, Renderer[]>();
+
+        private sealed class Body
+        {
+            public Rigidbody Rb;
+            public Renderer[] Renderers;
+            public Vector3 Center, Size;   // the box in the body's own space
+            public bool HasBox;
+            public Vector3 LastPos;
+            public float MovingUntil = -100f;
+        }
+        private readonly List<Body> _bodies = new List<Body>();
+        private readonly Dictionary<Rigidbody, Body> _bodyOf = new Dictionary<Rigidbody, Body>();
         private readonly List<Renderer> _hidden = new List<Renderer>();
         private float _bodiesAt = -100f;
         private int _charMask = -1;
-        private Camera _heightCam;
         private int _waterLayer = -2;
+        private Camera _heightCam;
+        private Material _tools;
+        private Mesh _cube;
+        private readonly Matrix4x4[] _parked = new Matrix4x4[1023], _moving = new Matrix4x4[1023];
+        private readonly CommandBuffer _cb = new CommandBuffer { name = "GraphicsOverhaul occlusion" };
+        private readonly MaterialPropertyBlock _mpb = new MaterialPropertyBlock();
         private bool _failed;
-
-        public bool Failed => _failed;
-
-        private static readonly int IdOccHeight = Shader.PropertyToID("_GOOccHeight"), IdOccBox = Shader.PropertyToID("_GOOccBox"),
-            IdOccTexel = Shader.PropertyToID("_GOOccTexel"), IdOccKind = Shader.PropertyToID("_GOOccKind");
         private readonly ModCameraHook _bind;
 
-        /// <summary>What falls at a point (the plugin sets it to the weather state's rule): the shaders' GO_Kind, per camera
-        /// until W1 records it per texel.</summary>
-        public Func<Vector3, Precip> KindAt;
+        private static readonly int IdAtlas = Shader.PropertyToID("_GOOccAtlas"), IdIndex = Shader.PropertyToID("_GOOccIndex"),
+            IdAtlasSize = Shader.PropertyToID("_GOOccAtlasSize"), IdLayer = Shader.PropertyToID("_GOOccLayer"),
+            IdOn = Shader.PropertyToID("_GOOccOn"), IdDyn = Shader.PropertyToID("_GOOccDyn"), IdDynBox = Shader.PropertyToID("_GOOccDynBox"),
+            IdKind = Shader.PropertyToID("_GOOccKind"), IdTerrainHeight = Shader.PropertyToID("_GOTerrainHeight"),
+            IdTerrainPos = Shader.PropertyToID("_GOTerrainPos"), IdTerrainSize = Shader.PropertyToID("_GOTerrainSize"),
+            IdTileBox = Shader.PropertyToID("_GOTileBox"), IdComposeBox = Shader.PropertyToID("_GOComposeBox");
+        private const int PassStamp = 0, PassParked = 1, PassMoving = 2, PassCompose = 3;
+
+        public bool Failed => _failed;
 
         public OcclusionFeature(BaseUnityPlugin mod, ManualLogSource log, SkyFeature sky, ConfigEntry<PrecipQuality> quality)
         {
             _log = log;
             _sky = sky;
             _quality = quality;
-            // Before every other pass records (they're all later than -20): the camera's map into the globals
+            for (int i = 0; i < _slots.Length; i++) _slots[i] = new Slot();
+            // Before every other pass records (they're all later than -20): the camera's field into the globals
             // Occlusion.cginc reads, so every shader that asks where the sky reaches gets this camera's answer.
             _bind = ModCameras.OnBeforeRender(mod, "occlusion", Bind, -20);
+        }
+
+        // ---------------------------------------------------------------- readers
+
+        /// <summary>Whether a camera has the field now (its own fine tile drawn); map is the atlas, box (camera x, z, 0, 1).</summary>
+        internal bool MapOf(Camera c, out Texture map, out Vector4 box)
+        {
+            map = null; box = Vector4.zero;
+            if (!On(c)) return false;
+            var p = c.transform.position;
+            map = _atlas; box = new Vector4(p.x, p.z, 0f, 1f);
+            return true;
+        }
+
+        private bool On(Camera c) =>
+            !_failed && c && _atlas && _views.TryGetValue(c, out var v) && v.Kept && Has(Fine(c.transform.position));
+
+        private Key Fine(Vector3 p) => new Key { Layer = 0, X = Mathf.FloorToInt(p.x / FineTile), Z = Mathf.FloorToInt(p.z / FineTile) };
+        private bool Has(Key k) => _where.ContainsKey(k);
+
+        private RenderTexture _compose;
+        /// <summary>The field round a camera as one plain map (the self-test's): a 128 m square at 0.25 m, R the top + 20000, G
+        /// the meshes' top + 20000, 0 nothing; its box (x, z of the low corner, side, 1), zero when there's no field.</summary>
+        /// <summary>The self-test's: a camera's dynamic layer and its box.</summary>
+        public (Vector4 Box, RenderTexture Map) DynOf(Camera c) =>
+            c && _views.TryGetValue(c, out var v) && v.DynReady ? (v.DynBox, v.Dyn) : (Vector4.zero, null);
+
+        public (Vector4 Box, RenderTexture Map) HeightOf(Camera c)
+        {
+            if (!On(c) || !_tools) return (Vector4.zero, null);
+            if (!_compose)
+            {
+                _compose = new RenderTexture(512, 512, 0, RenderTextureFormat.RGFloat)
+                { name = "GraphicsOverhaul occlusion view", filterMode = FilterMode.Point, hideFlags = HideFlags.HideAndDontSave };
+                _compose.Create();
+            }
+            var p = c.transform.position;
+            var box = new Vector4(Mathf.Round(p.x / 4f) * 4f - 64f, Mathf.Round(p.z / 4f) * 4f - 64f, 128f, 1f);
+            _cb.Clear();
+            Globals(_cb, c);
+            _cb.SetGlobalVector(IdComposeBox, box);
+            _cb.SetRenderTarget(_compose);
+            _cb.DrawProcedural(Matrix4x4.identity, _tools, PassCompose, MeshTopology.Triangles, 3);
+            Graphics.ExecuteCommandBuffer(_cb);
+            _cb.Clear();
+            return (box, _compose);
         }
 
         private void Bind(ModCamera mc)
         {
             var cam = mc.Camera;
-            if (MapOf(cam, out var map, out var box))
+            if (!On(cam))
             {
-                Shader.SetGlobalTexture(IdOccHeight, map);
-                Shader.SetGlobalVector(IdOccBox, box);
-                Shader.SetGlobalFloat(IdOccTexel, box.z / Mathf.Max(1, map.width));
+                Shader.SetGlobalVector(IdOn, Vector4.zero);
+                Shader.SetGlobalVector(IdDynBox, Vector4.zero);
             }
             else
             {
-                Shader.SetGlobalTexture(IdOccHeight, Texture2D.blackTexture);
-                Shader.SetGlobalVector(IdOccBox, Vector4.zero);
+                Shader.SetGlobalTexture(IdAtlas, _atlas);
+                Shader.SetGlobalTexture(IdIndex, _index);
+                Shader.SetGlobalVector(IdAtlasSize, new Vector4(_atlas.width, TileTexels, 0f, 0f));
+                Shader.SetGlobalVector(IdLayer, new Vector4(FineTile, CoarseTile, FineTile / TileTexels, CoarseTile / TileTexels));
+                Shader.SetGlobalVector(IdOn, new Vector4(1f, 0f, 0f, 0f));
+                var v = _views[cam];
+                if (v.DynReady && v.Dyn) { Shader.SetGlobalTexture(IdDyn, v.Dyn); Shader.SetGlobalVector(IdDynBox, v.DynBox); }
+                else Shader.SetGlobalVector(IdDynBox, Vector4.zero);
             }
             var kind = KindAt != null && cam ? KindAt(cam.transform.position) : Precip.None;
-            Shader.SetGlobalVector(IdOccKind, new Vector4(kind == Precip.Rain ? 1f : kind == Precip.Snow ? 2f : 0f, 0f, 0f, 0f));
+            Shader.SetGlobalVector(IdKind, new Vector4(kind == Precip.Rain ? 1f : kind == Precip.Snow ? 2f : 0f, 0f, 0f, 0f));
         }
 
-        /// <summary>A camera's map and its box (x, z of the low corner, size, 1), if it has one.</summary>
-        internal bool MapOf(Camera c, out Texture map, out Vector4 box)
+        // The same, into a command buffer (the compose pass).
+        private void Globals(CommandBuffer cb, Camera cam)
         {
-            map = null; box = Vector4.zero;
-            if (_failed || !c || !_views.TryGetValue(c, out var v) || !v.Ready || !v.Height) return false;
-            map = v.Height; box = v.Box;
-            return true;
+            cb.SetGlobalTexture(IdAtlas, _atlas);
+            cb.SetGlobalTexture(IdIndex, _index);
+            cb.SetGlobalVector(IdAtlasSize, new Vector4(_atlas.width, TileTexels, 0f, 0f));
+            cb.SetGlobalVector(IdLayer, new Vector4(FineTile, CoarseTile, FineTile / TileTexels, CoarseTile / TileTexels));
+            cb.SetGlobalVector(IdOn, new Vector4(1f, 0f, 0f, 0f));
+            var v = _views[cam];
+            if (v.DynReady && v.Dyn) { cb.SetGlobalTexture(IdDyn, v.Dyn); cb.SetGlobalVector(IdDynBox, v.DynBox); }
+            else cb.SetGlobalVector(IdDynBox, Vector4.zero);
         }
 
-        /// <summary>A camera's map now (the self-test's): its box (zero until made) and texture.</summary>
-        public (Vector4 Box, RenderTexture Map) HeightOf(Camera c) =>
-            c && _views.TryGetValue(c, out var v) ? (v.Ready ? v.Box : Vector4.zero, v.Height) : (Vector4.zero, null);
+        // ---------------------------------------------------------------- every frame
 
-        /// <summary>Every frame, outside any camera's render: a map for each camera someone needs one for.</summary>
+        /// <summary>Every frame, outside any camera's render: the tiles each kept camera needs, then its dynamic layer.</summary>
         public void Update()
         {
             List<Camera> gone = null;
             foreach (var kv in _views) if (!kv.Key) (gone ??= new List<Camera>()).Add(kv.Key);
             if (gone != null) foreach (var c in gone) { Free(_views[c]); _views.Remove(c); }
-            if (_failed || !_sky.PrecipHeightShader) return;
+            if (_failed || !_sky.PrecipHeightShader || !_sky.OcclusionToolsShader) return;
+            float now = Time.unscaledTime;
+            bool any = false;
+            int mask = 0;
             foreach (var mc in ModCameras.All)
             {
                 var cam = mc.Camera;
                 if (!cam) continue;
-                bool keep = false;
-                foreach (var k in KeepMaps) if (k(cam)) { keep = true; break; }
+                bool keep = ForceKeep;
+                if (!keep) foreach (var k in KeepMaps) if (k(cam)) { keep = true; break; }
+                if (!_views.TryGetValue(cam, out var v)) { if (!keep) continue; _views[cam] = v = new View(); }
+                v.Kept = keep;
                 if (!keep) continue;
-                if (!_views.TryGetValue(cam, out var v)) _views[cam] = v = new View();
-                try { Render(cam, v); }
-                catch (Exception e)
-                {
-                    _log.LogWarning($"Occlusion: the height map failed ({e.Message}); rain and snow reach everywhere");
-                    v.Ready = false;
-                    _failed = true;
-                }
+                any = true;
+                mask |= cam.cullingMask;
+            }
+            if (!any) { LastUpdateMs = 0; return; }
+            _watch.Restart();
+            try
+            {
+                Setup();
+                if (now - _bodiesAt > MoverListEvery) ListBodies(now);
+                Want(now);
+                DrawTiles(now, mask);
+                if (_indexDirty) { _index.SetPixels(_indexPx); _index.Apply(false); _indexDirty = false; }
+                foreach (var kv in _views) if (kv.Value.Kept && kv.Key) DrawDynamic(kv.Key, kv.Value, now);
+                LastUpdateMs = _watch.Elapsed.TotalMilliseconds;
+            }
+            catch (Exception e)
+            {
+                _log.LogWarning($"Occlusion: the field failed ({e.GetType().Name}: {e.Message}); rain and snow reach everywhere");
+                _failed = true;
             }
         }
 
-        private static void Free(View v)
+        private void Setup()
         {
-            if (v.Height) { v.Height.Release(); UnityEngine.Object.Destroy(v.Height); }
-        }
-
-        /// <summary>Renders the opaque scene's heights from above round the camera (snapped, so the map doesn't swim), then
-        /// the Water layer's surfaces. Every MapEvery seconds, or when the snapped centre moves.</summary>
-        private void Render(Camera cam, View v)
-        {
-            var pos = cam.transform.position;
-            var center = new Vector2(Mathf.Round(pos.x / MapSnap) * MapSnap, Mathf.Round(pos.z / MapSnap) * MapSnap);
-            float now = Time.unscaledTime;
-            if (v.Ready && center == v.Center && now - v.At < MapEvery) return;
-            float size = MapSizes[Mathf.Clamp((int)_quality.Value - 1, 0, MapSizes.Length - 1)];
-            int res = Mathf.ClosestPowerOfTwo(Mathf.RoundToInt(size / MapTexel));
-            size = res * MapTexel;
-            if (!v.Height || v.Height.width != res)
+            if (!_atlas)
             {
-                if (v.Height) { v.Height.Release(); UnityEngine.Object.Destroy(v.Height); }
-                v.Height = new RenderTexture(res, res, 16, RenderTextureFormat.RFloat)
+                int side = AtlasTiles * TileTexels;
+                _atlas = new RenderTexture(side, side, 24, RenderTextureFormat.RGFloat)
                 {
-                    name = "GraphicsOverhaul precipitation height", filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp,
+                    name = "GraphicsOverhaul occlusion tiles", filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp,
                     hideFlags = HideFlags.HideAndDontSave,
                 };
-                v.Height.Create();
+                _atlas.Create();
+                foreach (var s in _slots) s.Used = false;
+                _where.Clear();
+            }
+            if (!_index)
+            {
+                _index = new Texture2D(2 * IndexSide, IndexSide, TextureFormat.RGBAFloat, false, true)
+                { name = "GraphicsOverhaul occlusion index", filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.HideAndDontSave };
+                _indexPx = new Color[2 * IndexSide * IndexSide];
+                for (int i = 0; i < _indexPx.Length; i++) _indexPx[i] = new Color(-1f, -1f, 0f, 0f);
+                _indexDirty = true;
+            }
+            if (!_tools) _tools = new Material(_sky.OcclusionToolsShader) { hideFlags = HideFlags.HideAndDontSave, enableInstancing = true };
+            if (!_cube)
+            {
+                var go = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                _cube = go.GetComponent<MeshFilter>().sharedMesh;
+                UnityEngine.Object.Destroy(go);
             }
             if (!_heightCam)
             {
-                var go = new GameObject("GraphicsOverhaul precipitation height") { hideFlags = HideFlags.HideAndDontSave };
+                var go = new GameObject("GraphicsOverhaul occlusion tiles") { hideFlags = HideFlags.HideAndDontSave };
                 _heightCam = go.AddComponent<Camera>();
                 _heightCam.enabled = false;
                 _heightCam.orthographic = true;
-                _heightCam.aspect = 1f;
                 _heightCam.renderingPath = RenderingPath.Forward;
                 _heightCam.allowHDR = false;
                 _heightCam.allowMSAA = false;
                 _heightCam.useOcclusionCulling = false;
                 _heightCam.depthTextureMode = DepthTextureMode.None;
             }
-            if (_waterLayer == -2) _waterLayer = LayerMask.NameToLayer("Water");
-            var hc = _heightCam;
-            hc.orthographicSize = 0.5f * size;
-            hc.transform.SetPositionAndRotation(new Vector3(center.x, pos.y + 300f, center.y), Quaternion.Euler(90f, 0f, 0f));
-            hc.nearClipPlane = 0.5f;
-            hc.farClipPlane = 1500f;
-            hc.clearFlags = CameraClearFlags.SolidColor;
-            hc.backgroundColor = Color.clear;   // 0: nothing there (the map stores height + 20000)
-            hc.cullingMask = cam.cullingMask;
-            hc.targetTexture = v.Height;
             if (_charMask == -1)
             {
                 _charMask = 0;
                 foreach (var ln in new[] { "Player", "Ragdoll", "Character" }) { int l = LayerMask.NameToLayer(ln); if (l >= 0) _charMask |= 1 << l; }
             }
-            if (MapSkipMovers) hc.cullingMask &= ~_charMask;
-            float sd = QualitySettings.shadowDistance;
+            if (_waterLayer == -2) _waterLayer = LayerMask.NameToLayer("Water");
+        }
+
+        // Marks every tile in range of a kept camera as wanted now, and lists the ones not drawn yet with their distance.
+        private void Want(float now)
+        {
+            _missing.Clear();
+            float fineR = FineRadius[Mathf.Clamp((int)_quality.Value - 1, 0, FineRadius.Length - 1)];
+            foreach (var kv in _views)
+            {
+                if (!kv.Value.Kept || !kv.Key) continue;
+                var p = kv.Key.transform.position;
+                WantLayer(0, FineTile, fineR, p, now);
+                WantLayer(1, CoarseTile, CoarseRadius, p, now);
+            }
+        }
+
+        private void WantLayer(int layer, float side, float radius, Vector3 p, float now)
+        {
+            int x0 = Mathf.FloorToInt((p.x - radius) / side), x1 = Mathf.FloorToInt((p.x + radius) / side);
+            int z0 = Mathf.FloorToInt((p.z - radius) / side), z1 = Mathf.FloorToInt((p.z + radius) / side);
+            for (int x = x0; x <= x1; x++)
+                for (int z = z0; z <= z1; z++)
+                {
+                    var k = new Key { Layer = layer, X = x, Z = z };
+                    float cx = (x + 0.5f) * side, cz = (z + 0.5f) * side;
+                    float d = Mathf.Max(0f, Mathf.Max(Mathf.Abs(cx - p.x), Mathf.Abs(cz - p.z)) - 0.5f * side);   // to the tile's edge
+                    if (_where.TryGetValue(k, out int si)) _slots[si].WantedAt = now;
+                    else
+                    {
+                        int found = -1;
+                        for (int i = 0; i < _missing.Count; i++) if (_missing[i].Key.Equals(k)) { found = i; break; }
+                        if (found < 0) _missing.Add((k, d));
+                        else if (d < _missing[found].Dist) _missing[found] = (k, d);
+                    }
+                }
+        }
+
+        private void DrawTiles(float now, int mask)
+        {
+            int fine = 0;
+            bool coarseFree = now - _coarseAt >= CoarseEvery;
+            if (_missing.Count > 0)
+            {
+                _missing.Sort((a, b) => a.Dist.CompareTo(b.Dist));
+                foreach (var m in _missing)
+                {
+                    if (m.Key.Layer == 0 ? fine >= FinePerFrame : !coarseFree) continue;
+                    int si = Allocate(now);
+                    if (si < 0) break;
+                    DrawTile(m.Key, si, now, mask);
+                    if (m.Key.Layer == 0) fine++; else { coarseFree = false; _coarseAt = now; }
+                }
+            }
+            if (fine > 0) return;
+            // Nothing new: the oldest wanted tile past its age, one a frame.
+            int best = -1; float bestAge = 0f;
+            for (int i = 0; i < _slots.Length; i++)
+            {
+                var s = _slots[i];
+                if (!s.Used || s.WantedAt < now) continue;
+                if (s.Key.Layer == 1 && !coarseFree) continue;
+                float age = (now - s.DrawnAt) / (s.Key.Layer == 0 ? RefreshFine : RefreshCoarse);
+                if (age > 1f && age > bestAge) { bestAge = age; best = i; }
+            }
+            if (best >= 0)
+            {
+                DrawTile(_slots[best].Key, best, now, mask);
+                if (_slots[best].Key.Layer == 1) _coarseAt = now;
+            }
+        }
+
+        // A free slot, else the one wanted longest ago (never one wanted this frame).
+        private int Allocate(float now)
+        {
+            int lru = -1; float oldest = float.MaxValue;
+            for (int i = 0; i < _slots.Length; i++)
+            {
+                var s = _slots[i];
+                if (!s.Used) return i;
+                if (s.WantedAt < now && s.WantedAt < oldest) { oldest = s.WantedAt; lru = i; }
+            }
+            if (lru >= 0) Forget(lru);
+            return lru;
+        }
+
+        private void Forget(int si)
+        {
+            var s = _slots[si];
+            if (!s.Used) return;
+            _where.Remove(s.Key);
+            SetIndex(s.Key, -1f, -1f);
+            s.Used = false;
+        }
+
+        private int IndexOf(Key k)
+        {
+            int ix = ((k.X % IndexSide) + IndexSide) % IndexSide, iz = ((k.Z % IndexSide) + IndexSide) % IndexSide;
+            return iz * (2 * IndexSide) + ix + k.Layer * IndexSide;
+        }
+
+        private void SetIndex(Key k, float sx, float sy)
+        {
+            int i = IndexOf(k);
+            // Clearing: only if the entry is still ours (another tile on the same wrapped place may hold it now).
+            if (sx < 0f && (_indexPx[i].b != k.X || _indexPx[i].a != k.Z)) return;
+            _indexPx[i] = new Color(sx, sy, k.X, k.Z);
+            _indexDirty = true;
+        }
+
+        // The tile's meshes from above into its slot, the Water layer, then the terrains stamped.
+        private void DrawTile(Key k, int si, float now, int mask)
+        {
+            // Another tile on the same wrapped index entry (64 tiles away) loses its place: forget it first.
+            var e = _indexPx[IndexOf(k)];
+            if (e.r >= 0f && (e.b != k.X || e.a != k.Z)
+                && _where.TryGetValue(new Key { Layer = k.Layer, X = (int)e.b, Z = (int)e.a }, out int other) && other != si) Forget(other);
+
+            float side = k.Layer == 0 ? FineTile : CoarseTile;
+            int sx = si % AtlasTiles, sy = si / AtlasTiles;
+            var hc = _heightCam;
+            hc.targetTexture = _atlas;
+            hc.rect = new Rect((float)sx / AtlasTiles, (float)sy / AtlasTiles, 1f / AtlasTiles, 1f / AtlasTiles);
+            hc.aspect = 1f;
+            hc.orthographicSize = 0.5f * side;
+            var center = new Vector3((k.X + 0.5f) * side, BuildHeight, (k.Z + 0.5f) * side);
+            hc.transform.SetPositionAndRotation(center, Quaternion.Euler(90f, 0f, 0f));
+            hc.nearClipPlane = 0.5f;
+            hc.farClipPlane = 2f * BuildHeight + 2000f;
+            hc.clearFlags = CameraClearFlags.SolidColor;
+            hc.backgroundColor = Color.clear;   // 0: nothing there (the field stores height + 20000)
+            hc.cullingMask = mask & ~_charMask;
+            float sd = QualitySettings.shadowDistance, lb = QualitySettings.lodBias;
             QualitySettings.shadowDistance = 0f;   // no shadow maps for this render
+            QualitySettings.lodBias = TileLodBias;
+            var bounds = new Bounds(new Vector3(center.x, 0f, center.z), new Vector3(side + 4f, 1e5f, side + 4f));
             try
             {
-                if (MapSkipMovers) HideMovers(now);
+                if (MapSkipMovers) HideBodies(bounds);
                 hc.RenderWithShader(_sky.PrecipHeightShader, "RenderType");
-                if (_waterLayer >= 0 && (cam.cullingMask & (1 << _waterLayer)) != 0)
+                if (_waterLayer >= 0 && (mask & (1 << _waterLayer)) != 0)
                 {
                     hc.clearFlags = CameraClearFlags.Nothing;
                     hc.cullingMask = 1 << _waterLayer;
@@ -203,56 +467,184 @@ namespace GraphicsOverhaul
             finally
             {
                 QualitySettings.shadowDistance = sd;
+                QualitySettings.lodBias = lb;
                 hc.targetTexture = null;
+                hc.rect = new Rect(0f, 0f, 1f, 1f);
                 foreach (var r in _hidden) if (r) r.forceRenderingOff = false;
                 _hidden.Clear();
             }
-            v.Center = center;
-            v.At = now;
-            v.Ready = true;
-            v.Box = new Vector4(center.x - 0.5f * size, center.y - 0.5f * size, size, 1f);
+            StampTerrains(k, side, sx, sy);
+
+            var s = _slots[si];
+            if (s.Used && !s.Key.Equals(k)) Forget(si);
+            s.Key = k; s.Used = true; s.DrawnAt = now; s.WantedAt = now;
+            _where[k] = si;
+            SetIndex(k, sx, sy);
+            if (k.Layer == 0) FineDrawn++; else CoarseDrawn++;
         }
 
-        /// <summary>Hides, for the map's render only, every non-kinematic body that has moved since it was first seen.</summary>
-        private void HideMovers(float now)
+        private void StampTerrains(Key k, float side, int sx, int sy)
         {
-            if (now - _bodiesAt > MoverListEvery)
+            var terrains = Terrain.activeTerrains;
+            if (terrains == null || terrains.Length == 0) return;
+            float x0 = k.X * side, z0 = k.Z * side;
+            _cb.Clear();
+            _cb.SetRenderTarget(_atlas);
+            _cb.SetViewport(new Rect(sx * TileTexels, sy * TileTexels, TileTexels, TileTexels));
+            int n = 0;
+            foreach (var t in terrains)
             {
-                _bodiesAt = now;
-                _bodies.Clear();
-                foreach (var rb in UnityEngine.Object.FindObjectsByType<Rigidbody>(FindObjectsInactive.Exclude, FindObjectsSortMode.None))
-                    if (!rb.isKinematic) _bodies.Add(rb);
-                if (_moved.Count > 4 * _bodies.Count + 500) _moved.RemoveWhere(b => !b);
-                if (_bodyRenderers.Count > 4 * _bodies.Count + 500)
-                {
-                    var dead = new List<Rigidbody>();
-                    foreach (var kv in _bodyRenderers) if (!kv.Key) dead.Add(kv.Key);
-                    foreach (var d in dead) _bodyRenderers.Remove(d);
-                }
+                if (!t || !t.isActiveAndEnabled || !t.terrainData) continue;
+                var td = t.terrainData;
+                var hm = td.heightmapTexture;
+                if (!hm) continue;
+                var p = t.GetPosition();
+                var sz = td.size;
+                if (p.x > x0 + side || p.z > z0 + side || p.x + sz.x < x0 || p.z + sz.z < z0) continue;
+                _mpb.Clear();
+                _mpb.SetTexture(IdTerrainHeight, hm);
+                _mpb.SetVector(IdTerrainPos, new Vector4(p.x, p.y, p.z, td.heightmapResolution));
+                _mpb.SetVector(IdTerrainSize, new Vector4(sz.x, sz.y, sz.z, sz.y / (32766f / 65535f)));
+                _mpb.SetVector(IdTileBox, new Vector4(x0, z0, side, 0f));
+                _cb.DrawProcedural(Matrix4x4.identity, _tools, PassStamp, MeshTopology.Triangles, 3, 1, _mpb);
+                n++;
             }
-            float v2 = MoverSpeed * MoverSpeed;
-            MapSkipped = 0;
-            foreach (var rb in _bodies)
+            if (n > 0) Graphics.ExecuteCommandBuffer(_cb);
+            _cb.Clear();
+        }
+
+        // ---------------------------------------------------------------- bodies
+
+        private void ListBodies(float now)
+        {
+            _bodiesAt = now;
+            _bodies.Clear();
+            foreach (var rb in UnityEngine.Object.FindObjectsByType<Rigidbody>(FindObjectsInactive.Exclude, FindObjectsSortMode.None))
             {
-                if (!rb) continue;
-                if (!_moved.Contains(rb))
+                if (!rb || ((1 << rb.gameObject.layer) & _charMask) != 0) continue;
+                if (!_bodyOf.TryGetValue(rb, out var b))
                 {
-                    if (rb.IsSleeping() || rb.velocity.sqrMagnitude < v2) continue;
-                    _moved.Add(rb);
+                    b = new Body { Rb = rb, Renderers = rb.GetComponentsInChildren<Renderer>(), LastPos = rb.transform.position };
+                    Shape(b);
+                    _bodyOf[rb] = b;
                 }
-                if (!_bodyRenderers.TryGetValue(rb, out var rs)) _bodyRenderers[rb] = rs = rb.GetComponentsInChildren<Renderer>();
-                foreach (var r in rs)
+                if (b.HasBox) _bodies.Add(b);
+            }
+            if (_bodyOf.Count > 2 * _bodies.Count + 500)
+            {
+                var dead = new List<Rigidbody>();
+                foreach (var kv in _bodyOf) if (!kv.Key) dead.Add(kv.Key);
+                foreach (var d in dead) _bodyOf.Remove(d);
+            }
+        }
+
+        // The box round a body's renderers in its own space, once. Too small or too big (a building on a body): no box.
+        private void Shape(Body b)
+        {
+            var w2l = b.Rb.transform.worldToLocalMatrix;
+            Vector3 lo = Vector3.positiveInfinity, hi = Vector3.negativeInfinity;
+            bool any = false;
+            foreach (var r in b.Renderers)
+            {
+                if (!r || r is ParticleSystemRenderer || r is TrailRenderer || r is LineRenderer) continue;
+                if (((1 << r.gameObject.layer) & _charMask) != 0) continue;
+                var lbx = r.localBounds;
+                var m = w2l * r.localToWorldMatrix;
+                for (int i = 0; i < 8; i++)
+                {
+                    var c = lbx.center + Vector3.Scale(lbx.extents, new Vector3((i & 1) == 0 ? -1 : 1, (i & 2) == 0 ? -1 : 1, (i & 4) == 0 ? -1 : 1));
+                    var q = m.MultiplyPoint3x4(c);
+                    lo = Vector3.Min(lo, q); hi = Vector3.Max(hi, q);
+                }
+                any = true;
+            }
+            if (!any) return;
+            var size = hi - lo;
+            float big = Mathf.Max(size.x, Mathf.Max(size.y, size.z));
+            var scale = b.Rb.transform.lossyScale;
+            big *= Mathf.Max(Mathf.Abs(scale.x), Mathf.Max(Mathf.Abs(scale.y), Mathf.Abs(scale.z)));
+            if (big > BodyMaxSize || big < BodyMinSize) return;
+            b.Center = 0.5f * (lo + hi);
+            b.Size = size;
+            b.HasBox = true;
+        }
+
+        // Hides, for a tile's render only, every body's renderers near it.
+        private void HideBodies(Bounds tile)
+        {
+            MapSkipped = 0;
+            foreach (var b in _bodies)
+            {
+                if (!b.Rb) continue;
+                var p = b.Rb.transform.position;
+                if (!tile.Contains(new Vector3(p.x, 0f, p.z))) continue;
+                foreach (var r in b.Renderers)
                     if (r && r.enabled && !r.forceRenderingOff) { r.forceRenderingOff = true; _hidden.Add(r); MapSkipped++; }
             }
+        }
+
+        // The camera's dynamic layer: every body within DynSide/2 as its box from above; the moving ones twice.
+        private void DrawDynamic(Camera cam, View v, float now)
+        {
+            if (!v.Dyn)
+            {
+                int res = Mathf.RoundToInt(DynSide / (FineTile / TileTexels));
+                v.Dyn = new RenderTexture(res, res, 0, RenderTextureFormat.ARGBFloat)
+                { name = "GraphicsOverhaul occlusion bodies", filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.HideAndDontSave };
+                v.Dyn.Create();
+            }
+            float texel = FineTile / TileTexels, half = 0.5f * DynSide;
+            var p = cam.transform.position;
+            float cx = Mathf.Round(p.x / texel) * texel, cz = Mathf.Round(p.z / texel) * texel;
+            int np = 0, nm = 0;
+            float dt = Mathf.Max(1e-3f, Time.deltaTime);
+            foreach (var b in _bodies)
+            {
+                if (!b.Rb) continue;
+                var tr = b.Rb.transform;
+                var pos = tr.position;
+                // Speed from the transform: on a network client a remote body's velocity reads 0.
+                float speed = (pos - b.LastPos).magnitude / dt;
+                b.LastPos = pos;
+                if (speed > MoverSpeed && speed < 200f) b.MovingUntil = now + MovingHold;
+                if (Mathf.Abs(pos.x - cx) > half + 15f || Mathf.Abs(pos.z - cz) > half + 15f) continue;
+                var m = tr.localToWorldMatrix * Matrix4x4.TRS(b.Center, Quaternion.identity, b.Size);
+                if (now < b.MovingUntil) { if (nm < _moving.Length) _moving[nm++] = m; }
+                else if (np < _parked.Length) _parked[np++] = m;
+            }
+            DynBodies = np + nm;
+            var view = Matrix4x4.TRS(new Vector3(cx, BuildHeight, cz), Quaternion.Euler(90f, 0f, 0f), new Vector3(1f, 1f, -1f)).inverse;
+            var proj = GL.GetGPUProjectionMatrix(Matrix4x4.Ortho(-half, half, -half, half, 0.5f, 2f * BuildHeight + 2000f), true);
+            _cb.Clear();
+            _cb.SetRenderTarget(v.Dyn);
+            _cb.ClearRenderTarget(false, true, new Color(-1e4f, -1e4f, -1e4f, -1e4f));
+            _cb.SetViewProjectionMatrices(view, proj);
+            if (np > 0) _cb.DrawMeshInstanced(_cube, 0, _tools, PassParked, _parked, np);
+            if (nm > 0) _cb.DrawMeshInstanced(_cube, 0, _tools, PassMoving, _moving, nm);
+            Graphics.ExecuteCommandBuffer(_cb);
+            _cb.Clear();
+            v.DynBox = new Vector4(cx - half, cz - half, DynSide, 1f);
+            v.DynReady = true;
+        }
+
+        private static void Free(View v)
+        {
+            if (v.Dyn) { v.Dyn.Release(); UnityEngine.Object.Destroy(v.Dyn); }
         }
 
         public void Dispose()
         {
             _bind?.Dispose();
-            Shader.SetGlobalVector(IdOccBox, Vector4.zero);
+            Shader.SetGlobalVector(IdOn, Vector4.zero);
+            Shader.SetGlobalVector(IdDynBox, Vector4.zero);
             foreach (var v in _views.Values) Free(v);
             _views.Clear();
+            if (_atlas) { _atlas.Release(); UnityEngine.Object.Destroy(_atlas); }
+            if (_compose) { _compose.Release(); UnityEngine.Object.Destroy(_compose); }
+            if (_index) UnityEngine.Object.Destroy(_index);
+            if (_tools) UnityEngine.Object.Destroy(_tools);
             if (_heightCam) UnityEngine.Object.Destroy(_heightCam.gameObject);
+            _cb.Release();
         }
     }
 }

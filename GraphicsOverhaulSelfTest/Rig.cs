@@ -20,6 +20,36 @@ namespace GraphicsOverhaulSelfTest
             public Spot(string name, Vector3 stand, Vector3 eye, Vector3 look, bool interior = false) { Name = name; Stand = stand; Eye = eye; Look = look; Interior = interior; }
         }
 
+        /// <summary>An interior's floor near its stand: the stand marks where its ambient area is, which may be under the floor
+        /// (the museum's put the player under the map). Rays down from heights above the stand, keeping the lowest hit with 2 m
+        /// of headroom and a roof within 30 m over it (a ray from above the roof lands on the roof, open to the sky). Null: none.</summary>
+        private static Vector3? InteriorFloor(Spot s)
+        {
+            const int mask = ~((1 << 2) | (1 << 5));   // not Ignore Raycast, not UI
+            Vector3? best = null;
+            for (float h = 0.5f; h <= 30f; h += 1f)
+            {
+                var from = new Vector3(s.Stand.x, s.Stand.y + h, s.Stand.z);
+                if (!Physics.Raycast(from, Vector3.down, out var hit, h + 6f, mask, QueryTriggerInteraction.Ignore)) continue;
+                if (hit.rigidbody && !hit.rigidbody.isKinematic) continue;
+                var p = hit.point + Vector3.up * 0.1f;
+                if (Physics.Raycast(p, Vector3.up, 2f, mask, QueryTriggerInteraction.Ignore)) continue;           // no headroom
+                if (!Physics.Raycast(p + Vector3.up * 2f, Vector3.up, 30f, mask, QueryTriggerInteraction.Ignore)) continue;   // open sky: a roof
+                if (best == null || p.y < best.Value.y) best = p;
+            }
+            return best;
+        }
+
+        /// <summary>An interior spot's view moved onto its real floor: (stand, eye, look), the eye and look raised as the stand is.</summary>
+        private static (Vector3 Stand, Vector3 Eye, Vector3 Look) InteriorView(Spot s)
+        {
+            var f = InteriorFloor(s);
+            if (f == null) return (s.Stand, s.Eye, s.Look);
+            var stand = f.Value + Vector3.up * 0.4f;
+            var dy = Vector3.up * (stand.y - s.Stand.y);
+            return (stand, s.Eye + dy, s.Look + dy);
+        }
+
         private GameObject _focusGo;
         private bool _withLook = true;   // after each vanilla shot, the same view with the quick look (Look.cs)
 

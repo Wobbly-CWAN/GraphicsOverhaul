@@ -45,6 +45,7 @@ CGPROGRAM
 #include "UnityPBSLighting.cginc"
 #include "UnityStandardUtils.cginc"
 #include "UnityGBuffer.cginc"
+#include "Occlusion.cginc"
 #include "UnityStandardBRDF.cginc"
 
 sampler2D _CameraGBufferTexture0;
@@ -70,26 +71,12 @@ float4 _GOLinLights;          // x the other lights' falloff (0, 1, 2 above), y 
 // point light at its physical scale, shadowed or not, so joining the shadowed set adds only the shadow. An unshadowed light
 // can't be stopped by walls, so the guard stands in: from the precipitation's top-down height map, a light under a roof lights
 // only pixels under the same roof (its top within a metre or so). w 0: no map here; then the game's scale as before.
-sampler2D _GOLampHeight;
-float4 _GOLampMap;            // xy the map's low corner (x, z), z its size, w 1 when there is one
-float _GOLampMapTexel;
-float GOLampTop(float2 xz)
-{
-    float2 uv = (xz - _GOLampMap.xy) / _GOLampMap.z;
-    if (any(uv <= 0) || any(uv >= 1)) return -1e4;
-    float res = _GOLampMap.z / max(1e-3, _GOLampMapTexel);
-    float2 t = uv * res - 0.5, i0 = floor(t), f = t - i0;
-    float2 c = (i0 + 0.5) / res; float d = 1 / res;
-    float h00 = max(tex2Dlod(_GOLampHeight, float4(c, 0, 0)).r - 20000, -1000);
-    float h10 = max(tex2Dlod(_GOLampHeight, float4(c + float2(d, 0), 0, 0)).r - 20000, -1000);
-    float h01 = max(tex2Dlod(_GOLampHeight, float4(c + float2(0, d), 0, 0)).r - 20000, -1000);
-    float h11 = max(tex2Dlod(_GOLampHeight, float4(c + float2(d, d), 0, 0)).r - 20000, -1000);
-    return lerp(lerp(h00, h10, f.x), lerp(h01, h11, f.x), f.y);
-}
+float4 _GOLampMap;            // w 1 when the guard runs for this camera (the field is Occlusion.cginc's)
+float GOLampTop(float2 xz) { return GO_MeshTop(xz); }   // the meshes' top alone: a tunnel's terrain isn't a lamp's roof
 // -1: no answer (no map, or the light past it); else 0 to 1, how much of the light's physical scale reaches this pixel.
 float GOLampGuard(float3 wpos)
 {
-    if (_GOLampMap.w < 0.5) return -1;
+    if (_GOLampMap.w < 0.5 || !GO_HasMap()) return -1;
     float tl = GOLampTop(_LightPos.xz);
     if (tl < -900) return -1;
     float under = saturate((tl - _LightPos.y - 0.2) / 0.3);          // the light is under a roof
