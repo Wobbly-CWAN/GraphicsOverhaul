@@ -44,6 +44,7 @@ In game: main menu (or pause) > Mods > All worlds > Graphics Overhaul. Or in `Be
 | `Clouds.Quality` (heavy) | `Medium` | `Low` for older graphics cards (a GTX 1050 Ti): softer cloud edges, about half the cost. `Medium` for cards like an RTX 3060 Ti. `High` draws the clouds at full resolution everywhere, for the fastest cards. |
 | `Clouds.Enabled` | `true` | Off: the new sky with the game's own flat clouds. |
 | `Sky.Mode` | `Overhaul` | `Game` turns the mod off. |
+| `Weather.SoundsFollowSky` | `true` | The rain, snow and storm sounds (and the falling rain) wait for the clouds to look like the new weather, and thunder plays only with lightning in view. Off: the game's own timing, which switches them at once. |
 
 What it costs, on an RTX 3060 Ti at 3440x1440: the clouds add about 0.5 ms a frame at `Low`, 1 ms at `Medium` and 3-4 ms at `High` on a cloudy sky, a little more under an overcast or a storm.
 

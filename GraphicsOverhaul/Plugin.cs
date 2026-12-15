@@ -32,6 +32,8 @@ namespace GraphicsOverhaul
         private LinearLighting _linear;
         private BloomFeature _bloom;
         private ExposureMeter _meter;
+        private ConfigEntry<bool> _weatherSounds;
+        private WeatherFeature _weather;
 
         private void Awake()
         {
@@ -39,6 +41,8 @@ namespace GraphicsOverhaul
                 "Overhaul: the new sky. Game: the game's own sky. Port: the game's sky drawn by the mod's copy of its shader (for testing).");
             _cloudsOn = Config.Bind("Clouds", "Enabled", true,
                 "3D clouds that follow the weather, over the Overhaul sky (instead of the game's flat ones).");
+            _weatherSounds = Config.Bind("Weather", "SoundsFollowSky", true,
+                "The rain, snow and storm sounds wait for the sky to look like it (the 3D clouds ease into a new weather over a minute or two), and thunder plays only with lightning in view.");
             _lightingOn = Config.Bind("Lighting", "Enabled", true,
                 "The world lit by the new sky: the sun, the moon and the sky's light take the sky's colours (warm at dusk, dark at night), and packed clouds soften the light.");
             _aoQuality = Config.Bind("Lighting", "AmbientOcclusion", AoQuality.Medium,
@@ -83,6 +87,7 @@ namespace GraphicsOverhaul
             _bloom = new BloomFeature(this, Log, _lighting, _bloomQuality);
             _meter = new ExposureMeter(this, Log, _sky, _lighting);
             _lighting.CameraScale = _meter.Scale;
+            _weather = new WeatherFeature(this, Log, _clouds, _weatherSounds);
             Log.LogInfo($"Graphics Overhaul {MyPluginInfo.PLUGIN_VERSION} on game {GameInfo.Version} ({GameInfo.Flavour}): sky {(_sky.Ready ? _skyMode.Value.ToString() : "off (no shaders)")}, " +
                         $"clouds {(_clouds.Ready ? (_cloudsOn.Value ? _cloudQuality.Value + " quality" : "off") : "off (no shaders)")}; lighting {(_lightingOn.Value ? "on" : "off")}, " +
                         $"ambient occlusion {(_sky.GtaoCompute && _sky.ComposeShader ? _aoQuality.Value.ToString() : "off (no shaders)")}, sky capture {(_sky.CaptureShader ? _captureQuality.Value.ToString() : "off (no shader)")}, cloud shadows {(_sky.DeferredShader && _sky.ShadowCompute ? _shadowQuality.Value.ToString() : "off (no shaders)")}; preset {_quality.Preset.Value}");
@@ -113,6 +118,7 @@ namespace GraphicsOverhaul
         private void Update()
         {
             _clouds?.Update();   // first: the clouds set the sky's storminess
+            _weather?.Update();  // the weather's sounds follow the clouds' mood
             _sky?.Update();
             _capture?.Update(_lightingOn.Value && _sky != null && _sky.Overhaul);   // after the clouds and sky: it draws them
             _shadows?.Update(_lightingOn.Value && _sky != null && _sky.Overhaul);   // after the clouds; the lighting reads its average
@@ -124,6 +130,7 @@ namespace GraphicsOverhaul
 
         private void OnDestroy()
         {
+            _weather?.Dispose();
             _meter?.Dispose();
             _bloom?.Dispose();
             _linear?.Dispose();

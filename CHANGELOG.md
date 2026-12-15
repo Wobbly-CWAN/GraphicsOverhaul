@@ -4,6 +4,7 @@
 
 - A settings page in game: main menu (or pause) > Mods > All worlds > Graphics Overhaul.
 - `Quality.Preset`: `Low`, `Medium` (default), `High` or `Ultra` sets every quality setting at once; changing one yourself makes it `Custom`. Settings marked "(heavy)" cost the most frame time. So far the clouds' quality is the only one; each new feature adds its own. A 0.1 player's cloud quality picks the matching preset.
+- The weather's sounds follow the sky: the rain, the snow and the storm come in as the clouds build (about a minute) instead of at once, and the falling rain with them. Thunder plays only with lightning you can see: a strike out of view, and the storm's rumbles with no flash, are silent. `Weather.SoundsFollowSky` turns this off.
 
 ## 0.1.1
 

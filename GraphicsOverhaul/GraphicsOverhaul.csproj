@@ -25,17 +25,26 @@
     <PackageReference Include="Microsoft.NETFramework.ReferenceAssemblies" Version="1.0.3" PrivateAssets="all" />
   </ItemGroup>
 
-  <!-- The game's Post Processing v2 assembly, compile-time only, for building PostProcessProfiles. No game types:
-       everything game-specific goes through the toolkit. RefCheck covers these calls on every build. -->
+  <!-- The game's Post Processing v2 assembly, compile-time only, for building PostProcessProfiles, and FMOD's (third-party)
+       for the weather's sounds. Everything game-specific goes through the toolkit, except Weather.cs (TOOLKIT-GAP: the toolkit
+       has no weather or sound API), which reads public members of Game and Utils only. The GameLibs copy is publicized
+       without IgnoresAccessChecksTo, so a private member would compile and fail at JIT time: strict-check-mod.sh catches it.
+       RefCheck covers these calls on every build. -->
   <ItemGroup Condition="'$(WobblyLifeDir)' == ''">
     <PackageReference Include="WobblyLife.GameLibs" Version="1.2.0" GeneratePathProperty="true" ExcludeAssets="all" PrivateAssets="all" />
   </ItemGroup>
   <ItemGroup Condition="'$(WobblyLifeDir)' == ''">
     <Reference Include="Unity.Postprocessing.Runtime" HintPath="$(PkgWobblyLife_GameLibs)/lib/Unity.Postprocessing.Runtime.dll" Private="false" />
+    <Reference Include="FMODUnity" HintPath="$(PkgWobblyLife_GameLibs)/lib/FMODUnity.dll" Private="false" />
+    <Reference Include="Game" HintPath="$(PkgWobblyLife_GameLibs)/lib/Game.dll" Private="false" />
+    <Reference Include="Utils" HintPath="$(PkgWobblyLife_GameLibs)/lib/Utils.dll" Private="false" />
   </ItemGroup>
-  <!-- Or a local install: -p:WobblyLifeDir="C:\path\to\Wobbly Life". -->
+  <!-- Or a local install: -p:WobblyLifeDir="C:\path\to\Wobbly Life" (not publicized: only public members compile). -->
   <ItemGroup Condition="'$(WobblyLifeDir)' != ''">
     <Reference Include="Unity.Postprocessing.Runtime" HintPath="$(WobblyLifeDir)/Wobbly Life_Data/Managed/Unity.Postprocessing.Runtime.dll" Private="false" />
+    <Reference Include="FMODUnity" HintPath="$(WobblyLifeDir)/Wobbly Life_Data/Managed/FMODUnity.dll" Private="false" />
+    <Reference Include="Game" HintPath="$(WobblyLifeDir)/Wobbly Life_Data/Managed/Game.dll" Private="false" />
+    <Reference Include="Utils" HintPath="$(WobblyLifeDir)/Wobbly Life_Data/Managed/Utils.dll" Private="false" />
   </ItemGroup>
 
   <!-- The shader bundle, built from Shaders/ with Unity 2022.3.62f2 (the game's version) by tools/build-shaders.sh. CI can't

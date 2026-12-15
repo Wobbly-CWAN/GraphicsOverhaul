@@ -1,10 +1,16 @@
 // Lighting step 1f: the visual weather state and its sounds (scratch/graphics-overhaul/lighting/weather-1f.md).
 //   wx-probe   facts 1f rests on: the FMOD weather parameters and who uses them, the strike's sound and particle, the camera's
 //              rain and snow loop and particles, the raining type per place, and one change of weather logged second by second.
+//   wx-sound   piece 1's checks: the rain, snow and storm sounds and the rain particles held to the drawn sky through a change
+//              of weather; thunder only for strikes in view (ahead heard, behind and indoors muted, either view in split
+//              screen); the game's own timing with the feature or the clouds off; the samples playing, for thunder that
+//              comes without a strike.
 using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
+using BepInEx.Configuration;
 using ModdingToolkit;
 using UnityEngine;
 using Studio = FMOD.Studio;
@@ -268,6 +274,440 @@ namespace GraphicsOverhaulSelfTest
             ws.ServerSetWeatherByIndex(clear, true);
             yield return Wait(4f);
             Info($"wx: back to clear: params {WxParamText(ws)}");
+        }
+
+        // ---- the mod's weather feature, through reflection (the self-test doesn't reference the mod) ----
+
+        private static object WxFeature() => ModField("_weather");
+        private static T WxGet<T>(string name) { var w = WxFeature(); return w == null ? default : (T)w.GetType().GetProperty(name).GetValue(w); }
+        private static object WxStatic(string name) => WxFeature()?.GetType().GetField(name, BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic)?.GetValue(null);
+        private static bool WxVisible(Vector3 p, out string who)
+        {
+            who = "";
+            var w = WxFeature();
+            var args = new object[] { p, null };
+            bool r = (bool)w.GetType().GetMethod("Visible").Invoke(w, args);
+            who = (string)args[1];
+            return r;
+        }
+        private static string WxState() =>
+            $"gating {WxGet<bool>("Gating")}, storm gate {WxGet<float>("StormGate"):0.00}, precipitation gate {WxGet<float>("PrecipGate"):0.00}, out: intensity {WxGet<float>("Intensity"):0.00} share {WxGet<float>("Volume"):0.00}, strikes {WxGet<int>("Strikes")} (muted {WxGet<int>("MutedHidden")}), rumbles muted {WxGet<int>("RumblesMuted")}, last: {WxGet<string>("LastStrike")}";
+
+        private static float WxParam(string n) { FMODUnity.RuntimeManager.StudioSystem.getParameterByName(n, out float v); return v; }
+
+        /// <summary>The sample names playing under the master channel group (FMOD core), into names.</summary>
+        private static void WxSamples(FMOD.ChannelGroup g, HashSet<string> names, int depth = 0)
+        {
+            if (depth > 16) return;
+            if (g.getNumChannels(out int nc) == FMOD.RESULT.OK)
+                for (int i = 0; i < nc; i++)
+                    if (g.getChannel(i, out var ch) == FMOD.RESULT.OK && ch.getCurrentSound(out var snd) == FMOD.RESULT.OK && snd.hasHandle() && snd.getName(out string n, 96) == FMOD.RESULT.OK)
+                        names.Add(n);
+            if (g.getNumGroups(out int ng) == FMOD.RESULT.OK)
+                for (int i = 0; i < ng; i++)
+                    if (g.getGroup(i, out var sub) == FMOD.RESULT.OK) WxSamples(sub, names, depth + 1);
+        }
+
+        // Sample starts seen this mode (time, name), for the weather's samples only.
+        private readonly List<(float T, string Name)> _wxStarts = new List<(float, string)>();
+        private HashSet<string> _wxLast = new HashSet<string>();
+        private float _wxT0;
+        private bool _wxWatching;
+
+        private IEnumerator WxWatchSamples()
+        {
+            FMODUnity.RuntimeManager.StudioSystem.getCoreSystem(out var core);
+            core.getMasterChannelGroup(out var master);
+            while (_wxWatching)
+            {
+                var now = new HashSet<string>();
+                WxSamples(master, now);
+                foreach (var n in now)
+                    if (!_wxLast.Contains(n) && (n.Contains("Thunder") || n.Contains("Lightning") || n.Contains("Rain") || n.Contains("Snow") || n.Contains("Wind") || n.Contains("Storm")))
+                        _wxStarts.Add((Time.time - _wxT0, n));
+                _wxLast = now;
+                yield return null;
+            }
+        }
+
+        // The storm's thunder rumbles seen this mode: which event plays them, and whether the mod muted them.
+        private sealed class WxRumble
+        {
+            public float T; public string Name, Owner, Groups, State; public bool On, Muted, Done, Muted30; public int Frames;
+            public float Aud = -1f, Aud30 = -1f; public FMOD.Channel Ch; public bool Seen30;
+        }
+        private readonly List<WxRumble> _wxRumbles = new List<WxRumble>();
+        private bool _wxTestStrike;   // inside the test's own ServerLightingStrike (its callback is synchronous)
+
+        private IEnumerator WxWatchRumbles()
+        {
+            FMODUnity.RuntimeManager.StudioSystem.getCoreSystem(out var core);
+            core.getMasterChannelGroup(out var master);
+            var live = new Dictionary<IntPtr, WxRumble>();
+            var found = new List<(FMOD.Channel ch, FMOD.ChannelGroup g, string name)>();
+            while (_wxWatching)
+            {
+                found.Clear();
+                WxRumbleChannels(master, found, 0);
+                foreach (var (ch, g, name) in found)
+                {
+                    if (live.ContainsKey(ch.handle)) continue;
+                    var cfg = ModConfig("Weather", "SoundsFollowSky");
+                    var r = new WxRumble { T = Time.time - _wxT0, Name = name, Ch = ch, On = cfg != null && (bool)cfg.BoxedValue, Owner = WxOwner(g), Groups = WxGroups(g),
+                                           State = $"gating {WxGet<bool>("Gating")}, cameras {ModCameras.All.Count}, mod's count {WxGet<int>("RumblesMuted")}" };
+                    live[ch.handle] = r;
+                    _wxRumbles.Add(r);
+                }
+                foreach (var r in live.Values)
+                {
+                    if (r.Seen30) continue;
+                    ++r.Frames;
+                    if (r.Frames == 3) { r.Ch.getMute(out r.Muted); r.Ch.getAudibility(out r.Aud); r.Done = true; }
+                    if (r.Frames == 30)
+                    {
+                        r.Seen30 = true;
+                        if (r.Ch.isPlaying(out bool pl) == FMOD.RESULT.OK && pl) { r.Ch.getMute(out r.Muted30); r.Ch.getAudibility(out r.Aud30); }
+                        else r.Aud30 = -2f;   // over
+                    }
+                }
+                yield return null;
+            }
+        }
+
+        private static void WxRumbleChannels(FMOD.ChannelGroup g, List<(FMOD.Channel, FMOD.ChannelGroup, string)> found, int depth)
+        {
+            if (depth > 16) return;
+            if (g.getNumChannels(out int nc) == FMOD.RESULT.OK)
+                for (int i = 0; i < nc; i++)
+                    if (g.getChannel(i, out var ch) == FMOD.RESULT.OK && ch.getCurrentSound(out var snd) == FMOD.RESULT.OK && snd.hasHandle() && snd.getName(out string n, 96) == FMOD.RESULT.OK
+                        && n != null && (n.StartsWith("WL_Amb_Thunder") || n.StartsWith("WL_Amb_LightningSky")))
+                        found.Add((ch, g, n));
+            if (g.getNumGroups(out int ng) == FMOD.RESULT.OK)
+                for (int i = 0; i < ng; i++)
+                    if (g.getGroup(i, out var sub) == FMOD.RESULT.OK) WxRumbleChannels(sub, found, depth + 1);
+        }
+
+        /// <summary>The event whose instance's channel group holds g (the path), by every loaded event's instances.</summary>
+        private static string WxOwner(FMOD.ChannelGroup g)
+        {
+            var up = new HashSet<IntPtr>();
+            for (int i = 0; i < 20 && g.hasHandle(); i++) { up.Add(g.handle); if (g.getParentGroup(out g) != FMOD.RESULT.OK) break; }
+            FMODUnity.RuntimeManager.StudioSystem.getBankList(out var banks);
+            foreach (var b in banks ?? new Studio.Bank[0])
+            {
+                if (b.getEventList(out var evs) != FMOD.RESULT.OK || evs == null) continue;
+                foreach (var e in evs)
+                {
+                    if (e.getInstanceList(out var insts) != FMOD.RESULT.OK || insts == null) continue;
+                    foreach (var i in insts)
+                        if (i.getChannelGroup(out var cg) == FMOD.RESULT.OK && up.Contains(cg.handle)) { e.getPath(out string path); return path; }
+                }
+            }
+            return "no event";
+        }
+
+        private static string WxGroups(FMOD.ChannelGroup g)
+        {
+            var names = new List<string>();
+            for (int i = 0; i < 5 && g.hasHandle(); i++)
+            {
+                names.Add(g.getName(out string n, 64) == FMOD.RESULT.OK ? $"'{n}'" : "?");
+                if (g.getParentGroup(out g) != FMOD.RESULT.OK) break;
+            }
+            return string.Join(" < ", names);
+        }
+
+        private void WxConfig(string section, string key, bool value)
+        {
+            var e = ModConfig(section, key);
+            if (e == null) { Info($"wx: no setting [{section}] {key}"); return; }
+            var was = e.BoxedValue;
+            e.BoxedValue = value;
+            _restore.Add(() => e.BoxedValue = was);
+        }
+
+        /// <summary>A strike by the test at pos; heard means a new instance of the strike's sound is alive 3 frames on.</summary>
+        private IEnumerator WxStrike(WeatherSystem ws, string strikePath, Vector3 pos, Action<bool, float, string> got)
+        {
+            var sys = FMODUnity.RuntimeManager.StudioSystem;
+            sys.getEvent(strikePath, out var d);
+            // No natural strike while this one is measured: the game's timer pushed out, then put back (WeatherSystem.cs:290).
+            float next0 = ws.timeTillNextStrikeLighting;
+            ws.timeTillNextStrikeLighting = 1e6f;
+            yield return Wait(6f);   // the last strike's thunder (5.7 s) is over
+            float basePk = 0f;
+            yield return WxListen(1f, (p, r) => basePk = p);
+            d.getInstanceList(out var before);
+            var old = new HashSet<IntPtr>((before ?? new Studio.EventInstance[0]).Select(i => i.handle));
+            int muted0 = WxGet<int>("MutedHidden");
+            _wxTestStrike = true;
+            try { ws.ServerLightingStrike(pos); } finally { _wxTestStrike = false; }
+            float pk = 0f, ts = Time.realtimeSinceStartup;
+            bool alive = false;
+            string inst = "";
+            for (int f = 0; Time.realtimeSinceStartup - ts < 2.5f; f++)
+            {
+                WxMeter(out float p1, out float r1);
+                pk = Mathf.Max(pk, p1);
+                if (f == 3)
+                {
+                    d.getInstanceList(out var list);
+                    var fresh = (list ?? new Studio.EventInstance[0]).Where(i => !old.Contains(i.handle)).ToList();
+                    alive = fresh.Any(i => i.getPlaybackState(out var st) == FMOD.RESULT.OK && st != Studio.PLAYBACK_STATE.STOPPED);
+                    inst = string.Join("; ", fresh.Select(i => { i.getPlaybackState(out var st); return st.ToString(); }));
+                }
+                yield return null;
+            }
+            ws.timeTillNextStrikeLighting = next0;
+            got(alive, pk, $"new instances [{inst}], master peak {pk:0.000} against {basePk:0.000} before, muted +{WxGet<int>("MutedHidden") - muted0}; {WxGet<string>("LastStrike")}");
+        }
+
+        private static Vector3 WxGround(Vector3 p) => Physics.Raycast(p + Vector3.up * 300f, Vector3.down, out var h, 600f, ~0, QueryTriggerInteraction.Ignore) ? h.point : p;
+
+        private IEnumerator WxSound()
+        {
+            if (!UnitySingleton<WeatherSystem>.InstanceExists) { Info("wx: no weather system"); yield break; }
+            var ws = UnitySingleton<WeatherSystem>.Instance;
+            var w = WxFeature();
+            if (w == null) { Check("wx: the mod has its weather feature", false); yield break; }
+            var all = ws.GetAllWeatherData() ?? new WeatherData[0];
+            int stormIdx = Array.FindIndex(all, x => x?.data != null && x.data.bIsStorm);
+            int clearIdx = Array.FindIndex(all, x => x?.data != null && x.data.fogEndDistance > 1000f && x.data.rainState == WeatherIntensity.None);
+            if (stormIdx < 0 || clearIdx < 0) { Info("wx: no clear or no storm weather"); yield break; }
+            int was = Array.IndexOf(all, ws.GetCurrentWeatherData());
+            if (was >= 0) _restore.Add(() => { if (UnitySingleton<WeatherSystem>.InstanceExists) UnitySingleton<WeatherSystem>.Instance.ServerSetWeatherByIndex(was, true); });
+
+            // The mod's copies of the game's private names.
+            var fx = WxFx();
+            var loops = (string[])WxStatic("Loops");
+            string strikePath = (string)WxStatic("StrikeSound");
+            var bp = all[stormIdx].data.thunderData?.groundLightingParticles?.FirstOrDefault(x => x);
+            Check("wx: the mod's copies of the game's sound names match the game's", fx && loops != null && bp && fx.rainData.sound == loops[0] && fx.snowData.sound == loops[1] && bp.playEvent == strikePath
+                  && ws.isStormParameter == (string)WxStatic("ParamStorm") && ws.weatherIntensityParameter == (string)WxStatic("ParamIntensity"),
+                  $"rain '{fx?.rainData?.sound}' snow '{fx?.snowData?.sound}' strike '{(bp ? bp.playEvent : "-")}' params '{ws.isStormParameter}' '{ws.weatherIntensityParameter}'; the mod's: {string.Join(", ", loops ?? new string[0])}, '{strikePath}'");
+            Check("wx: the weather feature is running", !(bool)w.GetType().GetField("_broken", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(w), (string)w.GetType().GetField("_brokenWhy", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(w));
+            WxMeterInit();
+
+            // A change of weather, clear to the storm, at the village, with the clouds easing three times faster than in play.
+            var spot = IslandSpots.First(s => s.Name == "village");
+            yield return MoveTo(spot.Stand);
+            yield return Pin(spot.Eye, spot.Look);
+            if (ModTime.HasCycle) yield return SetTimeAndWait(90f);
+            ws.ServerSetWeatherByIndex(clearIdx, true);
+            yield return Wait(6f);
+            var clouds = ModField("_clouds");
+            var moods = clouds?.GetType().GetField("_moods", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(clouds);
+            var easeF = moods?.GetType().GetField("Ease");
+            if (easeF != null) { float e0 = (float)easeF.GetValue(moods); easeF.SetValue(moods, 20f); _restore.Add(() => easeF.SetValue(moods, e0)); }
+            clouds?.GetType().GetMethod("Snap")?.Invoke(clouds, null);
+            yield return Wait(2f);
+            Info($"wx: clear at the village: {WxState()}; mood {Prop(clouds, "Mood")}; IsStorm {WxParam("IsStorm"):0.##}, WeatherIntensity {WxParam("WeatherIntensity"):0.##}");
+            var rates = (System.Collections.IDictionary)w.GetType().GetField("_rates", BindingFlags.NonPublic | BindingFlags.Instance).GetValue(w);
+            var baseRates = new Dictionary<ParticleSystem, float>();   // the mod's record clears when it lets go
+            float RateShare()
+            {
+                var ps = fx && fx.currentFX ? fx.currentFX : null;
+                if (!ps) return -1f;
+                if (rates.Contains(ps) && !baseRates.ContainsKey(ps)) baseRates[ps] = (float)rates[ps];
+                if (!baseRates.TryGetValue(ps, out float b)) return -1f;
+                return b > 0f ? ps.emission.rateOverTimeMultiplier / b : -1f;
+            }
+            float LoopVolume() { if (!fx || !fx.rainEventInstance.isValid()) return -1f; fx.rainEventInstance.getVolume(out float v); return v; }
+
+            _wxStarts.Clear(); _wxT0 = Time.time; _wxWatching = true;
+            StartCoroutine(WxWatchSamples());
+            _wxRumbles.Clear();
+            StartCoroutine(WxWatchRumbles());
+            _restore.Add(() => _wxWatching = false);
+            var natural = new List<float>();
+            WeatherSystem.ThunderLighting onStrike = (type, pos) => { if (!_wxTestStrike) natural.Add(Time.time - _wxT0); };
+            ws.onLightingStrike += onStrike;
+            _restore.Add(() => { if (UnitySingleton<WeatherSystem>.InstanceExists) UnitySingleton<WeatherSystem>.Instance.onLightingStrike -= onStrike; });
+            float tc = Time.time;
+            _wxT0 = tc;
+            ws.ServerSetWeatherByIndex(stormIdx);
+            var rows = new List<(float t, float sg, float pg, float st, float wi, float vol, float rate, bool moved)>();
+            for (int s = 2; s <= 56; s += 2)
+            {
+                while (Time.time - tc < s) yield return null;
+                var row = (t: (float)s, sg: WxGet<float>("StormGate"), pg: WxGet<float>("PrecipGate"), st: WxParam("IsStorm"), wi: WxParam("WeatherIntensity"), vol: LoopVolume(), rate: RateShare(), moved: ws.HasMovedToWeather());
+                rows.Add(row);
+                Info($"wx: t {s} s: game moved {row.moved}, gates storm {row.sg:0.00} precipitation {row.pg:0.00}; IsStorm {row.st:0.00}, WeatherIntensity {row.wi:0.00}, loop volume {row.vol:0.00}, particles' rate {row.rate:0.00}, mood {Prop(clouds, "Mood")}");
+                if (s == 12 || s == 30 || s == 56) yield return Shot($"wx-sound-t{s}");
+            }
+            var r12 = rows.First(r => r.t >= 12f);
+            Check("wx: 12 s into the storm (the game's rain and storm sounds full) the mod holds them to the sky", r12.moved && r12.st <= 0.2f && r12.wi <= 0.4f && r12.vol >= 0f && r12.vol <= 0.3f && r12.rate >= 0f && r12.rate <= 0.3f,
+                  $"IsStorm {r12.st:0.00}, WeatherIntensity {r12.wi:0.00}, loop volume {r12.vol:0.00}, particles' rate {r12.rate:0.00} (the game: 1, 2, 1, 1)");
+            var rEnd = rows.Last();
+            Check("wx: once the sky is a storm the sounds and particles are the game's", rEnd.st >= 0.95f && rEnd.wi >= 1.9f && rEnd.vol >= 0.95f && rEnd.rate >= 0.95f,
+                  $"at {rEnd.t:0} s: gates {rEnd.sg:0.00}/{rEnd.pg:0.00}, IsStorm {rEnd.st:0.00}, WeatherIntensity {rEnd.wi:0.00}, loop volume {rEnd.vol:0.00}, particles' rate {rEnd.rate:0.00}");
+            // What's put out only rises (the precipitation gate itself restarts at each step of the sky's kind).
+            bool rising = rows.Zip(rows.Skip(1), (a, b) => b.sg >= a.sg - 0.02f && b.wi >= a.wi - 0.02f && b.st >= a.st - 0.02f && (a.vol < 0f || b.vol >= a.vol - 0.02f) && (a.rate < 0f || b.rate >= a.rate - 0.02f)).All(x => x);
+            Check("wx: the held sounds only rise through the change", rising,
+                  string.Join("; ", rows.Where(r => r.t <= 10f).Select(r => $"{r.t:0} s: {r.st:0.00}/{r.wi:0.00}/{r.vol:0.00}")));
+            var firstOpen = rows.FirstOrDefault(r => r.st >= 0.5f);
+            Info($"wx: the storm sound half open at {(firstOpen.t > 0 ? firstOpen.t.ToString("0") : "-")} s, the rain at {rows.FirstOrDefault(r => r.wi >= 1f).t:0} s (clouds easing at 20 s here, 60 s in play)");
+
+            // Thunder: a test strike ahead in view is heard, one behind is muted.
+            var camT = ModCameras.All.First(c => c.LocalPlayerId == 0).Camera.transform;
+            Vector3 fwd = Vector3.ProjectOnPlane(camT.forward, Vector3.up).normalized;
+            var ahead = WxGround(camT.position + fwd * 45f);
+            var behind = WxGround(camT.position - fwd * 45f);
+            bool vAhead = WxVisible(ahead, out string whoA), vBehind = WxVisible(behind, out _);
+            Info($"wx: test strikes: ahead {ahead} visible {vAhead} ({whoA}), behind {behind} visible {vBehind}");
+            bool heard = false; float peak = 0f; string detail = "";
+            yield return WxStrike(ws, strikePath, ahead, (a, p, d) => { heard = a; peak = p; detail = d; });
+            Check("wx: a strike in view is heard", vAhead && heard && peak > 0.2f, detail);
+            yield return WxStrike(ws, strikePath, behind, (a, p, d) => { heard = a; peak = p; detail = d; });
+            Check("wx: a strike out of view is muted (nothing reaches the mix)", !vBehind && !heard && peak < 0.15f, detail);
+
+            // The game's own timing with the feature off, and with the clouds off.
+            WxConfig("Weather", "SoundsFollowSky", false);
+            ws.ServerSetWeatherByIndex(clearIdx, true);
+            yield return Wait(3f);
+            ws.ServerSetWeatherByIndex(stormIdx);
+            yield return Wait(13f);
+            Check("wx: with the feature off the game's sounds come at once", !WxGet<bool>("Gating") && WxParam("IsStorm") >= 0.99f && WxParam("WeatherIntensity") >= 1.99f && LoopVolume() >= 0.99f && RateShare() >= 0.99f,
+                  $"{WxState()}; IsStorm {WxParam("IsStorm"):0.00}, WeatherIntensity {WxParam("WeatherIntensity"):0.00}, loop volume {LoopVolume():0.00}, rate {RateShare():0.00}");
+            yield return WxStrike(ws, strikePath, behind, (a, p, d) => { heard = a; detail = d; });
+            Check("wx: with the feature off a strike out of view is heard (the game's)", heard, detail);
+            ModConfig("Weather", "SoundsFollowSky").BoxedValue = true;
+            WxConfig("Clouds", "Enabled", false);
+            ws.ServerSetWeatherByIndex(clearIdx, true);
+            yield return Wait(3f);
+            ws.ServerSetWeatherByIndex(stormIdx);
+            yield return Wait(13f);
+            Check("wx: with the clouds off the game's sounds come at once (the picture is the game's)", !WxGet<bool>("Gating") && WxParam("IsStorm") >= 0.99f && WxParam("WeatherIntensity") >= 1.99f && LoopVolume() >= 0.99f,
+                  $"{WxState()}; IsStorm {WxParam("IsStorm"):0.00}, WeatherIntensity {WxParam("WeatherIntensity"):0.00}, loop volume {LoopVolume():0.00}");
+            yield return WxStrike(ws, strikePath, behind, (a, p, d) => { heard = a; detail = d; });
+            Check("wx: with the clouds off a strike out of view is still muted", !heard, detail);
+            ModConfig("Clouds", "Enabled").BoxedValue = true;
+            WxConfig("Lighting", "Enabled", false);
+            yield return Wait(2f);
+            Check("wx: with the lighting off the feature still holds to the sky", WxGet<bool>("Gating"), WxState());
+            ModConfig("Lighting", "Enabled").BoxedValue = true;
+            // Out of the storm: the game's values at once (only attenuated, never held up).
+            ws.ServerSetWeatherByIndex(clearIdx);
+            yield return Wait(2f);
+            Check("wx: out of the storm the storm sound stops when the game stops it", WxParam("IsStorm") <= 0.01f, $"IsStorm {WxParam("IsStorm"):0.00}; {WxState()}");
+
+            // Indoors: a strike outside the museum while the camera is in it.
+            var museum = InteriorSpots.First(s => s.Name == "museum");
+            ws.ServerSetWeatherByIndex(stormIdx, true);
+            yield return MoveTo(museum.Stand, ground: false);
+            yield return Pin(museum.Eye, museum.Look);
+            yield return Wait(2f);
+            var outside = WxGround(museum.Stand + new Vector3(40f, 0f, 25f));
+            bool vIn = WxVisible(outside, out string whoIn);
+            yield return WxStrike(ws, strikePath, outside, (a, p, d) => { heard = a; detail = d; });
+            Check("wx: indoors a strike outside is muted unless seen through an opening", heard == vIn, $"visible {vIn} ({whoIn}), heard {heard}; {detail}");
+            yield return Shot("wx-sound-museum");
+
+            // Split screen: a strike only the second view sees is heard.
+            yield return MoveTo(spot.Stand);
+            Unpin();
+            var joined = new Outcome();
+            yield return JoinSecondPlayer(joined);
+            if (joined.Ok && ModCameras.All.Count >= 2)
+            {
+                yield return Wait(3f);
+                var cams = ModCameras.All.OrderBy(c => c.LocalPlayerId).Select(c => c.Camera).ToList();
+                Vector3? only2 = null;
+                for (int a = 0; a < 24 && only2 == null; a++)
+                {
+                    var dir = Quaternion.Euler(0f, a * 15f, 0f) * Vector3.forward;
+                    var p = WxGround(cams[1].transform.position + dir * 45f);
+                    // Not in the first view's frustum at all, and seen by the second by the mod's own test (nothing between).
+                    if (!WxInView(cams[0], p) && WxVisible(p, out string who) && who.StartsWith("player 2")) only2 = p;
+                }
+                if (only2 == null) Info("wx: split screen: no strike point only the second view sees (the views overlap)");
+                else
+                {
+                    yield return WxStrike(ws, strikePath, only2.Value, (a, p, d) => { heard = a; detail = d; });
+                    Check("wx: split screen: a strike only the second view sees is heard", heard, detail);
+                }
+                var none = new Vector3?();
+                for (int a = 0; a < 24 && none == null; a++)
+                {
+                    var dir = Quaternion.Euler(0f, a * 15f, 0f) * Vector3.forward;
+                    var p = WxGround(cams[0].transform.position + dir * 45f);
+                    if (!WxInView(cams[0], p) && !WxInView(cams[1], p)) none = p;
+                }
+                if (none != null)
+                {
+                    yield return WxStrike(ws, strikePath, none.Value, (a, p, d) => { heard = a; detail = d; });
+                    Check("wx: split screen: a strike neither view sees is muted", !heard, detail);
+                }
+                yield return Shot("wx-sound-split");
+                var dropped = new Outcome();
+                yield return DropSecondPlayer(dropped);
+            }
+            else Check("wx: split screen: a second player joins", false);
+
+            // What falls per camera, the mod's lookup against the game's (valid while it rains or snows), at the village and in
+            // the jungle (inside WeatherOverride_Rain on every build: a rain storm in winter, with lightning).
+            ws.ServerSetWeatherByIndex(stormIdx, true);
+            foreach (var place in new[] { spot, IslandSpots.First(s => s.Name == "jungle") })
+            {
+                yield return MoveTo(place.Stand);
+                yield return Pin(place.Eye, place.Look);
+                int n0 = natural.Count, m0 = WxGet<int>("MutedHidden");
+                yield return Wait(25f);
+                var cam = ModCameras.All.First(c => c.LocalPlayerId == 0).Camera;
+                var w2 = WxFeature();
+                var mine = w2.GetType().GetMethod("At").Invoke(w2, new object[] { cam.transform.position }).ToString();
+                var game = fx ? fx.GetWeatherRainingType().ToString() : "-";
+                fx.rainEventInstance.getDescription(out var ld);
+                ld.getPath(out string loopPath);
+                Check($"wx: at the {place.Name}, what falls by the mod's lookup is the game's", mine == game, $"mod {mine}, game {game}, loop '{loopPath}'");
+                // What the game's strike rule sees here (a ray down from 450 m into the weather areas, else the default):
+                // lightning only where that's Rain.
+                var atStrike = w2.GetType().GetMethod("AtStrike");
+                var seen = new Dictionary<string, int>();
+                for (int gx = -5; gx <= 5; gx++)
+                    for (int gz = -5; gz <= 5; gz++)
+                    {
+                        string k = atStrike.Invoke(w2, new object[] { place.Stand + new Vector3(gx * 10f, 0f, gz * 10f) }).ToString();
+                        seen[k] = seen.TryGetValue(k, out int c) ? c + 1 : 1;
+                    }
+                Info($"wx: at the {place.Name} the strike rule sees {atStrike.Invoke(w2, new object[] { cam.transform.position })} at the camera; within 50 m (121 points, 10 m apart): {string.Join(", ", seen.Select(kv => $"{kv.Key} {kv.Value}"))}");
+                Info($"wx: at the {place.Name} in the storm for 25 s: {natural.Count - n0} natural strikes, {WxGet<int>("MutedHidden") - m0} muted; {WxState()}");
+                yield return Shot($"wx-sound-{place.Name}-storm");
+            }
+            Unpin();
+
+            _wxWatching = false;
+            yield return null;
+            var onR = _wxRumbles.Where(r => r.On && r.Done).ToList();
+            var offR = _wxRumbles.Where(r => !r.On && r.Done).ToList();
+            if (onR.Count > 0)
+                Check("wx: thunder with no strike (the storm's rumbles) is muted with the feature on", onR.All(r => r.Muted),
+                      $"{onR.Count} rumbles, {onR.Count(r => r.Muted)} muted 3 frames on; audibility then {string.Join(", ", onR.Take(12).Select(r => r.Aud.ToString("0.###")))}");
+            else Info("wx: no thunder rumbles with the feature on");
+            if (offR.Count > 0)
+                Check("wx: with the feature off the rumbles play (the game's)", offR.All(r => !r.Muted),
+                      $"{offR.Count} rumbles, {offR.Count(r => r.Muted)} muted; audibility {string.Join(", ", offR.Take(12).Select(r => r.Aud.ToString("0.###")))}");
+            else Info("wx: no thunder rumbles with the feature off");
+            foreach (var r in onR)
+                Info($"wx: rumble at {r.T:0.0} s {r.Name}: 3 frames on muted {r.Muted} audibility {r.Aud:0.###}, 30 frames on muted {r.Muted30} audibility {r.Aud30:0.###} (-2: over); at its start {r.State}");
+            foreach (var g in _wxRumbles.GroupBy(r => r.Owner + " in groups " + r.Groups))
+                Info($"wx: rumbles from {g.Key}: {g.Count()}: {string.Join(", ", g.Take(20).Select(r => $"{r.T:0.0} s {r.Name}{(r.On ? "" : " (off)")}"))}");
+            Info($"wx: natural strikes at {string.Join(", ", natural.Select(t => t.ToString("0.0")))} s");
+            foreach (var g in _wxStarts.GroupBy(x => System.Text.RegularExpressions.Regex.Replace(x.Name, @"_\d+$", "")))
+                Info($"wx: sample {g.Key}: {g.Count()} starts at {string.Join(", ", g.Take(30).Select(x => x.T.ToString("0.0")))}");
+            ws.ServerSetWeatherByIndex(clearIdx, true);
+            yield return Wait(3f);
+        }
+
+        /// <summary>Some point of a bolt at p in this camera's view (frustum only), as the mod tests it.</summary>
+        private static bool WxInView(Camera cam, Vector3 p)
+        {
+            foreach (float h in new[] { 1f, 15f, 50f, 104f, 200f, 310f })
+            {
+                var v = cam.WorldToViewportPoint(p + Vector3.up * h);
+                if (v.z > cam.nearClipPlane && v.z < cam.farClipPlane && v.x >= 0f && v.x <= 1f && v.y >= 0f && v.y <= 1f) return true;
+            }
+            return false;
         }
 
         private static string WxPath(Transform t) => t.parent ? WxPath(t.parent) + "/" + t.name : t.name;

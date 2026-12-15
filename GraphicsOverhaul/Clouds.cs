@@ -89,6 +89,9 @@ namespace GraphicsOverhaul
         /// <summary>The mood being drawn.</summary>
         public CloudSky.Mood Mood => Forced ?? _moods.Current;
 
+        /// <summary>The mood the drawn one eases toward (the weather's; the forced one when forced).</summary>
+        public CloudSky.Mood MoodTarget => Forced ?? _moods.Toward;
+
         /// <summary>The kind of sky the weather is heading for (a name, for logs and tests).</summary>
         public string MoodKind => Forced != null ? "forced" : _moods.Target;
 

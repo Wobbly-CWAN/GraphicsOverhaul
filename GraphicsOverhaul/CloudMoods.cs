@@ -84,6 +84,8 @@ namespace GraphicsOverhaul
         public float Ease = 60f;      // the drawn sky eases toward the mood: a change of weather over about a minute
         public uint Seed = 777;
         public Mood Current = new Mood(0.18f, 1f, 0.9f, 0f);
+        /// <summary>The mood <see cref="Current"/> eases toward (the weather's, with the console's pins).</summary>
+        public Mood Toward { get; private set; } = new Mood(0.18f, 1f, 0.9f, 0f);
         /// <summary>The kind of sky being drawn toward ("clear", "scattered cumulus", or "a -> b" while one blends in).</summary>
         public string Target { get; private set; } = "";
         bool _started;
@@ -170,6 +172,7 @@ namespace GraphicsOverhaul
         {
             _weather = weather;
             var target = WithPins(TargetMood(weather, clock + _skip, out var name));
+            Toward = target;
             bool pinned = System.Array.Exists(Pinned, v => v != null);
             Target = _held != null ? $"{name} (held)" + (pinned ? ", values pinned" : "") : pinned ? name + ", values pinned" : name;
             Current = _started ? Mood.Lerp(Current, target, 1f - Mathf.Exp(-Mathf.Max(dt, 0f) / Ease)) : target;

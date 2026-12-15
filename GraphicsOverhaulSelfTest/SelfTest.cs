@@ -119,6 +119,7 @@ namespace GraphicsOverhaulSelfTest
                 case "light-g6": yield return Guard("light-g6", LightG6(), 2400f); break;
                 case "light-t10": yield return Guard("light-t10", LightT10(), 1500f); break;
                 case "wx-probe": yield return Guard("wx-probe", WxProbe(), 600f); break;
+                case "wx-sound": yield return Guard("wx-sound", WxSound(), 900f); break;
                 case "explore":   // the owner plays: no checks, nothing touched; the run ends when the game is closed
                     Info("explore: free play with the mod on; close the game when done; F9 logs the view and saves a shot, F10 moves the sky on to its next mood");
                     float labelUntil = 0f;
