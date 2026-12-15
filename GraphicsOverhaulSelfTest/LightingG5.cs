@@ -12,6 +12,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
+using System.Reflection;
 using System.Text;
 using ModdingToolkit;
 using UnityEngine;
@@ -246,11 +247,13 @@ namespace GraphicsOverhaulSelfTest
             done(rs.Count == 0 ? null : rs[rs.Count / 2], string.Join(" ", rs.Select(x => x.All.ToString("0.######"))));
         }
 
-        // late: light-g5-late, a few points read twice on the same frozen frames, with the meter at AfterSkybox (before the
-        // fog, the water and transparent objects) and at AfterForwardAlpha (after them), to see whether the first meter's
-        // higher readings in fog and storms came from reading a late frame (an undeclared _MainTex falls back to the global
-        // the game's post-processing sets on every blit, RuntimeUtilities.cs:391).
-        private IEnumerator LightG5Sweep(bool late = false)
+        // Every point is read twice on the same frozen frame, with the meter at AfterSkybox (before the fog, the water and
+        // transparent objects) and at AfterForwardAlpha (after them, what the screen shows before bloom): the first meter
+        // read the late frame (an undeclared _MainTex fell back to the global the game's post-processing sets on every blit,
+        // RuntimeUtilities.cs:391), and in storms the fog lifts the surfaces 2 to 20 times. The clouds are pinned so two runs
+        // compare: the moods drawn from a fixed seed at a fixed clock per weather, the sphere field at a fixed clock per point.
+        // quick: light-g5-late, Clear and Storm at 6 and 90 only.
+        private IEnumerator LightG5Sweep(bool quick = false)
         {
             _withLook = false;
             float startTime = ModTime.TimeOfDay;
@@ -285,15 +288,34 @@ namespace GraphicsOverhaulSelfTest
             if (aoQ.GetSerializedValue() == "Game") aoQ.SetSerializedValue("Medium");
             LightSet("Linear", true);
             Force(clouds, null);
-            var times = late ? new[] { 6f, 90f } : SkyTimes.Concat(new[] { 270f }).ToArray();
+            var times = quick ? new[] { 6f, 90f } : SkyTimes.Concat(new[] { 270f }).ToArray();
             var views = new (string Name, Spot S)[] { ("village", IslandSpots[0]), ("jungle", IslandSpots[3]) };
             var atField = _g5Meter.GetType().GetField("At");
-            if (late) _restore.Insert(0, () => atField.SetValue(_g5Meter, CameraEvent.AfterSkybox));
+            _restore.Insert(0, () => atField.SetValue(_g5Meter, CameraEvent.AfterSkybox));
+            // The pins (private fields; a session's own seeds and clock are put back after).
+            const BindingFlags inst = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
+            var ct = clouds.GetType();
+            var moods = ct.GetField("_moods", inst)?.GetValue(clouds);
+            var puffs = ct.GetField("_puffs", inst)?.GetValue(clouds);
+            var clock0F = ct.GetField("_clock0", inst);
+            var moodSeedF = moods?.GetType().GetField("Seed");
+            var puffSeedF = puffs?.GetType().GetField("Seed");
+            var setClock = puffs?.GetType().GetMethod("SetClock");
+            bool pinned = moods != null && puffs != null && clock0F != null && moodSeedF != null && puffSeedF != null && setClock != null;
+            Check("light-g5-sweep: the clouds can be pinned (seeds and clocks)", pinned);
+            if (pinned)
+            {
+                object c0 = clock0F.GetValue(clouds), ms = moodSeedF.GetValue(moods), ps = puffSeedF.GetValue(puffs);
+                _restore.Insert(0, () => { clock0F.SetValue(clouds, c0); moodSeedF.SetValue(moods, ms); puffSeedF.SetValue(puffs, ps); });
+                moodSeedF.SetValue(moods, 777u);
+                puffSeedF.SetValue(puffs, 4242u);
+            }
             int got = 0, wanted = 0;
-            foreach (var wName in late ? new[] { "Clear", "Storm" } : new[] { "Clear", "LightFog", "HeavyFog", "Rain", "Storm" })
+            foreach (var wName in quick ? new[] { "Clear", "Storm" } : new[] { "Clear", "LightFog", "HeavyFog", "Rain", "Storm" })
             {
                 int pick = Array.FindIndex(all, w => Expected(WeatherName(w)) == wName);
                 if (pick < 0) { Info($"light-g5-sweep: no '{wName}' weather here"); continue; }
+                if (pinned) clock0F.SetValue(clouds, 49700.0 - Time.unscaledTimeAsDouble);   // the same mood slot for this weather in every run (12 min from 49680)
                 ws.ServerSetWeatherByIndex(pick, true);
                 yield return Wait(6f);
                 clouds.GetType().GetMethod("Snap")?.Invoke(clouds, null);
@@ -305,6 +327,7 @@ namespace GraphicsOverhaulSelfTest
                     {
                         yield return SetTimeAndWait(t);
                         clouds.GetType().GetMethod("Snap")?.Invoke(clouds, null);
+                        if (pinned) setClock.Invoke(puffs, new object[] { 300f });   // the field as after 300 s of steady wind
                         yield return Frames(20);
                         var cam = G1Cam();
                         wanted++;
@@ -314,13 +337,13 @@ namespace GraphicsOverhaulSelfTest
                         var sun = ModTime.Sun;
                         float elev = sun ? Mathf.Asin(Mathf.Clamp(-sun.transform.forward.y, -1f, 1f)) * Mathf.Rad2Deg : float.NaN;
                         string raw = (string)_light1d.GetType().GetProperty("Raw").GetValue(_light1d);
-                        foreach (var at in late ? new[] { CameraEvent.AfterSkybox, CameraEvent.AfterForwardAlpha } : new[] { CameraEvent.AfterSkybox })
+                        foreach (var at in new[] { CameraEvent.AfterSkybox, CameraEvent.AfterForwardAlpha })
                         {
                             atField.SetValue(_g5Meter, at);
                             r = null;
                             if (cam) yield return G5Median(cam, (rr, sp) => { r = rr; spread = sp; });
-                            if (at == CameraEvent.AfterSkybox) { wanted++; if (r != null && r.Valid) got++; }
-                            Info($"{(late ? "g5late" : "g5sweep")} weather={wName} view={view.Name} time={t:0} elev={elev:0.0} linear={on} {(late ? $"at={at} " : "")}all={r?.All:0.######} geo={r?.Geo:0.######} sky={r?.Sky:0.######} cov={r?.Coverage:0.###} ksurf={r?.KSurf:0.####} ksky={r?.KSky:0.####} three=[{spread}] | {raw}");
+                            if (at == CameraEvent.AfterSkybox && r != null && r.Valid) got++;
+                            Info($"g5sweep weather={wName} view={view.Name} time={t:0} elev={elev:0.0} linear={on} at={at} all={r?.All:0.######} geo={r?.Geo:0.######} sky={r?.Sky:0.######} cov={r?.Coverage:0.###} ksurf={r?.KSurf:0.####} ksky={r?.KSky:0.####} three=[{spread}] | {raw}");
                         }
                         atField.SetValue(_g5Meter, CameraEvent.AfterSkybox);
                     }
