@@ -30,17 +30,37 @@ namespace GraphicsOverhaulSelfTest
         // first so the SpecialSceneArea loads the scene (null for scenes this test loads itself, or that are always there).
         private static readonly Interior[] T10Interiors =
         {
-            new Interior { Name = "museum (control)", Probe = new Vector3(-627, 56, -286), LookDir = Vector3.right, ExpectTrigger = true },
-            new Interior { Name = "temple", Probe = new Vector3(1161, 32, 853), LookDir = Vector3.right, ExpectTrigger = true },
-            new Interior { Name = "hospital", SceneKey = "Hospital", Area = new Vector3(-179.8f, 50.7f, 21.1f), Probe = new Vector3(-154, 44, 18), LookDir = Vector3.right },
-            new Interior { Name = "bank", SceneKey = "Bank", Area = new Vector3(-288.5f, 42.4f, -167.8f), Probe = new Vector3(-289, 43, -169), LookDir = Vector3.forward, ExpectTrigger = true },
-            new Interior { Name = "Mall (no trigger in the data)", SceneKey = "Mall", Area = new Vector3(275.5f, 46.7f, -208f), Probe = new Vector3(281, 42.5f, -236), LookDir = Vector3.forward },
-            new Interior { Name = "Dream", SceneKey = "Dream_Map", LoadPath = SpecialRoot + "WobblyIsland_Special_Dream", Probe = new Vector3(-915, -262, 683), LookDir = Vector3.left, ExpectTrigger = true },
-            new Interior { Name = "Wizard_Forest", SceneKey = "Wizard_Forest", LoadPath = SpecialRoot + "WobblyIsland_Special_Wizard_Forest", Probe = new Vector3(-209, -229, 242), LookDir = Vector3.right, ExpectTrigger = true },
+            new Interior { Name = "museum (control)", Area = new Vector3(-627, 56, -286), Probe = new Vector3(-627, 56, -286), LookDir = Vector3.right, ExpectTrigger = true },
+            new Interior { Name = "temple", Area = new Vector3(1161, 32, 853), Probe = new Vector3(1161, 32, 853), LookDir = Vector3.right, ExpectTrigger = true },
+            new Interior { Name = "hospital", SceneKey = "WobblyIsland_Special_City_Hospital", Area = new Vector3(-179.8f, 50.7f, 21.1f), Probe = new Vector3(-154, 44, 18), LookDir = Vector3.right },
+            new Interior { Name = "city bank (lobby)", SceneKey = "WobblyIsland_Special_City_Bank", Area = new Vector3(-288.5f, 42.4f, -167.8f), Probe = new Vector3(-289, 43, -169), LookDir = Vector3.forward },
+            new Interior { Name = "bank vault", SceneKey = "WobblyIsland_Special_Bank", Area = new Vector3(-293.8f, 49.1f, -158.7f), Probe = new Vector3(-286, 47, -174), LookDir = Vector3.forward, ExpectTrigger = true },
+            new Interior { Name = "Mall (no trigger in the data)", SceneKey = "WobblyIsland_Special_Mall", Area = new Vector3(275.5f, 46.7f, -208f), Probe = new Vector3(281, 42.5f, -236), LookDir = Vector3.forward },
+            new Interior { Name = "Dream", SceneKey = "WobblyIsland_Special_Dream_Map", LoadPath = SpecialRoot + "WobblyIsland_Special_Dream", Probe = new Vector3(-915, -262, 683), LookDir = Vector3.left, ExpectTrigger = true },
+            new Interior { Name = "Wizard_Forest", SceneKey = "WobblyIsland_Special_Wizard_Forest", LoadPath = SpecialRoot + "WobblyIsland_Special_Wizard_Forest", Probe = new Vector3(-209, -229, 242), LookDir = Vector3.right, ExpectTrigger = true },
         };
 
         private static string LoadedScenes() => string.Join(", ", Enumerable.Range(0, SceneManager.sceneCount).Select(SceneManager.GetSceneAt).Where(s => s.isLoaded).Select(s => s.name));
-        private static bool SceneLoaded(string key) => Enumerable.Range(0, SceneManager.sceneCount).Select(SceneManager.GetSceneAt).Any(s => s.isLoaded && (s.name.Contains(key) || s.path.Contains(key)));
+        private static Scene FindScene(string key) => Enumerable.Range(0, SceneManager.sceneCount).Select(SceneManager.GetSceneAt).FirstOrDefault(s => s.isLoaded && s.name == key);
+        private static bool SceneLoaded(string key) => FindScene(key).IsValid();
+
+        /// <summary>The union of a scene's enabled renderers' bounds, and its enabled AmbientTrigger colliders.</summary>
+        private static (Bounds? bounds, int renderers, List<Collider> triggers) SceneExtent(Scene s)
+        {
+            Bounds? b = null; int n = 0; var trig = new List<Collider>();
+            foreach (var root in s.GetRootGameObjects())
+            {
+                foreach (var r in root.GetComponentsInChildren<Renderer>())
+                {
+                    if (!r.enabled) continue;
+                    n++;
+                    if (b == null) b = r.bounds; else { var bb = b.Value; bb.Encapsulate(r.bounds); b = bb; }
+                }
+                foreach (var t in root.GetComponentsInChildren<AmbientTrigger>())
+                    trig.AddRange(t.GetComponentsInChildren<Collider>().Where(c => c.enabled && c.gameObject.activeInHierarchy));
+            }
+            return (b, n, trig);
+        }
         private static bool InsideAmbientArea(Vector3 p) => Physics.OverlapSphere(p, 0.01f, int.MaxValue, QueryTriggerInteraction.Collide).Any(c => c && c.GetComponentInParent<AmbientTrigger>() != null);
 
         private IEnumerator LightT10()
@@ -78,21 +98,56 @@ namespace GraphicsOverhaulSelfTest
                     $"LoadSpecialScene returned {asked}; '{it.SceneKey}' loaded after {Time.realtimeSinceStartup - t0:0.0} s; scenes: {LoadedScenes()}");
                 if (!SceneLoaded(it.SceneKey)) yield break;
             }
-            else if (it.SceneKey != null)
+            else
             {
-                yield return MoveTo(it.Area, ground: false);   // dropped in at the area trigger's centre, so the area surely sees the player
-                float t0 = Time.realtimeSinceStartup;
-                while (!SceneLoaded(it.SceneKey) && Time.realtimeSinceStartup - t0 < 30f) yield return null;
-                Info($"T10 {it.Name}: '{it.SceneKey}' {(SceneLoaded(it.SceneKey) ? "loaded" : "not loaded")} {Time.realtimeSinceStartup - t0:0.0} s after standing in its area; scenes: {LoadedScenes()}");
+                // Dropped in at the area trigger's centre (or the probe), so the chunk loads and the area surely sees the player.
+                yield return MoveTo(it.Area, ground: false);
+                if (it.SceneKey != null)
+                {
+                    float t0 = Time.realtimeSinceStartup;
+                    while (!SceneLoaded(it.SceneKey) && Time.realtimeSinceStartup - t0 < 30f) yield return null;
+                    Info($"T10 {it.Name}: '{it.SceneKey}' {(SceneLoaded(it.SceneKey) ? "loaded" : "NOT loaded")} {Time.realtimeSinceStartup - t0:0.0} s after standing in its area");
+                }
             }
             yield return Frames(30);
 
-            // 2. The floor under the probe point, and the ceiling over it.
-            if (!Physics.Raycast(it.Probe, Vector3.down, out var floor, 40f, ~0, QueryTriggerInteraction.Ignore))
+            // 2. Where the scene really is, and a floor in it with a ceiling over it.
+            var scene = it.SceneKey != null ? FindScene(it.SceneKey) : default;
+            var candidates = new List<Vector3> { it.Probe };
+            if (scene.IsValid())
             {
-                Check($"T10 {it.Name}: a floor under the probe point", false, $"nothing within 40 m under ({it.Probe.x:0},{it.Probe.y:0},{it.Probe.z:0}); scenes: {LoadedScenes()}");
+                var (bounds, nr, triggers) = SceneExtent(scene);
+                Info($"T10 {it.Name}: runtime extent of '{scene.name}': {nr} renderers, " + (bounds.HasValue ? $"centre {bounds.Value.center} size {bounds.Value.size}" : "none") +
+                     $"; {triggers.Count} enabled trigger colliders" + string.Concat(triggers.Take(4).Select(c => $"; '{c.GetComponentInParent<AmbientTrigger>().name}' centre {c.bounds.center} size {c.bounds.size}")));
+                candidates.AddRange(triggers.Select(c => c.bounds.center));
+                if (bounds.HasValue)
+                {
+                    var b = bounds.Value;
+                    candidates.Add(b.center);
+                    for (int i = 0; i < 5; i++) for (int j = 0; j < 5; j++)
+                        candidates.Add(new Vector3(Mathf.Lerp(b.min.x, b.max.x, (i + 0.5f) / 5f), b.max.y - 1f, Mathf.Lerp(b.min.z, b.max.z, (j + 0.5f) / 5f)));
+                }
+            }
+            RaycastHit floor = default; bool found = false; string how = "";
+            foreach (bool needCover in new[] { true, false })
+            {
+                foreach (var c in candidates)
+                {
+                    if (!Physics.Raycast(c, Vector3.down, out var h, 300f, ~0, QueryTriggerInteraction.Ignore)) continue;
+                    if (scene.IsValid() && h.collider.gameObject.scene != scene) continue;
+                    bool covered = Physics.Raycast(h.point + Vector3.up * 1.7f, Vector3.up, 30f, ~0, QueryTriggerInteraction.Ignore);
+                    if (needCover && !covered) continue;
+                    floor = h; found = true; how = $"from ({c.x:0},{c.y:0},{c.z:0}){(covered ? ", a ceiling within 30 m" : ", open above")}";
+                    break;
+                }
+                if (found) break;
+            }
+            if (!found)
+            {
+                Check($"T10 {it.Name}: a floor in the scene", false, $"none under {candidates.Count} candidate points{(scene.IsValid() ? $" in '{scene.name}'" : "")}; scenes: {LoadedScenes()}");
                 yield break;
             }
+            Info($"T10 {it.Name}: floor at ({floor.point.x:0.0},{floor.point.y:0.0},{floor.point.z:0.0}) on '{floor.collider.name}' {how}");
             yield return MoveTo(floor.point, ground: false);
             var eye = floor.point + Vector3.up * 1.7f;
             yield return Pin(eye, eye + it.LookDir * 10f);
