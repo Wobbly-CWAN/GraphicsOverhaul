@@ -56,6 +56,11 @@ namespace GraphicsOverhaul
         public int Strikes { get; private set; }
         public int MutedHidden { get; private set; }
         public string LastStrike { get; private set; } = "";
+        /// <summary>The share of the game's rain and snow particles kept (0 while the mod draws its own: Precip.cs).</summary>
+        public float GameShare = 1f;
+        /// <summary>The game's storm flag (IsStorm) as it last wrote it.</summary>
+        public bool GameStorm => _gameStorm;
+        public bool Broken => _broken;
         /// <summary>Thunder rumbles muted (the game's storm plays them with no strike; D69).</summary>
         public int RumblesMuted { get; private set; }
         public bool MuteRumbles = true;
@@ -122,7 +127,13 @@ namespace GraphicsOverhaul
             bool drawn = on && _clouds != null && _clouds.CanCapture;
             try { Subscribe(g); }
             catch (Exception e) { Fail("the strike event can't be followed", e); return; }
-            if (!on) { UpdateGates(false, g); Release(); return; }
+            if (!on)
+            {
+                UpdateGates(false, g); Release();
+                try { if (GameShare < 1f) ApplyParticles(); }   // the mod's own rain and snow still replace the game's
+                catch (Exception e) { Fail("the rain particles", e); }
+                return;
+            }
             try
             {
                 FindEvents();
@@ -564,7 +575,7 @@ namespace GraphicsOverhaul
 
         private void ApplyParticles()
         {
-            float gate = Gating ? Volume : 1f;
+            float gate = (Gating ? Volume : 1f) * GameShare;
             if (Time.unscaledTime - _particlesAt > 1f) { _particlesAt = Time.unscaledTime; FindParticles(); _particlesGate = -1f; }
             if (Mathf.Abs(gate - _particlesGate) < 0.005f) return;
             _particlesGate = gate;

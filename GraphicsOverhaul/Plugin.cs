@@ -33,6 +33,8 @@ namespace GraphicsOverhaul
         private BloomFeature _bloom;
         private ExposureMeter _meter;
         private ConfigEntry<bool> _weatherSounds;
+        private ConfigEntry<PrecipQuality> _precipQuality;
+        private PrecipFeature _precip;
         private WeatherFeature _weather;
         private ConfigEntry<LampShadowQuality> _lampShadowQuality;
         private LampShadows _lampShadows;
@@ -45,6 +47,8 @@ namespace GraphicsOverhaul
                 "3D clouds that follow the weather, over the Overhaul sky (instead of the game's flat ones).");
             _weatherSounds = Config.Bind("Weather", "SoundsFollowSky", true,
                 "The rain, snow and storm sounds wait for the sky to look like it (the 3D clouds ease into a new weather over a minute or two), and thunder plays only with lightning in view.");
+            _precipQuality = Config.Bind("Weather", "Precipitation", PrecipQuality.Medium,
+                "Rain and snow drawn by the mod, with wind, filling the view to the fog (a blizzard closes the fog in). Game: the game's own particles. Low, Medium, High, Ultra: how many drops.");
             _lightingOn = Config.Bind("Lighting", "Enabled", true,
                 "The world lit by the new sky: the sun, the moon and the sky's light take the sky's colours (warm at dusk, dark at night), and packed clouds soften the light.");
             _aoQuality = Config.Bind("Lighting", "AmbientOcclusion", AoQuality.Medium,
@@ -76,6 +80,8 @@ namespace GraphicsOverhaul
             _quality.Add(_bloomQuality, heavy: false, low: BloomQuality.Low, medium: BloomQuality.High, high: BloomQuality.High, ultra: BloomQuality.High);
             // Heavy: each light is a cube map of shadows, six views of what's in its reach. Run light-g13 a (RTX 3060 Ti, 1280x720,
             // the village at night, frame medians against Off): Low +0.4 to 0.9 ms, Medium +1.2 to 1.8, High +2.1 to 2.4.
+            // Not timed yet (wx-precip times it): thin streaks, a few tens of thousands at most.
+            _quality.Add(_precipQuality, heavy: false, low: PrecipQuality.Low, medium: PrecipQuality.Medium, high: PrecipQuality.High, ultra: PrecipQuality.Ultra);
             _quality.Add(_lampShadowQuality, heavy: true, low: LampShadowQuality.Low, medium: LampShadowQuality.Medium, high: LampShadowQuality.High, ultra: LampShadowQuality.Ultra);
             _quality.Reconcile();
             ModSettings.AddPage(this, "Graphics Overhaul", BuildPage);
@@ -97,6 +103,7 @@ namespace GraphicsOverhaul
             _weather = new WeatherFeature(this, Log, _clouds, _weatherSounds);
             _lighting.SnowAt = p => _weather.GroundAt(p) == Precip.Snow;
             _lampShadows = new LampShadows(this, Log, _lighting, _lampShadowQuality);
+            _precip = new PrecipFeature(this, Log, _sky, _clouds, _weather, _precipQuality);
             Log.LogInfo($"Graphics Overhaul {MyPluginInfo.PLUGIN_VERSION} on game {GameInfo.Version} ({GameInfo.Flavour}): sky {(_sky.Ready ? _skyMode.Value.ToString() : "off (no shaders)")}, " +
                         $"clouds {(_clouds.Ready ? (_cloudsOn.Value ? _cloudQuality.Value + " quality" : "off") : "off (no shaders)")}; lighting {(_lightingOn.Value ? "on" : "off")}, " +
                         $"ambient occlusion {(_sky.GtaoCompute && _sky.ComposeShader ? _aoQuality.Value.ToString() : "off (no shaders)")}, sky capture {(_sky.CaptureShader ? _captureQuality.Value.ToString() : "off (no shader)")}, cloud shadows {(_sky.DeferredShader && _sky.ShadowCompute ? _shadowQuality.Value.ToString() : "off (no shaders)")}; preset {_quality.Preset.Value}");
@@ -122,6 +129,9 @@ namespace GraphicsOverhaul
             page.Header("Clouds");
             page.Toggle("3D clouds", _cloudsOn);
             page.Choice(_quality.Label(_cloudQuality, "Cloud quality"), _cloudQuality, new[] { CloudQuality.Low, CloudQuality.Medium, CloudQuality.High });
+            page.Header("Weather");
+            page.Choice(_quality.Label(_precipQuality, "Rain and snow"), _precipQuality, new[] { PrecipQuality.Game, PrecipQuality.Low, PrecipQuality.Medium, PrecipQuality.High, PrecipQuality.Ultra },
+                q => q == PrecipQuality.Game ? "Game's own" : q.ToString());
         }
 
         private void Update()
@@ -136,6 +146,7 @@ namespace GraphicsOverhaul
             _ao?.Update();
             _meter?.Update();
             _lampShadows?.Update();
+            _precip?.Update();
         }
 
         private void OnDestroy()
@@ -143,6 +154,7 @@ namespace GraphicsOverhaul
             _weather?.Dispose();
             _meter?.Dispose();
             _lampShadows?.Dispose();
+            _precip?.Dispose();
             _bloom?.Dispose();
             _linear?.Dispose();
             _ao?.Dispose();

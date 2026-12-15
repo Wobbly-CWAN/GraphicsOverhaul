@@ -86,8 +86,15 @@ namespace GraphicsOverhaulSelfTest
             var vols = UnityEngine.Object.FindObjectsOfType<WeatherTrigger>(true);
             foreach (var t in vols)
                 Info($"g14 volume '{t.name}' type {t.GetWeatherRainingType()} inside {(G14Inside(t)?.ToString() ?? "none (no enabled collider)")}");
-            var snowVol = vols.FirstOrDefault(t => t.GetWeatherRainingType() == WeatherRainingType.Snow && G14Inside(t) != null);
-            if (snowVol)
+            var snowVol = vols.FirstOrDefault(t => t.GetWeatherRainingType() == WeatherRainingType.Snow);
+            if (snowVol && G14Inside(snowVol) == null)
+            {
+                // Its colliders come on near it (light-g14 a found none from the village): go there first.
+                yield return MoveTo(snowVol.transform.position);
+                yield return Wait(2f);
+                Info($"g14 the snow volume '{snowVol.name}' after the move: inside {(G14Inside(snowVol)?.ToString() ?? "none")}");
+            }
+            if (snowVol && G14Inside(snowVol) != null)
             {
                 var p = G14Inside(snowVol).Value;
                 yield return Pin(p, p + new Vector3(0f, -10f, -60f));
@@ -100,6 +107,7 @@ namespace GraphicsOverhaulSelfTest
                 if (!winter) Check("light-g14: the snow eases in (1 s in: between 0.1 and 0.9)", early > 0.1f && early < 0.9f, $"{early:0.###}");
                 yield return Wait(0.5f);
                 yield return Shot("g14-snow-volume");
+                if (!winter) yield return MoveTo(view.Stand);
             }
             else Skip("light-g14: inside a snow volume the ground is snow", "no snow volume with an enabled collider");
             if (winter)

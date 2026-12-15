@@ -202,6 +202,8 @@ namespace GraphicsOverhaul
         internal void FieldVectors(out Vector4 a, out Vector4 b, out Vector4 c, out Vector4 d) => _puffs.FieldVectors(out a, out b, out c, out d);
         /// <summary>How far the clouds have drifted with the wind, metres.</summary>
         internal Vector2 Drift => _puffs.Drift;
+        /// <summary>The clouds' wind now (m/s in x and z), zero before they draw.</summary>
+        internal Vector2 WindNow => _puffs != null ? _puffs.WindNow : Vector2.zero;
 
         /// <summary>The mod draws the clouds, so the capture can record them.</summary>
         internal bool CanCapture => _active && _puffs != null;
