@@ -127,6 +127,14 @@ namespace GraphicsOverhaul
             p.Running = true;
         }
 
+        /// <summary>Puts this camera's buffers after any added since (the wetness changes the G-buffer the compose reads).</summary>
+        public void MoveAfter(Camera cam)
+        {
+            if (!cam || !_cams.TryGetValue(cam, out var p)) return;
+            cam.RemoveCommandBuffer(CameraEvent.BeforeReflections, p.Cb);
+            cam.AddCommandBuffer(CameraEvent.BeforeReflections, p.Cb);
+        }
+
         private PerCamera For(Camera cam)
         {
             int w = cam.pixelWidth, h = cam.pixelHeight;

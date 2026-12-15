@@ -59,7 +59,10 @@ namespace GraphicsOverhaul
         // A blizzard's wind is gusty and swirls (the owner: "wind strength and direction isn't constant, they change a lot, and
         // you often get the effect of swirls"): the eddies move drops several metres off their line, and the wind's direction
         // wanders up to StormVeer radians in a storm.
-        public float EddyCalm = 0.15f, EddyStorm = 1.2f, EddyBlizzard = 4f, EddyRate = 1.1f, EddyVertical = 0.35f;
+        // Rain is heavy: small eddies barely move it (the owner: "the swirling works very well for snow, because snow particles
+        // are light, but not that well for rain which is heavy"), so it sways with the gusts as a whole.
+        public float EddyCalm = 0.15f, EddyBlizzard = 4f, EddyRate = 1.1f, EddyVertical = 0.35f;
+        public float EddyRainCalm = 0.05f, EddyRainStorm = 0.3f;
         public float StormVeer = 0.6f, StormGust = 0.45f;
         // The top-down height map round each camera (roofs, bridges, trees keep the drops out; splashes land on it).
         // Per level (Low to Ultra): the map's side (m) at a quarter metre a texel. Drops past it aren't kept out.
@@ -137,6 +140,18 @@ namespace GraphicsOverhaul
         public (Vector4 Box, RenderTexture Map, int Splashes) HeightOf(Camera c) =>
             c && _views.TryGetValue(c, out var v) ? (v.MapReady ? v.MapBox : Vector4.zero, v.Height, v.Splashes) : (Vector4.zero, null, 0);
 
+        /// <summary>Whether a camera's height map should stay current even with nothing falling (the wetness, while it dries).</summary>
+        public Func<Camera, bool> KeepMap;
+
+        /// <summary>A camera's height map and its box (x, z of the low corner, size, 1), if it has one.</summary>
+        internal bool MapOf(Camera c, out Texture map, out Vector4 box)
+        {
+            map = null; box = Vector4.zero;
+            if (!Active || _heightFailed || !c || !_views.TryGetValue(c, out var v) || !v.MapReady || !v.Height) return false;
+            map = v.Height; box = v.MapBox;
+            return true;
+        }
+
         /// <summary>The amount a camera is heading for (the self-test's).</summary>
         public float TargetOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.Target : -1f;
 
@@ -156,7 +171,8 @@ namespace GraphicsOverhaul
             foreach (var mc in ModCameras.All)
             {
                 var cam = mc.Camera;
-                if (!cam || !_views.TryGetValue(cam, out var v) || (v.Amount <= 0f && v.Target <= 0f)) continue;
+                if (!cam || !_views.TryGetValue(cam, out var v)) continue;
+                if (v.Amount <= 0f && v.Target <= 0f && !(KeepMap?.Invoke(cam) ?? false)) continue;
                 try { RenderHeight(cam, v); }
                 catch (Exception e)
                 {
@@ -310,7 +326,7 @@ namespace GraphicsOverhaul
             speed = Mathf.Lerp(speed, snow ? WindBlizzard : WindStorm, v.Storm);
             double t = Time.timeAsDouble;
             float gust = 1f + (Gust + StormGust * v.Storm) * (float)(0.6 * Math.Sin(t * 0.37) * Math.Sin(t * 0.11 + 1.3) + 0.4 * Math.Sin(t * 1.7 + 0.4));
-            float eddy = Mathf.Lerp(EddyCalm, snow ? EddyBlizzard : EddyStorm, v.Storm) * Mathf.Clamp01(v.Amount / 0.35f);
+            float eddy = (snow ? Mathf.Lerp(EddyCalm, EddyBlizzard, v.Storm) : Mathf.Lerp(EddyRainCalm, EddyRainStorm, v.Storm)) * Mathf.Clamp01(v.Amount / 0.35f);
             float windNow = speed * gust;
             v.Wind = v.Wind < 0f ? windNow : Mathf.Lerp(v.Wind, windNow, 1f - Mathf.Exp(-dt / 0.8f));
             float fall = snow ? SnowFall : Mathf.Lerp(RainFallLight, RainFallHeavy, v.Heavy);
@@ -344,7 +360,7 @@ namespace GraphicsOverhaul
             v.Splashes = 0;
             var map = v.MapReady && v.Height ? (Texture)v.Height : Texture2D.blackTexture;
             var mapBox = v.MapReady && v.Height ? v.MapBox : Vector4.zero;
-            var turb = new Vector4(eddy, EddyRate * (1f + 0.5f * v.Storm), EddyVertical, 1.7f);
+            var turb = new Vector4(eddy, EddyRate * (1f + 0.5f * v.Storm), snow ? EddyVertical : 0f, 1.7f);
             float scale = QualityScale(_quality.Value);
             float pixAt1 = 2f * Mathf.Tan(0.5f * cam.fieldOfView * Mathf.Deg2Rad) / Mathf.Max(1, cam.pixelHeight);
             var screen = new Vector4(cam.pixelWidth, cam.pixelHeight, pixAt1, 0f);
