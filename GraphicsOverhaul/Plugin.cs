@@ -126,7 +126,8 @@ namespace GraphicsOverhaul
             _meter = new ExposureMeter(this, Log, _sky, _lighting);
             _lighting.CameraScale = _meter.Scale;
             _weather = new WeatherFeature(this, Log, _clouds, _weatherSounds);
-            _lighting.SnowAt = p => _weather.GroundAt(p) == Precip.Snow;
+            // Snow round the camera (the bounce off the ground): the field's kinds near it, else the game's rule at the point.
+            _lighting.SnowAt = p => _occ != null ? _occ.Near(p, Precip.Snow, 60f) : _weather.GroundAt(p) == Precip.Snow;
             _lampShadows = new LampShadows(this, Log, _lighting, _lampShadowQuality);
             _reach = new LightReach(this, Log, _lighting);
             _ssgi = new SsgiFeature(this, Log, _sky, _lighting, _ao, _ssgiQuality);

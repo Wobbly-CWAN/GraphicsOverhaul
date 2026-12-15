@@ -213,9 +213,56 @@ namespace GraphicsOverhaul
             return (box, _compose);
         }
 
+        // ---- the camera's own cover: in an interior (the game's ambient areas), in a tunnel (its TunnelTrigger volumes, which
+        // stop its own rain), or under something drawn straight overhead; eased over CoverSeconds. It drives the fog now (and
+        // the sound and haze with W2b); the drops are culled per drop against the field.
+        public float CoverSeconds = 1f, CoverReach = 120f;
+        private sealed class Cover { public float Value, Raw, At = -1f; public bool Tunnel, Interior, Overhead; public GameplayCameraTunnel Tun; public bool Looked; }
+        private readonly Dictionary<Camera, Cover> _cover = new Dictionary<Camera, Cover>();
+
+        /// <summary>How covered the camera is, 0 open sky to 1 covered (eased).</summary>
+        public float CoverOf(Camera c) => c && _cover.TryGetValue(c, out var v) ? v.Value : 0f;
+        /// <summary>The self-test's: why (interior, tunnel, overhead).</summary>
+        public (bool Interior, bool Tunnel, bool Overhead) CoverWhy(Camera c) =>
+            c && _cover.TryGetValue(c, out var v) ? (v.Interior, v.Tunnel, v.Overhead) : (false, false, false);
+
+        private void UpdateCover(ModCamera mc)
+        {
+            var cam = mc.Camera;
+            if (!cam) return;
+            if (!_cover.TryGetValue(cam, out var v)) _cover[cam] = v = new Cover();
+            float now = Time.unscaledTime;
+            if (v.At == now) return;
+            float dt = v.At < 0f ? 1e3f : Mathf.Min(0.25f, now - v.At);
+            v.At = now;
+            v.Interior = mc.InAmbientTrigger;
+            v.Tunnel = InTunnel(cam, v);
+            int mask = cam.cullingMask & ~(_charMask == -1 ? 0 : _charMask);
+            v.Overhead = false;
+            var hits = Physics.RaycastAll(cam.transform.position, Vector3.up, CoverReach, mask, QueryTriggerInteraction.Ignore);
+            foreach (var h in hits)
+                if (!h.rigidbody || h.rigidbody.isKinematic) { v.Overhead = true; break; }
+            v.Raw = v.Interior || v.Tunnel || v.Overhead ? 1f : 0f;
+            v.Value = Mathf.MoveTowards(v.Value, v.Raw, dt / Mathf.Max(0.01f, CoverSeconds));
+        }
+
+        private bool InTunnel(Camera cam, Cover v)
+        {
+            if (!v.Looked) { v.Looked = true; v.Tun = FindTunnel(cam); }
+            return v.Tun && TunnelGame(v.Tun);
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static GameplayCameraTunnel FindTunnel(Camera cam) =>
+            cam.GetComponentInParent<GameplayCameraTunnel>() ?? cam.transform.root.GetComponentInChildren<GameplayCameraTunnel>();
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private static bool TunnelGame(GameplayCameraTunnel t) => t.IsInTunnel();
+
         private void Bind(ModCamera mc)
         {
             var cam = mc.Camera;
+            try { UpdateCover(mc); } catch (Exception e) { _log.LogWarning($"Occlusion: the camera's cover failed ({e.Message})"); }
             if (!On(cam))
             {
                 Shader.SetGlobalVector(IdOn, Vector4.zero);
@@ -362,6 +409,9 @@ namespace GraphicsOverhaul
             List<Camera> gone = null;
             foreach (var kv in _views) if (!kv.Key) (gone ??= new List<Camera>()).Add(kv.Key);
             if (gone != null) foreach (var c in gone) { Free(_views[c]); _views.Remove(c); }
+            List<Camera> deadCover = null;
+            foreach (var kv in _cover) if (!kv.Key) (deadCover ??= new List<Camera>()).Add(kv.Key);
+            if (deadCover != null) foreach (var c in deadCover) _cover.Remove(c);
             float now = Time.unscaledTime;
             if (now - _wxAt > WxListEvery) ListWeather(now);
             if (_failed || !_sky.PrecipHeightShader || !_sky.OcclusionToolsShader) return;
@@ -384,6 +434,7 @@ namespace GraphicsOverhaul
             try
             {
                 Setup();
+                try { WatchWorld(now); } catch (Exception e) { _log.LogWarning($"Occlusion: chunk and terrain loads can't be followed ({e.Message})"); _watchBroken = true; }
                 if (now - _bodiesAt > MoverListEvery) ListBodies(now);
                 Want(now);
                 DrawTiles(now, mask);
@@ -395,6 +446,71 @@ namespace GraphicsOverhaul
             {
                 _log.LogWarning($"Occlusion: the field failed ({e.GetType().Name}: {e.Message}); rain and snow reach everywhere");
                 _failed = true;
+            }
+        }
+
+        // ---- tiles redrawn when the world under them loads: a chunk scene (100 m; its objects switch on and get combined over
+        // seconds, so again at 3 s and 8 s) or a terrain tile.
+        private WorldManager _wm;
+        private Action<Vector2Int> _onChunk;
+        private readonly List<(Rect R, float At)> _dirty = new List<(Rect, float)>();
+        private int _terrainSig;
+        private float _terrainAt = -100f;
+        private bool _watchBroken;
+        /// <summary>The self-test's: tiles marked for a redraw by loads.</summary>
+        public int DirtyMarked { get; private set; }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void WatchWorld(float now)
+        {
+            if (_watchBroken) return;
+            var wm = UnitySingleton<WorldManager>.InstanceExists ? UnitySingleton<WorldManager>.Instance : null;
+            if (wm != _wm)
+            {
+                if (_wm) _wm.onSceneChunkLoaded -= _onChunk;
+                _onChunk ??= OnChunk;
+                if (wm) wm.onSceneChunkLoaded += _onChunk;
+                _wm = wm;
+            }
+            if (now - _terrainAt > 0.5f)
+            {
+                _terrainAt = now;
+                var ts = Terrain.activeTerrains;
+                int sig = 17;
+                foreach (var t in ts) if (t) sig = sig * 31 + t.GetInstanceID();
+                if (sig != _terrainSig)
+                {
+                    _terrainSig = sig;
+                    foreach (var t in ts)
+                        if (t && t.terrainData)
+                        {
+                            var p = t.GetPosition(); var sz = t.terrainData.size;
+                            _dirty.Add((new Rect(p.x, p.z, sz.x, sz.z), now));
+                        }
+                }
+            }
+            for (int i = _dirty.Count - 1; i >= 0; i--)
+                if (_dirty[i].At <= now) { Dirty(_dirty[i].R); _dirty.RemoveAt(i); }
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void Unwatch() { if (_wm && _onChunk != null) _wm.onSceneChunkLoaded -= _onChunk; _wm = null; }
+
+        private void OnChunk(Vector2Int c)
+        {
+            float now = Time.unscaledTime;
+            var r = new Rect(c.x * 100f, c.y * 100f, 100f, 100f);
+            _dirty.Add((r, now)); _dirty.Add((r, now + 3f)); _dirty.Add((r, now + 8f));
+        }
+
+        // Every drawn tile over the rect is due now (the refresh draws the oldest first, one a frame).
+        private void Dirty(Rect r)
+        {
+            foreach (var s in _slots)
+            {
+                if (s == null || !s.Used) continue;
+                float side = s.Key.Layer == 0 ? FineTile : CoarseTile;
+                if (new Rect(s.Key.X * side, s.Key.Z * side, side, side).Overlaps(r)) { s.DrawnAt = -1e6f; DirtyMarked++; }
             }
         }
 
@@ -788,6 +904,7 @@ namespace GraphicsOverhaul
 
         public void Dispose()
         {
+            try { Unwatch(); } catch { }
             _bind?.Dispose();
             Shader.SetGlobalVector(IdOn, Vector4.zero);
             Shader.SetGlobalVector(IdDynBox, Vector4.zero);

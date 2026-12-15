@@ -23,6 +23,14 @@ namespace GraphicsOverhaulSelfTest
     {
         private object _occF;
         private T OccGet<T>(string name) => (T)_occF.GetType().GetProperty(name).GetValue(_occF);
+        private float CoverNow(Camera cam) => (float)_occF.GetType().GetMethod("CoverOf").Invoke(_occF, new object[] { cam });
+        private (bool Interior, bool Tunnel, bool Overhead) CoverWhyNow(Camera cam)
+        {
+            var t = _occF.GetType().GetMethod("CoverWhy").Invoke(_occF, new object[] { cam });
+            var tt = t.GetType();
+            return ((bool)tt.GetField("Item1").GetValue(t), (bool)tt.GetField("Item2").GetValue(t), (bool)tt.GetField("Item3").GetValue(t));
+        }
+        private string CoverText(Camera cam) { var w = CoverWhyNow(cam); return $"cover {CoverNow(cam):0.00} (interior {w.Interior}, tunnel {w.Tunnel}, overhead {w.Overhead})"; }
         private void OccSet(string name, object value) => _occF.GetType().GetField(name).SetValue(_occF, value);
 
         private (Vector4 Box, RenderTexture Map) OccPair(string method, Camera cam)
@@ -267,6 +275,33 @@ namespace GraphicsOverhaulSelfTest
                 Check("wx-occ museum: the field has a roof over the floor round the stand (90% of 49 points)", all > 0 && cov >= 0.9f * all,
                     $"{cov}/{all}; floor {mv.Stand.y:0.0}");
             }
+            yield return Wait(1.5f);
+            Check("wx-occ museum: the camera's own cover reads covered", CoverNow(cam) > 0.9f, CoverText(cam));
+
+            // A tunnel (the game's TunnelTrigger volumes): the camera's cover reads covered, and the field is over it.
+            var tunnels = UnityEngine.Object.FindObjectsByType<TunnelTrigger>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+            Collider tcol = null;
+            foreach (var tt in tunnels) { var tc = tt.GetComponentInChildren<Collider>(); if (tc && tc.enabled) { tcol = tc; break; } }
+            if (!tcol) Skip("wx-occ tunnel: the camera's cover in a tunnel", $"no tunnel volume loaded ({tunnels.Length} found)");
+            else
+            {
+                var tb = tcol.bounds;
+                var floorAt = tb.center;
+                if (Physics.Raycast(tb.center, Vector3.down, out var tf, tb.extents.y + 5f, ~((1 << 2) | (1 << 5)), QueryTriggerInteraction.Ignore)) floorAt = tf.point;
+                var eye = floorAt + Vector3.up * 2f;
+                var look = eye + (tb.extents.x > tb.extents.z ? Vector3.right : Vector3.forward) * 10f;
+                yield return MoveTo(floorAt + Vector3.up * 0.5f, ground: false);
+                yield return Pin(eye, look);
+                yield return Wait(3f);
+                Check("wx-occ tunnel: the camera's own cover reads covered", CoverNow(cam) > 0.9f, $"{tcol.name} at {tb.center}; {CoverText(cam)}");
+                yield return Shot("wxo-tunnel");
+            }
+
+            // Open street: not covered.
+            yield return OccPlace(IslandSpots[0], cam);
+            yield return Wait(1.5f);
+            var why = CoverWhyNow(cam);
+            Check("wx-occ village: the camera's own cover reads open (or a roof overhead is named)", CoverNow(cam) < 0.1f || why.Overhead, CoverText(cam));
 
             // Walking 40 m.
             var moving = new List<double>();

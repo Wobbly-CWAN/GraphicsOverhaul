@@ -312,6 +312,8 @@ namespace GraphicsOverhaul
             v.FogStartWas = RenderSettings.fogStartDistance;
             v.FogEndWas = RenderSettings.fogEndDistance;
             float blizzard = snow ? v.Storm * Mathf.Clamp01(v.Amount / 0.35f) : 0f;
+            // Under cover (a tunnel, an interior, a roof overhead) the near air is clear: the whiteout eases off, over a second.
+            blizzard *= 1f - 0.8f * _occ.CoverOf(cam);
             if (blizzard > 0f && RenderSettings.fog && RenderSettings.fogMode == FogMode.Linear && v.FogEndWas > BlizzardFogEnd)
             {
                 RenderSettings.fogEndDistance = Mathf.Lerp(v.FogEndWas, BlizzardFogEnd, blizzard);
