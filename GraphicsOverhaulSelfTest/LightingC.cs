@@ -335,12 +335,13 @@ namespace GraphicsOverhaulSelfTest
 
         private static string Pct(float[] v, params float[] ps)
         {
+            if (v == null || v.Length == 0) return "none";
             var s = v.OrderBy(x => x).ToArray();
             return string.Join(" ", ps.Select(p => $"p{p * 100:0}={s[Mathf.Clamp((int)(p * (s.Length - 1)), 0, s.Length - 1)]:0.00}"));
         }
 
         /// <summary>One camera's chain, read back: the AO image, the depth MIP chain, and the normal orientation.</summary>
-        private IEnumerator GtaoRead(Camera cam, string tag, Action<bool> ok)
+        private IEnumerator GtaoRead(Camera cam, string tag, bool judgeAo, bool judgeNormals, Action<bool> ok)
         {
             var g = _gtaos.TryGetValue(cam, out var gg) ? gg : null;
             if (g == null || g.Frames == 0) { Check($"T21 {tag}: the chain ran (recorded on the camera)", false); ok(false); yield break; }
@@ -365,13 +366,14 @@ namespace GraphicsOverhaulSelfTest
                 if (mip0[i] > 0.9f * far) skyVis.Add(vis[i]);
                 else ground.Add(vis[i]);
             }
-            Info($"T21 {tag}: view depth {near:0.0} to {far:0.0} m; visibility on geometry ({ground.Count} px) {Pct(ground.ToArray(), 0.02f, 0.1f, 0.5f, 0.9f)}; at the far plane ({skyVis.Count} px) {Pct(skyVis.DefaultIfEmpty(1f).ToArray(), 0.1f, 0.5f)}");
+            Info($"T21 {tag}: view depth {near:0.0} to {far:0.0} m; visibility on geometry ({ground.Count} px) {Pct(ground.ToArray(), 0.02f, 0.1f, 0.5f, 0.9f)}; at the far plane ({skyVis.Count} px, sky: its RT2 normal is garbage, so up to 1.5) {Pct(skyVis.ToArray(), 0.1f, 0.5f)}");
+            if (ground.Count < 1000) { Info($"T21 {tag}: the depth reads as the far plane (or nothing) almost everywhere: this depth source gives XeGTAO nothing"); if (judgeAo) Check($"T21 {tag}: the depth source gives geometry", false); ok(false); yield break; }
             int mip4Written = mip4 == null ? -1 : mip4.Count(x => x > 0);
             Info($"T21 {tag}: depth mip 4 {m4w}x{m4h}, {mip4Written} of {(mip4?.Length ?? 0)} texels written");
-            Check($"T21 {tag}: the depth MIP chain is written through five mip UAVs of one texture (mip 4 non-zero)", mip4 != null && mip4Written > 0.9f * mip4.Length, $"{mip4Written} of {mip4?.Length ?? 0}");
+            if (judgeAo) Check($"T21 {tag}: the depth MIP chain is written through five mip UAVs of one texture (mip 4 non-zero)", mip4 != null && mip4Written > 0.9f * mip4.Length, $"{mip4Written} of {mip4?.Length ?? 0}");
             var gs = ground.OrderBy(x => x).ToArray();
             bool sane = gs.Length > 1000 && gs[gs.Length / 2] > 0.55f && gs[gs.Length / 2] < 1.1f && gs[(int)(gs.Length * 0.05f)] < gs[gs.Length / 2] - 0.08f;
-            Check($"T21 {tag}: XeGTAO gives a plausible AO image on geometry (median between 0.55 and 1.1, the darkest 5% clearly darker)", sane, gs.Length > 0 ? Pct(gs, 0.05f, 0.5f) : "no geometry");
+            if (judgeAo) Check($"T21 {tag}: XeGTAO gives a plausible AO image on geometry (median between 0.55 and 1.1, the darkest 5% clearly darker)", sane, Pct(gs, 0.05f, 0.5f));
 
             if (nd != null && ng != null && ngf != null)
             {
@@ -386,7 +388,7 @@ namespace GraphicsOverhaulSelfTest
                 if (cnt > 0) { dot /= cnt; dotF /= cnt; }
                 _lastNormalDot = (float)dot; _lastNormalDotFlip = (float)dotF;
                 Info($"T21 {tag}: normals from depth against RT2 normals in XeGTAO's view space ({cnt} px): mean dot {dot:0.000} as is, {dotF:0.000} with y flipped");
-                Check($"T21 {tag}: one y orientation of the RT2 normals matches XeGTAO's depth normals (mean dot above 0.8)", Math.Max(dot, dotF) > 0.8, $"as is {dot:0.000}, flipped {dotF:0.000}");
+                if (judgeNormals) Check($"T21 {tag}: one y orientation of the RT2 normals matches XeGTAO's depth normals (mean dot above 0.8)", Math.Max(dot, dotF) > 0.8, $"as is {dot:0.000}, flipped {dotF:0.000}");
             }
             ok(sane);
         }
@@ -396,24 +398,29 @@ namespace GraphicsOverhaulSelfTest
         private IEnumerator GtaoOne(Spot village)
         {
             yield return TakeBaseline("village, for T21");
-            _gtaoOn = true; _gtaoTarget = 0; _gtaoNormals = true; _gtaoFlip = false; _gtaoDepthSource = 0;
             var cam = ModCameras.All.FirstOrDefault(c => c.LocalPlayerId == 0)?.Camera;
             if (!cam) { Check("T21: player 1's camera", false); yield break; }
+            _gtaoOn = true; _gtaoTarget = 0; _gtaoNormals = true; _gtaoFlip = false; _gtaoDepthSource = 0;
             bool ok = false;
-            foreach (int src in new[] { 0, 1, 2 })
+            // 1. Which way up the RT2 normals go (and the AO they give as is, for the record).
+            yield return Frames(10);
+            yield return GtaoRead(cam, "one camera, ResolvedDepth, normals as is", false, true, r => ok = r);
+            _gtaoFlip = _lastNormalDotFlip > _lastNormalDot;
+            Info($"T21: using the RT2 normals {(_gtaoFlip ? "with y flipped (Unity's render textures run bottom-up)" : "as is")} from here on");
+            // 2. The AO with them.
+            yield return Frames(10);
+            yield return GtaoRead(cam, "one camera, ResolvedDepth, oriented", true, false, r => ok = r);
+            yield return Shot("light-c-t21-frame");
+            // 3. The other depth sources, for the record.
+            foreach (int src in new[] { 1, 2 })
             {
                 _gtaoDepthSource = src;
                 yield return Frames(10);
-                yield return GtaoRead(cam, $"one camera, depth {(src == 0 ? "ResolvedDepth" : src == 1 ? "Depth" : "_CameraDepthTexture")}", r => ok = r);
-                if (ok) break;
+                yield return GtaoRead(cam, $"one camera, depth {(src == 1 ? "Depth" : "_CameraDepthTexture")}", false, false, r => { });
             }
-            // Now with the orientation the normals asked for: the AO from the right normals.
-            _gtaoFlip = _lastNormalDotFlip > _lastNormalDot;
-            Info($"T21: using the RT2 normals {(_gtaoFlip ? "with y flipped" : "as is")} from here on");
-            yield return Frames(10);
-            yield return GtaoRead(cam, "one camera, oriented", r => ok = r);
-            yield return Shot("light-c-t21-frame");
+            _gtaoDepthSource = 0;
             // Cost: frames with and without the chain (CPU-bound at 1280x720, so this bounds it, it doesn't measure it).
+            yield return Frames(10);
             yield return LightTiming("1 camera, XeGTAO High dispatched");
             _gtaoOn = false; _gtaoNormals = false;
             yield return Frames(5);
@@ -423,14 +430,14 @@ namespace GraphicsOverhaulSelfTest
 
         private IEnumerator GtaoSplit()
         {
-            _gtaoOn = true; _gtaoTarget = -1; _gtaoNormals = true;
+            _gtaoOn = true; _gtaoTarget = -1; _gtaoNormals = true; _gtaoDepthSource = 0;
             yield return Frames(15);
             foreach (var mc in ModCameras.All.ToList())
             {
                 var cam = mc.Camera;
                 if (!cam) continue;
                 Info($"T21 split: camera {mc.LocalPlayerId} pixel rect {cam.pixelRect}, buffers {(_gtaos.TryGetValue(cam, out var g) ? $"{g.W}x{g.H}" : "none")}");
-                yield return GtaoRead(cam, $"split camera {mc.LocalPlayerId}", r => { });
+                yield return GtaoRead(cam, $"split camera {mc.LocalPlayerId}", true, true, r => { });
             }
             yield return Shot("light-c-t21-split-frame");
             yield return LightTiming("2 cameras, XeGTAO High on both");
