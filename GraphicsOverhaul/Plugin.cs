@@ -41,8 +41,9 @@ namespace GraphicsOverhaul
             // measurements (clouds, RTX 3060 Ti at 3440x1440: about 0.5 ms at Low, 1 ms at Medium, 3-4 ms at High).
             _quality = new QualityPresets(Config, Log);
             _quality.Add(_cloudQuality, heavy: true, low: CloudQuality.Low, medium: CloudQuality.Medium, high: CloudQuality.High, ultra: CloudQuality.High);
-            // XeGTAO's published costs: High 0.56 ms at 1080p on an RTX 2060, Medium 1.5 ms on a GTX 1050 (its README).
-            _quality.Add(_aoQuality, heavy: true, low: AoQuality.Low, medium: AoQuality.Medium, high: AoQuality.High, ultra: AoQuality.Ultra);
+            // Not heavy: it replaces the game's MSVO. Run light1c-b (RTX 3060 Ti, 1280x720): GTAO alone Low 0.08, Medium 0.10, High
+            // 0.18, Ultra 0.41 ms; the whole frame against the game's MSVO the same up to High, Ultra +0.15 ms. Untimed at native size.
+            _quality.Add(_aoQuality, heavy: false, low: AoQuality.Low, medium: AoQuality.Medium, high: AoQuality.High, ultra: AoQuality.Ultra);
             _quality.Reconcile();
             ModSettings.AddPage(this, "Graphics Overhaul", BuildPage);
 
