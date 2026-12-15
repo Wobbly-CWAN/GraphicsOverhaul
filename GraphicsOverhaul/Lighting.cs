@@ -329,29 +329,66 @@ namespace GraphicsOverhaul
                 }
             }
 
-            // The curve on the totals: a shaded white card, and one turned to the sun (or the moon).
-            float shade = Curve(skyUpLum, exposure);
-            float sunlit = Curve(skyUpLum + Lum(sunE), exposure);
-            float moonlit = Curve(skyUpLum + Lum(moonE), exposure);
             // The clouds take the direct light, after the curve: the shadow map's average round the camera when it runs (its
             // pattern goes on per pixel), else a cut by how packed the clouds are.
             bool mapped = Shadows != null && Shadows.Active;
             float through = mapped ? Shadows.Avg : Mathf.Lerp(1f, SunUnderOvercast, dim);
             _through = through;
-            float sunMag = Mathf.Max(0f, sunlit - shade) * SunBoost * SunScale;
-            float moonMag = Mathf.Max(0f, moonlit - shade) * SunBoost * MoonScale;
-
             // The ambient: the sky above and the ground's bounce below, in the sky's colours, one brightness scale for all.
             var groundE = skyUp + (sunE * sunUp + moonE * moonUp) * through;
             var ground = Scaled(_lowerUnit, groundE * (GroundAlbedo / Mathf.PI));
             float ambSat = Mathf.Lerp(AmbientSaturation, 0.8f, Mathf.Clamp01(_sky.HazeAmount));
             sky = Saturate(sky, ambSat);
             ground = Saturate(ground, ambSat);
+            SkyUpLum = skyUpLum;
+            _m = new ModelState { Sky = sky, Ground = ground, SkyUpLum = skyUpLum, SunE = sunE, MoonE = moonE, Through = through, Sat = sat, Exposure = exposure, Valid = true };
+            Expose(1f);
+            float shade = _shade, sunlit = _sunlit, moonlit = _moonlit;
+
+            Raw = $"exposure {exposure:0.###} dim {dim:0.##} haze {_sky.HazeAmount:0.##} storm {_sky.Storm:0.##} | sun {Lum(sunE):0.###} (up {sunUp:0.##}), moon {Lum(moonE):0.####}, sky up {skyUpLum:0.###} | " +
+                  $"curve: shade {shade:0.###}, sunlit {sunlit:0.###}, moonlit {moonlit:0.###}, through {through:0.##}{(mapped ? $" (cloud shadows, pattern {Shadows.Pattern:0.##}{(Shadows.Ready ? "" : ", no map yet")})" : "")} | {cap}{(CaptureUsed ? " (used)" : "")}";
+        }
+
+        /// <summary>The model's exposure-free state (Compute, on its clock); Expose takes it to a camera's exposure.</summary>
+        private struct ModelState
+        {
+            public SphericalHarmonicsL2 Sky, Ground;
+            public Color SunE, MoonE;
+            public float SkyUpLum, Through, Sat, Exposure;
+            public bool Valid;
+        }
+        private ModelState _m;
+        private float _shade, _sunlit, _moonlit, _scale = 1f;
+
+        /// <summary>The camera's exposure as a ratio to the time of day's (the exposure control's; null or 1: the time of day's).</summary>
+        public Func<Camera, float> CameraScale;
+        /// <summary>The ratio the lights are set to now (1 between cameras).</summary>
+        public float ScaleNow => _scale;
+
+        /// <summary>The curve's part of the model, at the time of day's exposure x r: the forward lights and probe (1b's
+        /// curve on the totals), and the linear path's values (x Kx). Run on the model's clock at r 1, and per camera when its
+        /// exposure differs.</summary>
+        private void Expose(float r)
+        {
+            if (!_m.Valid) return;
+            _scale = r;
+            float exposure = _m.Exposure * r;
+            var sky = _m.Sky;
+            var ground = _m.Ground;
+            var sunE = _m.SunE;
+            var moonE = _m.MoonE;
+            float skyUpLum = _m.SkyUpLum, through = _m.Through, sat = _m.Sat;
+            // The curve on the totals: a shaded white card, and one turned to the sun (or the moon).
+            float shade = Curve(skyUpLum, exposure);
+            float sunlit = Curve(skyUpLum + Lum(sunE), exposure);
+            float moonlit = Curve(skyUpLum + Lum(moonE), exposure);
+            _shade = shade; _sunlit = sunlit; _moonlit = moonlit;
+            float sunMag = Mathf.Max(0f, sunlit - shade) * SunBoost * SunScale;
+            float moonMag = Mathf.Max(0f, moonlit - shade) * SunBoost * MoonScale;
             // Step 1g's (B): the same sky and ground in the curve's units, linear: a white card facing up under the sky alone has
             // x = Kx x skyUp (its screen value 1b's shade, (1 - exp(-x))^(1/2.2)); the sun's x at normal incidence is Kx x sunE.
             float kx = exposure * SurfaceExposure / Mathf.PI;
             Kx = kx;
-            SkyUpLum = skyUpLum;
             float sLin = Ratio(kx * skyUpLum, Lum(Eval(sky, Vector3.up)));
             ShLin = Add(Scaled(sky, Gray(sLin)), Scaled(ground, Gray(sLin)));
             SunLin = sunE * (kx * SunScale * through);
@@ -376,9 +413,6 @@ namespace GraphicsOverhaul
             _sunCI = Fit(Chroma(sunE, sat) * sunMag, shadeCard, MaxCard) * through;
             _moonCI = Fit(Chroma(moonE, sat) * moonMag, shadeCard, MaxCard) * through;
             _sunCI.a = _moonCI.a = 1f;
-
-            Raw = $"exposure {exposure:0.###} dim {dim:0.##} haze {_sky.HazeAmount:0.##} storm {_sky.Storm:0.##} | sun {Lum(sunE):0.###} (up {sunUp:0.##}), moon {Lum(moonE):0.####}, sky up {skyUpLum:0.###} | " +
-                  $"curve: shade {shade:0.###}, sunlit {sunlit:0.###}, moonlit {moonlit:0.###}, through {through:0.##}{(mapped ? $" (cloud shadows, pattern {Shadows.Pattern:0.##}{(Shadows.Ready ? "" : ", no map yet")})" : "")} | {cap}{(CaptureUsed ? " (used)" : "")}";
         }
 
         /// <summary>The surface curve: what a white card shows (gamma) under a total irradiance (the lookup's units).</summary>
@@ -493,6 +527,13 @@ namespace GraphicsOverhaul
             }
             if (w <= 0f) return;   // indoors: the game's own light
 
+            // The camera's exposure (the exposure control's ratio to the time of day's): the curve and the linear values at it,
+            // and the sky's. Put back in After.
+            float r = CameraScale != null ? CameraScale(cam) : 1f;
+            if (float.IsNaN(r) || float.IsInfinity(r) || r <= 0f) r = 1f;
+            if (Mathf.Abs(r - _scale) > 1e-5f) Expose(r);   // against what's set, not 1: a camera whose After didn't run leaves its ratio
+            _sky.SetCameraScale(r);
+
             v.Saved = true;
             v.Mode = RenderSettings.ambientMode;
             v.Probe = RenderSettings.ambientProbe;
@@ -535,6 +576,8 @@ namespace GraphicsOverhaul
 
         private void After(ModCamera c)
         {
+            if (_scale != 1f) Expose(1f);
+            _sky.SetCameraScale(1f);
             CloudShadows.Unbind();
             LinearLighting.Shut();
             var cam = c.Camera;

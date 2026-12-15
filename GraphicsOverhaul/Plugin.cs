@@ -82,6 +82,7 @@ namespace GraphicsOverhaul
             _lighting.LinearPossible = () => _ao.CanRun && _linear.Slotted;
             _bloom = new BloomFeature(this, Log, _lighting, _bloomQuality);
             _meter = new ExposureMeter(this, Log, _sky, _lighting);
+            _lighting.CameraScale = _meter.Scale;
             Log.LogInfo($"Graphics Overhaul {MyPluginInfo.PLUGIN_VERSION} on game {GameInfo.Version} ({GameInfo.Flavour}): sky {(_sky.Ready ? _skyMode.Value.ToString() : "off (no shaders)")}, " +
                         $"clouds {(_clouds.Ready ? (_cloudsOn.Value ? _cloudQuality.Value + " quality" : "off") : "off (no shaders)")}; lighting {(_lightingOn.Value ? "on" : "off")}, " +
                         $"ambient occlusion {(_sky.GtaoCompute && _sky.ComposeShader ? _aoQuality.Value.ToString() : "off (no shaders)")}, sky capture {(_sky.CaptureShader ? _captureQuality.Value.ToString() : "off (no shader)")}, cloud shadows {(_sky.DeferredShader && _sky.ShadowCompute ? _shadowQuality.Value.ToString() : "off (no shaders)")}; preset {_quality.Preset.Value}");

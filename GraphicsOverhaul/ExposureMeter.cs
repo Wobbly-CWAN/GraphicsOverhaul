@@ -37,14 +37,17 @@ namespace GraphicsOverhaul
             public Camera Cam;
             public CommandBuffer Cb;
             public RenderTexture Rt;
-            public bool Added;
+            public bool Attached;   // on the camera for this render only (onPreRender to onPostRender)
+            public float KSurf, KSky;
+            public RenderTexture Dump;   // the self-test's: what the meter copied, the last time Dumping was on
+            public int Want = -1;    // the frame Before recorded the buffer for
             public Reading Last;
             public int Pending;
         }
 
         private const int W = 256, H = 128;
         private static readonly int IdDepth = Shader.PropertyToID("_GOMeterDepth"), IdK = Shader.PropertyToID("_GOMeterK"),
-            IdOut = Shader.PropertyToID("_GOMeterOut");
+            IdOut = Shader.PropertyToID("_GOMeterOut"), IdTmp = Shader.PropertyToID("_GOMeterCopy"), IdSrc = Shader.PropertyToID("_GOMeterSrc");
 
         private readonly ManualLogSource _log;
         private readonly SkyFeature _sky;
@@ -54,6 +57,21 @@ namespace GraphicsOverhaul
         private Material _mat;
         private bool _warned;
         public bool Enabled = true;   // the self-test's: off, to check the frame is the same without it
+        /// <summary>The self-test's: while on, each camera's copy also goes into its view's Dump (DumpOf).</summary>
+        public bool Dumping = false;
+        public RenderTexture DumpOf(Camera cam) => cam && _views.TryGetValue(cam, out var v) ? v.Dump : null;
+        private readonly Dictionary<Camera, float> _forced = new Dictionary<Camera, float>();
+
+        /// <summary>The self-test's: holds a camera's exposure this many stops off the time of day's (null lets it go).</summary>
+        public void Force(Camera cam, float? stops)
+        {
+            if (!cam) return;
+            if (stops == null) _forced.Remove(cam); else _forced[cam] = stops.Value;
+        }
+
+        /// <summary>The camera's exposure as a ratio to the time of day's (the lighting reads it in its hook). Only a forced
+        /// value for now: the meter's own say (beta) comes after the checks (strategy.md, step 5's order).</summary>
+        public float Scale(Camera cam) => cam && _forced.TryGetValue(cam, out var st) ? Mathf.Pow(2f, st) : 1f;
 
         public ExposureMeter(BaseUnityPlugin mod, ManualLogSource log, SkyFeature sky, LightingFeature lighting)
         {
@@ -61,6 +79,11 @@ namespace GraphicsOverhaul
             _sky = sky;
             _lighting = lighting;
             _before = ModCameras.OnBeforeRender(mod, "exposure meter", Before, 10);   // after the lighting (-10) and the clouds (0)
+            // The buffer goes on in Unity's pre-render, after the game's water probes ran: they CopyFrom the camera in its
+            // pre-cull, and a copy of the meter ran on another image with this camera's exposure (run light-g6 b, split screen).
+            // Added last, so it reads after the clouds' composite at the same event.
+            Camera.onPreRender += PreRender;
+            Camera.onPostRender += PostRender;
             ModConsole.Add(mod, "exposure", "exposure: the meter's reading for player 1's view (measure-only).", call =>
             {
                 var cam = ModCameras.All.Count > 0 ? ModCameras.All[0].Camera : null;
@@ -93,43 +116,72 @@ namespace GraphicsOverhaul
                 v.Rt.Create();
             }
             if (v.Cb == null) v.Cb = new CommandBuffer { name = "GraphicsOverhaul exposure meter" };
-            if (!v.Added) { cam.AddCommandBuffer(CameraEvent.AfterSkybox, v.Cb); v.Added = true; }
-            else if (Time.frameCount % 30 == 0) LastAtSkybox(cam, v.Cb);
 
-            float kSurf = _lighting.Kx * Mathf.PI, kSky = _sky.ExposureNow;
-            int frame = Time.frameCount;
+            // This camera's values (the lighting's hook ran first); the buffer is recorded in pre-render, where the camera's
+            // own target exists (Camera.activeTexture).
+            v.KSurf = _lighting.Kx * Mathf.PI;
+            v.KSky = _sky.ExposureCam;
+            v.Want = Time.frameCount;
+        }
+
+        private void PreRender(Camera cam)
+        {
+            if (!cam || !_views.TryGetValue(cam, out var v) || v.Attached || v.Cb == null || v.Want != Time.frameCount) return;
+            if (v.Pending >= 4) return;   // at most a few readbacks in flight per camera
+            Record(v, cam);
+            v.Pending++;
+            cam.AddCommandBuffer(CameraEvent.AfterSkybox, v.Cb);
+            v.Attached = true;
+        }
+
+        private void Record(View v, Camera cam)
+        {
+            float kSurf = v.KSurf, kSky = v.KSky;
+            int frame = v.Want;
             v.Cb.Clear();
             v.Cb.SetGlobalTexture(IdDepth, BuiltinRenderTextureType.ResolvedDepth);
             v.Cb.SetGlobalVector(IdK, new Vector4(kSurf, kSky, cam.pixelWidth, cam.pixelHeight));
             v.Cb.SetGlobalVector(IdOut, new Vector4(1f / W, 1f / H, 0f, 0f));
-            v.Cb.Blit(BuiltinRenderTextureType.CameraTarget, v.Rt, _mat, 0);
+            v.Cb.GetTemporaryRT(IdTmp, -1, -1, 0, FilterMode.Bilinear, RenderTextureFormat.ARGBHalf);
+            v.Cb.Blit(BuiltinRenderTextureType.CameraTarget, IdTmp);
+            if (Dumping)
+            {
+                if (!v.Dump) { v.Dump = new RenderTexture(cam.pixelWidth, cam.pixelHeight, 0, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear) { name = "GraphicsOverhaul meter dump" }; v.Dump.Create(); }
+                v.Cb.Blit(IdTmp, v.Dump);
+            }
+            v.Cb.SetGlobalTexture(IdSrc, IdTmp);
+            v.Cb.SetRenderTarget(v.Rt);
+            v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 0, MeshTopology.Triangles, 3);
+            v.Cb.ReleaseTemporaryRT(IdTmp);
             v.Cb.GenerateMips(v.Rt);
             v.Cb.SetRenderTarget(BuiltinRenderTextureType.CameraTarget, BuiltinRenderTextureType.CameraTarget);   // the rest of the frame draws there
-            if (v.Pending < 4)   // at most a few readbacks in flight per camera
-            {
-                v.Pending++;
-                v.Cb.RequestAsyncReadback(v.Rt, v.Rt.mipmapCount - 1, req => Done(v, req, frame, kSurf, kSky));
-            }
+            v.Cb.RequestAsyncReadback(v.Rt, v.Rt.mipmapCount - 1, req => Done(v, req, frame, kSurf, kSky));
         }
 
-        /// <summary>The clouds composite at AfterSkybox too; the meter reads after it (and after anything added later).</summary>
-        private static void LastAtSkybox(Camera cam, CommandBuffer cb)
+        private void PostRender(Camera cam)
         {
-            var all = cam.GetCommandBuffers(CameraEvent.AfterSkybox);
-            if (all.Length > 0 && all[all.Length - 1] != cb)
-            {
-                cam.RemoveCommandBuffer(CameraEvent.AfterSkybox, cb);
-                cam.AddCommandBuffer(CameraEvent.AfterSkybox, cb);
-            }
+            if (cam && _views.TryGetValue(cam, out var v)) Detach(v);
         }
+
+        private static void Detach(View v)
+        {
+            if (!v.Attached) return;
+            if (v.Cam && v.Cb != null) v.Cam.RemoveCommandBuffer(CameraEvent.AfterSkybox, v.Cb);
+            v.Attached = false;
+        }
+
+        /// <summary>The self-test's: every readback as it arrives (frame, camera, the mean and the coverage), while not null.</summary>
+        public List<string> Trace = null;
 
         private void Done(View v, AsyncGPUReadbackRequest req, int frame, float kSurf, float kSky)
         {
             v.Pending = Mathf.Max(0, v.Pending - 1);
-            if (req.hasError || frame <= v.Last.Frame) return;
+            if (req.hasError) return;
             var d = req.GetData<Vector4>();
             if (d.Length < 1) return;
             var m = d[0];
+            Trace?.Add($"{frame} #{(v.Cam ? v.Cam.GetInstanceID() : 0)} all {Mathf.Exp(m.x):0.####} coverage {m.y:0.###} k {kSurf:0.###}/{kSky:0.###}{(frame <= v.Last.Frame ? " (not newer)" : "")}");
+            if (frame <= v.Last.Frame) return;
             float cov = Mathf.Clamp01(m.y);
             if (float.IsNaN(m.x) || float.IsInfinity(m.x)) return;
             v.Last = new Reading
@@ -146,18 +198,22 @@ namespace GraphicsOverhaul
             List<Camera> gone = null;
             foreach (var kv in _views) if (!kv.Key) (gone ??= new List<Camera>()).Add(kv.Key);
             if (gone != null) foreach (var c in gone) { Release(_views[c]); _views.Remove(c); }
+            if (_forced.Count > 0) foreach (var c in new List<Camera>(_forced.Keys)) if (!c) _forced.Remove(c);
         }
 
         private static void Release(View v)
         {
-            if (v.Cam && v.Added && v.Cb != null) v.Cam.RemoveCommandBuffer(CameraEvent.AfterSkybox, v.Cb);
+            Detach(v);
             v.Cb?.Release();
+            if (v.Dump) { v.Dump.Release(); UnityEngine.Object.Destroy(v.Dump); }
             if (v.Rt) { v.Rt.Release(); UnityEngine.Object.Destroy(v.Rt); }
         }
 
         public void Dispose()
         {
             _before?.Dispose();
+            Camera.onPreRender -= PreRender;
+            Camera.onPostRender -= PostRender;
             foreach (var v in _views.Values) Release(v);
             _views.Clear();
             if (_mat) UnityEngine.Object.Destroy(_mat);

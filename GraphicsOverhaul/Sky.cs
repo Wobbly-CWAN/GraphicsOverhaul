@@ -124,6 +124,18 @@ namespace GraphicsOverhaul
         internal Vector3 SunDir { get; private set; } = Vector3.up;
         /// <summary>The sky's exposure and saturation this frame (ToScreen's arguments).</summary>
         internal float ExposureNow => _exposure;
+        private float _cameraScale = 1f;
+        /// <summary>The exposure the camera being drawn takes (the time of day's x the lighting's per-camera ratio).</summary>
+        internal float ExposureCam => _exposure * _cameraScale;
+
+        /// <summary>The camera's exposure as a ratio to the time of day's, for the sky, the clouds and the fog colour (the
+        /// lighting sets it in its hook and puts 1 back after the camera; the sky capture, outside the hooks, sees 1).</summary>
+        internal void SetCameraScale(float r)
+        {
+            _cameraScale = r;
+            if (_swapped) _swapped.SetFloat(IdExposure, _exposure * r);   // a material value: a global alone wouldn't reach the skybox
+            Shader.SetGlobalFloat(IdExposure, _exposure * r);
+        }
         internal float SaturationNow => _saturation;
         /// <summary>The weather's haze, 0 in clear air to 1 in thick fog or rain (from the game's fog distance).</summary>
         internal float HazeAmount => _haze;
@@ -336,7 +348,7 @@ namespace GraphicsOverhaul
 
         /// <summary>The overhaul sky's haze (its sea line), as Sky.shader draws it, or null when there is none yet.</summary>
         public Color? Haze => _horizonValid && _swapped && _mode.Value == SkyMode.Overhaul
-            ? ToScreen(_hazeLinear + NightSky, _exposure, _saturation) : (Color?)null;
+            ? ToScreen(_hazeLinear + NightSky, ExposureCam, _saturation) : (Color?)null;
 
         private void FogBefore(ModCamera c)
         {
