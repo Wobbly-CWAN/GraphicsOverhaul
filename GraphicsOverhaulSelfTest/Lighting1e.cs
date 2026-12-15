@@ -429,6 +429,77 @@ namespace GraphicsOverhaulSelfTest
             shQ.SetSerializedValue("Medium");
         }
 
+        // ---- light-1e-top: the shadows from high up (owner: the patches read best from above) ----
+
+        private IEnumerator Light1eTop()
+        {
+            _withLook = false;
+            float startTime = ModTime.TimeOfDay;
+            _restore.Insert(0, () => SetTime(startTime));
+            FreezeClock();
+            _skyMode = SkyModeEntry();
+            var clouds = ModField("_clouds");
+            _light1d = ModField("_lighting");
+            _sh1e = ModField("_shadows");
+            var cloudsOn = ModConfig("Clouds", "Enabled");
+            var lightOn = ModConfig("Lighting", "Enabled");
+            var shQ = ModConfig("Lighting", "CloudShadows");
+            bool loaded = _skyMode != null && clouds != null && _light1d != null && _sh1e != null && cloudsOn != null && lightOn != null && shQ != null;
+            Check("light-1e-top: the mod is loaded with its clouds, lighting and cloud shadows", loaded);
+            if (!loaded) yield break;
+            string modeWas = _skyMode.GetSerializedValue(), cloudsWas = cloudsOn.GetSerializedValue(), lightWas = lightOn.GetSerializedValue(), shWas = shQ.GetSerializedValue();
+            _restore.Add(() =>
+            {
+                shQ.SetSerializedValue(shWas);
+                _skyMode.SetSerializedValue(modeWas); cloudsOn.SetSerializedValue(cloudsWas); lightOn.SetSerializedValue(lightWas);
+                Force(clouds, null);
+            });
+            cloudsOn.SetSerializedValue("true");
+            yield return SetMode("Overhaul");
+            lightOn.SetSerializedValue("true");
+            yield return ClearWeather();
+            // About 1 km up (the cloud base is at 2 km), looking down at 57 degrees over the middle of the island.
+            var stand = IslandSpots[0].Stand;
+            var eye = new Vector3(100f, 1000f, -300f);
+            var look = new Vector3(0f, 40f, 300f);
+            yield return MoveTo(stand);
+            var cases = new List<(string Name, float Time, string Mood)>
+            {
+                ("cloudy-noon", 90f, "cloudy"), ("cloudy-morning", 40f, "cloudy"), ("fair-noon", 90f, "fair"),
+                ("storm-noon", 90f, "storm"), ("cloudy-dusk", 165f, "cloudy"),
+            };
+            int k = 0;
+            foreach (var cs in cases)
+            {
+                k++;
+                if (ModTime.HasCycle) yield return SetTimeAndWait(cs.Time);
+                yield return Pin(eye, look);
+                Force(clouds, CloudMoods.First(m => m.Name == cs.Mood).Mood);
+                for (int ab = 0; ab < 2; ab++)
+                {
+                    shQ.SetSerializedValue(ab == 0 ? "Off" : "Medium");
+                    yield return Wait(3f);
+                    if (ab == 1) yield return WaitMap(ShGet<int>("Version"), 30f);
+                    NeutralLuts();
+                    Info($"light-1e-top {cs.Name} {(ab == 0 ? "a off" : "b on")}: average {ShGet<float>("Avg"):0.###}, ready {ShGet<bool>("Ready")}; {Prop(_light1d, "Raw")}");
+                    yield return Hold($"1E FROM ABOVE {cs.Name.ToUpper()}: {(ab == 0 ? "NO CLOUD SHADOWS" : "CLOUD SHADOWS")}");
+                    yield return Shot($"l1et{k:00}-{cs.Name}-{(ab == 0 ? "a-off" : "b-shadows")}");
+                }
+                if (cs.Name == "cloudy-noon")
+                {
+                    // The shadows moving with the clouds: three more shots 8 s apart (the clock frozen, the wind not).
+                    for (int m = 1; m <= 3; m++)
+                    {
+                        yield return Wait(8f);
+                        NeutralLuts();
+                        yield return Shot($"l1et{k:00}-{cs.Name}-c-later-{m * 8}s");
+                    }
+                }
+            }
+            shQ.SetSerializedValue(shWas);
+            Unpin();
+        }
+
         // ---- 7. the GPU time of the map's dispatches, per level ----
 
         private IEnumerator ShCost(object clouds, ConfigEntryBase shQ, Spot s, float[] mood)
