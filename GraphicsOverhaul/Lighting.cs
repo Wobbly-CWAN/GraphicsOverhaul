@@ -35,11 +35,15 @@ namespace GraphicsOverhaul
         private const float FadeRate = 2f;
 
         // Tunables, picked from contact sheets (research.md section 3; how dark nights get is the owner's call 7).
-        // Calibrated on run light1b-b's lookup values (noon: sun 17.7, sky 0.79, exposure 1.5): the clear-noon white card 0.95 in
-        // the sun and 0.45 in the shade; then dusk comes out 0.78 and 0.37, overcast about 0.75, a storm about 0.5.
-        public float SurfaceExposure = 0.24f;    // times the sky's exposure, for surfaces
-        public float SkyLight = 2f;              // the sky's light on surfaces, times the lookup's: the sky shader's radiance is
-                                                 // tuned for display, a 22nd of the sun's; real skylight is about a 5th to an 8th
+        // Calibrated on the lookup's values (run light1b-b, noon: sun 17.7, sky 0.79, exposure 1.5). The owner (2026-12-15) on
+        // run light1b-c (sun 0.5, shade 0.44 at noon): "most of the shots i've seen look as if they come from overcast", "sun
+        // should be a lot brighter". So: the shade 0.36 at noon, and the sun past white into HDR (bloom's range), 0.9 at noon.
+        public float SurfaceExposure = 0.31f;    // times the sky's exposure, for surfaces: the curve's sunlit card 0.97 at noon
+        public float SkyLight = 1f;              // the sky's light on surfaces, times the lookup's
+        public float SunBoost = 1.5f;            // the sun's and moon's share of the curve, times this: past white on faces turned
+                                                 // to the sun (HDR), so sunlight reads as sunlight
+        public float MaxCard = 1.3f;             // a white card turned to the sun, with the shade's light, at most this per channel
+        public float AmbientSaturation = 1f;     // the sky's light on surfaces, around grey (more tints sunlit faces blue)
         public float NightExposure = 2f;         // the surfaces' exposure at least this with the sun down (the sky's own drops to
                                                  // 0.5 to keep the night sky dark); how dark nights get is the owner's call 7
         public float GroundAlbedo = 0.25f;       // the ground's mean reflectance, for the bounce from below
@@ -251,14 +255,15 @@ namespace GraphicsOverhaul
             float sunlit = Curve(skyUpLum + Lum(sunE), exposure);
             float moonlit = Curve(skyUpLum + Lum(moonE), exposure);
             float through = Mathf.Lerp(1f, SunUnderOvercast, dim);   // the clouds take the direct light, after the curve
-            float sunMag = Mathf.Max(0f, sunlit - shade) * through * SunScale;
-            float moonMag = Mathf.Max(0f, moonlit - shade) * through * MoonScale;
+            float sunMag = Mathf.Max(0f, sunlit - shade) * through * SunBoost * SunScale;
+            float moonMag = Mathf.Max(0f, moonlit - shade) * through * SunBoost * MoonScale;
 
             // The ambient: the sky above and the ground's bounce below, in the sky's colours, one brightness scale for all.
             var groundE = skyUp + (sunE * sunUp + moonE * moonUp) * through;
             var ground = Scaled(_lowerUnit, groundE * (GroundAlbedo / Mathf.PI));
-            sky = Saturate(sky, sat);
-            ground = Saturate(ground, sat);
+            float ambSat = Mathf.Lerp(AmbientSaturation, 0.8f, Mathf.Clamp01(_sky.HazeAmount));
+            sky = Saturate(sky, ambSat);
+            ground = Saturate(ground, ambSat);
             float shadeTarget = Mathf.Pow(Mathf.Clamp01(shade * AmbientScale), 2.2f);   // the shaded card, linear (the shader gamma-encodes SH)
             float k = Ratio(shadeTarget, Lum(Eval(sky, Vector3.up)));
             var skyK = Scaled(sky, Gray(k));
@@ -272,10 +277,10 @@ namespace GraphicsOverhaul
             _sh = Add(skyK, groundK);
 
             // The sun and moon: their colour (from the lookup, with the lights' saturation) times their share of the curve,
-            // limited so a white card turned to them, with the shade's light, stays at or under white in every channel.
+            // limited so a white card turned to them, with the shade's light, stays at or under MaxCard in every channel.
             var shadeCard = CardFrom(_sh, Vector3.up);
-            _sunCI = Fit(Chroma(sunE, sat) * sunMag, shadeCard);
-            _moonCI = Fit(Chroma(moonE, sat) * moonMag, shadeCard);
+            _sunCI = Fit(Chroma(sunE, sat) * sunMag, shadeCard, MaxCard);
+            _moonCI = Fit(Chroma(moonE, sat) * moonMag, shadeCard, MaxCard);
 
             Raw = $"exposure {exposure:0.###} dim {dim:0.##} haze {_sky.HazeAmount:0.##} storm {_sky.Storm:0.##} | sun {Lum(sunE):0.###} (up {sunUp:0.##}), moon {Lum(moonE):0.####}, sky up {skyUpLum:0.###} | " +
                   $"curve: shade {shade:0.###}, sunlit {sunlit:0.###}, moonlit {moonlit:0.###}, through {through:0.##}";
@@ -301,12 +306,12 @@ namespace GraphicsOverhaul
             return g * (1f / Mathf.Max(1e-6f, Lum(g)));
         }
 
-        /// <summary>Scales a light down so light + shade stays at or under 1 in every channel (keeps its hue).</summary>
-        private static Color Fit(Color light, Color shade)
+        /// <summary>Scales a light down so light + shade stays at or under max in every channel (keeps its hue).</summary>
+        private static Color Fit(Color light, Color shade, float max)
         {
             float f = 1f;
             for (int c = 0; c < 3; c++)
-                if (light[c] > 1e-6f && shade[c] + light[c] > 1f) f = Mathf.Min(f, Mathf.Max(0f, 1f - shade[c]) / light[c]);
+                if (light[c] > 1e-6f && shade[c] + light[c] > max) f = Mathf.Min(f, Mathf.Max(0f, max - shade[c]) / light[c]);
             var r = light * f;
             r.a = 1f;
             return r;

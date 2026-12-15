@@ -156,8 +156,8 @@ namespace GraphicsOverhaulSelfTest
                 Color sunlitC = sunC + upC, moonlitC = moonC + upC;
                 bool inRange = true;
                 foreach (var col in new[] { sunC, moonC, upC, downC, sunlitC, moonlitC })
-                    for (int ch = 0; ch < 3; ch++) inRange &= col[ch] >= 0f && col[ch] <= 1.005f;
-                Check($"light-1b {name}: every white card (sun, moon, sky, ground, sun + sky, moon + sky) is between black and white",
+                    for (int ch = 0; ch < 3; ch++) inRange &= col[ch] >= 0f && col[ch] <= 1.305f;
+                Check($"light-1b {name}: every white card (sun, moon, sky, ground, sun + sky, moon + sky) is between black and 1.3 (the sun goes past white, into HDR)",
                     inRange, $"sun + sky {C(sunlitC)}, moon + sky {C(moonlitC)}, ground {C(downC)}");
                 Check($"light-1b {name}: the ground's bounce is no brighter, and not much more coloured, than the sky above",
                     Lum1b(downC) <= Lum1b(upC) * 1.05f + 0.005f && Sat(downC) <= Sat(upC) + 0.1f,
