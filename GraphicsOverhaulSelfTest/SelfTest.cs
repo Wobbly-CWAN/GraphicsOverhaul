@@ -69,7 +69,7 @@ namespace GraphicsOverhaulSelfTest
 
         // The kit runs all of WorldChecks inside one section with this limit, so it must cover the longest mode; each mode has
         // its own limit inside.
-        protected override float SectionLimit => _mode != null && _mode.Value == "explore" ? 6 * 3600f : 1800f;
+        protected override float SectionLimit => _mode != null && (_mode.Value == "explore" || _mode.Value == "walk") ? 6 * 3600f : 1800f;
 
         protected override IEnumerator WorldChecks()
         {
@@ -128,6 +128,7 @@ namespace GraphicsOverhaulSelfTest
                 case "light-t10": yield return Guard("light-t10", LightT10(), 1500f); break;
                 case "wx-probe": yield return Guard("wx-probe", WxProbe(), 600f); break;
                 case "wx-sound": yield return Guard("wx-sound", WxSound(), 900f); break;
+                case "walk": yield return Walk(); break;   // the owner plays, stepping through scenarios (Walk.cs)
                 case "explore":   // the owner plays: no checks, nothing touched; the run ends when the game is closed
                     Info("explore: free play with the mod on; close the game when done; F9 logs the view and saves a shot, F10 moves the sky on to its next mood");
                     float labelUntil = 0f;
