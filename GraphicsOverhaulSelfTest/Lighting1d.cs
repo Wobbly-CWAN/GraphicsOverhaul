@@ -489,6 +489,7 @@ namespace GraphicsOverhaulSelfTest
                 foreach (var level in new[] { "Low", "Medium", "High", "Off" })
                 {
                     capQ.SetSerializedValue(level);
+                    yield return Frames(10);   // a readback still in flight from the last level lands first
                     int v0 = CapGet<int>("Version"), f0 = Time.frameCount;
                     yield return Wait(3f);   // past the lighting's 2 s freshness limit, for Off
                     int v1 = CapGet<int>("Version"), frames = Time.frameCount - f0;
