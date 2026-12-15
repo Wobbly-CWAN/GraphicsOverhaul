@@ -106,10 +106,11 @@ namespace GraphicsOverhaul
             return (0.2126f * Inv(e.r) + 0.7152f * Inv(e.g) + 0.0722f * Inv(e.b)) * Mathf.Pow(d, power);
         }
         public float LampScaleNow => Physical && _p.Valid ? LampScale * (LampLux / Mathf.Max(1e-6f, LampRef)) * Kx / LuxPerUnit : LampScale;
-        /// <summary>The point lights on the physical lamp scale too. Off: they keep today's (LampScale). The game's point lights
-        /// are its indoor and decor lights (furniture lamps, room and garage lights; the street lamps and car lights are spots,
-        /// light-g11), with no shadows: at the street lamps' scale they shine through walls and roofs (the owner, on light-g9's
-        /// sheets: a garage's roof edge and the grass by a house lit from inside).</summary>
+        /// <summary>Every point light on the physical lamp scale, shadowed or not (a test switch). Off: the unshadowed ones keep
+        /// today's (LampScale). The game's point lights are its indoor and decor lights (furniture lamps, room and garage lights;
+        /// the street lamps and car lights are spots, light-g11), with no shadows: at the street lamps' scale they shine through
+        /// walls and roofs (the owner, on light-g9's sheets: a garage's roof edge and the grass by a house lit from inside). The
+        /// owner's fix is shadows (LampShadows.cs): the ones it shadows take the physical scale.</summary>
         public bool PointLampsPhysical = false;
         /// <summary>The point lights' scale in the linear shader now.</summary>
         public float PointScaleNow => PointLampsPhysical ? LampScaleNow : LampScale;

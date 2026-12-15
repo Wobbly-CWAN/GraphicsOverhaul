@@ -64,7 +64,8 @@ float4 _GOSunFwd, _GOMoonFwd; // xyz: their lights' forward directions
 float4 _GOLinParams;          // x lamp scale, y debug flags (1: no specular), z the albedo's white limit (linear)
 float4 _GOLinLights;          // x the other lights' falloff (0, 1, 2 above), y 1: the self-test's probe (every other light
                               // writes its terms, r falloff x cookie x shadow, g falloff, b cookie x shadow; the sun and moon 0),
-                              // w the point lights' scale (the game's indoor and decor lights: Lighting.PointScaleNow)
+                              // w the unshadowed point lights' scale (the game's indoor and decor lights: Lighting.PointScaleNow;
+                              // the ones LampShadows shadows blend to x's physical scale by their shadow's strength)
 
 // The ratio for a point: its ray toward the light meets y = 0 where the map was marched from, so the same clouds.
 float CloudShadowRatio(float3 wpos)
@@ -164,7 +165,11 @@ float4 CalculateLinear (unity_v2f_deferred i)
     }
     else if (mode > 0.5) lc = pow(max(_LightColor.rgb * falloff * cookie, 0), 2.2);
     else lc = pow(max(_LightColor.rgb, 0), 2.2) * falloff * cookie;
-    #if defined (POINT) || defined (POINT_COOKIE)
+    #if (defined (POINT) || defined (POINT_COOKIE)) && defined (SHADOWS_CUBE)
+    // A point light the mod shadows (LampShadows.cs): its physical scale, blended in with its shadow's strength as it joins
+    // the set (_LightShadowData.x is 1 - the strength), so it's never bright without its shadow.
+    lc *= lerp(_GOLinLights.w, _GOLinParams.x, saturate(1 - _LightShadowData.x)) * shadow;
+    #elif defined (POINT) || defined (POINT_COOKIE)
     lc *= _GOLinLights.w * shadow;
     #else
     lc *= _GOLinParams.x * shadow;

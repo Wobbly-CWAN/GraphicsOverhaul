@@ -34,6 +34,8 @@ namespace GraphicsOverhaul
         private ExposureMeter _meter;
         private ConfigEntry<bool> _weatherSounds;
         private WeatherFeature _weather;
+        private ConfigEntry<LampShadowQuality> _lampShadowQuality;
+        private LampShadows _lampShadows;
 
         private void Awake()
         {
@@ -53,6 +55,8 @@ namespace GraphicsOverhaul
                 "The clouds' shadows on the ground, moving with them; under a packed sky, the sun gets through only where the clouds thin. Needs \"Lit by the sky\" and the 3D clouds on. Off: the sun dims evenly by how packed the clouds are. Low, Medium, High: sharper shadows (a map of 512, 1024 or 2048 texels over 8 km), and Ultra the same as High.");
             _bloomQuality = Config.Bind("Lighting", "Bloom", BloomQuality.High,
                 "A glow round lamps, windows, the sun and bright highlights. It runs with the new linear lighting only (being built; not in the menu yet), where only light above white blooms, so snow and sunlit walls don't. Off, Low (fewer samples), High.");
+            _lampShadowQuality = Config.Bind("Lighting", "LampShadows", LampShadowQuality.Medium,
+                "Shadows for the indoor and decor lights nearest you, so walls and roofs stop their light and they shine at their real brightness (the rest stay as dim as the game has them). With the new linear lighting only (being built; not in the menu yet). Off, Low (2 lights), Medium (4), High (8), Ultra (16).");
             _cloudQuality = Config.Bind("Clouds", "Quality", CloudQuality.Medium,
                 "Low: softer cloud edges, about half the cost (older graphics cards, like a GTX 1050 Ti). Medium: sharp edges (cards like an RTX 3060 Ti). High: the clouds at full resolution everywhere (the fastest cards). To save more, turn Enabled off: the new sky stays, with the game's own clouds.");
             // Granular quality settings under one preset (D66). Each costly part adds its setting here; the cost marks come from
@@ -70,6 +74,9 @@ namespace GraphicsOverhaul
             _quality.Add(_shadowQuality, heavy: false, low: CloudShadowQuality.Low, medium: CloudShadowQuality.Medium, high: CloudShadowQuality.High, ultra: CloudShadowQuality.Ultra);
             // Not timed yet; PPv2's bloom is a few blurs at falling resolution. Added to the menu once linear lighting ships.
             _quality.Add(_bloomQuality, heavy: false, low: BloomQuality.Low, medium: BloomQuality.High, high: BloomQuality.High, ultra: BloomQuality.High);
+            // Heavy: each light is a cube map of shadows, six views of what's in its reach. Run light-g13 a (RTX 3060 Ti, 1280x720,
+            // the village at night, frame medians against Off): Low +0.4 to 0.9 ms, Medium +1.2 to 1.8, High +2.1 to 2.4.
+            _quality.Add(_lampShadowQuality, heavy: true, low: LampShadowQuality.Low, medium: LampShadowQuality.Medium, high: LampShadowQuality.High, ultra: LampShadowQuality.Ultra);
             _quality.Reconcile();
             ModSettings.AddPage(this, "Graphics Overhaul", BuildPage);
 
@@ -88,6 +95,7 @@ namespace GraphicsOverhaul
             _meter = new ExposureMeter(this, Log, _sky, _lighting);
             _lighting.CameraScale = _meter.Scale;
             _weather = new WeatherFeature(this, Log, _clouds, _weatherSounds);
+            _lampShadows = new LampShadows(this, Log, _lighting, _lampShadowQuality);
             Log.LogInfo($"Graphics Overhaul {MyPluginInfo.PLUGIN_VERSION} on game {GameInfo.Version} ({GameInfo.Flavour}): sky {(_sky.Ready ? _skyMode.Value.ToString() : "off (no shaders)")}, " +
                         $"clouds {(_clouds.Ready ? (_cloudsOn.Value ? _cloudQuality.Value + " quality" : "off") : "off (no shaders)")}; lighting {(_lightingOn.Value ? "on" : "off")}, " +
                         $"ambient occlusion {(_sky.GtaoCompute && _sky.ComposeShader ? _aoQuality.Value.ToString() : "off (no shaders)")}, sky capture {(_sky.CaptureShader ? _captureQuality.Value.ToString() : "off (no shader)")}, cloud shadows {(_sky.DeferredShader && _sky.ShadowCompute ? _shadowQuality.Value.ToString() : "off (no shaders)")}; preset {_quality.Preset.Value}");
@@ -126,12 +134,14 @@ namespace GraphicsOverhaul
             _linear?.Update();   // its deferred slots, while the lighting's switch is on
             _ao?.Update();
             _meter?.Update();
+            _lampShadows?.Update();
         }
 
         private void OnDestroy()
         {
             _weather?.Dispose();
             _meter?.Dispose();
+            _lampShadows?.Dispose();
             _bloom?.Dispose();
             _linear?.Dispose();
             _ao?.Dispose();
