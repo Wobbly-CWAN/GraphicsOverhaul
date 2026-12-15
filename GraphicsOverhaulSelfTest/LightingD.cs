@@ -98,6 +98,35 @@ namespace GraphicsOverhaulSelfTest
 
         private ModCamera P1Cam => ModCameras.All.FirstOrDefault(c => c.LocalPlayerId == 0);
 
+        /// <summary>Distance from player 1's camera to what each FrameGreens sample shows (same 64x64 grid; colliders only, so
+        /// infinity where nothing solid is hit).</summary>
+        private float[] SampleDistances(float x0, float x1, float y0, float y1)
+        {
+            var d = new float[64 * 64];
+            var cam = P1Cam?.Camera;
+            for (int i = 0; i < 64; i++)
+                for (int j = 0; j < 64; j++)
+                {
+                    d[i * 64 + j] = float.PositiveInfinity;
+                    if (!cam) continue;
+                    var ray = cam.ViewportPointToRay(new Vector3(x0 + (x1 - x0) * (i + 0.5f) / 64f, y0 + (y1 - y0) * (j + 0.5f) / 64f, 0f));
+                    if (Physics.Raycast(ray, out var h, 3000f, ~0, QueryTriggerInteraction.Ignore)) d[i * 64 + j] = h.distance;
+                }
+            return d;
+        }
+
+        /// <summary>The kept share over unclipped samples nearer than near and farther than far (metres).</summary>
+        private static string KeptByDistance(float[] a, float[] z, float[] s, float[] dist, float near, float far)
+        {
+            (float median, float high, float low, int n) Pick(Func<float, bool> keep)
+            {
+                var aa = new List<float>(); var zz = new List<float>(); var ss = new List<float>();
+                for (int i = 0; i < a.Length; i++) if (a[i] < 0.97f && keep(dist[i])) { aa.Add(a[i]); zz.Add(z[i]); ss.Add(s[i]); }
+                return Kept(aa.ToArray(), zz.ToArray(), ss.ToArray());
+            }
+            return $"nearer than {near:0} m: {KeptText(Pick(x => x < near))}; farther than {far:0} m: {KeptText(Pick(x => x > far && !float.IsInfinity(x)))}";
+        }
+
         /// <summary>The sun's share and the frame with the sun's shadows off, against on: shadows must show before a mask test
         /// says anything.</summary>
         private IEnumerator ShadowsShow(Light sun, Action<bool> ok)
@@ -152,7 +181,7 @@ namespace GraphicsOverhaulSelfTest
             yield return Shot("light-d-t18-shadows-mask-half");
             Shader.SetGlobalFloat(IdMaskGate, 0f);
             var kh = KeptUnclipped(a, z, half);
-            Info($"T18 shadows: gate on, mask x0.5: sun kept {KeptText(kh)}");
+            Info($"T18 shadows: gate on, mask x0.5: sun kept {KeptText(kh)}; by distance: {KeptByDistance(a, z, half, SampleDistances(0.05f, 0.95f, 0.05f, 0.5f), 140f, 160f)}");
             Check("T18 shadows: the test shader's mask scale halves the sun (kept 0.4 to 0.6)", kh.n > 200 && kh.median > 0.4f && kh.median < 0.6f, KeptText(kh));
 
             Put();
@@ -263,6 +292,14 @@ namespace GraphicsOverhaulSelfTest
             yield return FrameGreens(0.05f, 0.95f, 0.05f, 0.5f, x => none = x);
             yield return ReadMean(rt, c => c1 = c);
             _gateOn = false;
+            // Positive control: the gate forced on as a plain global, so every camera reads it, the capture camera included.
+            Color c2 = default;
+            Shader.SetGlobalFloat(IdGate, 1f); Shader.SetGlobalVector(IdSunDir, sun.transform.forward); Shader.SetGlobalFloat(IdRatio, 0f);
+            yield return Frames(15);
+            yield return ReadMean(rt, c => c2 = c);
+            Shader.SetGlobalFloat(IdGate, 0f);
+            Info($"T18 capture, positive control (gate on for every camera): the capture camera {C(c0)} -> {C(c2)}");
+            Check("T18 capture: the capture camera does read the gate when it's on for it (positive control darkens it)", Rgb4(c0) - Rgb4(c2) > 0.02f, $"{C(c0)} -> {C(c2)}");
             Put();
             yield return Frames(15);
             var kn = KeptUnclipped(a, z, none);
@@ -370,6 +407,15 @@ namespace GraphicsOverhaulSelfTest
             float strength0 = sun.shadowStrength, dist0 = QualitySettings.shadowDistance;
             _restore.Add(() => { Drop(); cb.Release(); _strengthOn = false; if (sun) sun.shadowStrength = strength0; QualitySettings.shadowDistance = dist0; });
             _probeMat.SetFloat(IdMaskMul, 0.5f);
+            var parms = new ComputeBuffer(26, 16);
+            var cbParams = new CommandBuffer { name = "GO selftest shadow params (mask cases)" };
+            int pk = _shadowParamsCs.FindKernel("CSCopy");
+            cbParams.SetComputeBufferParam(_shadowParamsCs, pk, IdShadowParams, parms);
+            cbParams.DispatchCompute(_shadowParamsCs, pk, 1, 1, 1);
+            sun.AddCommandBuffer(LightEvent.BeforeScreenspaceMask, cbParams);
+            _restore.Add(() => { if (sun) sun.RemoveCommandBuffer(LightEvent.BeforeScreenspaceMask, cbParams); cbParams.Release(); parms.Release(); });
+            var dist = SampleDistances(0.05f, 0.95f, 0.05f, 0.5f);
+            Info($"T19 mask: sample distances: {dist.Count(x => x < 140f)} nearer than 140 m, {dist.Count(x => x > 160f && !float.IsInfinity(x))} farther than 160 m, {dist.Count(float.IsInfinity)} hit nothing solid");
 
             // Each case: the sun's share as is and with no sun, then with the multiply.
             var cases = new (string name, Action set)[]
@@ -389,6 +435,10 @@ namespace GraphicsOverhaulSelfTest
                 yield return FrameGreens(0.05f, 0.95f, 0.05f, 0.5f, x => m = x);
                 yield return Shot($"light-d-t19-mask-x05-{name.Split(' ')[0]}");
                 Drop();
+                yield return new WaitForEndOfFrame();
+                var pv = new Vector4[26];
+                parms.GetData(pv);
+                Info($"T19 mask, {name}: _LightShadowData read at BeforeScreenspaceMask {pv[23]} (x is the strength term: 1 - strength), marker {pv[25]}; kept by distance: {KeptByDistance(a, z, m, dist, 140f, 160f)}");
                 var km = KeptUnclipped(a, z, m);
                 Info($"T19 mask, {name} (strength in the hook {(_strengthOn ? _strength.ToString() : "as the game sets it")}, distance {QualitySettings.shadowDistance}): a x0.5 multiply at AfterScreenspaceMask keeps {KeptText(km)}");
                 if (name == "shadows as set")
@@ -409,7 +459,9 @@ namespace GraphicsOverhaulSelfTest
             int w = cam.pixelWidth, h = cam.pixelHeight;
             var g0 = new RenderTexture(w, h, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear) { name = "GO selftest RT0 copy", hideFlags = HideFlags.HideAndDontSave };
             var g2 = new RenderTexture(w, h, 0, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear) { name = "GO selftest RT2 copy", hideFlags = HideFlags.HideAndDontSave };
-            g0.Create(); g2.Create();
+            var g1 = new RenderTexture(w, h, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear) { name = "GO selftest RT1 copy", hideFlags = HideFlags.HideAndDontSave };
+            g0.Create(); g2.Create(); g1.Create();
+            float scale = 0.5f;
             var cb = new CommandBuffer { name = "GO selftest G-buffer copies" };
             bool write = false;
             void Record()
@@ -417,10 +469,11 @@ namespace GraphicsOverhaulSelfTest
                 cb.Clear();
                 cb.Blit(BuiltinRenderTextureType.GBuffer0, g0);
                 cb.Blit(BuiltinRenderTextureType.GBuffer2, g2);
+                cb.Blit(BuiltinRenderTextureType.GBuffer1, g1);
                 if (write)
                 {
                     cb.SetGlobalTexture(IdGbufCopy, g0);
-                    cb.SetGlobalFloat(IdGbufScale, 0.5f);
+                    cb.SetGlobalFloat(IdGbufScale, scale);
                     cb.SetRenderTarget(BuiltinRenderTextureType.GBuffer0);
                     cb.DrawMesh(_triMesh, Matrix4x4.identity, _probeMat, 0, 1);
                 }
@@ -428,7 +481,7 @@ namespace GraphicsOverhaulSelfTest
             Record();
             cam.AddCommandBuffer(CameraEvent.BeforeReflections, cb);
             bool removed = false;
-            void Remove() { if (removed) return; removed = true; if (cam) cam.RemoveCommandBuffer(CameraEvent.BeforeReflections, cb); cb.Release(); g0.Release(); g2.Release(); UnityEngine.Object.Destroy(g0); UnityEngine.Object.Destroy(g2); }
+            void Remove() { if (removed) return; removed = true; if (cam) cam.RemoveCommandBuffer(CameraEvent.BeforeReflections, cb); cb.Release(); g0.Release(); g2.Release(); g1.Release(); UnityEngine.Object.Destroy(g0); UnityEngine.Object.Destroy(g2); UnityEngine.Object.Destroy(g1); }
             _restore.Add(Remove);
             yield return Frames(15);
             Color full = default;
@@ -436,12 +489,13 @@ namespace GraphicsOverhaulSelfTest
             Check("T15: copying RT0 and RT2 at BeforeReflections leaves the frame unchanged", Dist(full, _base) < 0.02f, $"{C(full)} against {C(_base)}");
 
             yield return new WaitForEndOfFrame();
-            var t0 = ReadFloat(g0); var t2 = ReadFloat(g2);
-            var p0 = t0.GetPixels(); var p2 = t2.GetPixels();
+            var t0 = ReadFloat(g0); var t2 = ReadFloat(g2); var t1 = ReadFloat(g1);
+            var p0 = t0.GetPixels(); var p2 = t2.GetPixels(); var p1 = t1.GetPixels();
+            UnityEngine.Object.Destroy(t1);
             DumpPng(t0, "t15-rt0-copy"); DumpPng(t2, "t15-rt2-copy");
             Info($"T15: RT0 copy sum {p0.Sum(c => c.r + c.g + c.b):0}, RT2 copy sum {p2.Sum(c => c.r + c.g + c.b):0} over {p0.Length} pixels");
             UnityEngine.Object.Destroy(t0); UnityEngine.Object.Destroy(t2);
-            int geo = 0, unit = 0; float ar = 0, ag = 0, ab = 0;
+            int geo = 0, unit = 0; float ar = 0, ag = 0, ab = 0, sr = 0, sg = 0, sb = 0, sa = 0;
             for (int i = 0; i < p2.Length; i++)
             {
                 var n = new Vector3(p2[i].r * 2 - 1, p2[i].g * 2 - 1, p2[i].b * 2 - 1);
@@ -450,21 +504,36 @@ namespace GraphicsOverhaulSelfTest
                 geo++;
                 if (Mathf.Abs(len - 1f) < 0.05f) unit++;
                 ar += p0[i].r; ag += p0[i].g; ab += p0[i].b;
+                sr += p1[i].r; sg += p1[i].g; sb += p1[i].b; sa += p1[i].a;
             }
+            Info($"T15: RT1 copy on geometry: mean specular colour ({sr / Math.Max(geo, 1):0.000}, {sg / Math.Max(geo, 1):0.000}, {sb / Math.Max(geo, 1):0.000}), smoothness {sa / Math.Max(geo, 1):0.000}");
             Info($"T15: RT0 copy mean albedo on {geo} geometry pixels ({ar / Math.Max(geo, 1):0.000}, {ag / Math.Max(geo, 1):0.000}, {ab / Math.Max(geo, 1):0.000}); RT2 copy normals of unit length {unit} of {geo}");
             Check("T15: the copies read back as a G-buffer (geometry albedo, unit-length normals on 90% of geometry pixels)", geo > p0.Length / 4 && unit > geo * 9 / 10, $"geometry {geo} of {p0.Length}, unit normals {unit}");
 
-            // A pass writing RT0 from its own copy (half the albedo): the sun's share halves.
-            float[] a = null, z = null, m = null;
+            // A pass writing RT0 from its own copy at x1, x0.5 and x0: x1 must change nothing; x0 leaves only what doesn't scale
+            // with albedo (the sun's specular, from RT1).
+            float[] a = null, z = null;
             yield return SunShare(x => a = x, x => z = x);
-            write = true; Record();
-            yield return Frames(15);
-            yield return FrameGreens(0.05f, 0.95f, 0.05f, 0.5f, x => m = x);
-            yield return Shot("light-d-t15-albedo-half");
-            write = false; Record();
-            var km = KeptUnclipped(a, z, m);
-            Info($"T15: RT0 rewritten from its copy at half: sun kept {KeptText(km)}");
-            Check("T15: a pass at BeforeReflections writing RT0 from its copy reaches the lighting (sun kept 0.4 to 0.6)", km.n > 200 && km.median > 0.4f && km.median < 0.6f, KeptText(km));
+            var dist = SampleDistances(0.05f, 0.95f, 0.05f, 0.5f);
+            var kept = new Dictionary<float, (float median, float high, float low, int n)>();
+            foreach (var sc in new[] { 1f, 0.5f, 0f })
+            {
+                scale = sc; write = true; Record();
+                yield return Frames(15);
+                float[] m = null;
+                yield return FrameGreens(0.05f, 0.95f, 0.05f, 0.5f, x => m = x);
+                yield return Shot($"light-d-t15-albedo-x{sc:0.0}");
+                write = false; Record();
+                yield return Frames(5);
+                var k = KeptUnclipped(a, z, m);
+                kept[sc] = k;
+                int above09 = 0, nn = 0;
+                for (int i = 0; i < a.Length; i++) { float share = a[i] - z[i]; if (a[i] < 0.97f && share > 0.1f) { nn++; if ((m[i] - z[i]) / share > 0.9f) above09++; } }
+                Info($"T15: RT0 rewritten from its copy at x{sc:0.0}: sun kept {KeptText(k)}, above 0.9 {(nn > 0 ? above09 / (float)nn : 0):P0}; by distance: {KeptByDistance(a, z, m, dist, 140f, 160f)}");
+            }
+            Check("T15: writing RT0 from its copy at x1 changes nothing (kept 0.9 to 1.1)", kept[1f].median > 0.9f && kept[1f].median < 1.1f, KeptText(kept[1f]));
+            Check("T15: a pass at BeforeReflections writing RT0 from its copy reaches the lighting (x0.5 keeps less than x1, x0 less than x0.5)", kept[0.5f].median < kept[1f].median - 0.15f && kept[0f].median < kept[0.5f].median - 0.15f, $"x1 {kept[1f].median:0.00}, x0.5 {kept[0.5f].median:0.00}, x0 {kept[0f].median:0.00}");
+            Info($"T15: if the part of the sun's share that doesn't scale with albedo is s, x0.5 should keep (1 + s) / 2: x0 kept {kept[0f].median:0.00} predicts {(1f + kept[0f].median) / 2f:0.00} at x0.5, measured {kept[0.5f].median:0.00}");
             Remove();
             yield return BackToBaseline("T15");
         }
