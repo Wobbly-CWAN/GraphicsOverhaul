@@ -249,4 +249,20 @@ float4 fragCapScreen(v2c i) : SV_Target
 {
     return float4(tex2D(_GOCapAtlas, float2((_GOCapFace + i.uv.x) / 6.0, i.uv.y)).rgb, 1);
 }
+
+// 3: a face of the atlas into the linear cube (the reflections on the linear path, DeferredReflections.shader): the screen's
+// curve undone as SkyCapture.Linear does it (gamma, the saturation, 1 - exp(-L x exposure), near white clamped at 0.999),
+// so the sky lookup's radiance above the horizon; nothing below it (the reflections put the ground there). a: 2 + 1 above
+// the horizon, so the mips average it into the share of a footprint above (the 2 tells it from a game cube's alpha).
+float _GOCapExposure, _GOCapSat;   // the exposure and saturation the atlas was drawn with
+float4 fragCapLinear(v2c i) : SV_Target
+{
+    float3 c = tex2D(_GOCapAtlas, float2((_GOCapFace + i.uv.x) / 6.0, i.uv.y)).rgb;
+    float3 g = pow(saturate(c), 2.2);
+    float lum = dot(g, float3(0.2126, 0.7152, 0.0722));
+    if (_GOCapSat > 1e-3) g = lum + (g - lum) / _GOCapSat;
+    float3 L = -log(1 - clamp(g, 0, 0.999)) / max(_GOCapExposure, 1e-6);
+    float above = CapDir(i.uv).y > 0 ? 1 : 0;
+    return float4(L * above, 2 + above);
+}
 #endif

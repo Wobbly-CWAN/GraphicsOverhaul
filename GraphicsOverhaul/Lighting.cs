@@ -69,6 +69,13 @@ namespace GraphicsOverhaul
         public float EmissionScale = 1f;  // the emission x this (1: the game's look when alone)
         public float EmissionPower = 1f;  // above white, the emission's multiplier ^ this (1: linear)
         public bool LinearIdentity = false;   // the self-test's: the compose and encode write the camera target back untouched
+        // The reflections on the linear path (DeferredReflections.shader): the sky capture's linear cube outdoors, in the same
+        // units as the ambient, so a mirror shows the sky as a white card under it would; the game's probes as their look.
+        public bool LinearReflections = true;   // off: none, as before P0r (the self-test's old behaviour)
+        public float SkyReflection = 1f;        // the sky's reflection x this (1: physical; the game's own reflectionIntensity, 0.5 on
+                                                // the island, was a gamma-path look and stays there)
+        public float ProbeReflection = 1f;      // a game probe's reflection (its look in x) x this
+        public int ReflDebug = 0;               // the self-test's: 1 the reflected source, 2 smoothness, n.v, 1 + occlusion, 3 the path
 
         // ---- step 5 (3): the physical model (strategy.md), behind a switch while it's built and checked ----
         /// <summary>The linear path's light from sourced curves (USNO 171's clear sky, the full moon's 0.32 lux, the night floor),
@@ -151,6 +158,18 @@ namespace GraphicsOverhaul
         public float Kx { get; private set; }
         /// <summary>The sky's irradiance on a card facing up, in the model's units (1b's shade card is Curve of it).</summary>
         public float SkyUpLum { get; private set; }
+        /// <summary>A white card facing up under the sky alone, in x (ShLin's sky part at up), at the current camera's exposure.</summary>
+        public float SkyUpX { get; private set; }
+        /// <summary>The ground's radiance in x (ShLin's ground part on a card facing down: under a whole hemisphere of one
+        /// radiance a white card and a mirror show the same).</summary>
+        public Color GroundX { get; private set; }
+        /// <summary>The ambient's saturation now (the sky's SH gets it; the reflections take the same).</summary>
+        public float AmbientSatNow => _m.Valid ? _m.AmbSat : 1f;
+        /// <summary>The linear reflections' values for the camera rendering now (set in its hook, read by the compose's buffer):
+        /// x the linear cube's radiance to x (strength and indoor share in; 0 without a fresh capture), y the saturation, z 1 with
+        /// the cube; and the ground's radiance in x, the same share in.</summary>
+        public Vector4 ReflSkyNow { get; private set; }
+        public Color ReflGroundNow { get; private set; }
         /// <summary>Whether this camera's frame takes the linear path.</summary>
         public bool LinearOn(Camera c) => c && _views.TryGetValue(c, out var v) && v.LinearFrame == Time.frameCount;
         /// <summary>For the self-test (a coroutine runs a frame after the render): whether it took the linear path lately.</summary>
@@ -419,7 +438,7 @@ namespace GraphicsOverhaul
             sky = Saturate(sky, ambSat);
             ground = Saturate(ground, ambSat);
             SkyUpLum = skyUpLum;
-            _m = new ModelState { Sky = sky, Ground = ground, SkyUpLum = skyUpLum, SunE = sunE, MoonE = moonE, Through = through, Sat = sat, Exposure = exposure, Valid = true };
+            _m = new ModelState { Sky = sky, Ground = ground, SkyUpLum = skyUpLum, SunE = sunE, MoonE = moonE, Through = through, Sat = sat, Exposure = exposure, AmbSat = ambSat, Valid = true };
             _p = Physical ? PhysicalState(clear, eUp, sunE, moonE, sunDir, tint, dim, transmit, through, ambSat) : default;
             Expose(1f);
             float shade = _shade, sunlit = _sunlit, moonlit = _moonlit;
@@ -434,7 +453,7 @@ namespace GraphicsOverhaul
         {
             public SphericalHarmonicsL2 Sky, Ground;
             public Color SunE, MoonE;
-            public float SkyUpLum, Through, Sat, Exposure;
+            public float SkyUpLum, Through, Sat, Exposure, AmbSat;
             public bool Valid;
         }
         private ModelState _m;
@@ -476,6 +495,8 @@ namespace GraphicsOverhaul
             ShLin = Add(Scaled(sky, Gray(sLin)), Scaled(ground, Gray(sLin)));
             SunLin = sunE * (kx * SunScale * through);
             MoonLin = moonE * (kx * MoonScale * through);
+            SkyUpX = kx * skyUpLum;
+            GroundX = Positive(Eval(Scaled(ground, Gray(sLin)), Vector3.down));
             if (Physical && _p.Valid)
             {
                 // Step 5 (3): the physical model's light at its own exposure (the compensation curve) x the camera's ratio.
@@ -485,6 +506,8 @@ namespace GraphicsOverhaul
                 ShLin = Add(Scaled(_p.Sky, Gray(sp)), Scaled(_p.Ground, Gray(sp * g)));   // g: the camera's snow on the ground
                 SunLin = _p.SunE * (kxp * SunScale * _p.Through);
                 MoonLin = _p.MoonE * (kxp * MoonScale * _p.Through);
+                SkyUpX = kxp * _p.SkyUpLum;
+                GroundX = Positive(Eval(Scaled(_p.Ground, Gray(sp * g)), Vector3.down));
             }
             float shadeTarget = Mathf.Pow(Mathf.Clamp01(shade * AmbientScale), 2.2f);   // the shaded card, linear (the shader gamma-encodes SH)
             float k = Ratio(shadeTarget, Lum(Eval(sky, Vector3.up)));
@@ -762,6 +785,7 @@ namespace GraphicsOverhaul
             // G-buffer pass wrote, which evaluates L2 per vertex: run light-g0).
             bool linear = Linear && w >= 0.999f && LinearPossible != null && LinearPossible();
             if (linear) v.LinearFrame = Time.frameCount;
+            if (linear) LinearReflectionsFor(v);
             float fb = linear ? ForwardBoost : 1f;
 
             // With the cloud shadows bound, the lights stay on however dim their average: the gaps get T(x) / avg' back.
@@ -781,6 +805,19 @@ namespace GraphicsOverhaul
             if (linear && !LinearIdentity) probe = NoL2(Scaled(probe, Gray(Mathf.Pow(fb, 2.2f))));
             RenderSettings.ambientMode = AmbientMode.Custom;
             RenderSettings.ambientProbe = probe;
+        }
+
+        /// <summary>The linear reflections' values for this camera (DeferredReflections.shader). The capture's linear cube holds
+        /// the sky in the lookup's radiance units as drawn; its up card's irradiance is Capture.Up. The ambient scales the same
+        /// sky so a white card facing up shows SkyUpX, and a white card under a whole sky of radiance L has E = pi L, so a
+        /// radiance in the cube is x = pi x SkyUpX / Up x L: a mirror then shows the sky as a white card under it would.</summary>
+        private void LinearReflectionsFor(View v)
+        {
+            float share = SkyReflection * Mathf.Lerp(1f, InsideReflection, v.Inside);
+            float up = Capture != null ? Lum(Capture.Up) : 0f;
+            bool cube = UseCaptureReflection && CaptureFresh && Capture.CubeLinear && up > 1e-8f && SkyUpX > 0f;
+            ReflSkyNow = new Vector4(cube ? Mathf.PI * SkyUpX / up * share : 0f, AmbientSatNow, cube ? 1f : 0f, 0f);
+            ReflGroundNow = GroundX * share;
         }
 
         private static SphericalHarmonicsL2 NoL2(SphericalHarmonicsL2 sh)
@@ -925,6 +962,7 @@ namespace GraphicsOverhaul
         }
 
         private static float Lum(Color c) => 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b;
+        private static Color Positive(Color c) => new Color(Mathf.Max(0f, c.r), Mathf.Max(0f, c.g), Mathf.Max(0f, c.b), 0f);
         private static Color Gray(float v) => new Color(v, v, v, 0f);
         private static float Ratio(float want, float have) => have > 1e-6f ? want / have : 0f;
         private static Color ToLinear(Color gamma) => new Color(Mathf.Pow(gamma.r, 2.2f), Mathf.Pow(gamma.g, 2.2f), Mathf.Pow(gamma.b, 2.2f), 0f);

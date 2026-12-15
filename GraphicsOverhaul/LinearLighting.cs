@@ -5,7 +5,9 @@
 //   - the lighting's hook (order -10) decides: on outdoors (share 1), with the AO's compose able to run and every shader
 //     loaded; it computes the linear values and gives the game's probe without its L2 band;
 //   - the AO's buffer at BeforeReflections records the compose (Linear.shader pass 0) in place of its gamma pass, and sets
-//     _GOLinOn: from there our DeferredReflections adds nothing and our DeferredShading lights in linear;
+//     _GOLinOn: from there our DeferredReflections reflects the sky capture's linear cube and the game's probes in the same
+//     linear units (with the reflections' values, _GOReflSky, _GOReflGround, _GOReflMode) and our DeferredShading lights
+//     in linear;
 //   - a buffer at AfterLighting copies the camera target, encodes it (pass 1) and clears _GOLinOn.
 // Proven before building (run light-g0, both builds): the write-back at AfterLighting leaves everything drawn after it as it
 // was; only the water's forward reflection cameras render inside a gameplay camera's bracket; the ambient taken out leaves the
@@ -27,7 +29,9 @@ namespace GraphicsOverhaul
             IdLights = Shader.PropertyToID("_GOLinLights"), IdEmit = Shader.PropertyToID("_GOLinEmit"),
             IdG0 = Shader.PropertyToID("_GOGBuf0"), IdG1 = Shader.PropertyToID("_GOGBuf1"), IdG2 = Shader.PropertyToID("_GOGBuf2"),
             IdSunLin = Shader.PropertyToID("_GOSunLin"), IdMoonLin = Shader.PropertyToID("_GOMoonLin"),
-            IdSunFwd = Shader.PropertyToID("_GOSunFwd"), IdMoonFwd = Shader.PropertyToID("_GOMoonFwd");
+            IdSunFwd = Shader.PropertyToID("_GOSunFwd"), IdMoonFwd = Shader.PropertyToID("_GOMoonFwd"),
+            IdReflSky = Shader.PropertyToID("_GOReflSky"), IdReflGround = Shader.PropertyToID("_GOReflGround"),
+            IdReflMode = Shader.PropertyToID("_GOReflMode"), IdReflCube = Shader.PropertyToID("_GOReflCube");
         private static readonly int[] IdSH =
         {
             Shader.PropertyToID("_GOLinSHAr"), Shader.PropertyToID("_GOLinSHAg"), Shader.PropertyToID("_GOLinSHAb"),
@@ -52,7 +56,8 @@ namespace GraphicsOverhaul
         private const string Usage =
             "lighting: show the lighting. lighting linear <on|off>: the surfaces lit in linear light (step 1g, being built). " +
             "lighting <lamps|forward> <value>: every other light's scale, the forward objects' boost under linear light. " +
-            "lighting falloff <unity|game|smooth>: how lamps fade with distance under linear light. lighting emission <value>: glowing surfaces' scale.";
+            "lighting falloff <unity|game|smooth>: how lamps fade with distance under linear light. lighting emission <value>: glowing surfaces' scale. " +
+            "lighting reflections <on|off>: the sky's and probes' reflections under linear light.";
 
         private static readonly string[] Falloffs = { "unity", "game", "smooth" };
 
@@ -65,7 +70,7 @@ namespace GraphicsOverhaul
                 call.Reply($"Lighting {(_lighting.Active ? "on" : "off")}; linear {(_lighting.Linear ? "on" : "off")}" +
                            $"{(_lighting.Linear && !Ready ? " (shaders missing)" : "")}{(cam && _lighting.LinearOn(cam) ? ", running on player 1's view" : "")}; " +
                            $"lamps x{_lighting.LampScale:0.##} ({Falloffs[Mathf.Clamp(_lighting.LampFalloff, 0, 2)]} falloff), emission x{_lighting.EmissionScale:0.##}, " +
-                           $"forward x{_lighting.ForwardBoost:0.##}. {_lighting.Raw}");
+                           $"forward x{_lighting.ForwardBoost:0.##}, reflections {(_lighting.LinearReflections ? "on" : "off")}. {_lighting.Raw}");
                 return;
             }
             switch (a[0].ToLowerInvariant())
@@ -74,6 +79,11 @@ namespace GraphicsOverhaul
                     if (a.Count < 2 || !(a[1] == "on" || a[1] == "off")) { call.Error("lighting linear <on|off>"); return; }
                     _lighting.Linear = a[1] == "on";
                     call.Reply($"Linear lighting {a[1]}" + (_lighting.Linear && !Ready ? ", but its shaders aren't in the bundle." : "."));
+                    break;
+                case "reflections":
+                    if (a.Count < 2 || !(a[1] == "on" || a[1] == "off")) { call.Error("lighting reflections <on|off>"); return; }
+                    _lighting.LinearReflections = a[1] == "on";
+                    call.Reply($"Reflections under linear light {a[1]}.");
                     break;
                 case "lamps":
                 case "forward":
@@ -146,6 +156,14 @@ namespace GraphicsOverhaul
             cb.SetGlobalVector(IdParams, Params());
             cb.SetGlobalVector(IdLights, LightsParams());
             cb.SetGlobalVector(IdEmit, new Vector4(_lighting.EmissionScaleNow, _lighting.EmissionPower, 0.98f, 0f));
+            // The reflections pass that follows (DeferredReflections.shader), this camera's values (the lighting's hook).
+            var refl = _lighting.ReflSkyNow;
+            var cube = refl.z > 0.5f && _lighting.Capture != null ? _lighting.Capture.CubeLinear : null;
+            if (!cube) refl.z = 0f;
+            cb.SetGlobalVector(IdReflSky, refl);
+            cb.SetGlobalVector(IdReflGround, _lighting.ReflGroundNow);
+            cb.SetGlobalVector(IdReflMode, new Vector4(_lighting.LinearReflections ? 1f : 0f, _lighting.ProbeReflection, _lighting.ReflDebug, 0f));
+            if (cube) cb.SetGlobalTexture(IdReflCube, cube);
             cb.SetGlobalTexture(IdG0, BuiltinRenderTextureType.GBuffer0);
             cb.SetGlobalTexture(IdG1, BuiltinRenderTextureType.GBuffer1);
             cb.SetGlobalTexture(IdG2, BuiltinRenderTextureType.GBuffer2);

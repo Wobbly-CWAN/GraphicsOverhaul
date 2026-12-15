@@ -1,8 +1,9 @@
 // Graphics Overhaul: the sky capture (D61 step 2, piece 1d). The mod's sky and clouds as the screen shows them, without the
 // sun's and moon's discs, drawn into six small cube faces: copied into a cube for the reflections, and, with the screen's
 // curve undone (back to the sky lookup's linear units), projected to SH for the lighting's ambient (its colour and
-// direction; the brightness stays the light model's). One world capture shared by every camera, drawn from Update before
-// any camera renders.
+// direction; the brightness stays the light model's), and into a second cube in those linear units for the linear path's
+// reflections (DeferredReflections.shader; its mips average light, not screen colours). One world capture shared by every
+// camera, drawn from Update before any camera renders.
 using System;
 using BepInEx.Logging;
 using Unity.Collections;
@@ -28,7 +29,9 @@ namespace GraphicsOverhaul
         private static readonly int IdCloudsOn = Shader.PropertyToID("_GOCloudsOn");
         private static readonly int IdExposure = Shader.PropertyToID("_GOExposure");
         private static readonly int IdSaturation = Shader.PropertyToID("_GOSaturation");
-        private const int PassCapture = 0, PassScreen = 1;   // SkyCapture.shader
+        private static readonly int IdCapExposure = Shader.PropertyToID("_GOCapExposure");
+        private static readonly int IdCapSat = Shader.PropertyToID("_GOCapSat");
+        private const int PassCapture = 0, PassScreen = 1, PassLinear = 2;   // SkyCapture.shader
         private const int Down = 3;   // the -Y face: below the horizon, where no cloud is
 
         /// <summary>A face's size in pixels.</summary>
@@ -45,7 +48,7 @@ namespace GraphicsOverhaul
         private readonly CloudsFeature _clouds;
         private readonly BepInEx.Configuration.ConfigEntry<SkyCaptureQuality> _quality;
         private readonly CommandBuffer _cb = new CommandBuffer { name = "GraphicsOverhaul sky capture" };
-        private RenderTexture _atlas, _cloudTarget, _cube;
+        private RenderTexture _atlas, _cloudTarget, _cube, _cubeLinear;
         private Material _mat;
         private int _face;
         private bool _readPending;
@@ -80,6 +83,11 @@ namespace GraphicsOverhaul
         /// <summary>The six faces side by side and the reflection cube, both in the screen's colours.</summary>
         public RenderTexture Atlas => _atlas;
         public RenderTexture Cube => _cube;
+        /// <summary>The same sky in the lookup's linear units (the screen's curve undone, as Linear does it), nothing below the
+        /// horizon; alpha 2 + 1 above it, so a mip's alpha is 2 + the share of its footprint above. Built with Cube; null
+        /// without a shader for it (a bundle from before it).</summary>
+        public RenderTexture CubeLinear => _linearOk ? _cubeLinear : null;
+        private bool _linearOk;
         /// <summary>Main-thread time of the last frame's capture work, in ms.</summary>
         public float CpuMs { get; private set; }
 
@@ -163,6 +171,7 @@ namespace GraphicsOverhaul
         /// <summary>All six faces drawn: the reflection cube from them, and the SH once the GPU hands the atlas back.</summary>
         private void Finish(Material mat)
         {
+            float exposure = Shader.GetGlobalFloat(IdExposure), saturation = Shader.GetGlobalFloat(IdSaturation);
             _cb.Clear();
             _cb.SetGlobalTexture(IdCapAtlas, _atlas);
             for (int f = 0; f < 6; f++)
@@ -172,11 +181,27 @@ namespace GraphicsOverhaul
                 _cb.DrawProcedural(Matrix4x4.identity, mat, PassScreen, MeshTopology.Triangles, 3);
             }
             _cb.GenerateMips(_cube);
+            // The linear cube: each texel's direction from its face's axes, as the faces were drawn.
+            _linearOk = mat.passCount > PassLinear;
+            if (_linearOk)
+            {
+                _cb.SetGlobalFloat(IdCapExposure, exposure);
+                _cb.SetGlobalFloat(IdCapSat, saturation);
+                for (int f = 0; f < 6; f++)
+                {
+                    _cb.SetRenderTarget(_cubeLinear, 0, (CubemapFace)f);
+                    _cb.SetGlobalFloat(IdCapFace, f);
+                    _cb.SetGlobalVector(IdCapFwd, FaceForward[f]);
+                    _cb.SetGlobalVector(IdCapRight, FaceRight[f]);
+                    _cb.SetGlobalVector(IdCapUp, FaceUp[f]);
+                    _cb.DrawProcedural(Matrix4x4.identity, mat, PassLinear, MeshTopology.Triangles, 3);
+                }
+                _cb.GenerateMips(_cubeLinear);
+            }
             Graphics.ExecuteCommandBuffer(_cb);
             if (_readPending || !SystemInfo.supportsAsyncGPUReadback) return;
             _readPending = true;
             bool clouds = _cloudsThisCycle;
-            float exposure = Shader.GetGlobalFloat(IdExposure), saturation = Shader.GetGlobalFloat(IdSaturation);
             AsyncGPUReadback.Request(_atlas, 0, TextureFormat.RGBAFloat, r =>
             {
                 _readPending = false;
@@ -267,15 +292,22 @@ namespace GraphicsOverhaul
                 filterMode = FilterMode.Trilinear, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.HideAndDontSave,
             };
             _cube.Create();
+            _cubeLinear = new RenderTexture(Size, Size, 0, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear)
+            {
+                name = "GraphicsOverhaul sky reflection, linear", dimension = TextureDimension.Cube, useMipMap = true, autoGenerateMips = false,
+                filterMode = FilterMode.Trilinear, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.HideAndDontSave,
+            };
+            _cubeLinear.Create();
         }
 
         public void Dispose()
         {
             _cb.Release();
             _timing.Release();
-            foreach (var rt in new[] { _atlas, _cloudTarget, _cube })
+            foreach (var rt in new[] { _atlas, _cloudTarget, _cube, _cubeLinear })
                 if (rt) { rt.Release(); UnityEngine.Object.Destroy(rt); }
-            _atlas = _cloudTarget = _cube = null;
+            _atlas = _cloudTarget = _cube = _cubeLinear = null;
+            _linearOk = false;
             if (_mat) UnityEngine.Object.Destroy(_mat);
             _mat = null;
         }

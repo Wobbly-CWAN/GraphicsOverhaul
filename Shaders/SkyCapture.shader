@@ -1,6 +1,7 @@
 // Graphics Overhaul sky capture: the sky (SkyBody.cginc) drawn into the capture's cube faces, in linear radiance, and from
-// those into the reflection cube in the screen's colours (SkyCapture.cs). Its own shader, not passes of the sky's: Unity
-// draws every pass of a sky material that hasn't exactly six, so extra passes there landed on every camera (run light1d-a).
+// those into the reflection cube in the screen's colours (SkyCapture.cs), and into a linear cube for the linear path's
+// reflections (pass 2). Its own shader, not passes of the sky's: Unity draws every pass of a sky material that hasn't
+// exactly six, so extra passes there landed on every camera (run light1d-a).
 // The capture's material copies the sky material's properties each frame; the properties below match Sky.shader's.
 Shader "Hidden/GraphicsOverhaul/SkyCapture"
 {
@@ -70,6 +71,16 @@ Shader "Hidden/GraphicsOverhaul/SkyCapture"
             CGPROGRAM
             #pragma vertex vertCap
             #pragma fragment fragCapScreen
+            #pragma target 3.5
+            ENDCG
+        }
+
+        Pass
+        {
+            Name "CaptureLinear"
+            CGPROGRAM
+            #pragma vertex vertCap
+            #pragma fragment fragCapLinear
             #pragma target 3.5
             ENDCG
         }
