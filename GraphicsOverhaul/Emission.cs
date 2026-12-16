@@ -101,7 +101,7 @@ namespace GraphicsOverhaul
             Add(new Class("lampdim", 1000f, "5 W LED x 90 = 450 lm from a 20 cm globe"));
             Add(new Class("strip", 3000f, "36 W fluorescent x 80 = 2,900 lm behind a 6 cm x 1.2 m opal cover, 0.3 m2"));
             Add(new Class("panel", 250f, "backlit glow panel, as a lit sign's 100 to 300 (1,000 put the city's two roof globes above the near street lamps, emit-e)"));
-            Add(new Class("headlight", 10000f, "55 W halogen, ~1,000 lm out of a 0.02 m2 lens, seen off its beam: a fifth of the 50,000 on axis (a moped's at 50,000 was \"too much\", owner, emit-f)"));
+            Add(new Class("headlight", 6000f, "55 W halogen, ~1,000 lm out of a 0.02 m2 lens, seen off its beam: about an eighth of the 50,000 on axis (a moped's at 50,000 was \"too much\", 10,000 still glared, owner); white at the street lamps' 3500 K, not the game's green-yellow tint (owner: \"headlights can be same temp\")", kelvin: StreetKelvin));
             Add(new Class("tail", 1000f, "5 W x 12 = 60 lm, a red lens passing a fifth, over 0.01 m2, x3 reflector"));
             Add(new Class("brake", 5000f, "21 W x 12 = 250 lm, a red lens passing a fifth, over 0.01 m2, x3 reflector"));
             Add(new Class("reverse", 20000f, "21 W x 12 = 250 lm through a clear lens (0.8) over 0.01 m2, x3 reflector"));
