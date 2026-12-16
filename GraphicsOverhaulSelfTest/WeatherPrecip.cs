@@ -819,7 +819,15 @@ namespace GraphicsOverhaulSelfTest
             // lamps and the snow's shells; w2d-1.2: as drawn from 10 m up a quarter of the layers' light past 11 m, with 1 % of
             // the air under the static map). The weather's clock stands still over each case's frames (its gusts move a
             // blizzard's light), and each case averages moments (a band's few near flakes are noisy): six for the check.
+            // Snow's flakes past 3 m are drawn wider on purpose (Precip.SnowFarGrow, the owner's "going further forward"): a
+            // smooth rise of their light with depth, the same in every box, so it can't make a seam. F2 judges the boxes'
+            // hand-over, so it runs without it (as physical light per metre).
+            IEnumerator F2()
             {
+                var growWas = PGet("SnowFarGrow");
+                Action growBack = () => PSet("SnowFarGrow", growWas);
+                _restore.Add(growBack);
+                PSet("SnowFarGrow", 1f);
                 var street = IslandSpots[1];
                 var bands = new[] { (2f, 5f), (5f, 8f), (8f, 11f), (11f, 14f), (14f, 18f), (18f, 24f), (24f, 32f), (32f, 44f) };
                 foreach (var up in new[] { 0f, 10f })
@@ -864,7 +872,10 @@ namespace GraphicsOverhaulSelfTest
                     back();
                     _restore.Remove(back);
                 }
+                growBack();
+                _restore.Remove(growBack);
             }
+            yield return Guard("wx-precip F2", F2(), 300f);
 
             // F1: from a camera moving at 25 m/s the drops keep their light. A shutter spreads a streak's light along its path
             // (camera-relative: slanted toward it and longer), it doesn't lose any, and a longer path leaves less of it over the
