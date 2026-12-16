@@ -82,15 +82,17 @@ namespace GraphicsOverhaulSelfTest
             var states = new Dictionary<string, bool>();
             try
             {
-                foreach (var (name, quality, own, soft, fixedRes) in new[]
+                foreach (var (name, quality, own, soft, fixedRes, taps) in new[]
                 {
-                    ("before (Unity's hard read, 1024)", "Ultra", false, false, 1024),
-                    ($"now at {ship}", ship, true, true, 0),
-                    ("now at Ultra", "Ultra", true, true, 0),
+                    ("before (Unity's hard read, 1024)", "Ultra", false, false, 1024, 0),
+                    ($"now at {ship}", ship, true, true, 0, 0),
+                    ($"now at {ship} with 4 taps", ship, true, true, 0, 4),
+                    ("now at Ultra", "Ultra", true, true, 0, 0),
                 })
                 {
                     q.SetSerializedValue(quality);
                     T.GetField("OwnRead").SetValue(_lkLamp, own); T.GetField("SoftOn").SetValue(_lkLamp, soft); T.GetField("FixedRes").SetValue(_lkLamp, fixedRes);
+                    T.GetField("FixedTaps").SetValue(_lkLamp, taps);
                     Time.timeScale = ts0; yield return Wait(1f); Time.timeScale = 0f;   // the shadow's fade in
                     LkFrame f = null;
                     yield return LkContrib(null, lights, r => f = r);
@@ -113,7 +115,7 @@ namespace GraphicsOverhaulSelfTest
                     var (r0, mx, n, orient) = LkEdgeSteps(term, f.W, f.H, (int)(sp.x * f.W / cam.pixelWidth), (int)(sp.y * f.H / cam.pixelHeight));
                     rms[name] = r0;
                     rows.Add($"{name}: {state}; the edge's steps RMS {r0:0.###} px, most {mx:0.##} px over {n} crossings ({orient})");
-                    LkStairsCrop(sf, (int)(sp.x * f.W / cam.pixelWidth), (int)(sp.y * f.H / cam.pixelHeight), $"lkstairs-{name.Split(' ')[0]}-{quality}");
+                    LkStairsCrop(sf, (int)(sp.x * f.W / cam.pixelWidth), (int)(sp.y * f.H / cam.pixelHeight), $"lkstairs-{name.Split(' ')[0]}-{quality}{(taps > 0 ? $"-{taps}taps" : "")}");
                 }
             }
             finally
@@ -122,6 +124,7 @@ namespace GraphicsOverhaulSelfTest
                 if (l) l.enabled = true;
                 T.GetField("LiveOn").SetValue(_lkLamp, true); T.GetField("CubeOn").SetValue(_lkLamp, true); T.GetField("Guard").SetValue(_lkLamp, true);
                 T.GetField("OwnRead").SetValue(_lkLamp, own0); T.GetField("SoftOn").SetValue(_lkLamp, soft0); T.GetField("FixedRes").SetValue(_lkLamp, fixed0);
+                T.GetField("FixedTaps").SetValue(_lkLamp, 0);
                 q.SetSerializedValue(ship);
                 Time.timeScale = ts0;
             }
