@@ -78,6 +78,7 @@ namespace GraphicsOverhaul
             public readonly List<Renderer> Shells = new List<Renderer>();   // of those, what encloses it
             public readonly HashSet<int> DrawnIds = new HashSet<int>();     // the renderers drawn (the self-test's)
             public readonly List<Renderer> Drawn = new List<Renderer>();     // and themselves: its live shadow's casters (CastBothSides)
+            public readonly HashSet<Material> Glass = new HashSet<Material>();   // the glass in its reach: no caster of its live shadow
             public readonly List<Held> Bodies = new List<Held>();   // the bodies in its reach when drawn: at rest (drawn) or moving (left out)
             public string Why;                                      // the last redraw's cause (the self-test's)
             public readonly HashSet<Rigidbody> Restless = new HashSet<Rigidbody>();   // moved again within 3 s of a redraw: left out for good
@@ -178,7 +179,8 @@ namespace GraphicsOverhaul
         }
         private readonly FieldIndex.Walk _walk = new FieldIndex.Walk();
         private struct Item { public Renderer R; public int Mask; public Prep P; }
-        private sealed class Prep { public MeshFilter Mf; public Mesh Mesh; public int[] Kind, Sub; }   // per material: -1 none, 0 plain, k cut by _cubeCut[k]
+        private sealed class Prep { public MeshFilter Mf; public Mesh Mesh; public int[] Kind, Sub; public Material[] Glass; }   // per material: -1 none, 0 plain, k cut by _cubeCut[k]; its glass
+        private readonly HashSet<Material> _glassTmp = new HashSet<Material>();   // the job's glass, the cube's at Finish
         private readonly List<Item> _items = new List<Item>();
         private readonly HashSet<int> _itemIds = new HashSet<int>();
         private readonly HashSet<Renderer> _movingR = new HashSet<Renderer>();
@@ -328,7 +330,7 @@ namespace GraphicsOverhaul
             cube.Stale = false;
             cube.Hide.Clear(); cube.Shells.Clear(); cube.Bodies.Clear();
             cube.Skinned = 0;
-            _items.Clear(); _itemIds.Clear(); _movingR.Clear(); _bodies.Clear();
+            _items.Clear(); _itemIds.Clear(); _movingR.Clear(); _bodies.Clear(); _glassTmp.Clear();
             if (_charMask == -1)
             {
                 _charMask = 0;
@@ -479,6 +481,7 @@ namespace GraphicsOverhaul
             int mask = FaceMask(b, p);
             if (mask == 0) return;
             var pr = PrepOf(r);
+            foreach (var g in pr.Glass) _glassTmp.Add(g);
             bool any = false;
             foreach (int k in pr.Kind) if (k >= 0) { any = true; break; }
             if (!any) return;
@@ -526,7 +529,7 @@ namespace GraphicsOverhaul
             if (!pr.Mf) pr.Mf = r.GetComponent<MeshFilter>();
             var mesh = pr.Mf ? pr.Mf.sharedMesh : null;
             pr.Mesh = mesh;
-            if (!mesh) { pr.Kind = pr.Sub = Array.Empty<int>(); return pr; }
+            if (!mesh) { pr.Kind = pr.Sub = Array.Empty<int>(); pr.Glass = Array.Empty<Material>(); return pr; }
             r.GetSharedMaterials(_matTmp);
             bool batched = r.isPartOfStaticBatch;
             int subs = batched ? Math.Min(_matTmp.Count, mesh.subMeshCount) : _matTmp.Count, last = Math.Max(0, mesh.subMeshCount - 1);
@@ -537,6 +540,10 @@ namespace GraphicsOverhaul
                 pr.Kind[s] = CubeKind(_matTmp[s]);
                 pr.Sub[s] = batched ? s : Math.Min(s, last);
             }
+            int glass = 0;
+            for (int s = 0; s < subs; s++) if (_matTmp[s] && _matTmp[s].renderQueue >= 2500) glass++;
+            pr.Glass = glass == 0 ? Array.Empty<Material>() : new Material[glass];
+            for (int s = 0, g = 0; s < subs; s++) if (_matTmp[s] && _matTmp[s].renderQueue >= 2500) pr.Glass[g++] = _matTmp[s];
             return pr;
         }
 
@@ -598,6 +605,8 @@ namespace GraphicsOverhaul
             c.Drawn.Clear();
             foreach (var it in _items)
                 if (it.R && c.DrawnIds.Add(it.R.GetInstanceID())) c.Drawn.Add(it.R);
+            c.Glass.Clear();
+            c.Glass.UnionWith(_glassTmp);
             c.Ready = true;
             c.DrawnAt = Time.unscaledTime;
             _job.L.cookie = c.Rt;

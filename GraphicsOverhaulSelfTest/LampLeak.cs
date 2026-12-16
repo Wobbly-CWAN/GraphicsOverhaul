@@ -1638,29 +1638,29 @@ namespace GraphicsOverhaulSelfTest
                 yield return Wait(1f);
                 Info($"lamp-leak cheaper {v.Name} at {ship} (leak {diff.Leak}): {string.Join("; ", rowsC)}");
             }
-            // The glass: Unity's casters draw it into the mod's live shadows (its static cubes and the reference leave the
-            // transparent queue out), so a live-shadowed lamp's window light would be missing. The mod's frame with the glass's
-            // caster pass off too: what that leaks and darkens against the shipping frame.
-            if (_lkRefGlass.Count > 0)
+            // Glass casts nothing into the live shadows (LampShadows.GlassOff), as into the static cubes and the reference; the
+            // same frame with Unity's casting (the glass in): what that darkens (a lamp's window light on the ground outside).
             {
-                var off = new List<Material>();
+                var T = _lkLamp.GetType();
+                int kept = (int)T.GetProperty("LastGlassOff").GetValue(_lkLamp);
                 LkFrame fg = null;
                 try
                 {
-                    foreach (var m in _lkRefGlass) if (m && m.GetShaderPassEnabled("ShadowCaster")) { m.SetShaderPassEnabled("ShadowCaster", false); off.Add(m); }
+                    T.GetField("GlassOff").SetValue(_lkLamp, false);
                     yield return Frames(3);
                     yield return LkContrib(null, lights, r => fg = r);
                 }
-                finally { foreach (var m in off) if (m) m.SetShaderPassEnabled("ShadowCaster", true); }
+                finally { T.GetField("GlassOff").SetValue(_lkLamp, true); }
                 yield return Frames(3);
                 if (fg != null)
                 {
                     var dg = LkCompare(fg.C, rf.C, w, h);
                     var kg = LkCompare(rf.C, fg.C, w, h);
                     var k0 = LkCompare(rf.C, real.C, w, h);
-                    Info($"lamp-leak glass {v.Name} at {ship}: {off.Count} of {_lkRefGlass.Count} glass materials cast; with them off: leak {dg.Leak} ({dg.Strict} strict), " +
+                    Info($"lamp-leak glass {v.Name} at {ship}: {kept} glass materials kept from casting; with Unity's casting (the glass in): leak {dg.Leak} ({dg.Strict} strict), " +
                          $"darker {dg.Missing} ({kg.Leak} in patches); as shipped: leak {diff.Leak} ({diff.Strict} strict), darker {diff.Missing} ({k0.Leak} in patches)");
-                    if (kg.Leak >= 50) LkCrops($"{tag}-noglass-darker", fg, rf, kg, 2);
+                    if (kg.Leak >= 50) LkCrops($"{tag}-glassin-darker", fg, rf, kg, 2);
+                    if (k0.Leak >= 50) LkCrops($"{tag}-{ship}-darker", real, rf, k0, 2);
                 }
             }
             // A view that fails: its leak with the static cubes twice the size (3 MB a cube, not 0.75), so what's left of it at

@@ -100,6 +100,13 @@ namespace GraphicsOverhaul
             return res;
         }
         public bool TwoSided = true, ForceCasters = false;
+        // Glass (the transparent queue) casts nothing into the live shadows while the camera draws (its caster pass off, put back
+        // after), as it casts nothing into the static cubes: Unity's casters take it, so a lamp's window light went dark on
+        // the ground outside once its light was shadowed live, and the read skip carried that to the static cubes' lights too.
+        // The glass is a material's, so for this camera the sun's shadows pass it as well, as they would.
+        public bool GlassOff = true;
+        private readonly List<Material> _passOff = new List<Material>();
+        public int LastGlassOff { get; private set; }   // the self-test's: glass materials kept from casting on the last camera
         public bool LiveOn = true;   // the self-test's switch: off, no live shadows (the static cubes and the guard only)
         public float CasterMinSize = 1.5f;
         /// <summary>The guard (DeferredShading.shader): every point light physical, the height map keeping an indoor light's
@@ -112,7 +119,7 @@ namespace GraphicsOverhaul
         private static readonly int IdLampHeight = Shader.PropertyToID("_GOLampHeight"), IdLampMap = Shader.PropertyToID("_GOLampMap"),
             IdLampTexel = Shader.PropertyToID("_GOLampMapTexel");
         private readonly List<(Renderer R, ShadowCastingMode Was)> _castSaved = new List<(Renderer, ShadowCastingMode)>();
-        private readonly Dictionary<Camera, (int Key, List<Renderer> Near)> _nearCasters = new Dictionary<Camera, (int, List<Renderer>)>();
+        private readonly Dictionary<Camera, (int Key, List<Renderer> Near, HashSet<Material> Glass)> _nearCasters = new Dictionary<Camera, (int, List<Renderer>, HashSet<Material>)>();
         private readonly List<Vector3> _lightsTmp = new List<Vector3>();
         private readonly HashSet<int> _nearSet = new HashSet<int>();
         /// <summary>The self-test's: meshes in the shadowed lights' reach on the last camera, by what they cast (On, Off, TwoSided,
@@ -265,7 +272,7 @@ namespace GraphicsOverhaul
         {
             for (int i = 0; i < 4; i++) LastCasterModes[i] = 0;
             LastTwoSided = 0;
-            if (!TwoSided && !ForceCasters) return;
+            if (!TwoSided && !ForceCasters && !GlassOff) return;
             int key = 17;
             foreach (var kv in fades)
                 if (kv.Key && kv.Value > 0f)
@@ -278,11 +285,14 @@ namespace GraphicsOverhaul
                 _lightsTmp.Clear();
                 foreach (var kv in fades) if (kv.Key && kv.Value > 0f) _lightsTmp.Add(kv.Key.transform.position);
                 var near = nc.Near ?? new List<Renderer>();
+                var glass = nc.Glass ?? new HashSet<Material>();
                 near.Clear();
+                glass.Clear();
                 _nearSet.Clear();
                 foreach (var kv in fades)
                 {
                     if (!kv.Key || kv.Value <= 0f || !_cubes.TryGetValue(kv.Key, out var cb) || !cb.Ready) continue;
+                    glass.UnionWith(cb.Glass);
                     foreach (var r in cb.Drawn)
                     {
                         if (!r || !_nearSet.Add(r.GetInstanceID())) continue;
@@ -292,8 +302,13 @@ namespace GraphicsOverhaul
                         if (!own) near.Add(r);
                     }
                 }
-                _nearCasters[cam] = nc = (key, near);
+                _nearCasters[cam] = nc = (key, near, glass);
             }
+            if (GlassOff)
+                foreach (var m in nc.Glass)
+                    if (m && m.GetShaderPassEnabled("ShadowCaster")) { m.SetShaderPassEnabled("ShadowCaster", false); _passOff.Add(m); }
+            LastGlassOff = _passOff.Count;
+            if (!TwoSided && !ForceCasters) return;
             foreach (var r in nc.Near)
             {
                 if (!r) continue;
@@ -329,6 +344,8 @@ namespace GraphicsOverhaul
             _saved.Clear();
             for (int i = _castSaved.Count - 1; i >= 0; i--) if (_castSaved[i].R) _castSaved[i].R.shadowCastingMode = _castSaved[i].Was;
             _castSaved.Clear();
+            foreach (var m in _passOff) if (m) m.SetShaderPassEnabled("ShadowCaster", true);
+            _passOff.Clear();
             Shader.SetGlobalVector(IdLampShadow, Vector4.zero);
             Shader.SetGlobalVector(IdLampCube, Vector4.zero);
         }
