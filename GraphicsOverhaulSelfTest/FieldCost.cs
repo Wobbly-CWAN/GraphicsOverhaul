@@ -119,6 +119,9 @@ namespace GraphicsOverhaulSelfTest
             _light1d = ModField("_lighting");
             _occF = ModField("_occ");
             var lampSh = ModField("_lampShadows");
+            var skyVis = ModField("_skyVis");
+            var fineF = skyVis?.GetType().GetField("Fine");
+            object fineWas = fineF?.GetValue(skyVis);
             var lightOn = ModConfig("Lighting", "Enabled");
             var snowOn = ModConfig("Weather", "FreshSnow");
             var wetOn = ModConfig("Weather", "Wetness");
@@ -133,6 +136,7 @@ namespace GraphicsOverhaulSelfTest
             {
                 OccSet("ForceKeep", false);
                 OccSet("ProbeSync", false);
+                if (fineF != null) fineF.SetValue(skyVis, fineWas);
                 guardF.SetValue(lampSh, guardWas);
                 snowOn.SetSerializedValue(snowWas); wetOn.SetSerializedValue(wetWas);
                 LightSet("Physical", false); LightSet("Linear", false); lightOn.SetSerializedValue(lightWas); Force(clouds, null);
@@ -167,9 +171,10 @@ namespace GraphicsOverhaulSelfTest
                       at >= 0 ? rep.Substring(at + 2) : rep);
             }
 
-            // (a) The coarse tiles alone: the weather's readers and the lamp guard off, so only the GI asks (a drying ground
-            // stops asking once the wetness is off).
+            // (a) The coarse tiles alone: the weather's readers, the lamp guard and the sky visibility's fine tops near the camera
+            // (the window light's walls, G1) off, so only the GI asks (a drying ground stops asking once the wetness is off).
             snowOn.SetSerializedValue("false"); wetOn.SetSerializedValue("false");
+            if (fineF != null) fineF.SetValue(skyVis, false);
             guardF.SetValue(lampSh, false);
             yield return WaitFor(() => FcCall("ModeOf", cam) == "coarse", 30f);
             yield return FcSettle(cam);
@@ -183,6 +188,7 @@ namespace GraphicsOverhaulSelfTest
 
             // (b) The whole field, still, once it has filled: some fine tiles are redrawn for their age (8 s, as the refresh
             // bucket lets them).
+            if (fineF != null) fineF.SetValue(skyVis, fineWas);
             OccSet("ForceKeep", true);
             yield return FcSettle(cam);
             yield return Wait(1f);

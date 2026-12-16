@@ -71,6 +71,9 @@ namespace GraphicsOverhaul
         /// <summary>Draws in a frame's buffer, at most: its run varies by the renderers (0.8 to 17 us a draw on 1.2, fieldcost-e),
         /// and a run past its estimate made the frames over 1.2 ms.</summary>
         public int MaxDrawsPerFrame = 160;
+        /// <summary>Slices in a frame's buffer, at most: each sets its tile's targets, and flying made 19 in a frame and a 1.5 ms
+        /// run (fieldcost-sync: the empty run before it took 0.01 ms, so it's the slices' own work, not a sync).</summary>
+        public int MaxSlicesPerFrame = 4;
         // The self-test's: an empty buffer run just before the frame's, timed apart (field-cost: the run's worst frames, 1.6 to
         // 2 ms against 0.08 mean, came with few draws and no new meshes; if the empty one takes the spikes, they're the render
         // thread's sync landing there, not the field's work).
@@ -1149,7 +1152,7 @@ namespace GraphicsOverhaul
                 coarseFirst = j.Key.Layer == 0;
                 // At most MaxTilesPerFrame tiles finished in a frame: each switches render targets three times, and five in a
                 // frame made a 1.2 ms run (fieldcost-d).
-                if (LastTiles >= MaxTilesPerFrame || _frameDraws >= MaxDrawsPerFrame) break;
+                if (LastTiles >= MaxTilesPerFrame || _frameDraws >= MaxDrawsPerFrame || LastPieces >= MaxSlicesPerFrame) break;
                 if (_job[j.Key.Layer] == null) Review(j.Key.Layer, now, mask);   // done: the next tile for that layer
                 else if (_job[j.Key.Layer] == j && _watch.Elapsed.TotalMilliseconds + 0.02 >= stop) break;   // the budget's spent
             }
