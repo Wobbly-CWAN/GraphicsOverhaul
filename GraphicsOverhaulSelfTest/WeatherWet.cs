@@ -76,10 +76,16 @@ namespace GraphicsOverhaulSelfTest
             float bestRow = -1f;
             yield return FindRow0(wet, Cam, r => bestRow = r);
 
-            // (2) Forced 1 against 0: the pass runs, the open ground darkens.
+            // (2) Forced 1 against 0: the pass runs, the open ground darkens. Where snow lies (1.2's island) the fresh snow's
+            // pass owns the snowy pixels and the wetness leaves them alone by design (run wxwet-w3-1.2: 3.9% of the pixels
+            // changed, the mean 0.401 to 0.395), so the fresh snow is off for this check.
             float dryMean = 0f, wetMean = 0f, changed = 0f;
+            var snowOn = winter ? ModConfig("Weather", "FreshSnow") : null;
+            string snowWas = snowOn?.GetSerializedValue();
+            if (snowOn != null) { snowOn.SetSerializedValue("false"); _restore.Add(() => snowOn.SetSerializedValue(snowWas)); yield return Wait(0.5f); }
             yield return WetPair(f => { dryMean = f.Dry; wetMean = f.Wet; changed = f.Changed; }, Forced);
-            Info($"wx-wet village: lower third mean {dryMean:0.###} dry, {wetMean:0.###} wet; {changed:P1} of the pixels change; running {Running()}");
+            if (snowOn != null) { snowOn.SetSerializedValue(snowWas); yield return Wait(0.5f); }
+            Info($"wx-wet village: lower third mean {dryMean:0.###} dry, {wetMean:0.###} wet; {changed:P1} of the pixels change; running {Running()}{(snowOn != null ? " (fresh snow off for it)" : "")}");
             Check("wx-wet: forced wet, the pass runs", Running());
             Check("wx-wet: the open ground darkens (the lower third's mean down 5% or more)", dryMean > 0f && wetMean < 0.95f * dryMean, $"{dryMean:0.###} to {wetMean:0.###}");
             Forced(0f); yield return Wait(0.3f); yield return Shot("wxw-noon-dry");
