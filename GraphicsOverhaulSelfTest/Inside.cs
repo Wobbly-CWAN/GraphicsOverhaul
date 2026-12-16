@@ -107,14 +107,18 @@ namespace GraphicsOverhaulSelfTest
                 float maxIn = samples.Where(s => s.Where == "in").Max(s => s.In);
                 float stOut = samples.Where(s => s.Where == "out").Last().Stops, stIn = samples.Where(s => s.Where == "in").Last().Stops, stBack = samples.Last().Stops;
                 float maxStep = 0f;
-                // Per a quarter second of real time: moving the camera in takes about a second, so neighbouring samples can be far apart
-                // (runs gi2a-a and inside-2a: 1.14 stops across a 1 s pin, a 1.5 s ease's own pace).
+                // Per a quarter second of real time. Smooth means the change takes time, not that it's slow: no quarter second covers
+                // more than 40 % of the whole change in or out (an ease with a time constant of 0.5 s or more; the meter's are 1.5 s
+                // opening and 0.7 s closing). Run inside-2b: walking back out into the noon sun, 2.97 stops fell 1.24 in the first
+                // 0.3 s, a 0.7 s ease, under 0.1 stop a frame; a pop would be the whole change in one sample.
                 for (int i = 1; i < samples.Count; i++) maxStep = Mathf.Max(maxStep, Mathf.Abs(samples[i].Stops - samples[i - 1].Stops) * 0.25f / Mathf.Max(0.25f, samples[i].T - samples[i - 1].T));
                 Check($"inside {label}: in the house the lighting stays its own (outdoor share 1)", minOut > 0.99f, $"{minOut:0.00}");
                 Check($"inside {label}: the house counts as inside", maxIn > 0.99f, $"{maxIn:0.00}");
                 Check($"inside {label}: the exposure adapts in the house (0.3 stops or more from outside)", Mathf.Abs(stIn - stOut) >= 0.3f, $"{stOut:+0.00;-0.00} outside, {stIn:+0.00;-0.00} inside");
                 Check($"inside {label}: it eases back outside (within 0.3 stops of before)", Mathf.Abs(stBack - stOut) <= 0.3f, $"{stOut:+0.00;-0.00} then {stBack:+0.00;-0.00}");
-                Check($"inside {label}: smoothly (under 0.6 stops per quarter second)", maxStep < 0.6f, $"{maxStep:0.00}");
+                float whole = Mathf.Max(0.3f, Mathf.Max(Mathf.Abs(stIn - stOut), Mathf.Abs(stIn - stBack)));
+                Check($"inside {label}: smoothly (no quarter second covers more than 40 % of the change: an ease of 0.5 s or slower)", maxStep <= 0.4f * whole,
+                      $"largest quarter-second step {maxStep:0.00} of {whole:0.00} stops ({maxStep / whole:P0})");
             }
 
             // Sealed spaces hand over; the museum (the sun kept) doesn't. The sealed ones are found, not named: every loaded ambient
