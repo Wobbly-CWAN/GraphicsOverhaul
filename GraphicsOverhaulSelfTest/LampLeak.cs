@@ -1031,8 +1031,8 @@ namespace GraphicsOverhaulSelfTest
                 T.GetMethod("FreeAllCubes").Invoke(_lkLamp, null);
                 T.GetMethod("ResetCubeCosts").Invoke(_lkLamp, null);
                 var RT = _lkReach.GetType();
-                double find0 = (double)RT.GetProperty("FindMsTotal").GetValue(_lkReach);
-                int findN0 = (int)RT.GetProperty("FindFrames").GetValue(_lkReach);
+                double find0 = (double)RT.GetProperty("FindMsTotal").GetValue(_lkReach), hook0 = (double)RT.GetProperty("HookMsTotal").GetValue(_lkReach);
+                int findN0 = (int)RT.GetProperty("FindFrames").GetValue(_lkReach), hookN0 = (int)RT.GetProperty("HookRuns").GetValue(_lkReach);
                 float secs = Vector3.Distance(leg.A, leg.B) / leg.Speed;
                 var ms = new List<double>();
                 var dts = new List<float>();
@@ -1065,8 +1065,11 @@ namespace GraphicsOverhaulSelfTest
                               $"at the end, cubes on {have} of the {want} point lights within {radius:0} m";
                 int findN = (int)RT.GetProperty("FindFrames").GetValue(_lkReach) - findN0;
                 double findMs = (double)RT.GetProperty("FindMsTotal").GetValue(_lkReach) - find0;
+                int hookN = (int)RT.GetProperty("HookRuns").GetValue(_lkReach) - hookN0;
+                double hookMs = (double)RT.GetProperty("HookMsTotal").GetValue(_lkReach) - hook0;
                 Info($"lamp-leak flight, {leg.Name}: {text}; the light reach's finding of lights (LightReach.cs List and Scan) {(findN > 0 ? findMs / findN : 0):0.000} ms a frame on average " +
-                     $"over {findN} frames, {RT.GetProperty("FindMsMax").GetValue(_lkReach):0.000} at most since the start");
+                     $"over {findN} frames, {RT.GetProperty("FindMsMax").GetValue(_lkReach):0.000} at most since the start; its camera hooks in all {(hookN > 0 ? hookMs / hookN : 0):0.000} ms a render " +
+                     $"on average, {RT.GetProperty("HookMsMax").GetValue(_lkReach):0.000} at most since the start, {RT.GetProperty("Listed").GetValue(_lkReach)} lights listed");
                 Check($"lamp-leak flight, {leg.Name}: the static cubes' main-thread time a frame drawing, mean under {LkFlightMean} ms and 99th percentile under {LkFlightP99} ms",
                       ms.Count > 0 && mean < LkFlightMean && p99 < LkFlightP99, text);
             }

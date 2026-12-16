@@ -53,7 +53,13 @@ namespace GraphicsOverhaul
         public double FindMsTotal { get; private set; }
         public double FindMsMax { get; private set; }
         public int FindFrames { get; private set; }
-        private readonly System.Diagnostics.Stopwatch _findWatch = new System.Diagnostics.Stopwatch();
+        /// <summary>The self-test's: the main thread's time in the camera hooks, summed (ms), the hooks run, and the lights listed.</summary>
+        public double HookMsTotal { get; private set; }
+        public double HookMsMax { get; private set; }
+        public int HookRuns { get; private set; }
+        public int Listed => _lights.Count;
+        private readonly System.Diagnostics.Stopwatch _findWatch = new System.Diagnostics.Stopwatch(), _hookWatch = new System.Diagnostics.Stopwatch();
+        private double _hookMs;
         /// <summary>The point and spot lights found in the scene, inactive ones too (check isActiveAndEnabled before use).</summary>
         public IReadOnlyList<Light> Lights => _lights;
 
@@ -122,6 +128,13 @@ namespace GraphicsOverhaul
 
         private void Before(ModCamera c)
         {
+            _hookWatch.Restart();
+            try { BeforeTimed(c); }
+            finally { _hookMs = _hookWatch.Elapsed.TotalMilliseconds; }
+        }
+
+        private void BeforeTimed(ModCamera c)
+        {
             var cam = c.Camera;
             LastCount = 0;
             bool on = cam && _lighting.LinearOn(cam) && (SpotReach > 1.001f || PointReach > 1.001f);
@@ -171,11 +184,15 @@ namespace GraphicsOverhaul
 
         private void After(ModCamera c)
         {
+            _hookWatch.Restart();
             for (int i = _saved.Count - 1; i >= 0; i--) if (_saved[i].L) _saved[i].L.range = _saved[i].Range;
             _saved.Clear();
             for (int i = _savedI.Count - 1; i >= 0; i--) if (_savedI[i].L) _savedI[i].L.intensity = _savedI[i].Intensity;
             _savedI.Clear();
             Shader.SetGlobalVector(IdReach, new Vector4(1, 1, 0, 0));
+            double ms = _hookMs + _hookWatch.Elapsed.TotalMilliseconds;
+            HookMsTotal += ms; HookRuns++;
+            if (ms > HookMsMax) HookMsMax = ms;
         }
 
         public void Dispose()
