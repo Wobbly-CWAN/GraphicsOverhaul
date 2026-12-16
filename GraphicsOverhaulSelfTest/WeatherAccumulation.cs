@@ -146,12 +146,18 @@ namespace GraphicsOverhaulSelfTest
             return near;
         }
 
-        private static float AccGround(Vector3 p)
+        // The highest static surface under a point (from 3 m over it; a body's own colliders and anything moving left out):
+        // what the field sees as the top there, so a car on a deck reads the deck.
+        private static float AccGround(Vector3 p, Rigidbody skip = null)
         {
             var hits = Physics.RaycastAll(p + Vector3.up * 3f, Vector3.down, 10f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore);
             float best = float.NaN;
             foreach (var h in hits)
-                if ((!h.rigidbody || h.rigidbody.isKinematic && h.rigidbody.gameObject.layer != LayerMask.NameToLayer("Player")) && (float.IsNaN(best) || h.point.y < best)) best = h.point.y;
+            {
+                if (h.rigidbody && (h.rigidbody == skip || !h.rigidbody.isKinematic || h.rigidbody.gameObject.layer == LayerMask.NameToLayer("Player"))) continue;
+                if (skip && h.collider.transform.IsChildOf(skip.transform)) continue;
+                if (float.IsNaN(best) || h.point.y > best) best = h.point.y;
+            }
             return best;
         }
 
@@ -164,7 +170,7 @@ namespace GraphicsOverhaulSelfTest
             var car = AccBody(spot.Look, 30f);
             if (!car) { Skip("wx-acc F5 parked: a body near the village's view", "none within 30 m"); yield break; }
             var start = car.position;
-            float h = AccGround(start);
+            float h = AccGround(start, car);
             string kind = AccKind(start);
             int ch = kind == "Snow" ? 1 : 0;
             string unit = ch == 1 ? "snow" : "water";
@@ -273,6 +279,10 @@ namespace GraphicsOverhaulSelfTest
             AccReset(0f, 0f, 0f);
             yield return Wait(2f);
             yield return AccRain(120f);
+            float off = Vector2.Distance(new Vector2(car.position.x, car.position.z), new Vector2(low.x, low.z));
+            int parked = AccGet<int>("Parked");
+            Check("wx-acc F5 underpass: the car is under the deck and counts as parked", off < 1.5f && car.position.y < deck.y && parked > 0,
+                $"{off:0.0} m from the spot, its height {car.position.y:0.0} under the deck's {deck.y:0.0}; parked bodies sent {parked}");
             var m = AccMap(deck);
             var over = AccMean(m, deck, 0f, 0.6f, ch, deck.y); var round = AccMean(m, deck, 2f, 4f, ch, deck.y);
             Info($"wx-acc F5 underpass ({where}): deck at {deck} over {low.y:0.0}, {car.name} parked under it; the deck over the car {over.Mean:0.000} mm, round it {round.Mean:0.000} mm");
@@ -334,7 +344,6 @@ namespace GraphicsOverhaulSelfTest
                     if (AccKind(jungle.Look + d * r) == "Snow") { edge = jungle.Look + d * (r - 2.5f); dir = d; found = true; break; }
             }
             if (!found) { Skip("wx-acc F19: the jungle's edge", "no snow within 250 m of the jungle spot"); yield break; }
-            float g = AccGround(edge + Vector3.up * 50f);
             yield return MoveTo(edge + Vector3.up * 2f);
             yield return Pin(edge + new Vector3(0f, 25f, 0f) - dir * 20f, edge);
             AccReset(0f, 0f, 0f);
@@ -357,7 +366,7 @@ namespace GraphicsOverhaulSelfTest
                  string.Join(" ", prof.Where(x => ((int)x.T) % 5 == 0).Select(x => $"{x.T:0}:{x.Snow:0.0}/{x.Water:0.00}")));
             yield return Shot("wxacc-edge");
             Check("wx-acc F19: rain turns to snow over 15 m or more on the ground", !float.IsNaN(t10) && !float.IsNaN(t90) && t90 - t10 >= 15f, $"{t90 - t10:0} m");
-            Check("wx-acc F17: no snow builds deep in the jungle (2% of the deepest or less)", inside >= 0f && inside <= 0.02f * top, $"{inside:0.00} of {top:0.0} mm");
+            Check("wx-acc F17: no snow builds deep in the jungle (2% of the deepest or less, the deepest over 2 mm)", top > 2f && inside >= 0f && inside <= 0.02f * top, $"{inside:0.00} of {top:0.0} mm");
         }
 
         // A road (General, sealed) next to dirt or grass (porous), both flat and open, a few metres apart, near a point.
@@ -464,6 +473,8 @@ namespace GraphicsOverhaulSelfTest
             Check("wx-acc porosity: both points are in view", rd.Smooth >= 0f && sd.Smooth >= 0f);
             Check("wx-acc porosity: wet from the same rain, the road's smoothness is clearly above the dirt's (by 0.15 or more)",
                 rw.Smooth - sw.Smooth >= 0.15f, $"road {rw.Smooth:0.00}, soil {sw.Smooth:0.00}");
+            Check("wx-acc porosity: the rain raises the road's smoothness more than the dirt's (by 0.1 or more)",
+                (rw.Smooth - rd.Smooth) - (sw.Smooth - sd.Smooth) >= 0.1f, $"road +{rw.Smooth - rd.Smooth:0.00}, soil +{sw.Smooth - sd.Smooth:0.00}");
             Check("wx-acc porosity: the dirt darkens at least as much as the road", sRatio > 0f && rRatio > 0f && sRatio <= rRatio + 0.02f, $"soil x{sRatio:0.00}, road x{rRatio:0.00}");
         }
 

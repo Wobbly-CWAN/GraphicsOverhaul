@@ -250,7 +250,6 @@ namespace GraphicsOverhaul
             int n = 0;
             Array.Clear(_valid, 0, _valid.Length);
             Array.Clear(_fresh, 0, _fresh.Length);
-            float flowDt = Mathf.Min(dt, FlowDtMax);
             for (int i = 0; i < Slots && n < MaxStep; i++)
             {
                 var st = _slots[i];
@@ -274,9 +273,12 @@ namespace GraphicsOverhaul
                 }
                 if (wantedAt != now) continue;   // not wanted this frame: kept, not stepped
                 bool seed = restart || clock - st.SteppedMs > ReseedAfter * 1000.0;
+                // A slot back after a gap shorter than ReseedAfter steps over the whole gap (else it'd show as a square
+                // drier or wetter than its neighbours); the flow's time stays capped.
+                float sdt = seed ? 0f : (float)Math.Min((clock - st.SteppedMs) / 1000.0, ReseedAfter);
                 st.SteppedMs = clock;
                 _slotData[2 * n] = new Vector4(i % OcclusionFeature.AtlasTiles, i / OcclusionFeature.AtlasTiles, x, z);
-                _slotData[2 * n + 1] = new Vector4(seed ? 1f : 0f, dt, flowDt, 0f);
+                _slotData[2 * n + 1] = new Vector4(seed ? 1f : 0f, sdt, Mathf.Min(sdt, FlowDtMax), 0f);
                 _valid[i] = seed ? 0f : 1f;
                 _fresh[i] = 1f;
                 n++;
@@ -360,9 +362,12 @@ namespace GraphicsOverhaul
                     until = m.MovingUntil;
                     if ((pos - m.Pos).magnitude / dt > MoverSpeed || Quaternion.Angle(rot, m.Rot) / dt > 10f) until = now + MovingHold;
                 }
-                else until = now + MovingHold;   // just seen: moving until it proves parked
+                // Just seen (a load or a join mid-rain seeds that same frame): parked unless its velocity says it moves, so a car
+                // parked before the rain gets its dry patch.
+                else if (!rb.isKinematic && rb.velocity.magnitude > MoverSpeed) until = now + MovingHold;
                 _motion[rb] = (pos, rot, until);
                 if (now < until || nb >= MaxBodies) continue;
+                if (Mathf.Abs(box.determinant) < 1e-6f) continue;   // a flat box (a quad's) has no inverse: Unity's is all zeros, covering everything
                 var inv = box.inverse;
                 Vector3 lo = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue), hi = -lo;
                 for (int c = 0; c < 8; c++)

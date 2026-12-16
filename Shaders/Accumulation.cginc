@@ -64,7 +64,7 @@ GOAccLook GO_AccLook(float3 w)
     float standing = max(0, s.r - s.a * _GOAccSoil.x);   // what the surface hasn't absorbed
     o.fill = saturate((standing - _GOAccLook.y) / max(1e-3, _GOAccLook.z - _GOAccLook.y)) * o.onTop;
     o.snow = saturate(S / _GOAccLook.w);
-    o.por = por * o.onTop;
+    o.por = float2(por.x, por.y * o.onTop);   // off the top only less sure, the value itself kept
     return o;
 }
 
