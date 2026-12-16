@@ -13,6 +13,8 @@
 // moving ones again apart). Drops stop on car roofs; the surface passes leave a moving body's own pixels alone; a car driving
 // through leaves the ground under it as it was.
 // The readers: Shaders/Occlusion.cginc in the shaders (globals bound per camera before it renders), MapOf and HeightOf here.
+// The GI's sky visibility (SkyVisibility.cs) keeps only the coarse tiles round a camera (KeepCoarse) and computes its own
+// product from each coarse tile as it's drawn (CoarseTileDrawn, CoarseSlot); the readers above stay off for such a camera.
 
 using System;
 using System.Collections.Generic;
@@ -68,6 +70,30 @@ namespace GraphicsOverhaul
         /// <summary>Who needs a camera's field kept current (the drops while something falls, the wetness while it dries, the
         /// snow while it lies, the lamp guard); any of them asking is enough.</summary>
         public readonly List<Func<Camera, bool>> KeepMaps = new List<Func<Camera, bool>>();
+        /// <summary>Who needs only the coarse tiles round a camera (the GI's sky visibility): they're drawn and refreshed as for
+        /// the others, with no fine tiles and no dynamic layer, and the readers stay off for that camera unless KeepMaps keeps it.</summary>
+        public readonly List<Func<Camera, bool>> KeepCoarse = new List<Func<Camera, bool>>();
+        /// <summary>After a coarse tile (tile x, z) is drawn into its slot, outside any camera's render; the flag is set when the
+        /// tile is new to its slot or a load marked it, clear for the age refresh (likely the same as before).</summary>
+        public event Action<int, int, bool> CoarseTileDrawn;
+
+        /// <summary>The atlas (R the top + 20000, 0 nothing drawn), for products computed from it.</summary>
+        internal RenderTexture Atlas => _atlas;
+
+        /// <summary>Where a drawn coarse tile sits in the atlas (its slot's column and row).</summary>
+        internal bool CoarseSlot(int x, int z, out int sx, out int sy)
+        {
+            sx = sy = -1;
+            if (!_where.TryGetValue(new Key { Layer = 1, X = x, Z = z }, out int si)) return false;
+            sx = si % AtlasTiles; sy = si / AtlasTiles;
+            return true;
+        }
+
+        /// <summary>The self-test's: every drawn coarse tile is due for a redraw now (one at a time, every CoarseEvery).</summary>
+        public void RedrawCoarse()
+        {
+            foreach (var s in _slots) if (s.Used && s.Key.Layer == 1) s.DrawnAt = -1e6f;
+        }
 
         /// <summary>What falls at a point (the plugin sets it to the weather state's rule): the shaders' GO_Kind, per camera
         /// until W1b records it per texel.</summary>
@@ -110,6 +136,7 @@ namespace GraphicsOverhaul
         private sealed class View
         {
             public bool Kept;
+            public bool CoarseOnly;   // kept for the coarse tiles alone (KeepCoarse)
             public RenderTexture Dyn;
             public Vector4 DynBox;
             public bool DynReady;
@@ -178,7 +205,7 @@ namespace GraphicsOverhaul
         }
 
         private bool On(Camera c) =>
-            !_failed && c && _atlas && _views.TryGetValue(c, out var v) && v.Kept && Has(Fine(c.transform.position));
+            !_failed && c && _atlas && _views.TryGetValue(c, out var v) && v.Kept && !v.CoarseOnly && Has(Fine(c.transform.position));
 
         private Key Fine(Vector3 p) => new Key { Layer = 0, X = Mathf.FloorToInt(p.x / FineTile), Z = Mathf.FloorToInt(p.z / FineTile) };
         private bool Has(Key k) => _where.ContainsKey(k);
@@ -448,11 +475,13 @@ namespace GraphicsOverhaul
             {
                 var cam = mc.Camera;
                 if (!cam) continue;
-                bool keep = ForceKeep;
+                bool keep = ForceKeep, coarse = false;
                 if (!keep) foreach (var k in KeepMaps) if (k(cam)) { keep = true; break; }
-                if (!_views.TryGetValue(cam, out var v)) { if (!keep) continue; _views[cam] = v = new View(); }
-                v.Kept = keep;
-                if (!keep) continue;
+                if (!keep) foreach (var k in KeepCoarse) if (k(cam)) { coarse = true; break; }
+                if (!_views.TryGetValue(cam, out var v)) { if (!keep && !coarse) continue; _views[cam] = v = new View(); }
+                v.Kept = keep || coarse;
+                v.CoarseOnly = !keep && coarse;
+                if (!v.Kept) continue;
                 any = true;
                 mask |= cam.cullingMask;
             }
@@ -466,7 +495,7 @@ namespace GraphicsOverhaul
                 Want(now);
                 DrawTiles(now, mask);
                 if (_indexDirty) { _index.SetPixels(_indexPx); _index.Apply(false); _indexDirty = false; }
-                foreach (var kv in _views) if (kv.Value.Kept && kv.Key) DrawDynamic(kv.Key, kv.Value, now);
+                foreach (var kv in _views) if (kv.Value.Kept && !kv.Value.CoarseOnly && kv.Key) DrawDynamic(kv.Key, kv.Value, now);
                 LastUpdateMs = _watch.Elapsed.TotalMilliseconds;
             }
             catch (Exception e)
@@ -606,7 +635,7 @@ namespace GraphicsOverhaul
             {
                 if (!kv.Value.Kept || !kv.Key) continue;
                 var p = kv.Key.transform.position;
-                WantLayer(0, FineTile, fineR, p, now);
+                if (!kv.Value.CoarseOnly) WantLayer(0, FineTile, fineR, p, now);
                 WantLayer(1, CoarseTile, CoarseRadius, p, now);
             }
         }
@@ -755,11 +784,18 @@ namespace GraphicsOverhaul
             FillKinds(k, side, sx, sy);
 
             var s = _slots[si];
+            bool fresh = !(s.Used && s.Key.Equals(k)) || s.DrawnAt < -1e5f;
             if (s.Used && !s.Key.Equals(k)) Forget(si);
             s.Key = k; s.Used = true; s.DrawnAt = now; s.WantedAt = now;
             _where[k] = si;
             SetIndex(k, sx, sy);
-            if (k.Layer == 0) FineDrawn++; else CoarseDrawn++;
+            if (k.Layer == 0) FineDrawn++;
+            else
+            {
+                CoarseDrawn++;
+                try { CoarseTileDrawn?.Invoke(k.X, k.Z, fresh); }
+                catch (Exception ex) { _log.LogWarning($"Occlusion: a coarse tile's listener failed ({ex.Message})"); }
+            }
         }
 
         // A tile's kinds (what lies and falls there) from the weather boxes near it, read at the tile's top.
