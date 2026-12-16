@@ -220,7 +220,8 @@ Shader "Hidden/GraphicsOverhaul/Precip"
     /// writes no depth, and the drops are drawn after it, so an unlit flake behind the beam was a dark speck on the glow
     /// (snowfall-a2, the lamp at night: black dust in the light). The view ray's point nearest the beam's axis, up to 1 m
     /// short of the drop, inside the cone and its range: hidden, unless the drop is in the beam itself (lit, brighter than
-    /// the glow).
+    /// the glow). snowfall-a3-win: the dark specks in the light went from 3816 to 1310 pixels of the cone's crop, the lit
+    /// flakes in it kept (1095 and 1032).
     float BehindBeam(float3 p)
     {
         float3 c = _WorldSpaceCameraPos;
@@ -247,8 +248,11 @@ Shader "Hidden/GraphicsOverhaul/Precip"
             float3 L = c + d * s - lp;
             float x2 = dot(L, L) * inv;
             if (x2 >= 1) continue;
+            // The cone's mesh reaches a little past the light's own angle (snowfall-a3-win: specks left along its edge): full
+            // inside the angle, fading out to 1.2 times it.
             float cq = dot(L, ax) * rsqrt(max(1e-6, dot(L, L)));
-            hidden = max(hidden, smoothstep(cosO, lerp(cosO, 1, 0.3), cq) * saturate(4 * (1 - x2)));
+            float cosW = cos(min(1.2 * acos(cosO), 1.5));
+            hidden = max(hidden, smoothstep(cosW, cosO, cq) * saturate(4 * (1 - x2)));
         }
         return hidden;
     }
