@@ -62,6 +62,7 @@ float  _SsgiThickness;           // metres: how deep every surface is assumed to
 float  _SsgiMaxTexels;           // the reach on screen at most this many working texels (near the camera)
 int    _SsgiSlices;              // at most 8
 int    _SsgiSteps;               // per side of a slice, at most 16
+float  _SsgiPower;               // the steps' distribution: 2 (XeGTAO's) at the AO's reach, more as the reach grows (Ssgi.cs)
 int    _SsgiNoiseIndex;          // frame % 64: the noise turns every frame, the history averages it
 int    _SsgiRadianceValid;       // last frame's light was captured for this camera
 int    _SsgiHistoryValid;
@@ -207,7 +208,7 @@ void CSGI( uint2 q : SV_DispatchThreadID )
             [loop] for (int st = 0; st < steps; st++)
             {
                 float s = ( st + frac( noise.y + ( sl + st * steps ) * 0.6180339887498948 ) ) / steps;
-                s = s * s + minS;                      // denser near the texel (XeGTAO's distribution power 2)
+                s = pow( s, _SsgiPower ) + minS;       // denser near the texel (XeGTAO's power 2, raised with the reach)
                 int2 qs = int2( q ) + int2( round( s * omega ) ) * (int)sgn;
                 if (any( qs < 0 ) || any( qs >= _SsgiSize )) break;   // off screen: so is the rest of this side
                 float4 sp = g_srcPrep.Load( int3( qs, 0 ) );

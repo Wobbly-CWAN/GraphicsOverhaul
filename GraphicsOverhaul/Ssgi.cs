@@ -207,6 +207,11 @@ namespace GraphicsOverhaul
             cb.SetComputeMatrixParam(cs, "_SsgiWorldToView", w2v);
             cb.SetComputeMatrixParam(cs, "_SsgiReproj", reproj);
             cb.SetComputeFloatParam(cs, "_SsgiRadius", radius);
+            // The near field sampled as densely as at the AO's reach: the first gap is radius / steps^power, so the power grows
+            // by log(radius / aoRadius) / log(steps) (ssgi-e: at power 2 the 8 m reach found less light next to lit edges than
+            // the AO's 2.9 m, the same steps spread over 2.8 times the distance). The far gaps widen; the history averages them.
+            float power = 2f + Mathf.Log(Mathf.Max(1f, radius / Mathf.Max(0.01f, aoRadius))) / Mathf.Log(Mathf.Max(2, steps));
+            cb.SetComputeFloatParam(cs, "_SsgiPower", power);
             cb.SetComputeFloatParam(cs, "_SsgiFalloffMul", -1f / (falloffRange * radius));
             cb.SetComputeFloatParam(cs, "_SsgiFalloffAdd", falloffFrom / (falloffRange * radius) + 1f);
             cb.SetComputeFloatParam(cs, "_SsgiAoFalloffMul", -1f / (falloffRange * aoRadius));
