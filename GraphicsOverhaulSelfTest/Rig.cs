@@ -21,8 +21,10 @@ namespace GraphicsOverhaulSelfTest
         }
 
         /// <summary>An interior's floor near its stand: the stand marks where its ambient area is, which may be under the floor
-        /// (the museum's put the player under the map). Rays down from heights above the stand, keeping the lowest hit with 2 m
-        /// of headroom and a roof within 30 m over it (a ray from above the roof lands on the roof, open to the sky). Null: none.</summary>
+        /// (the museum's put the player under the map). Rays down from heights above the stand, keeping the highest hit with 2 m
+        /// of headroom and a roof within 30 m over it (a ray from above the roof lands on the roof, open to the sky). Not the
+        /// lowest: the ground under a building raised on posts has its floor for a roof (every museum shot was taken from there).
+        /// Null: none.</summary>
         private static Vector3? InteriorFloor(Spot s)
         {
             const int mask = ~((1 << 2) | (1 << 5));   // not Ignore Raycast, not UI
@@ -35,15 +37,16 @@ namespace GraphicsOverhaulSelfTest
                 var p = hit.point + Vector3.up * 0.1f;
                 if (Physics.Raycast(p, Vector3.up, 2f, mask, QueryTriggerInteraction.Ignore)) continue;           // no headroom
                 if (!Physics.Raycast(p + Vector3.up * 2f, Vector3.up, 30f, mask, QueryTriggerInteraction.Ignore)) continue;   // open sky: a roof
-                if (best == null || p.y < best.Value.y) best = p;
+                if (best == null || p.y > best.Value.y) best = p;
             }
             return best;
         }
 
         /// <summary>An interior spot's view moved onto its real floor: (stand, eye, look), the eye and look raised as the stand is.</summary>
-        private static (Vector3 Stand, Vector3 Eye, Vector3 Look) InteriorView(Spot s)
+        private (Vector3 Stand, Vector3 Eye, Vector3 Look) InteriorView(Spot s)
         {
             var f = InteriorFloor(s);
+            Info(f == null ? $"rig: {s.Name}: no floor found near its stand; its own view kept" : $"rig: {s.Name}: floor at {f.Value} (the stand {s.Stand})");
             if (f == null) return (s.Stand, s.Eye, s.Look);
             var stand = f.Value + Vector3.up * 0.4f;
             var dy = Vector3.up * (stand.y - s.Stand.y);

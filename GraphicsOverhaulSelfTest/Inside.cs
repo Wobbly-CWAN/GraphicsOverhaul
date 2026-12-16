@@ -122,11 +122,12 @@ namespace GraphicsOverhaulSelfTest
             var museum = InteriorSpots.FirstOrDefault(sp => sp.Name == "museum");
             if (museum != null)
             {
-                yield return MoveTo(museum.Stand, ground: false);
-                yield return Pin(museum.Eye, museum.Look);
+                var mv = InteriorView(museum);   // on its real floor (the stand is under it)
+                yield return MoveTo(mv.Stand, ground: false);
+                yield return Pin(mv.Eye, mv.Look);
                 yield return Wait(5f);
                 float o = Outdoor();
-                Info($"inside museum: outdoor share {o:0.00}, inside {InsideShare():0.00}, stops {Stops():+0.00;-0.00}, area {AreaAt(museum.Eye)}");
+                Info($"inside museum: outdoor share {o:0.00}, inside {InsideShare():0.00}, stops {Stops():+0.00;-0.00}, area {AreaAt(mv.Eye)}");
                 yield return Shot("in-museum");
                 Check("inside: the museum (the game keeps the sun) keeps the lighting", o > 0.99f, $"{o:0.00}");
                 Unpin();
