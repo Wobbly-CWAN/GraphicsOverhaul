@@ -297,12 +297,15 @@ namespace GraphicsOverhaulSelfTest
                 {
                     var r3 = results["fire-night"] = new List<EmitClassResult>();
                     string cls = src.gameObject.name == "Fire01" ? "torch" : blast ? "explosion" : "fire";
+                    var peakM = _emit.GetType().GetMethod("PeakLight");
+                    Info($"emit fire-night: the flames' brightest vertex colours, as light (a white particle's {_emit.GetType().GetField("WhiteLight").GetValue(null):G3}): " +
+                         string.Join(", ", fire.GetComponentsInChildren<ParticleSystem>(true).Select(ps => $"'{ps.name}' {peakM.Invoke(null, new object[] { ps }):G3}")));
                     yield return EmitClasses("fire-night", f3, blast ? new[] { cls, "effect", "sparks" } : new[] { cls, "embers" }, r3);
                     var fl = r3.FirstOrDefault(r => r.Class == cls);
                     if (fl != null)
                     {
                         // The flame's colour runs from yellow-white (about 0.7 of a white particle's light) to a cooling red.
-                        Check($"light-emit: the fire's flame shows its class's light (p98 within a factor of 3)", fl.X > fl.Want / 3f && fl.X < fl.Want * 3f, $"x {fl.X:G4}, want {fl.Want:G4}");
+                        Check($"light-emit: the {(blast ? "explosion's fireball (no fire loaded)" : "fire's flame")} shows its class's light at its brightest colour (p98 within a factor of 3)", fl.X > fl.Want / 3f && fl.X < fl.Want * 3f, $"x {fl.X:G4}, want {fl.Want:G4}");
                         Check("light-emit: the fire glows (ring +2/255 or more)", fl.Delta >= 2f / 255f, $"+{fl.Delta * 255f:0.0}/255");
                     }
                     else Check("light-emit: the fire's flame is found by muting its class", false);

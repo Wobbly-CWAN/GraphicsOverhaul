@@ -338,15 +338,61 @@ namespace GraphicsOverhaul
                 if (!r || _flames.ContainsKey(r)) continue;
                 var m = r.sharedMaterial;
                 if (!m) continue;
-                if (ours.TryGetValue(m, out var game)) { _flames[r] = game; continue; }   // a copy of a prefab already swapped
+                if (ours.TryGetValue(m, out var game))   // a copy of a prefab already swapped
+                {
+                    _flames[r] = game;
+                    r.GetPropertyBlock(_mpb);
+                    _mpb.SetFloat(IdRef, 1f / PeakLight(r.GetComponent<ParticleSystem>()));
+                    r.SetPropertyBlock(_mpb);
+                    continue;
+                }
                 if (Array.IndexOf(FlameMaterials, m.name) < 0) continue;
                 string cls = FlameClass(r.gameObject.name) ?? FlameClass(r.transform.parent ? r.transform.parent.name : null);
                 if (cls == null || !Classes.TryGetValue(cls, out var c)) continue;
                 if (!_flameMats.TryGetValue((m, cls), out var fm)) _flameMats[(m, cls)] = fm = new FlameMat { Ours = FlameMaterial(shader, m), C = c };
                 _flames[r] = m;
                 r.sharedMaterial = fm.Ours;
+                // The class is the flame's brightest part, whatever its hue (a torch's near white, a fireball's orange): this
+                // system's brightest vertex colour reads as the class's luminance.
+                r.GetPropertyBlock(_mpb);
+                _mpb.SetFloat(IdRef, 1f / PeakLight(r.GetComponent<ParticleSystem>()));
+                r.SetPropertyBlock(_mpb);
             }
             _swapped = true;
+        }
+
+        private readonly MaterialPropertyBlock _mpb = new MaterialPropertyBlock();
+        private static readonly int IdRef = Shader.PropertyToID("_GORef");
+
+        /// <summary>The light of a particle system's brightest vertex colour (its start colours times its colours over
+        /// lifetime), as EmitParticle.shader reads a colour (the encode's inverse, luminance); a white particle's without one.</summary>
+        public static float PeakLight(ParticleSystem ps)
+        {
+            if (!ps) return WhiteLight;
+            float Dec(float v) => -Mathf.Log(1f - Mathf.Pow(Mathf.Clamp(v, 0f, 0.98f), 2.2f));
+            var starts = Colours(ps.main.startColor);
+            var col = ps.colorOverLifetime;
+            var lifes = col.enabled ? Colours(col.color) : new List<Color> { Color.white };
+            float best = 0f;
+            foreach (var a in starts)
+                foreach (var b in lifes)
+                    best = Mathf.Max(best, 0.2126f * Dec(a.r * b.r) + 0.7152f * Dec(a.g * b.g) + 0.0722f * Dec(a.b * b.b));
+            return best > 1e-3f ? best : WhiteLight;
+        }
+
+        private static List<Color> Colours(ParticleSystem.MinMaxGradient g)
+        {
+            var o = new List<Color>();
+            void Keys(Gradient gr) { if (gr != null) foreach (var k in gr.colorKeys) o.Add(k.color); }
+            switch (g.mode)
+            {
+                case ParticleSystemGradientMode.Color: o.Add(g.color); break;
+                case ParticleSystemGradientMode.TwoColors: o.Add(g.colorMin); o.Add(g.colorMax); break;
+                case ParticleSystemGradientMode.Gradient: case ParticleSystemGradientMode.RandomColor: Keys(g.gradient); break;
+                case ParticleSystemGradientMode.TwoGradients: Keys(g.gradientMin); Keys(g.gradientMax); break;
+            }
+            if (o.Count == 0) o.Add(Color.white);
+            return o;
         }
 
         /// <summary>Our flame materials, each to the game's it stands for.</summary>
@@ -389,7 +435,8 @@ namespace GraphicsOverhaul
             var ours = Ours();
             if (ours.Count > 0)
                 foreach (var r in Resources.FindObjectsOfTypeAll<ParticleSystemRenderer>())
-                    if (r && r.sharedMaterial && ours.TryGetValue(r.sharedMaterial, out var game)) r.sharedMaterial = game;
+                    if (r && r.sharedMaterial && ours.TryGetValue(r.sharedMaterial, out var game))
+                        r.sharedMaterial = game;   // its block's _GORef stays: the game's shader has none
             _flames.Clear();
             _swapped = false;
         }
