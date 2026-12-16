@@ -23,6 +23,8 @@
 //   light-scenes the lighting in the arcade lobby, an arcade game, the village and Space (LightScenes.cs; its own Run).
 //   wx-splash   the rain's impacts rising off the ground and their secondary droplets (WeatherSplash.cs).
 //   wx-gust     the rain or snow loop's volume following the drops' gusting wind (WeatherGust.cs).
+//   interior-light the interior and tunnel probes (step 6): the museum's floor light by source, before and after in the museum,
+//               a house and the city tunnel, the window light over the day, leaks through walls, costs (InteriorLight.cs).
 // Every change it makes is undone in Restore (and the runner puts the copy's saves back).
 using System;
 using System.Collections;
@@ -57,9 +59,9 @@ namespace GraphicsOverhaulSelfTest
             _mode = Config.Bind("SelfTest", "Mode", "probe", "probe, rig-island, rig-space, rig-arcade or sky");
             _preset = Config.Bind("SelfTest", "Preset", "Ultra", "the mod's quality preset for the run (the owner plays on Ultra); empty keeps the copy's");
             _traceScale = Config.Bind("SelfTest", "TraceScale", 0f, "judge: force the sphere trace's scale (0.5 runs the edge re-trace on a small window); 0 keeps the mod's");
-            if (_mode.Value.StartsWith("light", StringComparison.Ordinal) || _mode.Value.StartsWith("gi-", StringComparison.Ordinal) || _mode.Value == "lamp-leak")
+            if (_mode.Value.StartsWith("light", StringComparison.Ordinal) || _mode.Value.StartsWith("gi-", StringComparison.Ordinal) || _mode.Value == "lamp-leak" || _mode.Value == "interior-light")
             {
-                // Lighting runs (light-*, gi-*, lamp-leak: its pixel counts are at this size) stay at 1280x720 (the GPU is the owner's desktop's): after the game applies its saved resolution,
+                // Lighting runs (light-*, gi-*, interior-light, lamp-leak: its pixel counts are at this size) stay at 1280x720 (the GPU is the owner's desktop's): after the game applies its saved resolution,
                 // and once now in case it already has. The copy's Graphics.sav isn't touched.
                 new HarmonyLib.Harmony(Guid).Patch(HarmonyLib.AccessTools.Method(typeof(SaveGraphicsData), nameof(SaveGraphicsData.PostLoad)),
                     postfix: new HarmonyLib.HarmonyMethod(typeof(SelfTest), nameof(ResolutionPostfix)));
@@ -144,6 +146,7 @@ namespace GraphicsOverhaulSelfTest
                 case "gi-ssgi": yield return Guard("gi-ssgi", GiSsgi(), 900f); break;
                 case "gi-cards": yield return Guard("gi-cards", GiCards(), 600f); break;
                 case "gi-2a": yield return Guard("gi-2a", GiSkyVis(), 900f); break;
+                case "interior-light": yield return Guard("interior-light", InteriorLightTest(), 2000f); break;
                 case "field-cost": yield return Guard("field-cost", FieldCost(), 600f); break;
                 case "field-prof": yield return Guard("field-prof", FieldProf(), 600f); break;
                 case "light-dusk": yield return Guard("light-dusk", LightDusk(), 600f); break;

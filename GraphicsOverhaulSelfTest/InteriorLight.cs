@@ -1,0 +1,818 @@
+// Graphics Overhaul self-test, mode interior-light: the lighting plan's step 6, first slice (InteriorLight.cs,
+// InteriorCapture.shader, InteriorProbes.compute, Interior.cginc). Under a roof the height field gives no sky (D72), so before
+// this the museum hall and the city tunnel were grey: lit by the lamps and the sun through the windows, and the exposure's
+// 3-stop lift on what was left, the sky's uncoloured reflection (runs sealed-d, halo-b). The probes bring the sky seen through
+// the windows, doors and tunnel ends, relit every frame, and occlude the sky's reflection per pixel.
+// With the linear, physical lighting at a clear noon:
+//  1. outdoors (the village): the frame's saturation and mean colour, the reference for "not grey";
+//  2. the museum hall (the rig's museum spot):
+//     - the floor's light split into its sources with the exposure locked at the all-on value (the owner: "why is the floor
+//       bright white when no window light comes in yet"): the floor boxes left and right of the counter and the wall, with
+//       everything on as before (probes off), then the reflections off, the museum's point lights off, the sun off, the
+//       window light on, and the window light with the reflections occluded per pixel; one table;
+//     - before (probes off) and after, the exposure free: the frame's saturation (over 60% of halo-b's hall), the exposure
+//       (under its 3-stop indoor cap), the floor's and wall's colour against outdoors;
+//     - the floor near the windows brighter than far from them (the product's read at floor points, CSAt);
+//     - the capture against physics rays from the nearest probe (which bins see something, and how far), and the probes' state;
+//     - leaks: across a wall with open sky outside, a probe on one side gives the other side no weight;
+//     - the white star flakes round the player in sealed-d's shot: the particle systems near the player, listed (report only);
+//  3. the house the inside test finds: before and after, the same numbers;
+//  4. the city's road tunnel: the probes' light from one end toward the middle (falling off), and its colour at the end against
+//     the sky's;
+//  5. over the day in the hall: noon, golden hour, night (the window light follows the sky: warm at golden hour, near none at
+//     night), and a sweep through sunset frame by frame (no step the sky doesn't take, no capture);
+//  6. costs: the main thread (still, every probe captured again, moving through the hall) and the compose's extra GPU time.
+// Shots: il-<place>-before/after, the probes' light alone and their coverage in the hall.
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Linq;
+using ModdingToolkit;
+using UnityEngine;
+using UnityEngine.Rendering;
+
+namespace GraphicsOverhaulSelfTest
+{
+    public partial class SelfTest
+    {
+        private object _il;
+
+        private void IlSet(string field, object v) => _il.GetType().GetField(field).SetValue(_il, v);
+        private object IlField(string field) => _il.GetType().GetField(field).GetValue(_il);
+        private T IlGet<T>(string prop) => (T)_il.GetType().GetProperty(prop).GetValue(_il);
+        private T IlCall<T>(string method, params object[] args) => (T)_il.GetType().GetMethod(method).Invoke(_il, args);
+
+        /// <summary>halo-b-1.2's museum shot (02-halo-1-all.png, 3440x1440): the mean HSV saturation over the middle 80% of its
+        /// central 16:9 crop (pixels under 0.02 count as 0), as IlLook measures it. sealed-d's grey hall: 0.093.</summary>
+        private const float IlHaloBSat = 0.227f;
+
+        private struct IlLook
+        {
+            public bool Ok;
+            public float Sat, Lum;
+            public Color Mean, FloorL, FloorR, Wall;
+            public float SatFloorL, SatFloorR, SatWall;
+            public string Say(string what) => !Ok ? $"{what}: not read" :
+                $"{what}: saturation {Sat:0.000}, luminance {Lum:0.000}, mean {C(Mean)}; floor left {C(FloorL)} (sat {SatFloorL:0.00}), floor right {C(FloorR)} (sat {SatFloorR:0.00}), wall {C(Wall)} (sat {SatWall:0.00})";
+            public static string C(Color c) => $"({c.r:0.000} {c.g:0.000} {c.b:0.000}; lum {IlLum(c):0.000})";
+        }
+
+        private static float IlLum(Color c) => 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b;
+        private static float IlLum(Vector4 c) => 0.2126f * c.x + 0.7152f * c.y + 0.0722f * c.z;
+        private static float IlSat(Color c) { float mx = Mathf.Max(c.r, Mathf.Max(c.g, c.b)), mn = Mathf.Min(c.r, Mathf.Min(c.g, c.b)); return mx > 0.02f ? (mx - mn) / mx : 0f; }
+
+        /// <summary>The screen's numbers: over the middle 80% of its central 16:9 crop, and the boxes the coordinator measured on
+        /// sealed-d's museum shot (fractions of the 16:9 frame, y from the top): the floor left of the counter (x 0.08-0.30,
+        /// y 0.72-0.92), right of it (x 0.72-0.94), the wall (x 0.10-0.30, y 0.08-0.30).</summary>
+        private static IlLook IlMeasure(Texture2D t)
+        {
+            var r = new IlLook();
+            if (!t) return r;
+            var px = t.GetPixels();
+            int w = t.width, h = t.height;
+            int cw = Mathf.Min(w, Mathf.RoundToInt(h * 16f / 9f)), x0 = (w - cw) / 2;
+            (Color Mean, float Sat) Box(float fx0, float fx1, float fy0, float fy1)
+            {
+                int ax = x0 + (int)(fx0 * cw), bx = x0 + (int)(fx1 * cw);
+                int ay = (int)((1f - fy1) * h), by = (int)((1f - fy0) * h);   // GetPixels' rows go up from the bottom
+                double sr = 0, sg = 0, sb = 0, ss = 0; int n = 0;
+                for (int y = Mathf.Max(0, ay); y < Mathf.Min(h, by); y++)
+                for (int x = Mathf.Max(0, ax); x < Mathf.Min(w, bx); x++)
+                {
+                    var c = px[y * w + x];
+                    sr += c.r; sg += c.g; sb += c.b; ss += IlSat(c); n++;
+                }
+                return n == 0 ? (Color.black, 0f) : (new Color((float)(sr / n), (float)(sg / n), (float)(sb / n)), (float)(ss / n));
+            }
+            var all = Box(0.1f, 0.9f, 0.1f, 0.9f);
+            r.Mean = all.Mean; r.Sat = all.Sat; r.Lum = IlLum(all.Mean);
+            (r.FloorL, r.SatFloorL) = Box(0.08f, 0.30f, 0.72f, 0.92f);
+            (r.FloorR, r.SatFloorR) = Box(0.72f, 0.94f, 0.72f, 0.92f);
+            (r.Wall, r.SatWall) = Box(0.10f, 0.30f, 0.08f, 0.30f);
+            r.Ok = true;
+            return r;
+        }
+
+        private IEnumerator IlGrab(Action<IlLook> done)
+        {
+            yield return G13Grab();
+            done(IlMeasure(_g13Grab));
+        }
+
+        private static bool IlGlass(Collider c)
+        {
+            if (!c) return false;
+            var r = c.GetComponent<Renderer>() ?? c.GetComponentInParent<Renderer>();
+            if (!r) return false;
+            var mats = r.sharedMaterials;
+            return mats.Length > 0 && mats.All(m => m && (m.renderQueue > 2500 || m.GetTag("RenderType", false, "") == "Transparent"));
+        }
+
+        /// <summary>The first hit along a ray that isn't glass (the capture leaves see-through things out), within reach.</summary>
+        private static bool IlRay(Vector3 o, Vector3 d, float reach, out RaycastHit hit)
+        {
+            var hits = Physics.RaycastAll(o, d, reach, ~((1 << 2) | (1 << 5)), QueryTriggerInteraction.Ignore).OrderBy(h => h.distance);
+            foreach (var h in hits)
+            {
+                if (IlGlass(h.collider)) continue;
+                hit = h;
+                return true;
+            }
+            hit = default;
+            return false;
+        }
+
+        private static bool IlBlocked(Vector3 a, Vector3 b)
+        {
+            var d = b - a;
+            float len = d.magnitude;
+            return len > 1e-3f && IlRay(a, d / len, len, out _);
+        }
+
+        private Camera IlCam() => ModCameras.All.FirstOrDefault(c => c.LocalPlayerId == 0)?.Camera;
+
+        /// <summary>The product's read at points (normals), seen from eye: per point the probes' light on a card (rgb, at the
+        /// lighting's own exposure) and their coverage.</summary>
+        private (Vector3 E, float Cover)[] IlAt(Camera cam, IList<Vector3> pts, IList<Vector3> nrm, Vector3 eye, bool leak = true)
+        {
+            var r = IlCall<Vector4[]>("At", cam, pts.ToArray(), nrm.ToArray(), eye, leak);
+            var res = new (Vector3, float)[pts.Count];
+            for (int i = 0; i < pts.Count; i++) res[i] = (new Vector3(r[2 * i].x, r[2 * i].y, r[2 * i].z), r[2 * i].w);
+            return res;
+        }
+
+        private IEnumerator IlSettle(Camera cam, string where, float timeout = 60f)
+        {
+            float t0 = Time.unscaledTime;
+            int c0 = IlGet<int>("ProbesCaptured");
+            while (!IlCall<bool>("Settled", cam) && Time.unscaledTime - t0 < timeout) yield return null;
+            bool ok = IlCall<bool>("Settled", cam);
+            Check($"interior-light {where}: the probes round the camera are captured", ok,
+                  $"{Time.unscaledTime - t0:0.0} s, {IlGet<int>("ProbesCaptured") - c0} probes captured; {IlCall<string>("StateOf", cam)}; " +
+                  $"index {IlGet<int>("ScenesIndexed")} scenes, {IlGet<int>("RenderersIndexed")} renderers");
+            yield return Wait(1f);   // the fade-in (0.6 s)
+        }
+
+        /// <summary>Floor points round c (a grid every step m out to radius), under a roof, near the floor height y.</summary>
+        private static List<Vector3> IlFloor(Vector3 c, float floorY, float radius, float step)
+        {
+            var pts = new List<Vector3>();
+            for (float x = -radius; x <= radius; x += step)
+            for (float z = -radius; z <= radius; z += step)
+            {
+                var o = new Vector3(c.x + x, floorY + 1.2f, c.z + z);
+                if (!Physics.Raycast(o, Vector3.down, out var h, 3f, ~((1 << 2) | (1 << 5)), QueryTriggerInteraction.Ignore)) continue;
+                if (h.normal.y < 0.7f || Mathf.Abs(h.point.y - floorY) > 0.6f) continue;
+                if (!Physics.Raycast(h.point + Vector3.up * 0.2f, Vector3.up, 25f, ~0, QueryTriggerInteraction.Ignore)) continue;
+                pts.Add(h.point);
+            }
+            return pts;
+        }
+
+        /// <summary>The openings round c: see-through renderers (windows, glass doors) within reach, from the floor up 10 m.
+        /// Without any, the directions the nearest probe sees open, where a ray along them first meets something (or 8 m out).</summary>
+        private List<Bounds> IlOpenings(Camera cam, Vector3 c, float floorY, float reach, out string how)
+        {
+            var list = new List<Bounds>();
+            foreach (var r in UnityEngine.Object.FindObjectsOfType<MeshRenderer>())
+            {
+                if (!r || !r.enabled || !r.gameObject.activeInHierarchy) continue;
+                var b = r.bounds;
+                if ((b.center - c).sqrMagnitude > reach * reach || b.center.y < floorY + 0.3f || b.center.y > floorY + 10f || b.size.magnitude < 0.5f) continue;
+                var mats = r.sharedMaterials;
+                if (mats.Length == 0 || !mats.Any(m => m && (m.renderQueue > 2500 || m.GetTag("RenderType", false, "") == "Transparent"))) continue;
+                list.Add(b);
+            }
+            how = $"{list.Count} see-through renderers within {reach:0} m";
+            if (list.Count > 0) return list;
+            var args = new object[] { cam, c, null, null, null, null };
+            if (!(bool)_il.GetType().GetMethod("Probe").Invoke(_il, args)) { how += ", and no probe"; return list; }
+            var at = (Vector3)args[2]; var bins = (Vector4[])args[3];
+            var dirs = (Vector4[])_il.GetType().GetMethod("BinDirections").Invoke(null, null);
+            for (int b = 0; b < dirs.Length; b++)
+            {
+                if (bins[2 * b].w < 0.6f) continue;
+                var d = (Vector3)dirs[b];
+                var p = Physics.Raycast(at, d, out var h, 24f, ~((1 << 2) | (1 << 5)), QueryTriggerInteraction.Ignore) ? h.point : at + d * 8f;
+                list.Add(new Bounds(p, Vector3.one * 0.5f));
+            }
+            how += $"; {list.Count} open directions of the probe at {at} instead";
+            return list;
+        }
+
+        /// <summary>The probes' light on the floor near the openings against far from them (thirds by distance to the nearest).</summary>
+        private (float Near, float Far, int N) IlNearFar(Camera cam, string where, Vector3 c, float floorY, List<Vector3> pts, List<Bounds> open)
+        {
+            if (pts.Count < 6 || open.Count == 0) { Info($"interior-light {where}: {pts.Count} floor points, {open.Count} openings: no near/far split"); return (float.NaN, float.NaN, 0); }
+            var e = IlAt(cam, pts, pts.Select(_ => Vector3.up).ToList(), cam.transform.position);
+            var rows = pts.Select((p, i) =>
+            {
+                float d = open.Min(b => { var q = b.ClosestPoint(p); q.y = p.y; return Vector3.Distance(q, p); });
+                return (D: d, L: IlLum(e[i].E * e[i].Cover), Cov: e[i].Cover);
+            }).OrderBy(x => x.D).ToList();
+            int third = rows.Count / 3;
+            float near = rows.Take(third).Average(x => x.L), far = rows.Skip(rows.Count - third).Average(x => x.L);
+            Info($"interior-light {where}: the probes' light on the floor (a white card's x at the lighting's own exposure, x coverage) by distance to the nearest opening: " +
+                 string.Join(" ", rows.Select(x => $"{x.D:0.0}m:{x.L:0.000}/{x.Cov:0.00}")));
+            return (near, far, rows.Count);
+        }
+
+        private IEnumerator InteriorLightTest()
+        {
+            _withLook = false;
+            float startTime = ModTime.TimeOfDay;
+            _restore.Insert(0, () => SetTime(startTime));
+            FreezeClock();
+            var clouds = ModField("_clouds");
+            _light1d = ModField("_lighting");
+            _sv = ModField("_skyVis");
+            _il = ModField("_interior");
+            var lightOn = ModConfig("Lighting", "Enabled");
+            bool loaded = clouds != null && _light1d != null && _sv != null && _il != null && SvMeter() != null && lightOn != null;
+            Check("interior-light: the mod is loaded with its lighting, meter, sky visibility and interior probes", loaded, $"interior probes {(_il != null ? "present" : "missing")}");
+            if (!loaded) yield break;
+            Check("interior-light: the probes' shaders are in the bundle and supported", (bool)_il.GetType().GetProperty("Ready").GetValue(_il));
+            string lightWas = lightOn.GetSerializedValue();
+            float sunScaleWas = (float)_light1d.GetType().GetField("SunScale").GetValue(_light1d);
+            _restore.Add(() =>
+            {
+                LightSet("Physical", false); LightSet("Linear", false); LightSet("LinearReflections", true); LightSet("SunScale", sunScaleWas);
+                lightOn.SetSerializedValue(lightWas); Force(clouds, null);
+                if (_il != null) { IlSet("Enabled", true); IlSet("SpecOcclusion", true); IlSet("Strength", 1f); IlSet("DebugView", 0); }
+                var c = IlCam();
+                if (c && SvMeter() != null) SvHold(c, null);
+            });
+            yield return ClearWeather();
+            lightOn.SetSerializedValue("true");
+            Force(clouds, G1Clear);
+            LightSet("Linear", true); LightSet("Physical", true);
+            SvSet("Enabled", true); SvSet("Strength", 1f);
+            IlSet("Enabled", true); IlSet("SpecOcclusion", true); IlSet("Strength", 1f);
+            Info($"interior-light: game {Application.version}, {Screen.width}x{Screen.height}");
+            yield return SetTimeAndWait(90f);   // noon
+
+            // 1. Outdoors: the reference.
+            var village = IslandSpots[0];
+            yield return MoveTo(village.Stand);
+            yield return Pin(village.Eye, village.Look);
+            yield return Wait(4f);
+            var cam = IlCam();
+            Check("interior-light: the linear path runs at the village", cam && G1On(cam), cam ? G1Why(cam) : "no camera");
+            IlLook outdoors = default;
+            yield return IlGrab(l => outdoors = l);
+            Info("interior-light " + outdoors.Say("outdoors (the village)"));
+
+            var nearPts = new List<Vector3>();
+            yield return Guard("interior-light museum", IlMuseum(outdoors, nearPts), 420f);
+            yield return Guard("interior-light house", IlHouse(village, outdoors), 300f);
+            yield return Guard("interior-light tunnel", IlTunnel(), 600f);
+            yield return Guard("interior-light day", IlDay(nearPts), 300f);
+            yield return Guard("interior-light costs", IlCosts(), 300f);
+            Unpin();
+        }
+
+        // ---- 2. the museum ----
+
+        private IEnumerator IlMuseum(IlLook outdoors, List<Vector3> nearOut)
+        {
+            var museum = InteriorSpots.FirstOrDefault(sp => sp.Name == "museum");
+            if (museum == null) { Check("interior-light museum: the rig has the museum spot", false); yield break; }
+            (Vector3 Stand, Vector3 Eye, Vector3 Look) view = default;
+            IlSet("Enabled", false);
+            yield return GoInside(museum, got: v => view = v);
+            yield return Wait(6f);   // the exposure settles (1.5 s opening ease)
+            var cam = IlCam();
+            Check("interior-light museum: the linear path runs in the museum", cam && G1On(cam), cam ? G1Why(cam) : "no camera");
+            float floorY = view.Stand.y - 0.4f;   // GoInside stands 0.4 m over the floor its ray finds
+            float stopsBefore = SvStops(cam);
+            yield return Shot("il-museum-before");
+            IlLook before = default;
+            yield return IlGrab(l => before = l);
+            Info($"interior-light museum: exposure {stopsBefore:+0.00;-0.00} stops before (probes off); " + before.Say("before"));
+            IlFlakes();
+
+            // The floor's light by source, the exposure locked at the all-on value.
+            SvHold(cam, stopsBefore);
+            var cols = new List<(string Name, IlLook L)>();
+            IEnumerator Col(string name, Action on, Action off, float wait = 0.8f)
+            {
+                on?.Invoke();
+                yield return Wait(wait);
+                IlLook l = default;
+                yield return IlGrab(x => l = x);
+                cols.Add((name, l));
+                off?.Invoke();
+            }
+            yield return Col("all on (probes off)", null, null);
+            yield return Col("reflections off", () => LightSet("LinearReflections", false), () => LightSet("LinearReflections", true));
+            var lamps = UnityEngine.Object.FindObjectsOfType<Light>()
+                .Where(l => l && l.enabled && (l.type == LightType.Point || l.type == LightType.Spot) && (l.transform.position - view.Stand).sqrMagnitude < 40f * 40f).ToList();
+            Info($"interior-light museum: {lamps.Count} point and spot lights within 40 m: " +
+                 string.Join(", ", lamps.Take(12).Select(l => $"{l.name} {l.type} r{l.range:0} i{l.intensity:0.##} {(l.shadows == LightShadows.None ? "no shadow" : "shadowed")}")));
+            yield return Col("point lights off", () => lamps.ForEach(l => l.enabled = false), () => lamps.ForEach(l => { if (l) l.enabled = true; }));
+            float sunWas = (float)_light1d.GetType().GetField("SunScale").GetValue(_light1d);
+            yield return Col("sun off", () => LightSet("SunScale", 0f), () => LightSet("SunScale", sunWas));
+            IlSet("Enabled", true); IlSet("SpecOcclusion", false);
+            yield return IlSettle(cam, "museum");
+            yield return Col("window light", null, null);
+            yield return Col("window light + reflections occluded", () => IlSet("SpecOcclusion", true), null);
+            Info($"interior-light museum: the floor's and wall's light by source, the exposure held at {stopsBefore:+0.00;-0.00} stops (screen values; " +
+                 "floor left/right of the counter, the wall):\n" + string.Join("\n", cols.Select(c => $"    {c.Name,-38} floor left {IlLum(c.L.FloorL):0.000}  floor right {IlLum(c.L.FloorR):0.000}  wall {IlLum(c.L.Wall):0.000}  frame sat {c.L.Sat:0.000}")));
+            if (cols.Count == 6)
+            {
+                float allL = IlLum(cols[0].L.FloorL), allR = IlLum(cols[0].L.FloorR);
+                Info($"interior-light museum: what each source adds to the floor (all on minus without it, screen values, left/right): reflections {allL - IlLum(cols[1].L.FloorL):+0.000;-0.000}/{allR - IlLum(cols[1].L.FloorR):+0.000;-0.000}, " +
+                     $"point lights {allL - IlLum(cols[2].L.FloorL):+0.000;-0.000}/{allR - IlLum(cols[2].L.FloorR):+0.000;-0.000}, sun {allL - IlLum(cols[3].L.FloorL):+0.000;-0.000}/{allR - IlLum(cols[3].L.FloorR):+0.000;-0.000}; " +
+                     $"the window light {IlLum(cols[4].L.FloorL) - allL:+0.000;-0.000}/{IlLum(cols[4].L.FloorR) - allR:+0.000;-0.000}, the reflections occluded then {IlLum(cols[5].L.FloorL) - IlLum(cols[4].L.FloorL):+0.000;-0.000}/{IlLum(cols[5].L.FloorR) - IlLum(cols[4].L.FloorR):+0.000;-0.000}");
+            }
+            // The probes' light alone and their coverage (the compose's debug views).
+            IlSet("DebugView", 1); yield return Wait(0.3f); yield return Shot("il-museum-probe-light");
+            IlSet("DebugView", 2); yield return Wait(0.3f); yield return Shot("il-museum-probe-cover");
+            // The ambient a later pass (the SSGI) reads through GO_AmbientPixel must be the compose's own: the two debug views,
+            // the same frame otherwise, compared pixel by pixel.
+            IlSet("DebugView", 3); yield return Wait(0.3f); yield return Shot("il-museum-ambient");
+            yield return G13Grab();
+            var amb = _g13Grab ? _g13Grab.GetPixels() : null;
+            IlSet("DebugView", 4); yield return Wait(0.3f);
+            yield return G13Grab();
+            var ssgi = _g13Grab ? _g13Grab.GetPixels() : null;
+            IlSet("DebugView", 0);
+            if (amb != null && ssgi != null && amb.Length == ssgi.Length)
+            {
+                int off = 0; float worst = 0f; double sum = 0, lit = 0;
+                for (int i = 0; i < amb.Length; i++)
+                {
+                    float d = Mathf.Max(Mathf.Abs(amb[i].r - ssgi[i].r), Mathf.Max(Mathf.Abs(amb[i].g - ssgi[i].g), Mathf.Abs(amb[i].b - ssgi[i].b)));
+                    sum += d; lit += amb[i].maxColorComponent;
+                    if (d > 2.5f / 255f) off++;
+                    worst = Mathf.Max(worst, d);
+                }
+                Check("interior-light museum: the ambient through GO_AmbientPixel (the SSGI's read) is the compose's own",
+                      off <= amb.Length / 1000 && lit / amb.Length > 0.02,
+                      $"{off} of {amb.Length} pixels differ by over 2.5/255, the worst by {worst * 255f:0.0}/255, mean {sum / amb.Length * 255.0:0.00}/255; the ambient view's mean {lit / amb.Length:0.000}");
+            }
+            else Check("interior-light museum: the ambient through GO_AmbientPixel (the SSGI's read) is the compose's own", false, "the frames weren't read");
+
+            // After, the exposure free.
+            SvHold(cam, null);
+            yield return Wait(6f);
+            float stopsAfter = SvStops(cam);
+            yield return Shot("il-museum-after");
+            IlLook after = default;
+            yield return IlGrab(l => after = l);
+            Info($"interior-light museum: exposure {stopsAfter:+0.00;-0.00} stops after; " + after.Say("after"));
+            Check("interior-light museum: the hall isn't grey (the frame's saturation over 60% of halo-b's hall)", after.Ok && after.Sat > 0.6f * IlHaloBSat,
+                  $"{after.Sat:0.000} after, {before.Sat:0.000} before, halo-b {IlHaloBSat:0.000}, outdoors {outdoors.Sat:0.000}");
+            Check("interior-light museum: the exposure lifts less than its 3-stop indoor cap", stopsAfter < 2.9f, $"{stopsBefore:+0.00;-0.00} before, {stopsAfter:+0.00;-0.00} after");
+            Info($"interior-light museum: against outdoors: floor saturation {after.SatFloorL:0.00}/{after.SatFloorR:0.00} (before {before.SatFloorL:0.00}/{before.SatFloorR:0.00}), " +
+                 $"wall {after.SatWall:0.00} (before {before.SatWall:0.00}), the frame {after.Sat:0.000} against outdoors {outdoors.Sat:0.000}; mean colour {IlLook.C(after.Mean)} against {IlLook.C(outdoors.Mean)}");
+
+            // The probes, and the capture against physics.
+            var probes = IlCall<List<(Vector3 At, Vector4 Info)>>("Probes", cam);
+            Info($"interior-light museum: {probes.Count} probes ready: " + string.Join(" ", probes.Select(p => $"{p.At:F0}:{(p.Info.x > 0.5f ? "ok" : "in")}/{p.Info.y:0.00}open/{p.Info.w:0.00}back")));
+            var pargs = new object[] { cam, view.Eye, null, null, null, null };
+            if ((bool)_il.GetType().GetMethod("Probe").Invoke(_il, pargs))
+            {
+                var at = (Vector3)pargs[2]; var bins = (Vector4[])pargs[3]; var info = (Vector4)pargs[4];
+                var dirs = (Vector4[])_il.GetType().GetMethod("BinDirections").Invoke(null, null);
+                int agree = 0, n = 0; var dd = new List<float>();
+                for (int b = 0; b < dirs.Length; b++)
+                {
+                    var d = (Vector3)dirs[b];
+                    bool phys = IlRay(at, d, 24f, out var h);
+                    bool cap = bins[2 * b].w < 0.5f;
+                    n++;
+                    if (phys == cap) agree++;
+                    if (phys && cap) dd.Add(Mathf.Abs(h.distance - bins[2 * b + 1].w));
+                }
+                dd.Sort();
+                float med = dd.Count > 0 ? dd[dd.Count / 2] : float.NaN;
+                Check("interior-light museum: the nearest probe's capture agrees with physics rays (which bins hit something within 24 m: 70% or more; their distance's median difference under 1 m)",
+                      n > 0 && agree >= 0.7f * n && dd.Count > 10 && med < 1f,
+                      $"probe at {at}, info valid {info.x:0} open {info.y:0.00} hit {info.z:0.00} back {info.w:0.00}: {agree} of {n} bins agree, distance median diff {med:0.00} m over {dd.Count}");
+                // The bake's V layer at the same probe (r7-bake.md 1.3): its coefficient 0 against the bins' open solid angle above
+                // the horizon (bins straddling it differ a little).
+                var vargs = new object[] { cam, view.Eye, null };
+                var vsh = (float[])_il.GetType().GetMethod("VisibilitySH").Invoke(_il, vargs);
+                if (vsh != null)
+                {
+                    var li = (Vector3Int)vargs[2];
+                    double up = 0;
+                    for (int b = 0; b < dirs.Length; b++) if (dirs[b].y > 0f) up += bins[2 * b].w * dirs[b].w;
+                    float fromSh = vsh[0] / 0.282095f;
+                    Check("interior-light museum: the bake's V layer (the SH of the escaping directions above the horizon) matches the bins' open solid angle above it (within 0.15 sr)",
+                          Mathf.Abs(fromSh - (float)up) < 0.15f,
+                          $"lattice {li} (brick {Mathf.FloorToInt(li.x / 4f)},{Mathf.FloorToInt(li.y / 4f)},{Mathf.FloorToInt(li.z / 4f)}): V0 {vsh[0]:0.0000} -> {fromSh:0.000} sr, the bins {up:0.000} sr; " +
+                          $"L1 ({vsh[3]:0.000} {vsh[1]:0.000} {vsh[2]:0.000}); L2 {string.Join(" ", vsh.Skip(4).Select(x => x.ToString("0.000")))}");
+                }
+                else Check("interior-light museum: the bake's V layer is read", false);
+            }
+            else Check("interior-light museum: a probe is ready near the eye", false, IlCall<string>("StateOf", cam));
+
+            // Near the windows against far from them.
+            var floor = IlFloor(view.Stand, floorY, 14f, 1.5f);
+            var open = IlOpenings(cam, view.Stand, floorY, 35f, out string how);
+            Info($"interior-light museum: openings: {how}");
+            var nf = IlNearFar(cam, "museum", view.Stand, floorY, floor, open);
+            Check("interior-light museum: the floor near the windows gets more of the probes' light than far from them", nf.N > 0 && nf.Near > nf.Far,
+                  $"near third {nf.Near:0.000}, far third {nf.Far:0.000} over {nf.N} points");
+            if (nf.N > 0)
+            {
+                var sorted = floor.OrderBy(p => open.Min(b => { var q = b.ClosestPoint(p); q.y = p.y; return Vector3.Distance(q, p); })).Take(Math.Max(3, floor.Count / 3));
+                nearOut.AddRange(sorted);
+            }
+            else nearOut.AddRange(floor.Take(12));
+
+            // Leaks: walls with open sky outside, a point either side.
+            yield return IlLeaks(cam, view.Eye, "museum");
+        }
+
+        private IEnumerator IlLeaks(Camera cam, Vector3 eye, string where)
+        {
+            int pairs = 0, leaks = 0, lost = 0, walls = 0;
+            var said = new List<string>();
+            for (int k = 0; k < 16 && walls < 4; k++)
+            {
+                var d = Quaternion.Euler(0, k * 22.5f, 0) * Vector3.forward;
+                if (!IlRay(eye, d, 15f, out var h) || Mathf.Abs(h.normal.y) > 0.3f) continue;
+                if (!Physics.Raycast(h.point + d * 4f, -d, out var back, 4f, ~((1 << 2) | (1 << 5)), QueryTriggerInteraction.Ignore)) continue;
+                var pin = h.point + h.normal * 0.3f;
+                var pout = back.point + back.normal * 0.3f;
+                if (Physics.Raycast(pout, Vector3.up, 200f, ~0, QueryTriggerInteraction.Ignore)) continue;   // the outside must be open
+                walls++;
+                // Each side seen from its own side (the read moves the point toward the eye: an eye across the wall would move
+                // it into the wall, which no camera does).
+                var eyeOut = pout + back.normal * 2f + Vector3.up;
+                foreach (var (p, nrm, from, side) in new[] { (pin, h.normal, eye, "in"), (pout, back.normal, eyeOut, "out") })
+                {
+                    var corners = IlCall<List<(Vector3 Probe, bool Ready, float Mean, float Weight, Vector3 At)>>("Corners", cam, p, nrm, from);
+                    foreach (var c in corners.Where(c => c.Ready))
+                    {
+                        bool blocked = IlBlocked(c.Probe, c.At);
+                        if (blocked) { pairs++; if (c.Weight > 0.2f) { leaks++; said.Add($"{side} {c.At:F1} from {c.Probe:F0}: weight {c.Weight:0.00}, mean {c.Mean:0.0} m"); } }
+                        else if (c.Weight < 0.5f) lost++;
+                    }
+                }
+                var e = IlAt(cam, new[] { pin }, new[] { h.normal }, eye, true);
+                var eOff = IlAt(cam, new[] { pin }, new[] { h.normal }, eye, false);
+                var eo = IlAt(cam, new[] { pout }, new[] { back.normal }, eyeOut, true);
+                var eoOff = IlAt(cam, new[] { pout }, new[] { back.normal }, eyeOut, false);
+                Info($"interior-light {where} leaks: wall at {h.point:F1} ({(back.point - h.point).magnitude:0.00} m thick): inside {IlLum(e[0].E):0.000}/{e[0].Cover:0.00} " +
+                     $"(no distance test {IlLum(eOff[0].E):0.000}/{eOff[0].Cover:0.00}), outside {IlLum(eo[0].E):0.000}/{eo[0].Cover:0.00} (no test {IlLum(eoOff[0].E):0.000}/{eoOff[0].Cover:0.00})");
+            }
+            Check($"interior-light {where} leaks: no probe on one side of a wall (open sky outside) gives the other side weight over 0.2",
+                  walls > 0 && pairs > 0 && leaks == 0,
+                  $"{walls} walls, {pairs} probe-point pairs a wall blocks, {leaks} leaking{(said.Count > 0 ? ": " + string.Join("; ", said.Take(6)) : "")}; {lost} unblocked pairs under weight 0.5 (light lost, not leaked)");
+            yield break;
+        }
+
+        /// <summary>The white star flakes round the player in sealed-d's museum shot: what emits particles near the player (report
+        /// only, not this slice's to fix).</summary>
+        private void IlFlakes()
+        {
+            var pc = Player1();
+            var ch = pc ? pc.GetPlayerCharacter() : null;
+            var at = ch ? ch.transform.position : IlCam() ? IlCam().transform.position : Vector3.zero;
+            string Path(Transform t) { var s = t.name; for (int i = 0; i < 5 && t.parent; i++) { t = t.parent; s = t.name + "/" + s; } return s; }
+            var near = UnityEngine.Object.FindObjectsOfType<ParticleSystem>()
+                .Where(p => p && p.particleCount > 0 && (p.transform.position - at).sqrMagnitude < 30f * 30f).ToList();
+            Info($"interior-light flakes: {near.Count} particle systems with live particles within 30 m of the player: " +
+                 string.Join("; ", near.Take(15).Select(p =>
+                 {
+                     var r = p.GetComponent<ParticleSystemRenderer>();
+                     var m = r ? r.sharedMaterial : null;
+                     bool mine = ch && p.transform.IsChildOf(ch.transform.root);
+                     return $"{Path(p.transform)} ({p.particleCount} particles, {(p.isEmitting ? "emitting" : "not emitting")}, {(mine ? "on the player" : "not the player's")}, " +
+                            $"{(p.transform.position - at).magnitude:0.0} m, material {(m ? m.name : "none")}, shader {(m && m.shader ? m.shader.name : "none")})";
+                 })));
+            var fx = UnityEngine.Object.FindObjectsOfType<MonoBehaviour>().Where(b => b && b.GetType().Name == "GameplayCameraFX").ToList();
+            foreach (var f in fx)
+            {
+                var ps = f.GetComponentsInChildren<ParticleSystem>(true);
+                Info($"interior-light flakes: GameplayCameraFX '{Path(f.transform)}' at {f.transform.position:F1} ({f.transform.position.y - at.y:+0.0;-0.0} m over the player): " +
+                     string.Join(", ", ps.Select(p => $"{p.name} {(p.gameObject.activeInHierarchy ? "active" : "inactive")} {p.particleCount} live{(p.isEmitting ? " emitting" : "")}")));
+            }
+            if (fx.Count == 0) Info("interior-light flakes: no GameplayCameraFX found");
+        }
+
+        // ---- 3. the house ----
+
+        private IEnumerator IlHouse(Spot village, IlLook outdoors)
+        {
+            yield return MoveTo(village.Stand);
+            yield return Wait(2f);
+            int mask = LayerMask.GetMask("Building", "Road");
+            var rays = new[] { new Vector3(1f, 0.6f, 0f).normalized, new Vector3(-1f, 0.6f, 0f).normalized, new Vector3(0f, 0.6f, 1f).normalized, new Vector3(0f, 0.6f, -1f).normalized };
+            Vector3 house = Vector3.zero; bool found = false;
+            for (float r = 0; r <= 90f && !found; r += 4f)
+                for (float a = 0; a < 360f && !found; a += r < 1f ? 360f : 4f * 57.3f / r)
+                {
+                    var p = village.Stand + Quaternion.Euler(0, a, 0) * Vector3.forward * r;
+                    if (!Physics.Raycast(new Vector3(p.x, p.y + 60f, p.z), Vector3.down, out var hit, 120f, ~0, QueryTriggerInteraction.Ignore)) continue;
+                    if (!Physics.Raycast(new Vector3(p.x, hit.point.y - 0.5f, p.z), Vector3.down, out var floor, 12f, ~0, QueryTriggerInteraction.Ignore)) continue;
+                    var eye = floor.point + Vector3.up * 1.6f;
+                    if (eye.y > hit.point.y - 0.3f) continue;
+                    if (Physics.CheckSphere(eye, 0.4f, ~0, QueryTriggerInteraction.Ignore)) continue;
+                    if (rays.All(d => Physics.Raycast(eye, d, float.PositiveInfinity, mask, QueryTriggerInteraction.Ignore))) { house = eye; found = true; }
+                }
+            Check("interior-light house: a house interior near the village passes the game's roof test", found, found ? $"{house}" : "none within 90 m");
+            if (!found) yield break;
+            yield return MoveTo(house + Vector3.up * 0.2f, ground: false);
+            Vector3 bestDir = Vector3.forward; float bestLen = -1f;
+            for (int k = 0; k < 16; k++)
+            {
+                var d = Quaternion.Euler(0, k * 22.5f, 0) * Vector3.forward;
+                float len = Physics.Raycast(house, d, out var hd, 30f, ~0, QueryTriggerInteraction.Ignore) ? hd.distance : 30f;
+                if (len > bestLen) { bestLen = len; bestDir = d; }
+            }
+            Vector3 lookIn = house + bestDir * Mathf.Max(2f, bestLen) + Vector3.down * 0.4f;
+            IlSet("Enabled", false);
+            yield return Pin(house, lookIn);
+            yield return Wait(6f);
+            var cam = IlCam();
+            Check("interior-light house: the linear path runs in the house", cam && G1On(cam), cam ? G1Why(cam) : "no camera");
+            float stopsBefore = SvStops(cam);
+            yield return Shot("il-house-before");
+            IlLook before = default;
+            yield return IlGrab(l => before = l);
+            IlSet("Enabled", true);
+            yield return IlSettle(cam, "house");
+            yield return Wait(5f);
+            float stopsAfter = SvStops(cam);
+            yield return Shot("il-house-after");
+            IlLook after = default;
+            yield return IlGrab(l => after = l);
+            Info($"interior-light house: exposure {stopsBefore:+0.00;-0.00} -> {stopsAfter:+0.00;-0.00} stops; " + before.Say("before") + "; " + after.Say("after") + "; " + outdoors.Say("outdoors"));
+            Check("interior-light house: more colour with the probes than without (the frame's saturation)", after.Ok && before.Ok && after.Sat >= before.Sat,
+                  $"{before.Sat:0.000} -> {after.Sat:0.000}; outdoors {outdoors.Sat:0.000}, halo-b's hall {IlHaloBSat:0.000}");
+            Check("interior-light house: the exposure lifts less than its 3-stop indoor cap", stopsAfter < 2.9f, $"{stopsBefore:+0.00;-0.00} before, {stopsAfter:+0.00;-0.00} after");
+            float floorY = house.y - 1.6f;
+            var floorPts = IlFloor(house, floorY, 8f, 1f);
+            var open = IlOpenings(cam, house, floorY, 15f, out string how);
+            Info($"interior-light house: openings: {how}");
+            var nf = IlNearFar(cam, "house", house, floorY, floorPts, open);
+            Check("interior-light house: the floor near the windows gets more of the probes' light than far from them", nf.N > 0 && nf.Near > nf.Far,
+                  $"near third {nf.Near:0.000}, far third {nf.Far:0.000} over {nf.N} points");
+            yield return IlLeaks(cam, house, "house");
+        }
+
+        // ---- 4. the city tunnel ----
+
+        private IEnumerator IlTunnel()
+        {
+            var tunnel = UnityEngine.Object.FindObjectsOfType<AmbientTrigger>().FirstOrDefault(t => t && t.name == "City Tunnel Ambience");
+            if (!tunnel)
+            {
+                // Stand over the city first: the tunnel's area loads with it.
+                var city = IslandSpots.First(s => s.Name == "city");
+                yield return MoveTo(city.Stand);
+                yield return Wait(3f);
+                tunnel = UnityEngine.Object.FindObjectsOfType<AmbientTrigger>().FirstOrDefault(t => t && t.name == "City Tunnel Ambience");
+            }
+            if (!tunnel) { Info("interior-light tunnel: the city's road tunnel area isn't loaded"); yield break; }
+            var trig = tunnel.GetComponentsInChildren<Collider>().Where(c => c && c.isTrigger && c.enabled).ToList();
+            if (trig.Count > 0)
+            {
+                var tb = trig[0].bounds;
+                yield return MoveTo(new Vector3(tb.center.x, tb.max.y + 30f, tb.center.z), ground: true);
+                yield return Wait(3f);
+            }
+            // A point on its road inside the area (Sealed.cs's search).
+            Vector3? eye = null;
+            int roadMask = ~((1 << 2) | (1 << 5));
+            foreach (var c in trig)
+            {
+                var b = c.bounds;
+                for (int ix = 1; ix < 8 && eye == null; ix++)
+                for (int iz = 1; iz < 8 && eye == null; iz++)
+                foreach (var f in new[] { 0.5f, 0.3f, 0.7f, 0.15f, 0.85f })
+                {
+                    var q = new Vector3(Mathf.Lerp(b.min.x, b.max.x, ix / 8f), Mathf.Lerp(b.min.y, b.max.y, f), Mathf.Lerp(b.min.z, b.max.z, iz / 8f));
+                    if ((c.ClosestPoint(q) - q).sqrMagnitude > 1e-4f) continue;
+                    if (!Physics.Raycast(q, Vector3.down, out var road, 40f, roadMask, QueryTriggerInteraction.Ignore)) continue;
+                    var e = road.point + Vector3.up * 1.6f;
+                    if (AreaFirstAt(e) == tunnel) { eye = e; break; }
+                }
+                if (eye != null) break;
+            }
+            if (eye == null) { Check("interior-light tunnel: a point on its road inside the area", false); yield break; }
+            var size = tunnel.GetComponentsInChildren<Collider>().Select(c => c.bounds.size).OrderByDescending(s => s.sqrMagnitude).First();
+            var axis = size.z >= size.x ? Vector3.forward : Vector3.right;
+            // Its ends along the axis: the road followed in 5 m steps until no roof is over it.
+            (Vector3 Last, float Dist)? End(Vector3 dir)
+            {
+                var p = eye.Value - Vector3.up * 1.6f;
+                for (float s = 5f; s <= 400f; s += 5f)
+                {
+                    var q = p + dir * 5f;
+                    if (!Physics.Raycast(new Vector3(q.x, p.y + 3f, q.z), Vector3.down, out var r, 10f, roadMask, QueryTriggerInteraction.Ignore)) return (p, s - 5f);
+                    if (!Physics.Raycast(r.point + Vector3.up * 0.5f, Vector3.up, 30f, ~0, QueryTriggerInteraction.Ignore)) return (p, s - 5f);
+                    p = r.point;
+                }
+                return null;
+            }
+            var ea = End(axis); var eb = End(-axis);
+            Info($"interior-light tunnel: the road at {eye.Value - Vector3.up * 1.6f:F0}; the roof ends {(ea != null ? $"{ea.Value.Dist:0} m along +axis at {ea.Value.Last:F0}" : "beyond 400 m along +axis")}, " +
+                 $"{(eb != null ? $"{eb.Value.Dist:0} m along -axis at {eb.Value.Last:F0}" : "beyond 400 m along -axis")}");
+            if (ea == null && eb == null) { Check("interior-light tunnel: an end of the tunnel found", false); yield break; }
+            var end = ea == null ? eb.Value : eb == null ? ea.Value : ea.Value.Dist <= eb.Value.Dist ? ea.Value : eb.Value;
+            var outward = ea != null && end.Last == ea.Value.Last ? axis : -axis;
+            float half = ea != null && eb != null ? 0.5f * (ea.Value.Dist + eb.Value.Dist) : 120f;
+
+            // Before and after at the found point, looking toward the end.
+            var e0 = eye.Value;
+            IlSet("Enabled", false);
+            yield return MoveTo(e0 - Vector3.up * 1.4f, ground: false);
+            yield return Pin(e0, e0 + outward * 15f);
+            yield return Wait(6f);
+            var cam = IlCam();
+            float stopsBefore = SvStops(cam);
+            yield return Shot("il-tunnel-before");
+            IlLook before = default;
+            yield return IlGrab(l => before = l);
+            IlSet("Enabled", true);
+            yield return IlSettle(cam, "tunnel");
+            yield return Wait(5f);
+            float stopsAfter = SvStops(cam);
+            yield return Shot("il-tunnel-after");
+            IlLook after = default;
+            yield return IlGrab(l => after = l);
+            Info($"interior-light tunnel: exposure {stopsBefore:+0.00;-0.00} -> {stopsAfter:+0.00;-0.00} stops; " + before.Say("before") + "; " + after.Say("after"));
+
+            // From the end toward the middle: the probes' light on the road, a card facing up and one facing the end.
+            var samples = new List<(float D, float Up, float Side, Vector3 E)>();
+            foreach (float dist in new[] { 3f, 10f, 20f, 35f, 55f, 80f, 110f })
+            {
+                if (dist > half + 5f) break;
+                var q = end.Last - outward * dist;
+                if (!Physics.Raycast(new Vector3(q.x, end.Last.y + 4f, q.z), Vector3.down, out var road, 12f, roadMask, QueryTriggerInteraction.Ignore)) continue;
+                var ey = road.point + Vector3.up * 1.6f;
+                yield return MoveTo(ey - Vector3.up * 1.4f, ground: false);
+                yield return Pin(ey, ey + outward * 15f);
+                yield return Wait(1f);
+                yield return IlSettle(cam = IlCam(), $"tunnel {dist:0} m in", 45f);
+                var p = road.point + Vector3.up * 0.05f;
+                var side = road.point + Vector3.up * 1f;
+                var e = IlAt(cam, new[] { p, side }, new[] { Vector3.up, outward }, ey);
+                samples.Add((dist, IlLum(e[0].E * e[0].Cover), IlLum(e[1].E * e[1].Cover), e[1].E));
+                if (dist == 3f || dist == 55f) yield return Shot($"il-tunnel-{dist:0}m");
+            }
+            Info("interior-light tunnel: the probes' light by distance in from the end (road facing up / a card facing the end): " +
+                 string.Join(" ", samples.Select(s => $"{s.D:0}m:{s.Up:0.000}/{s.Side:0.000}")));
+            Check("interior-light tunnel: the light falls off from the end toward the middle (a card facing the end, 3 m in over twice the deepest's)",
+                  samples.Count >= 3 && samples[0].Side > 2f * samples[samples.Count - 1].Side,
+                  string.Join(" ", samples.Select(s => $"{s.D:0}m:{s.Side:0.000}")));
+            if (samples.Count > 0)
+            {
+                var sh = (SphericalHarmonicsL2)_light1d.GetType().GetProperty("ShLin").GetValue(_light1d);
+                var res = new Color[1];
+                sh.Evaluate(new[] { outward }, res);
+                var sky = res[0];
+                var E = samples[0].E;
+                float lr(float a, float b) => Mathf.Log(Mathf.Max(a, 1e-6f) / Mathf.Max(b, 1e-6f));
+                float dRG = lr(E.x, E.y) - lr(sky.r, sky.g), dBG = lr(E.z, E.y) - lr(sky.b, sky.g);
+                Check("interior-light tunnel: the light at the end has the sky's colour (a card facing out; r/g and b/g within 25%)",
+                      Mathf.Abs(dRG) < 0.25f && Mathf.Abs(dBG) < 0.25f,
+                      $"probes ({E.x:0.0000} {E.y:0.0000} {E.z:0.0000}), the sky on the same card ({sky.r:0.0000} {sky.g:0.0000} {sky.b:0.0000}): log r/g {dRG:+0.00;-0.00}, b/g {dBG:+0.00;-0.00}");
+            }
+            Unpin();
+        }
+
+        // ---- 5. over the day ----
+
+        private IEnumerator IlDay(List<Vector3> pts)
+        {
+            var museum = InteriorSpots.FirstOrDefault(sp => sp.Name == "museum");
+            if (museum == null) yield break;
+            IlSet("Enabled", true); IlSet("SpecOcclusion", true);
+            (Vector3 Stand, Vector3 Eye, Vector3 Look) view = default;
+            yield return GoInside(museum, got: v => view = v);
+            var cam = IlCam();
+            yield return IlSettle(cam, "day");
+            if (pts.Count == 0) pts.AddRange(IlFloor(view.Stand, view.Stand.y - 0.4f, 10f, 1.5f));
+            if (pts.Count == 0) { Check("interior-light day: floor points in the hall", false); yield break; }
+            var ups = pts.Select(_ => Vector3.up).ToList();
+            Vector3 Mean() { var e = IlAt(cam, pts, ups, cam.transform.position); var s = Vector3.zero; foreach (var x in e) s += x.E * x.Cover; return s / e.Length; }
+            float Kx() => (float)_light1d.GetType().GetProperty("Kx").GetValue(_light1d);
+            float SkyUp() => (float)_light1d.GetType().GetProperty("SkyUpX").GetValue(_light1d);
+            var at = new List<(string Name, Vector3 E, float Kx, float Sky)>();
+            foreach (var (name, t) in new[] { ("noon", 90f), ("golden hour", 174f), ("night", 225f) })
+            {
+                yield return SetTimeAndWait(t);
+                yield return Wait(4f);
+                at.Add((name, Mean(), Kx(), SkyUp()));
+                yield return Shot($"il-museum-{name.Replace(' ', '-')}");
+            }
+            Info("interior-light day: the window light near the windows (mean card x at the lighting's own exposure; / Kx is the light itself; / the sky's up card): " +
+                 string.Join("; ", at.Select(a => $"{a.Name}: ({a.E.x:0.0000} {a.E.y:0.0000} {a.E.z:0.0000}), /Kx {IlLum(a.E) / Mathf.Max(a.Kx, 1e-12f):0.###E+0}, /sky {IlLum(a.E) / Mathf.Max(a.Sky, 1e-9f):0.000}, r/b {a.E.x / Mathf.Max(a.E.z, 1e-9f):0.00}")));
+            if (at.Count == 3)
+            {
+                float rbNoon = at[0].E.x / Mathf.Max(at[0].E.z, 1e-9f), rbGold = at[1].E.x / Mathf.Max(at[1].E.z, 1e-9f);
+                Check("interior-light day: warm at golden hour (the window light's r/b over noon's by 10% or more)", rbGold > 1.1f * rbNoon, $"noon {rbNoon:0.00}, golden hour {rbGold:0.00}");
+                float lNoon = IlLum(at[0].E) / Mathf.Max(at[0].Kx, 1e-12f), lNight = IlLum(at[2].E) / Mathf.Max(at[2].Kx, 1e-12f);
+                Check("interior-light day: near none at night (the light itself under 5% of noon's)", lNight < 0.05f * lNoon, $"night / noon {lNight / Mathf.Max(lNoon, 1e-30f):0.0000}");
+                float fNoon = IlLum(at[0].E) / Mathf.Max(at[0].Sky, 1e-9f), fGold = IlLum(at[1].E) / Mathf.Max(at[1].Sky, 1e-9f);
+                Info($"interior-light day: the window light against the sky's up card: noon {fNoon:0.000}, golden hour {fGold:0.000} (a fixed opening: the same order)");
+            }
+
+            // A sweep through sunset, frame by frame: the window light steps no more than the sky does, and no probe is captured.
+            int cap0 = IlGet<int>("ProbesCaptured");
+            FreezeClock();
+            var series = new List<(float E, float Sky)>();
+            for (int i = 0; i <= 240; i++)
+            {
+                SetTime(168f + 18f * i / 240f);
+                yield return null;
+                series.Add((IlLum(Mean()), SkyUp()));
+            }
+            float worstE = 0f, worstSky = 0f, worstExcess = 0f;
+            for (int i = 1; i < series.Count; i++)
+            {
+                float se = Mathf.Abs(series[i].E - series[i - 1].E) / Mathf.Max(series[i - 1].E, 1e-9f);
+                float ss = Mathf.Abs(series[i].Sky - series[i - 1].Sky) / Mathf.Max(series[i - 1].Sky, 1e-9f);
+                worstE = Mathf.Max(worstE, se); worstSky = Mathf.Max(worstSky, ss); worstExcess = Mathf.Max(worstExcess, se - ss);
+            }
+            Check("interior-light day: through sunset the window light steps no more than the sky between frames (by 5% at most), with no capture",
+                  series.Count > 100 && worstExcess < 0.05f && IlGet<int>("ProbesCaptured") == cap0,
+                  $"{series.Count} frames: the window light's worst step {worstE:P1}, the sky's {worstSky:P1}, the worst excess {worstExcess:P1}; {IlGet<int>("ProbesCaptured") - cap0} probes captured");
+            yield return SetTimeAndWait(90f);
+            Unpin();
+        }
+
+        // ---- 6. costs ----
+
+        private IEnumerator IlCosts()
+        {
+            var museum = InteriorSpots.FirstOrDefault(sp => sp.Name == "museum");
+            if (museum == null) yield break;
+            IlSet("Enabled", true); IlSet("SpecOcclusion", true);
+            (Vector3 Stand, Vector3 Eye, Vector3 Look) view = default;
+            yield return GoInside(museum, got: v => view = v);
+            var cam = IlCam();
+            yield return IlSettle(cam, "costs");
+            var ms = new List<double>(); var capMs = new List<double>(); var draws = new List<double>();
+            IEnumerator Sample(float secs, Func<bool> until, Action<float> step)
+            {
+                ms.Clear(); capMs.Clear(); draws.Clear();
+                for (float t = 0f; t < secs && (until == null || !until()); t += Time.unscaledDeltaTime)
+                {
+                    step?.Invoke(t / secs);
+                    yield return null;
+                    ms.Add(IlGet<double>("LastUpdateMs"));
+                    capMs.Add(IlGet<double>("LastCaptureMs"));
+                    draws.Add(IlGet<int>("LastDraws"));
+                }
+            }
+            yield return Sample(5f, null, null);
+            string still = $"{Stats(ms)}";
+            double stillMean = ms.Average(), worst = ms.Max();
+            Info($"interior-light costs: main thread, still and settled (the relight only): {still}");
+
+            int p0 = IlGet<int>("ProbesCaptured"), f0 = IlGet<int>("FacesDrawn");
+            IlCall<object>("Again", cam);
+            float t0 = Time.unscaledTime;
+            yield return Sample(90f, () => IlCall<bool>("Settled", cam), null);
+            string again = $"{Stats(ms)}; capture {Stats(capMs)}; draws a frame mean {(draws.Count > 0 ? draws.Average() : 0):0}, max {(draws.Count > 0 ? draws.Max() : 0):0}; " +
+                           $"{IlGet<int>("ProbesCaptured") - p0} probes, {IlGet<int>("FacesDrawn") - f0} faces in {Time.unscaledTime - t0:0.0} s";
+            double againMean = ms.Count > 0 ? ms.Average() : double.NaN;
+            worst = Math.Max(worst, ms.Count > 0 ? ms.Max() : 0);
+            Info($"interior-light costs: main thread, every probe captured again: {again}");
+
+            // Moving through the hall at a walk (5 m/s), the grid scrolling.
+            var a0 = view.Eye; var dir = (view.Look - view.Eye); dir.y = 0f; dir.Normalize();
+            var a1 = a0 + dir * 25f;
+            yield return Sample(5f, null, f => { if (_focusGo) _focusGo.transform.SetPositionAndRotation(Vector3.Lerp(a0, a1, f), Quaternion.LookRotation(dir, Vector3.up)); });
+            string moving = $"{Stats(ms)}; capture {Stats(capMs)}";
+            double moveMean = ms.Average();
+            worst = Math.Max(worst, ms.Max());
+            Info($"interior-light costs: main thread, moving 25 m through the hall in 5 s: {moving}");
+            Check("interior-light costs: the main thread (the capture's budget: mean under 0.5 ms while capturing, no frame over 1 ms; still under 0.15 ms)",
+                  againMean < 0.5 && moveMean < 0.5 && worst <= 1.0 && stillMean < 0.15,
+                  $"still {still}; again {again}; moving {moving}");
+            yield return Pin(view.Eye, view.Look);
+            yield return IlSettle(cam, "costs, back");
+
+            // The compose's buffer with the probes on and off.
+            const string pass = "GraphicsOverhaul GTAO";
+            GpuResult on = null, off = null, on2 = null;
+            yield return GpuProfile("interior-light museum, probes on", r => on = r, 120);
+            IlSet("Enabled", false);
+            yield return Wait(0.5f);
+            yield return GpuProfile("interior-light museum, probes off", r => off = r, 120);
+            IlSet("Enabled", true);
+            yield return IlSettle(cam, "costs, on again", 60f);
+            yield return GpuProfile("interior-light museum, probes on again", r => on2 = r, 120);
+            if (on != null && off != null && on2 != null && on.Frames > 0 && off.Frames > 0)
+            {
+                double a = Math.Min(on.Of(pass), on2.Of(pass)), b = off.Of(pass);
+                double px = (double)cam.pixelWidth * cam.pixelHeight, scale = 3440.0 * 1440.0 / px;
+                double delta = a - b;
+                Check("interior-light costs: the compose's extra GPU time for the probes (scaled to 3440x1440, under 1.5 ms)", delta * scale < 1.5,
+                      $"the AO and compose buffer {b:0.000} ms off, {on.Of(pass):0.000} / {on2.Of(pass):0.000} ms on at {cam.pixelWidth}x{cam.pixelHeight}: " +
+                      $"{delta:+0.000;-0.000} ms, about {delta * scale:+0.00;-0.00} ms at 3440x1440; the GPU {on.GpuMs:0.00} ms (off {off.GpuMs:0.00}) of a {on.FrameMs:0.00} ms frame");
+            }
+            else Info("interior-light costs: the GPU profile didn't run (no D3D11 timer)");
+            Unpin();
+        }
+    }
+}
