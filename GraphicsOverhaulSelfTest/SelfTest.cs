@@ -57,9 +57,10 @@ namespace GraphicsOverhaulSelfTest
             _mode = Config.Bind("SelfTest", "Mode", "probe", "probe, rig-island, rig-space, rig-arcade or sky");
             _preset = Config.Bind("SelfTest", "Preset", "Ultra", "the mod's quality preset for the run (the owner plays on Ultra); empty keeps the copy's");
             _traceScale = Config.Bind("SelfTest", "TraceScale", 0f, "judge: force the sphere trace's scale (0.5 runs the edge re-trace on a small window); 0 keeps the mod's");
-            if (_mode.Value.StartsWith("light", StringComparison.Ordinal) || _mode.Value.StartsWith("gi-", StringComparison.Ordinal) || _mode.Value == "lamp-leak")
+            if (_mode.Value.StartsWith("light", StringComparison.Ordinal) || _mode.Value.StartsWith("gi-", StringComparison.Ordinal) || _mode.Value == "lamp-leak"
+                || _mode.Value == "snow-fall")
             {
-                // Lighting runs (light-*, gi-*, lamp-leak: its pixel counts are at this size) stay at 1280x720 (the GPU is the owner's desktop's): after the game applies its saved resolution,
+                // Lighting runs (light-*, gi-*, lamp-leak: its pixel counts are at this size) and snow-fall stay at 1280x720 (the GPU is the owner's desktop's): after the game applies its saved resolution,
                 // and once now in case it already has. The copy's Graphics.sav isn't touched.
                 new HarmonyLib.Harmony(Guid).Patch(HarmonyLib.AccessTools.Method(typeof(SaveGraphicsData), nameof(SaveGraphicsData.PostLoad)),
                     postfix: new HarmonyLib.HarmonyMethod(typeof(SelfTest), nameof(ResolutionPostfix)));
@@ -176,6 +177,7 @@ namespace GraphicsOverhaulSelfTest
                 case "wx-snow": yield return Guard("wx-snow", WxSnow(), 1100f); break;
                 case "snow-pop": yield return Guard("snow-pop", SnowPop(), 900f); break;
                 case "snow-look": yield return Guard("snow-look", SnowLook(), 300f); break;
+                case "snow-fall": yield return Guard("snow-fall", SnowFall(), 900f); break;
                 case "wx-acc": yield return Guard("wx-acc", WxAcc(), 1200f); break;
                 case "wx-state": yield return Guard("wx-state", WxStateMode(), 300f); break;
                 case "light-g6": yield return Guard("light-g6", LightG6(), 2400f); break;
