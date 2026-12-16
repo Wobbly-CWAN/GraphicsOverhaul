@@ -13,6 +13,7 @@
 //   of pushed snow beside it, 0 to 1):
 //   pass 6 stamps (capsules, max blend), pass 7 refills (r x a factor) while it snows, pass 8 copies the old map re-centred;
 //   a finer level round the camera the same way, pass 13 re-centring it from its old map, else from the coarse one.
+//   Pass 14 draws the fillet map round the camera from the field's tops: the snow piled against steps, and the top's slope.
 //   Passes 9 to 12, the self-test's (snow-pop): per block the cover's terms, the world point, the albedo before the snow, the
 //   fresh cover and the game's snow texture there.
 Shader "Hidden/GraphicsOverhaul/Snow"
@@ -31,7 +32,11 @@ Shader "Hidden/GraphicsOverhaul/Snow"
         sampler2D _GOSnowTracks;          // the track map
         float4 _GOSnowTrackBox;           // the track map's box: xy low corner, z size, w its texel (m)
         sampler2D _GOSnowTracksF;         // its fine level round the camera
-        float4 _GOSnowTrackLook;          // x a track's floor's smoothness (compacted), y the rim's height (a share of the groove's depth)
+        float4 _GOSnowTrackLook;          // x a track's floor's smoothness (compacted), y the rim's height (a share of the groove's
+                                          // depth), z a fillet's height at full cover (m), w its share on the windward side
+        sampler2D _GOSnowFillet;          // the fillet map (pass 14)
+        float4 _GOSnowFilletBox;          // its box: xy low corner, z side (0: none), w texel (m)
+        float4 _GOSnowFilletPar;          // x the step a fillet forms against (m), y its reach (m), zw the wind's way (unit, 0 calm)
         float4 _GOSnowTrackBoxF;          // the fine level's box (z 0: none)
         float4 _GOSnowCam;                // xyz the camera, w 1 reversed Z
         float4 _GOSnowRight, _GOSnowUp, _GOSnowFwd;   // the camera's axes; w of right tan(half fov x), of up tan(half fov y)
@@ -92,6 +97,17 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             depth = t0.x * match;
             return float3(g.x, 0, g.y) * match;
         }
+        // The fillet map at a point: (the fillet's share 0 to 1, the ground beside the step, the top's normal y or -1, the top);
+        // the share fades over the box's last 4 m.
+        float4 FilletMap(float2 xz)
+        {
+            float2 uv = (xz - _GOSnowFilletBox.xy) / _GOSnowFilletBox.z;
+            if (_GOSnowFilletBox.z <= 0 || any(uv <= 0) || any(uv >= 1)) return float4(0, -1e4, -1, -1e4);
+            float4 m = tex2Dlod(_GOSnowFillet, float4(uv, 0, 0));
+            float2 e2 = min(xz - _GOSnowFilletBox.xy, _GOSnowFilletBox.xy + _GOSnowFilletBox.z - xz);
+            return float4(m.r * saturate((min(e2.x, e2.y) - 0.5) / 4), m.g - 1000, m.b, m.a - 1000);
+        }
+
         // Both levels: the fine one round the camera, blended to the coarse over its last 1.5 m.
         float3 Groove(float3 w, out float depth)
         {
@@ -129,6 +145,36 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             return tex2Dlod(_GOSnowGameTex, float4(xz * _GOSnowGameMap.xy + _GOSnowGameMap.zw, 0, max(0, log2(max(fp, 1e-4)) + _GOSnowGameRes.x))).rgb;
         }
 
+        // A wall's foot in a fillet (n faces sideways): the snow piled against it up to the fillet's height there, its surface's
+        // normal leaning out from the wall by the profile's slope at that height (h = H (1 - d/reach)^2).
+        float4 WallFillet(float3 n, float3 w, float z, float4 g0, float4 g1, inout float3 nNew, inout float sNew, inout float4 dbg,
+                          inout float4 dbg2)
+        {
+            float2 nh = n.xz;
+            float nl = length(nh);
+            if (n.y < -0.3 || nl < 0.5 || _GOSnowFilletBox.z <= 0 || _GOSnowTrackLook.z <= 0) return float4(g0.rgb, 0);
+            nh /= nl;
+            float2 front = w.xz + nh * 0.2;
+            float4 fw = FilletMap(front);
+            float tH = w.y - fw.g;   // the height over the ground in front
+            if (fw.r <= 1e-3 || tH < -0.15 || tH > _GOSnowTrackLook.z) return float4(g0.rgb, 0);
+            float3 gp = float3(front.x, fw.g, front.y);
+            float lies = _GOSnowSwitch.z > 0.5 ? 1 : GO_KindAt(front).x;
+            float level = _GOSnowAcc.x > 0.5 && GO_AccReady() && _GOSnowSwitch.w < 0.5 ? GO_AccLook(gp).snow : _GOSnowLevel.x * lies;
+            float open = _GOSnowSwitch.y > 0.5 ? 1 : max(GO_Open(gp, 1), saturate(fw.r * 3));
+            float H = _GOSnowTrackLook.z * level * fw.r * open * lies;
+            float foot = z * 2 * _GOSnowUp.w / _GOSnowClip.w;
+            float buried = saturate((H - tH) / max(0.03, 2 * foot) + 0.5) * saturate((tH + 0.15) / 0.05);
+            if (buried < 0.01) return float4(g0.rgb, 0);
+            float sl = 2 * H * sqrt(saturate(tH / max(H, 1e-3))) / max(0.1, _GOSnowFilletPar.y);
+            nNew = normalize(lerp(n, normalize(float3(nh.x * sl, 1, nh.y * sl)), buried));
+            sNew = lerp(g1.a, _GOSnowLook.a, buried);
+            float omr = 1 - max(g1.r, max(g1.g, g1.b));
+            dbg = float4(buried, level, open, 0);
+            dbg2 = float4(buried, g1.a, 0, 0);
+            return float4(lerp(g0.rgb, _GOSnowLook.rgb * omr, buried), 1);
+        }
+
         // The surface after the snow: rgb the new RT0, a flag; n the new normal, s the new smoothness; for the self-test, the
         // cover's terms (dbg: the snow, the level, the openness, the textured snow; dbg2: the fresh cover, the smoothness
         // before, the game's snow texture's luminance here, the textured snow found as before W3) and the world point (y -1e5
@@ -150,9 +196,28 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             float3 w = _GOSnowCam.xyz + z * (_GOSnowFwd.xyz + vx * _GOSnowRight.xyz + vy * _GOSnowUp.xyz);
             wpos = w;
 
-            float up = smoothstep(0.35, 0.75, n.y);
-            if (up <= 0) return float4(g0.rgb, 0);
+            // Where the surface faces up: on the field's top, by the top's own slope (the fillet map's), so the cover doesn't
+            // follow the pixel's normal, which shifts frame to frame as the terrain's LOD and the normal maps' mips change
+            // (snow-pop on 1.1: every pop left at half cover walking had the normal's y move 0.015 or more on a slope halfway
+            // up the ramp); elsewhere by the pixel's normal.
+            float4 fm = FilletMap(w.xz);
+            float onTop = fm.b >= 0 ? (1 - saturate((abs(w.y - fm.a) - 0.2) / 0.2)) * saturate((n.y - 0.2) / 0.15) : 0;
+            float up = smoothstep(0.35, 0.75, lerp(n.y, fm.b, onTop));
+            if (up <= 0) return WallFillet(n, w, z, g0, g1, nNew, sNew, dbg, dbg2);
             float open = _GOSnowSwitch.y > 0.5 ? 1 : GO_Open(w, n.y) * (1 - GO_OnMover(w));   // where the sky reaches; a moving body keeps its own (W3b)
+            // Buildup in corners (the owner, 2026-12-16): a fillet against a step of the field's top (a wall, an object's foot),
+            // on the ground beside it. Snow reaches the step's foot there (where the field's texel reads covered) and fills
+            // before the open ground; its slope rounds the normal (below).
+            float onGround = 1 - saturate((abs(w.y - fm.g) - 0.3) / 0.3);
+            float hF = fm.r * onGround;
+            float2 gF = 0;
+            if (hF > 1e-4)
+            {
+                float te = _GOSnowFilletBox.w;
+                gF = float2(FilletMap(w.xz + float2(te, 0)).r - FilletMap(w.xz - float2(te, 0)).r,
+                            FilletMap(w.xz + float2(0, te)).r - FilletMap(w.xz - float2(0, te)).r) / (2 * te) * onGround;
+                if (_GOSnowSwitch.y < 0.5) open = max(open, saturate(hF * 3));
+            }
             float snowLies = _GOSnowSwitch.z > 0.5 ? 1 : GO_KindAt(w.xz).x;
             // The cover: the ground's memory's (snow's share across the sleet band already in it), else the camera's level.
             float level = _GOSnowAcc.x > 0.5 && GO_AccReady() && _GOSnowSwitch.w < 0.5 ? GO_AccLook(w).snow : _GOSnowLevel.x * snowLies;
@@ -167,7 +232,7 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             // It fills the hollows first, and its edge (under an eave, round a parked car) is sharp and as fine as the pixels
             // up close, where the cover itself is 0.25 to 0.5 m texels (the owner: "pixelated" close to the camera); as the
             // octaves fade with distance the edge softens back to the cover itself, so nothing aliases.
-            float c = level * open * up;
+            float c = level * open * up + hF * level;
             GOBumps fe = dr;
             GO_Octave(fe, w.xz, float2(12, 12), 0.12, fp, float2(3.3, 1.9));
             float soft = lerp(0.08, 1, smoothstep(0.004, 0.03, fp));
@@ -210,7 +275,8 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             // Grooves: the track map's slope (a groove's walls face inward).
             float depth;
             float3 groove = Groove(w, depth) * _GOSnowLevel.z;
-            nNew = normalize(n + snow * (bump + groove));
+            float3 fillet = -_GOSnowTrackLook.z * level * float3(gF.x, 0, gF.y);   // the fillet's surface rises toward the step
+            nNew = normalize(n + snow * (bump + groove + fillet));
             // Glints (the owner, 2026-12-16: "The little sparkles only show up at certain camera angles when they hit certain
             // snow particles and are used more sparingly, not everywhere"): ice crystals in world-anchored 2 cm cells, a share
             // of the cells holding one, its facet tilted at random up to 30 degrees off the surface. A crystal lights only while
@@ -528,6 +594,79 @@ Shader "Hidden/GraphicsOverhaul/Snow"
                 float2 uc = (w - _GOSnowCoarseBox.xy) / _GOSnowCoarseBox.z;
                 if (any(uc <= 0) || any(uc >= 1)) return float4(0, 0, 0, 0);
                 return tex2Dlod(_GOSnowCoarse, float4(uc, 0, 0));
+            }
+            ENDCG
+        }
+
+        // 14: the fillet map round the camera, from the field's fine tops (25 texels round each): r the fillet's share, (1 -
+        // d/reach)^2 at d from the nearest step (a texel higher than the ground beside it by the step, more the further off for
+        // slopes; a soft minimum over the steps' squares, so the contour is round), less on the windward side, fading 0.3 m in
+        // under the step; g the ground beside it + 1000; b the top's normal y from its neighbours that aren't steps (-1 when
+        // an axis has none); a the top + 1000. Nothing drawn: (0, 0, -1, 0).
+        Pass
+        {
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma target 4.5
+            float4 frag(v2f i) : SV_Target
+            {
+                float2 p = _GOSnowFilletBox.xy + i.pos.xy * _GOSnowFilletBox.w;
+                if (!GO_HasMap()) return float4(0, 0, -1, 0);
+                float te = _GOOccLayer.z;
+                int2 c0 = (int2)floor(p / te);
+                float tops[25];
+                float gr = 1e9;
+                [unroll] for (int k = 0; k < 25; k++)
+                {
+                    int2 d = int2((uint)k % 5u, (uint)k / 5u) - 2;
+                    bool ok;
+                    float t = GO_Fetch(0, c0 + d, ok).x;
+                    tops[k] = ok && t > -1000 ? t : -1e9;
+                    if (tops[k] > -1e8 && abs(d.x) <= 1 && abs(d.y) <= 1) gr = min(gr, tops[k]);
+                }
+                float t0 = tops[12];
+                if (t0 < -1e8 || gr > 1e8) return float4(0, 0, -1, 0);
+                float step = _GOSnowFilletPar.x, reach = _GOSnowFilletPar.y;
+                float wsum = 0, dOpen = 1e9;
+                float2 toStep = 0;
+                [unroll] for (int k2 = 0; k2 < 25; k2++)
+                {
+                    if (tops[k2] < -1e8) continue;
+                    int2 d = int2((uint)k2 % 5u, (uint)k2 / 5u) - 2;
+                    float2 lo = (float2)(c0 + d) * te;
+                    float2 q = clamp(p, lo, lo + te);
+                    float bd = length(p - q);
+                    if (tops[k2] > gr + step + 0.6 * bd)
+                    {
+                        float e = exp(-bd / 0.06);
+                        wsum += e;
+                        if (bd > 1e-4) toStep += e * (q - p) / bd;
+                    }
+                    else dOpen = min(dOpen, bd);
+                }
+                float h = 0;
+                if (wsum > 0)
+                {
+                    float dist = max(0, -0.06 * log(wsum));
+                    h = 1 - saturate(dist / reach);
+                    h *= h * (1 - saturate(dOpen / 0.3));
+                    float tl = length(toStep);
+                    if (tl > 0.2 * wsum) h *= lerp(1, _GOSnowTrackLook.w, saturate(dot(toStep / tl, _GOSnowFilletPar.zw)));
+                }
+                // The top's slope from the neighbours that aren't steps (one-sided beside a wall).
+                float sx = 0, nx = 0, sz = 0, nz = 0;
+                if (tops[13] > -1e8 && abs(tops[13] - t0) < step) { sx += tops[13] - t0; nx += 1; }
+                if (tops[11] > -1e8 && abs(t0 - tops[11]) < step) { sx += t0 - tops[11]; nx += 1; }
+                if (tops[17] > -1e8 && abs(tops[17] - t0) < step) { sz += tops[17] - t0; nz += 1; }
+                if (tops[7] > -1e8 && abs(t0 - tops[7]) < step) { sz += t0 - tops[7]; nz += 1; }
+                float ny = -1;
+                if (nx > 0 && nz > 0)
+                {
+                    float gx = sx / (nx * te), gz = sz / (nz * te);
+                    ny = rsqrt(1 + gx * gx + gz * gz);
+                }
+                return float4(h, gr + 1000, ny, t0 + 1000);
             }
             ENDCG
         }

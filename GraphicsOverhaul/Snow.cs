@@ -67,6 +67,12 @@ namespace GraphicsOverhaul
         // higher as you get closer to camera"): its side (m, 0 for none), texel (m), snap (m). The surface blends from it to
         // the coarse level over its last 1.5 m.
         public float TrackFineSize = 16f, TrackFineTexel = 0.03125f, TrackFineSnap = 2f;
+        // Buildup in corners (the owner, 2026-12-16: snow piling up in corners): a fillet against every step of the field's
+        // top (a wall, an object's foot) higher than FilletStep, FilletHeight high at full cover and FilletReach wide, less
+        // on the windward side (that share). The fillet map round the camera: its side, texel and snap (m), redrawn when it
+        // moves and every FilletEvery seconds (the field's tiles and the wind change); it fades over its last 4 m.
+        public float FilletHeight = 0.35f, FilletReach = 0.6f, FilletStep = 0.35f, FilletWindward = 0.6f;
+        public float FilletSize = 64f, FilletTexel = 0.125f, FilletSnap = 8f, FilletEvery = 2f;
         // A wheel's stamp radius: TyreShare x its tyre's width (the visual wheel's narrowest side: the game's wheel collider holds
         // it as its first child), else, with no visual, the old rule from the collider's radius.
         public float FootRadius = 0.13f, FootDepth = 0.6f, WheelDepth = 1f, WheelMinWidth = 0.18f, TyreShare = 0.7f;
@@ -186,8 +192,10 @@ namespace GraphicsOverhaul
         private sealed class View
         {
             public CommandBuffer Cb, ShellCb;
-            public RenderTexture MaskA, MaskB, Tracks, TracksOld, Fine, FineOld;
-            public Vector2 Center, FineCenter;
+            public RenderTexture MaskA, MaskB, Tracks, TracksOld, Fine, FineOld, Fillet;
+            public Vector2 Center, FineCenter, FilletCenter;
+            public float FilletAt = -100f;
+            public Vector2 FilletWind;
             public bool TracksReady, FineReady;
             public float Cover, LastTime = -1f;
             public bool Running;
@@ -226,7 +234,8 @@ namespace GraphicsOverhaul
             IdSwitch = Shader.PropertyToID("_GOSnowSwitch"), IdDebug = Shader.PropertyToID("_GOSnowDebug"), IdSun = Shader.PropertyToID("_GOSnowSun"),
             IdTracksF = Shader.PropertyToID("_GOSnowTracksF"), IdTrackBoxF = Shader.PropertyToID("_GOSnowTrackBoxF"),
             IdCoarse = Shader.PropertyToID("_GOSnowCoarse"), IdCoarseBox = Shader.PropertyToID("_GOSnowCoarseBox"),
-            IdTrackLook = Shader.PropertyToID("_GOSnowTrackLook");
+            IdTrackLook = Shader.PropertyToID("_GOSnowTrackLook"), IdFillet = Shader.PropertyToID("_GOSnowFillet"),
+            IdFilletBox = Shader.PropertyToID("_GOSnowFilletBox"), IdFilletPar = Shader.PropertyToID("_GOSnowFilletPar");
         private static readonly int[] IdSH =
         {
             Shader.PropertyToID("_GOSHAr"), Shader.PropertyToID("_GOSHAg"), Shader.PropertyToID("_GOSHAb"),
@@ -630,6 +639,40 @@ namespace GraphicsOverhaul
             cb.SetGlobalVector(IdTrackBoxF, fineBox);
             if (fineRes > 0) cb.SetGlobalTexture(IdTracksF, v.Fine);
 
+            // The fillet map: from the field's tops round the camera, when it moves a snap and now and then.
+            var filletBox = Vector4.zero;
+            int filletRes = FilletHeight > 0f && FilletTexel > 0f ? Mathf.RoundToInt(FilletSize / FilletTexel) : 0;
+            if (filletRes > 0)
+            {
+                if (!v.Fillet || v.Fillet.width != filletRes)
+                {
+                    if (v.Fillet) { v.Fillet.Release(); UnityEngine.Object.Destroy(v.Fillet); }
+                    v.Fillet = Rt(filletRes, filletRes, RenderTextureFormat.ARGBFloat, "GraphicsOverhaul snow fillets");
+                    v.Fillet.filterMode = FilterMode.Bilinear;
+                    v.FilletAt = -100f;
+                }
+                float fs = filletRes * FilletTexel;
+                var fc = new Vector2(Mathf.Round(pos.x / FilletSnap) * FilletSnap, Mathf.Round(pos.z / FilletSnap) * FilletSnap);
+                filletBox = new Vector4(fc.x - 0.5f * fs, fc.y - 0.5f * fs, fs, FilletTexel);
+                float now = Time.unscaledTime;
+                if (fc != v.FilletCenter || now - v.FilletAt > FilletEvery || now < v.FilletAt)
+                {
+                    v.FilletCenter = fc;
+                    v.FilletAt = now;
+                    var wind = State != null ? State.WindAloft : Vector2.zero;
+                    var wd = wind.sqrMagnitude > 0.25f ? wind.normalized : Vector2.zero;
+                    v.FilletWind = wd;
+                    cb.SetGlobalVector(IdFilletBox, filletBox);
+                    cb.SetGlobalVector(IdFilletPar, new Vector4(FilletStep, FilletReach, wd.x, wd.y));
+                    cb.SetGlobalVector(IdTrackLook, new Vector4(PackedSmooth, RimShare, FilletHeight, FilletWindward));
+                    cb.SetRenderTarget(v.Fillet);
+                    cb.DrawProcedural(Matrix4x4.identity, _mat, 14, MeshTopology.Triangles, 3);
+                }
+                cb.SetGlobalTexture(IdFillet, v.Fillet);
+            }
+            cb.SetGlobalVector(IdFilletBox, filletBox);
+            cb.SetGlobalVector(IdFilletPar, new Vector4(FilletStep, FilletReach, v.FilletWind.x, v.FilletWind.y));
+
             // The surface.
             var tr = cam.transform;
             var P = cam.projectionMatrix;
@@ -647,7 +690,7 @@ namespace GraphicsOverhaul
             cb.SetGlobalVector(IdClip, new Vector4(cam.nearClipPlane, cam.farClipPlane, w, h));
             cb.SetGlobalFloat(IdRow0, Row0Up);
             cb.SetGlobalVector(IdLevel, new Vector4(cover, BumpStrength, GrooveStrength, PackedFactor));
-            cb.SetGlobalVector(IdTrackLook, new Vector4(PackedSmooth, RimShare, 0f, 0f));
+            cb.SetGlobalVector(IdTrackLook, new Vector4(PackedSmooth, RimShare, FilletHeight, FilletWindward));
             cb.SetGlobalVector(IdAcc, new Vector4(_accOn ? 1f : 0f, 0f, 0f, 0f));
             var look = Look;
             cb.SetGlobalVector(IdLook, new Vector4(look.r, look.g, look.b, LookSmooth));
@@ -712,7 +755,7 @@ namespace GraphicsOverhaul
         {
             v.Cb?.Release();
             v.ShellCb?.Release();
-            foreach (var rt in new[] { v.MaskA, v.MaskB, v.Tracks, v.TracksOld, v.Fine, v.FineOld })
+            foreach (var rt in new[] { v.MaskA, v.MaskB, v.Tracks, v.TracksOld, v.Fine, v.FineOld, v.Fillet })
                 if (rt) { rt.Release(); UnityEngine.Object.Destroy(rt); }
         }
 
