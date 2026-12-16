@@ -10,11 +10,14 @@
 //  - F5 with the test's own car (a kinematic 1.8 x 1.4 x 4.2 m box body with no collider: the field lists it as a body,
 //    nothing collides with it): parked on flat open ground before the rain, the patch under it stays dry while round it
 //    builds, still dry right after it drives off, caught up after more rain; driven through the rain, no dry trail; parked
-//    under an underpass, the deck above builds as the deck round it.
-//  - F7's ground part: water collects where it can't run off (hollows over flat ground over slopes, sealed texels).
+//    under an underpass, the deck above builds as the deck round it (a deck that is the field's top there, within 0.3 m of
+//    the ray's hit, from the village, two road bridges and the city).
+//  - F7's ground part: water collects where it can't run off (hollows over flat ground over slopes, sealed texels, classed
+//    by a plane through each 3x3; the city where the village's sealed texels don't fill the classes).
 //  - Porosity (the owner: "Dirt doesn't reflect as much as the road"): a road next to dirt or grass, wet from the same rain:
 //    the road's G-buffer smoothness clearly above the dirt's, the dirt darkening at least as much. The patch is listed.
-//  - Costs: the update's main-thread time, the porosity's, and the wet pass's GPU time with the memory on and off.
+//  - Costs: the update's main-thread time, the porosity's (every slot measured again over the window, its worst frame under
+//    0.3 ms), and the wet pass's GPU time with the memory on and off.
 
 using System;
 using System.Collections;
@@ -45,12 +48,20 @@ namespace GraphicsOverhaulSelfTest
             yield return null;
         }
 
-        /// <summary>After a move: the camera's fine tiles drawn and stepped (9 or more), or 15 s.</summary>
+        private object AccPor => AccGet<object>("Porosity");
+        private T AccPorGet<T>(string name) { var p = AccPor; return (T)p.GetType().GetProperty(name).GetValue(p); }
+
+        /// <summary>After a move: the camera's fine tiles drawn and stepped (9 or more), or 15 s; then their porosity measured
+        /// (the queue empty, or 20 s more: a tile's measure is spread over frames under the porosity's budget).</summary>
         private IEnumerator AccWaitTiles(string label)
         {
             float t0 = Time.unscaledTime;
             yield return WaitFor(() => AccGet<bool>("Ready") && AccGet<int>("Stepped") >= 9, 15f);
-            Info($"wx-acc {label}: {AccGet<int>("Stepped")} slots stepped after {Time.unscaledTime - t0:0.0} s (ready {AccGet<bool>("Ready")})");
+            float t1 = Time.unscaledTime;
+            yield return WaitFor(() => AccPorGet<int>("Pending") == 0, 20f);
+            int left = AccPorGet<int>("Pending");
+            Info($"wx-acc {label}: {AccGet<int>("Stepped")} slots stepped after {t1 - t0:0.0} s (ready {AccGet<bool>("Ready")}); the porosity's queue " +
+                 $"{(left == 0 ? "empty" : left + " tiles still queued")} after {Time.unscaledTime - t1:0.0} s more ({AccPorGet<int>("Measured")} tiles measured since load)");
         }
 
         /// <summary>The state round a point: per texel (water mm, snow mm, top m, porosity), r -1 where the tile isn't in the
@@ -326,36 +337,90 @@ namespace GraphicsOverhaulSelfTest
                 np > 4 && nb > 4 && beside > 0.02f && path >= 0.95f * beside, $"{path:0.000} on the path ({np}), {beside:0.000} beside ({nb})");
         }
 
-        // An underpass: a flat static surface with a flat deck 3 to 10 m over it and room for a car, near a point.
-        private static bool AccFindUnderpass(Vector3 c, float reach, out Vector3 low, out Vector3 deck)
+        // Underpass candidates near a point, nearest first, 6 m or more apart: a flat static deck that's the highest static hit
+        // there (of any kind: a sloped roof or a pole over it rules it out), the same deck 1.5 m to each side (a slab, not a
+        // beam's edge), and a flat static surface 3 to 10 m under it. The field's top comes from what's drawn, not from
+        // colliders (a tree's leaves have none), so the caller still checks the deck is the field's top there.
+        private static List<(Vector3 Deck, Vector3 Low)> AccUnderpasses(Vector3 c, float reach)
         {
-            low = deck = Vector3.zero; float best = float.MaxValue;
+            var found = new List<(Vector3 Deck, Vector3 Low, float D)>();
+            bool Static(RaycastHit x) => !x.rigidbody || x.rigidbody.isKinematic;
             for (float dz = -reach; dz <= reach; dz += 3f)
                 for (float dx = -reach; dx <= reach; dx += 3f)
                 {
                     var p = new Vector3(c.x + dx, c.y + 200f, c.z + dz);
                     var hits = Physics.RaycastAll(p, Vector3.down, 400f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore)
-                        .Where(x => (!x.rigidbody || x.rigidbody.isKinematic) && x.normal.y > 0.9f).OrderByDescending(x => x.point.y).ToArray();
-                    for (int i = 0; i + 1 < hits.Length; i++)
+                        .Where(Static).OrderByDescending(x => x.point.y).ToArray();
+                    if (hits.Length < 2 || hits[0].normal.y < 0.9f) continue;
+                    var deck = hits[0].point;
+                    bool slab = true;
+                    for (int k = 0; k < 4 && slab; k++)
                     {
-                        float gap = hits[i].point.y - hits[i + 1].point.y;
-                        if (gap < 3f || gap > 10f) continue;
-                        if (hits[i].point.y < hits[0].point.y - 0.5f) break;   // the deck must be the top there
-                        float d = dx * dx + dz * dz;
-                        if (d < best) { best = d; deck = hits[i].point; low = hits[i + 1].point; }
-                        break;
+                        var q = deck + Quaternion.Euler(0f, k * 90f, 0f) * Vector3.forward * 1.5f;
+                        var top = Physics.RaycastAll(new Vector3(q.x, p.y, q.z), Vector3.down, 400f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore)
+                            .Where(Static).OrderByDescending(x => x.point.y).FirstOrDefault();
+                        slab = top.collider && Mathf.Abs(top.point.y - deck.y) < 0.3f && top.normal.y > 0.9f;
+                    }
+                    if (!slab) continue;
+                    for (int i = 1; i < hits.Length; i++)
+                    {
+                        float gap = deck.y - hits[i].point.y;
+                        if (gap < 3f) continue;
+                        if (gap > 10f) break;
+                        if (hits[i].normal.y > 0.9f) { found.Add((deck, hits[i].point, dx * dx + dz * dz)); break; }
                     }
                 }
-            return best < float.MaxValue;
+            var list = new List<(Vector3 Deck, Vector3 Low)>();
+            foreach (var f in found.OrderBy(x => x.D))
+                if (list.All(l => (new Vector2(l.Deck.x, l.Deck.z) - new Vector2(f.Deck.x, f.Deck.z)).sqrMagnitude >= 36f)) list.Add((f.Deck, f.Low));
+            return list;
         }
 
         // ---- F5: a car under an underpass: the deck above builds as the deck round it ----
         private IEnumerator AccUnderpass(Func<Camera> Cam)
         {
+            // Where to look: the village (the test's own ground), two road bridges from the island's scan (gi-2a's deck
+            // hints), the city. At each, the player stands there first (its colliders load with the player), the candidates
+            // are found by rays, and the state round it is read: a candidate counts only where the field's top at its deck is
+            // the deck (within 0.3 m of the ray's hit). Before, a 'deck' under a tree passed while the texel read was the
+            // canopy 9 m over it.
+            var areas = new (string Name, Vector3 At)[]
+            {
+                ("village", IslandSpots.First(x => x.Name == "village").Stand),
+                ("top road bridge", new Vector3(-43.5f, 40.5f, 221.5f)),
+                ("small bridge", new Vector3(583.5f, 31.5f, -174f)),
+                ("city", IslandSpots.First(x => x.Name == "city").Stand),
+            };
             Vector3 low = default, deck = default; string where = null;
-            foreach (var s in IslandSpots.Where(x => x.Name == "city" || x.Name == "street" || x.Name == "village"))
-                if (AccFindUnderpass(s.Stand, 60f, out low, out deck)) { where = s.Name; break; }
-            if (where == null) { Skip("wx-acc F5 underpass: an underpass (a deck 3 to 10 m over a road) near the city, street or village", "none found on a 3 m grid within 60 m"); yield break; }
+            var notes = new List<string>();
+            foreach (var area in areas)
+            {
+                yield return MoveTo(area.At);
+                yield return Wait(2f);
+                var cands = AccUnderpasses(area.At, 60f);
+                if (cands.Count == 0) { notes.Add($"{area.Name}: no deck 3 to 10 m over flat ground within 60 m"); continue; }
+                yield return Pin(area.At + new Vector3(0f, 25f, -5f), area.At);   // over it: the fine tiles are wanted round the camera
+                yield return AccWaitTiles($"F5 underpass search ({area.Name})");
+                var m = AccMap($"F5 underpass search ({area.Name})", area.At, 128f);
+                var why = new List<string>();
+                foreach (var cand in cands.Take(10))
+                {
+                    var c = AccAt(m, cand.Deck.x, cand.Deck.z);
+                    if (c.r < 0f) { why.Add($"({cand.Deck.x:0}, {cand.Deck.z:0}) not in the state ({c.r:0})"); continue; }
+                    if (Mathf.Abs(c.b - cand.Deck.y) > 0.3f) { why.Add($"({cand.Deck.x:0}, {cand.Deck.z:0}) deck {cand.Deck.y:0.00}, the field's top {c.b:0.00}"); continue; }
+                    deck = cand.Deck; low = cand.Low; where = area.Name;
+                    why.Add($"({cand.Deck.x:0}, {cand.Deck.z:0}) deck {cand.Deck.y:0.00}, the field's top {c.b:0.00}: taken");
+                    break;
+                }
+                Info($"wx-acc F5 underpass search ({area.Name}): {cands.Count} candidates; {string.Join("; ", why)}");
+                notes.Add($"{area.Name}: {cands.Count} candidates, {why.Count} read");
+                if (where != null) break;
+            }
+            if (where == null)
+            {
+                Skip("wx-acc F5 underpass: a deck 3 to 10 m over flat ground that is the field's top (within 0.3 m of the ray's hit)", string.Join("; ", notes));
+                yield break;
+            }
             yield return MoveTo(deck + Vector3.right * 6f);
             yield return Pin(deck + new Vector3(0f, 12f, -14f), deck);
             yield return AccWaitTiles("F5 underpass");
@@ -365,59 +430,125 @@ namespace GraphicsOverhaulSelfTest
             AccReset(0f, 0f, 0f);
             yield return null; yield return null;
             yield return AccRain(120f);
-            var m = AccMap("F5 underpass", deck);
-            AccProbe(m, "the deck over the car", deck);
-            AccProbe(m, "the deck 3 m off", deck + Vector3.right * 3f);
-            float top = AccAt(m, deck.x, deck.z).b;   // the field's top there, as the step sees it
-            var over = AccMean(m, deck, 0f, 0.6f, ch, top); var round = AccMean(m, deck, 2f, 4f, ch, top);
-            Info($"wx-acc F5 underpass ({where}): deck at {deck} (the field's top {top:0.00}) over {low.y:0.0}, the car parked under it; the deck over the car {over.Mean:0.000} mm ({over.Count}), round it {round.Mean:0.000} mm ({round.Count})");
+            var mm = AccMap("F5 underpass", deck);
+            AccProbe(mm, "the deck over the car", deck);
+            AccProbe(mm, "the deck 3 m off", deck + Vector3.right * 3f);
+            AccProbe(mm, "under the deck (the deck's texel; the ray from under it)", low);
+            float topNow = AccAt(mm, deck.x, deck.z).b;   // the field's top there, as the step sees it
+            bool isTop = Mathf.Abs(topNow - deck.y) <= 0.3f;
+            var over = AccMean(mm, deck, 0f, 0.6f, ch, topNow); var round = AccMean(mm, deck, 2f, 4f, ch, topNow);
+            Info($"wx-acc F5 underpass ({where}): deck at {deck} (the field's top {topNow:0.00}) over {low.y:0.0}, the car parked under it; the deck over the car {over.Mean:0.000} mm ({over.Count}), round it {round.Mean:0.000} mm ({round.Count})");
             yield return Shot("wxacc-underpass");
+            Check("wx-acc F5: the deck read is the field's top (within 0.3 m of the ray's hit)", isTop, $"ray {deck.y:0.00}, the field's top {topNow:0.00}");
             Check("wx-acc F5: a car under an underpass leaves the deck above it as wet as round it (90% or more)",
-                over.Count > 0 && round.Count > 0 && round.Mean > 0.02f && over.Mean >= 0.9f * round.Mean, $"{over.Mean:0.000} over the car ({over.Count}), {round.Mean:0.000} round it ({round.Count})");
+                isTop && over.Count > 0 && round.Count > 0 && round.Mean > 0.02f && over.Mean >= 0.9f * round.Mean, $"{over.Mean:0.000} over the car ({over.Count}), {round.Mean:0.000} round it ({round.Count})");
         }
 
         // ---- F7's ground part: water stands where it can't run off ----
-        private IEnumerator AccHollows(Func<Camera> Cam)
+
+        // How the ground lies round each texel of a read with all eight neighbours: a plane through the 3x3 by central
+        // differences, its slope and how far the neighbours stray from it. Classes, the step's way: hollow (every neighbour
+        // 3 mm or more higher, the step's own test), flat (under 2%, the step's full-flow slope, within 1 cm of the plane),
+        // sloped (10% to 60%, within 3 cm of the plane: a ramp, not a kerb or a ridge); texels next to a step over the
+        // step's 0.4 m are left out. Sealed (porosity 0.3 or under) and porous texels apart: porous ground soaks the water
+        // the classes compare.
+        private sealed class AccLie
         {
-            var spot = IslandSpots.First(s => s.Name == "village");
-            yield return MoveTo(spot.Stand);
-            yield return Pin(spot.Eye, spot.Look);
-            yield return AccWaitTiles("F7");
-            AccReset(0f, 0f, 0f);
-            yield return null; yield return null;
-            yield return AccRain(300f);
-            var m = AccMap("F7", spot.Stand, 64f);
-            AccProbe(m, "the stand", spot.Stand);
-            if (m.Px == null) { Check("wx-acc F7: the state is read", false); yield break; }
-            var pit = new List<float>(); var flat = new List<float>(); var slope = new List<float>();
-            int sealedN = 0;
+            public readonly List<float> Pit = new List<float>(), Flat = new List<float>(), Slope = new List<float>();
+            public int Texels, Other, Edges;
+            public readonly int[] Grades = new int[8];   // slopes under 0.5, 1, 2, 5, 10, 30, 60% and over
+            public static readonly string[] GradeNames = { "<0.5%", "<1%", "<2%", "<5%", "<10%", "<30%", "<60%", ">=60%" };
+            public static float Med(List<float> v) { if (v.Count == 0) return -1f; var c = v.ToList(); c.Sort(); return c[c.Count / 2]; }
+            public string Text => $"{Texels} texels: hollows {Med(Pit):0.000} mm ({Pit.Count}), flat {Med(Flat):0.000} ({Flat.Count}), slopes {Med(Slope):0.000} ({Slope.Count}), " +
+                                  $"{Other} in between, {Edges} by a step; slopes " + string.Join(" ", GradeNames.Select((n, i) => $"{n} {Grades[i]}"));
+        }
+
+        private static (AccLie Sealed, AccLie Porous) AccClasses((Color[] Px, Vector2 Lo, float Texel, int N) m)
+        {
+            var sealedL = new AccLie(); var porous = new AccLie();
+            float t = m.Texel;
+            float[] edges = { 0.005f, 0.01f, 0.02f, 0.05f, 0.1f, 0.3f, 0.6f };
             for (int j = 1; j < m.N - 1; j++)
                 for (int i = 1; i < m.N - 1; i++)
                 {
                     var c = m.Px[j * m.N + i];
-                    if (c.r < 0f || c.b < -10000f || c.a > 0.3f) continue;   // sealed texels only
-                    sealedN++;
-                    float lo = float.MaxValue, hi = 0f;
+                    if (c.r < 0f || c.b < -10000f) continue;
+                    bool all = true;
+                    for (int dj = -1; dj <= 1 && all; dj++)
+                        for (int di = -1; di <= 1 && all; di++)
+                        {
+                            var q = m.Px[(j + dj) * m.N + i + di];
+                            all = q.r >= 0f && q.b > -10000f;
+                        }
+                    if (!all) continue;
+                    var L = c.a > 0.3f ? porous : sealedL;
+                    L.Texels++;
+                    float H(int di, int dj) => m.Px[(j + dj) * m.N + i + di].b;
+                    float gx = (H(1, 0) - H(-1, 0)) / (2f * t), gz = (H(0, 1) - H(0, -1)) / (2f * t);
+                    float grade = Mathf.Sqrt(gx * gx + gz * gz);
+                    float lo = float.MaxValue, step = 0f, res = 0f;
                     for (int dj = -1; dj <= 1; dj++)
                         for (int di = -1; di <= 1; di++)
                         {
                             if (di == 0 && dj == 0) continue;
-                            float hn = m.Px[(j + dj) * m.N + i + di].b;
-                            if (hn < -10000f) continue;
-                            lo = Mathf.Min(lo, hn - c.b); hi = Mathf.Max(hi, Mathf.Abs(hn - c.b));
+                            float d = H(di, dj) - c.b;
+                            lo = Mathf.Min(lo, d); step = Mathf.Max(step, Mathf.Abs(d));
+                            res = Mathf.Max(res, Mathf.Abs(d - (gx * di + gz * dj) * t));
                         }
-                    if (lo >= 0.003f && lo < 1e6f) pit.Add(c.r);                   // the step's own hollow: every neighbour 3 mm higher
-                    else if (hi < 0.015f) flat.Add(c.r);                          // under 3% a texel
-                    else if (hi > 0.05f && hi < 0.3f) slope.Add(c.r);             // 10% to 60%, under the step water won't cross
+                    if (step > 0.4f) { L.Edges++; continue; }
+                    int g = 0; while (g < edges.Length && grade >= edges[g]) g++;
+                    L.Grades[g]++;
+                    if (lo >= 0.003f) L.Pit.Add(c.r);
+                    else if (grade < 0.02f && res < 0.01f) L.Flat.Add(c.r);
+                    else if (grade >= 0.1f && grade <= 0.6f && res < 0.03f) L.Slope.Add(c.r);
+                    else L.Other++;
                 }
-            float Med(List<float> v) { if (v.Count == 0) return -1f; v.Sort(); return v[v.Count / 2]; }
-            float mp = Med(pit), mf = Med(flat), ms = Med(slope);
-            Info($"wx-acc F7 ground (village): after 300 s of storm, of {sealedN} sealed texels the water (median): hollows {mp:0.000} mm ({pit.Count}), flat {mf:0.000} ({flat.Count}), slopes {ms:0.000} ({slope.Count}); the open levels {AccGet<float>("FilmOpen"):0.000} flat, {AccGet<float>("PitOpen"):0.000} hollow");
-            yield return Shot("wxacc-hollows");
-            if (pit.Count < 3) Skip("wx-acc F7: water collects in hollows", $"{pit.Count} hollow texels in view");
-            else Check("wx-acc F7: water collects in hollows (their median over 1.5x the flat's)", mp > 1.5f * mf, $"{mp:0.000} against {mf:0.000} mm");
-            if (flat.Count < 10 || slope.Count < 10) Skip("wx-acc F7: water runs off slopes", $"{flat.Count} flat, {slope.Count} sloped texels");
-            else Check("wx-acc F7: water runs off slopes (their median under the flat's)", ms < mf, $"{ms:0.000} on slopes, {mf:0.000} flat");
+            return (sealedL, porous);
+        }
+
+        private IEnumerator AccHollows(Func<Camera> Cam)
+        {
+            // The village first; the city where the village's sealed texels don't fill a class. Run wxacc-b on 1.2 found 6521
+            // sealed texels in the village's window against 1.1's 9564 (the flat ground the F5 cases stand on reads 0.70 there,
+            // Snow, against 1.1's 0.15), none flat: the road by the stand rises about 10 cm in 3 m, past the step's 2%.
+            bool pitsDone = false, slopesDone = false;
+            var notes = new List<string>();
+            string last = null;
+            foreach (var name in new[] { "village", "city" })
+            {
+                last = name;
+                var spot = IslandSpots.First(s => s.Name == name);
+                yield return MoveTo(spot.Stand);
+                yield return Pin(spot.Stand + Vector3.up * 30f, spot.Look);   // over the stand (the city's eye is 70 m off it): its tiles are wanted round the camera
+                yield return AccWaitTiles($"F7 ({name})");
+                AccReset(0f, 0f, 0f);
+                yield return null; yield return null;
+                yield return AccRain(300f);
+                var m = AccMap($"F7 ({name})", spot.Stand, 64f);
+                AccProbe(m, "the stand", spot.Stand);
+                if (m.Px == null) { notes.Add($"{name}: the state wasn't read"); continue; }
+                var (sl, po) = AccClasses(m);
+                Info($"wx-acc F7 ground ({name}): after 300 s of storm, the water (median) on sealed {sl.Text}");
+                Info($"wx-acc F7 ground ({name}): on porous {po.Text}; the open levels {AccGet<float>("FilmOpen"):0.000} flat, {AccGet<float>("PitOpen"):0.000} hollow");
+                yield return Shot($"wxacc-hollows-{name}");
+                float mp = AccLie.Med(sl.Pit), mf = AccLie.Med(sl.Flat), ms = AccLie.Med(sl.Slope);
+                if (!pitsDone && sl.Pit.Count >= 3 && sl.Flat.Count >= 10)
+                {
+                    Check($"wx-acc F7: water collects in hollows (their median over 1.5x the flat's; {name})", mp > 1.5f * mf, $"{mp:0.000} ({sl.Pit.Count}) against {mf:0.000} mm ({sl.Flat.Count})");
+                    pitsDone = true;
+                }
+                if (!slopesDone && sl.Flat.Count >= 10 && sl.Slope.Count >= 10)
+                {
+                    Check($"wx-acc F7: water runs off slopes (their median under the flat's; {name})", ms < mf, $"{ms:0.000} on slopes ({sl.Slope.Count}), {mf:0.000} flat ({sl.Flat.Count})");
+                    slopesDone = true;
+                }
+                notes.Add($"{name}: {sl.Pit.Count} hollow, {sl.Flat.Count} flat, {sl.Slope.Count} sloped sealed texels");
+                if (pitsDone && slopesDone) break;
+            }
+            if (!pitsDone) Skip("wx-acc F7: water collects in hollows", $"under 3 sealed hollow or 10 flat texels: {string.Join("; ", notes)}");
+            if (!slopesDone) Skip("wx-acc F7: water runs off slopes", $"under 10 sealed flat or sloped texels: {string.Join("; ", notes)}");
+            // The porosity case searches round the spots' stands with the colliders loaded: back to the village.
+            if (last != "village") yield return MoveTo(IslandSpots.First(s => s.Name == "village").Stand);
         }
 
         // ---- F19 / F17's ground part: the edge of a weather volume that differs from the scene's default ----
@@ -593,18 +724,28 @@ namespace GraphicsOverhaulSelfTest
         private IEnumerator AccCosts(Func<Camera> Cam)
         {
             var upd = new List<double>(); var por = new List<double>(); var bod = new List<double>(); int stepped = 0;
-            var p = _accF.GetType().GetProperty("Porosity").GetValue(_accF);
+            // Every slot's porosity queued again first, so the window measures throughout (run wxacc-b on 1.1 caught none,
+            // 1.2 a queue left from the moves before it).
+            int queued = (int)_accF.GetType().GetMethod("RemeasurePorosity").Invoke(_accF, null);
+            int measured0 = AccPorGet<int>("Measured"); long texels0 = AccPorGet<long>("TexelsRead");
             for (int i = 0; i < 120; i++)
             {
                 AccStep(0.1);
                 yield return null;
                 upd.Add(AccGet<double>("LastUpdateMs"));
                 bod.Add(AccGet<double>("LastBodyMs"));
-                por.Add((double)p.GetType().GetProperty("LastMs").GetValue(p));
+                por.Add(AccPorGet<double>("LastMs"));
                 stepped = Math.Max(stepped, AccGet<int>("Stepped"));
             }
+            int measured = AccPorGet<int>("Measured") - measured0; long texels = AccPorGet<long>("TexelsRead") - texels0;
             Info($"wx-acc costs: the update {upd.Average():0.000} ms mean, {upd.Max():0.000} worst on the main thread, of which the bodies {bod.Average():0.000} mean, {bod.Max():0.000} worst; the porosity {por.Average():0.000} mean, {por.Max():0.000} worst; " +
                  $"{stepped} slots stepped ({stepped * 4096} texels), {AccGet<int>("Parked")} parked bodies");
+            Info($"wx-acc costs: the porosity over the window: {queued} tiles queued again, {measured} measured, {texels} texels read, " +
+                 $"{(texels > 0 ? por.Sum() * 1000.0 / texels : 0):0.00} us a texel all in, {por.Count(x => x > 0.15):0} frames over 0.15 ms, {AccPorGet<int>("Pending")} tiles still queued");
+            Check("wx-acc costs: the update's main-thread time stays under 0.5 ms on average", upd.Average() < 0.5, $"{upd.Average():0.000} ms");
+            if (texels == 0) Skip("wx-acc costs: the porosity's main-thread time in its worst frame", $"nothing measured in the window ({queued} tiles queued, {AccPorGet<int>("Pending")} pending)");
+            else Check("wx-acc costs: the porosity's main-thread time stays under 0.3 ms in every frame", por.Max() < 0.3,
+                       $"{por.Max():0.000} ms worst, {por.Average():0.000} mean over 120 frames, {measured} tiles and {texels} texels measured");
             GpuResult on = null, off = null;
             yield return GpuProfile("wx-acc on", r => on = r);
             _accF.GetType().GetField("Enabled").SetValue(_accF, false);
@@ -613,7 +754,6 @@ namespace GraphicsOverhaulSelfTest
             if (on == null || off == null || on.Frames == 0 || off.Frames == 0) { Skip("wx-acc costs: GPU time", "the GPU timer isn't available"); yield break; }
             Info($"wx-acc costs: GPU {on.GpuMs:0.000} ms with the memory, {off.GpuMs:0.000} without (the dispatch runs before the cameras, outside these); " +
                  $"the wet pass {on.Of("GraphicsOverhaul wetness"):0.000} against {off.Of("GraphicsOverhaul wetness"):0.000} ms; frame {on.FrameMs:0.0} against {off.FrameMs:0.0} ms");
-            Check("wx-acc costs: the update's main-thread time stays under 0.5 ms on average", upd.Average() < 0.5, $"{upd.Average():0.000} ms");
         }
     }
 }
