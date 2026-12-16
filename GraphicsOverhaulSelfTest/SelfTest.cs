@@ -21,6 +21,8 @@
 //               indoor light, the leak's cause by view and by light, gaps and normals (LampLeak.cs, LampLeakCause.cs).
 //   lamp-cost   the lamp shadows' GPU time at the copy's own resolution, by setting and tap count, at night in walk03's and
 //               walk01's views, against the GPU's headroom (LampLeak.cs LampCost).
+//   sun-shadows the soft sun and moon shadows and contact shadows: stair-stepping, the penumbra, acne, cascade seams,
+//               Off as the game, the moon, views and GPU time per level, at 1280x720 (SunShadowsTest.cs).
 //   light-reach the lamps' falloff past the game's range, and lights popping in on a flight through town (LightReachTest.cs).
 //   light-scenes the lighting in the arcade lobby, an arcade game, the village and Space (LightScenes.cs; its own Run).
 //   wx-splash   the rain's impacts rising off the ground and their secondary droplets (WeatherSplash.cs).
@@ -83,7 +85,7 @@ namespace GraphicsOverhaulSelfTest
             _preset = Config.Bind("SelfTest", "Preset", "Ultra", "the mod's quality preset for the run (the owner plays on Ultra); empty keeps the copy's");
             _only = Config.Bind("SelfTest", "Only", "", "run only the sections whose names hold one of these ('|'-separated); empty runs the whole mode");
             _traceScale = Config.Bind("SelfTest", "TraceScale", 0f, "judge: force the sphere trace's scale (0.5 runs the edge re-trace on a small window); 0 keeps the mod's");
-            if (_mode.Value.StartsWith("light", StringComparison.Ordinal) || _mode.Value.StartsWith("gi-", StringComparison.Ordinal) || _mode.Value == "lamp-leak" || _mode.Value == "interior-light" || _mode.Value == "sky-edges" || _mode.Value == "live")
+            if (_mode.Value.StartsWith("light", StringComparison.Ordinal) || _mode.Value.StartsWith("gi-", StringComparison.Ordinal) || _mode.Value == "lamp-leak" || _mode.Value == "interior-light" || _mode.Value == "sky-edges" || _mode.Value == "live" || _mode.Value == "sun-shadows")
             {
                 // Lighting runs (light-*, gi-*, interior-light, lamp-leak: its pixel counts are at this size) stay at 1280x720 (the GPU is the owner's desktop's): after the game applies its saved resolution,
                 // and once now in case it already has. The copy's Graphics.sav isn't touched.
@@ -178,6 +180,7 @@ namespace GraphicsOverhaulSelfTest
                 case "sealed": yield return Guard("sealed", SealedTest(), 900f); break;
                 case "gi-ssgi": yield return Guard("gi-ssgi", GiSsgi(), 900f); break;
                 case "gi-cards": yield return Guard("gi-cards", GiCards(), 600f); break;
+                case "sun-shadows": yield return Guard("sun-shadows", SunShadowsTest(), 2400f); break;
                 case "gi-2a": yield return Guard("gi-2a", GiSkyVis(), 900f); break;
                 case "interior-light": yield return Guard("interior-light", InteriorLightTest(), 2000f); break;
                 case "sky-edges": yield return Guard("sky-edges", SkyEdgesTest(), 1200f); break;

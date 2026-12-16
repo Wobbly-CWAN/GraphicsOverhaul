@@ -124,6 +124,10 @@ namespace GraphicsOverhaul
         /// <summary>Texel copies out of a camera's G-buffer and depth through named globals (GBufferCopy.shader), for captures
         /// that read them back (the self-test's gi-b, the bake's G-buffer cube).</summary>
         public Shader GBufferCopyShader { get; private set; }
+        /// <summary>The sun's and moon's soft shadow mask, for the ScreenSpaceShadows slot (SunShadows.shader, step 2b).</summary>
+        public Shader SunShadowShader { get; private set; }
+        /// <summary>The self-test's: the shadow constants and the cascade atlas's size, copied out (SunShadowProbe.compute).</summary>
+        public ComputeShader SunShadowProbe { get; private set; }
 
         /// <summary>The game's own fog colour as it last set it for a camera, before the mod's fog: with the fog distance it
         /// tells the weathers apart.</summary>
@@ -216,6 +220,7 @@ namespace GraphicsOverhaul
                 else if (s.name == "Hidden/GraphicsOverhaul/Ssgi") SsgiShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/GBufferCopy") GBufferCopyShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/InteriorCapture") InteriorCaptureShader = s;
+                else if (s.name == "Hidden/GraphicsOverhaul/SunShadows") SunShadowShader = s;
             }
             foreach (var c in _bundle.LoadAllAssets<ComputeShader>())
             {
@@ -226,6 +231,7 @@ namespace GraphicsOverhaul
                 else if (c.name == "SkyVis") SkyVisCompute = c;
                 else if (c.name == "InteriorProbes") InteriorCompute = c;
                 else if (c.name == "Accumulation") AccumulationCompute = c;
+                else if (c.name == "SunShadowProbe") SunShadowProbe = c;
             }
             if (!Ready)
             {

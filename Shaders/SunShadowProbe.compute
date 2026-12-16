@@ -1,0 +1,24 @@
+// Graphics Overhaul self-test instrument (mode sun-shadows): the directional shadow constants Unity sets before the
+// screen-space mask, copied into a buffer from a light command buffer at LightEvent.BeforeScreenspaceMask (as light-d's T19
+// did). 26 float4: 0-15 unity_WorldToShadow[0..3] rows, 16 _LightSplitsNear, 17 _LightSplitsFar, 18-21
+// unity_ShadowSplitSpheres, 22 unity_ShadowSplitSqRadii, 23 _LightShadowData, 24 unity_ShadowFadeCenterAndType, 25 a marker
+// (1, 2, 3, 4). (The atlas's size: SunShadows.shader's debug 8.)
+#pragma kernel CSProbe
+#include "UnityCG.cginc"
+
+RWStructuredBuffer<float4> _GOSunProbe;
+
+[numthreads(1, 1, 1)]
+void CSProbe(uint3 id : SV_DispatchThreadID)
+{
+    [unroll] for (int m = 0; m < 4; m++)
+        [unroll] for (int r = 0; r < 4; r++)
+            _GOSunProbe[m * 4 + r] = unity_WorldToShadow[m][r];
+    _GOSunProbe[16] = _LightSplitsNear;
+    _GOSunProbe[17] = _LightSplitsFar;
+    [unroll] for (int s = 0; s < 4; s++) _GOSunProbe[18 + s] = unity_ShadowSplitSpheres[s];
+    _GOSunProbe[22] = unity_ShadowSplitSqRadii;
+    _GOSunProbe[23] = _LightShadowData;
+    _GOSunProbe[24] = unity_ShadowFadeCenterAndType;
+    _GOSunProbe[25] = float4(1, 2, 3, 4);
+}

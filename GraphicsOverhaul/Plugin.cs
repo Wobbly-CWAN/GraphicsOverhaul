@@ -53,6 +53,9 @@ namespace GraphicsOverhaul
         private BrightnessOnce _brightness;
         private ConfigEntry<SsgiQuality> _ssgiQuality;
         private SsgiFeature _ssgi;
+        private ConfigEntry<SunShadowQuality> _sunShadowQuality;
+        private ConfigEntry<ContactShadowQuality> _contactQuality;
+        private SunShadows _sunShadows;
 
         private void Awake()
         {
@@ -85,6 +88,13 @@ namespace GraphicsOverhaul
                 "Shadows for the indoor and decor lights nearest you, so walls and roofs stop their light and they shine at their real brightness (the rest stay as dim as the game has them). With the new linear lighting only (being built; not in the menu yet). Off, Low (2 lights), Medium (4), High (8), Ultra (16).");
             _ssgiQuality = Config.Bind("Lighting", "ScreenSpaceGI", SsgiQuality.Off,
                 "Light bouncing off what's on screen: a sunlit wall brightens the shaded street in front of it, and at night lamps and lit windows light the walls and ground round them. With the new linear lighting only (being built; not in the menu yet), outdoors. Off, Low (cheap and grainier), Medium, High (more samples), Ultra (full resolution).");
+            _sunShadowQuality = Config.Bind("Lighting", "SunShadows", SunShadowQuality.Medium,
+                "Soft shadows from the sun and the moon, as real sunlight casts them: sharp where a thing meets the ground, softer the farther the shadow falls from it, " +
+                "with no stair-steps along their edges and no seams where their detail changes with distance. Off: the game's own. " +
+                "Low (older cards, like a GTX 1050 Ti), Medium, High, Ultra: more samples, and finer shadow maps from Medium.");
+            _contactQuality = Config.Bind("Lighting", "ContactShadows", ContactShadowQuality.Medium,
+                "Short shadows where small things meet the ground or a wall (a fence's foot, a pot on a step, a car's tyres), traced on screen toward the sun or the moon, " +
+                "for the detail the shadow maps are too coarse to catch. Needs \"Soft sun shadows\" on. Off, Low, Medium, High, Ultra: more steps.");
             _cloudQuality = Config.Bind("Clouds", "Quality", CloudQuality.Medium,
                 "Low: softer cloud edges, about half the cost (older graphics cards, like a GTX 1050 Ti). Medium: sharp edges (cards like an RTX 3060 Ti). High: the clouds at full resolution everywhere (the fastest cards). To save more, turn Enabled off: the new sky stays, with the game's own clouds.");
             // Granular quality settings under one preset (D66). Each costly part adds its setting here; the cost marks come from
@@ -113,6 +123,10 @@ namespace GraphicsOverhaul
             // wet pixels, about 0.4 to 0.6 ms at Medium (half size, 20 steps) and 1 to 2 ms at High and Ultra (full size), only
             // while the ground is wet.
             _quality.Add(_wetReflQuality, heavy: true, low: WetReflectionQuality.Low, medium: WetReflectionQuality.Medium, high: WetReflectionQuality.High, ultra: WetReflectionQuality.Ultra);
+            // Not timed on the RTX 3060 Ti yet (the laptop's sun-shadows runs gave the shape, not the numbers): a full-screen
+            // pass a shadowed directional light, its taps by level, plus the sun's map at 4096 from Medium.
+            _quality.Add(_sunShadowQuality, heavy: false, low: SunShadowQuality.Low, medium: SunShadowQuality.Medium, high: SunShadowQuality.High, ultra: SunShadowQuality.Ultra);
+            _quality.Add(_contactQuality, heavy: false, low: ContactShadowQuality.Off, medium: ContactShadowQuality.Medium, high: ContactShadowQuality.High, ultra: ContactShadowQuality.Ultra);
             _quality.Reconcile();
             ModSettings.AddPage(this, "Graphics Overhaul", BuildPage);
 
@@ -141,6 +155,7 @@ namespace GraphicsOverhaul
             _reach = new LightReach(this, Log, _lighting);
             _brightness = new BrightnessOnce(Log);
             _ssgi = new SsgiFeature(this, Log, _sky, _lighting, _ao, _ssgiQuality);
+            _sunShadows = new SunShadows(Log, _sky, _sunShadowQuality, _contactQuality);
             _occ = new OcclusionFeature(this, Log, _sky, _precipQuality);
             _occ.KindAt = _state.KindAt;
             _weather.CoverOf = _air.CoverOf = _occ.CoverOf;   // one cover: the sound loops and the air's rain haze follow it
@@ -168,7 +183,7 @@ namespace GraphicsOverhaul
             PassOrder.Start(this);   // last, so its check runs after every feature recorded
             Log.LogInfo($"Graphics Overhaul {MyPluginInfo.PLUGIN_VERSION} on game {GameInfo.Version} ({GameInfo.Flavour}): sky {(_sky.Ready ? _skyMode.Value.ToString() : "off (no shaders)")}, " +
                         $"clouds {(_clouds.Ready ? (_cloudsOn.Value ? _cloudQuality.Value + " quality" : "off") : "off (no shaders)")}; lighting {(_lightingOn.Value ? "on" : "off")}, " +
-                        $"ambient occlusion {(_sky.GtaoCompute && _sky.ComposeShader ? _aoQuality.Value.ToString() : "off (no shaders)")}, sky capture {(_sky.CaptureShader ? _captureQuality.Value.ToString() : "off (no shader)")}, cloud shadows {(_sky.DeferredShader && _sky.ShadowCompute ? _shadowQuality.Value.ToString() : "off (no shaders)")}; preset {_quality.Preset.Value}");
+                        $"ambient occlusion {(_sky.GtaoCompute && _sky.ComposeShader ? _aoQuality.Value.ToString() : "off (no shaders)")}, sky capture {(_sky.CaptureShader ? _captureQuality.Value.ToString() : "off (no shader)")}, cloud shadows {(_sky.DeferredShader && _sky.ShadowCompute ? _shadowQuality.Value.ToString() : "off (no shaders)")}, sun shadows {(_sky.SunShadowShader ? $"{_sunShadowQuality.Value} (contact {_contactQuality.Value})" : "off (no shader)")}; preset {_quality.Preset.Value}");
         }
 
         /// <summary>The mod's page in the toolkit's Mods window (main menu, "All worlds"). Plain ASCII labels: the game's font.</summary>
@@ -187,6 +202,11 @@ namespace GraphicsOverhaul
             page.Choice(_quality.Label(_captureQuality, "Sky capture"), _captureQuality, new[] { SkyCaptureQuality.Off, SkyCaptureQuality.Low, SkyCaptureQuality.Medium, SkyCaptureQuality.High, SkyCaptureQuality.Ultra },
                 q => q == SkyCaptureQuality.Low ? "Low (no clouds)" : q.ToString());
             page.Choice(_quality.Label(_shadowQuality, "Cloud shadows"), _shadowQuality, new[] { CloudShadowQuality.Off, CloudShadowQuality.Low, CloudShadowQuality.Medium, CloudShadowQuality.High, CloudShadowQuality.Ultra });
+            page.Choice(_quality.Label(_sunShadowQuality, "Soft sun shadows"), _sunShadowQuality,
+                new[] { SunShadowQuality.Off, SunShadowQuality.Low, SunShadowQuality.Medium, SunShadowQuality.High, SunShadowQuality.Ultra },
+                q => q == SunShadowQuality.Off ? "Game's own" : q.ToString());
+            page.Choice(_quality.Label(_contactQuality, "Contact shadows"), _contactQuality,
+                new[] { ContactShadowQuality.Off, ContactShadowQuality.Low, ContactShadowQuality.Medium, ContactShadowQuality.High, ContactShadowQuality.Ultra });
             page.Note("Ambient occlusion, the sky capture and the cloud shadows work with \"Lit by the sky\" on; indoors and with it off, the game's own is used. The cloud shadows also need the 3D clouds.");
             page.Header("Clouds");
             page.Toggle("3D clouds", _cloudsOn);
@@ -213,6 +233,7 @@ namespace GraphicsOverhaul
             _linear?.Update();   // its deferred slots, while the lighting's switch is on
             _ao?.Update();
             _ssgi?.Update();
+            _sunShadows?.Update();
             _meter?.Update();
             _lampShadows?.Update();
             _precip?.Update();
@@ -242,6 +263,7 @@ namespace GraphicsOverhaul
             _occ?.Dispose();
             _bloom?.Dispose();
             _ssgi?.Dispose();
+            _sunShadows?.Dispose();
             _linear?.Dispose();
             _ao?.Dispose();
             _lighting?.Dispose();
