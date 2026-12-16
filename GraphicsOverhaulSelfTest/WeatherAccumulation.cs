@@ -269,11 +269,11 @@ namespace GraphicsOverhaulSelfTest
             var left = AccMean(m, start, 0f, 0.6f, ch, h); var ringL = AccMean(m, start, 4f, 7f, ch, h);
             Check("wx-acc F5: right after the car drives off its patch is still dry (20% of the ground round it or less)",
                 left.Count > 0 && ringL.Count > 0 && left.Mean <= 0.2f * ringL.Mean, $"{left.Mean:0.000} where it stood, {ringL.Mean:0.000} round it");
-            yield return AccRain(150f);
+            yield return AccRain(300f);   // the refill is rain-limited: 150 s of a 22 mm/h storm drops 0.9 mm against the ground's 1.05 (run wxacc-b-1.1: 79 %)
             m = AccMap("F5 refilled", start);
             AccProbe(m, "where the car stood", start);
             var after = AccMean(m, start, 0f, 0.6f, ch, h); var ringA = AccMean(m, start, 4f, 7f, ch, h);
-            Info($"wx-acc F5 parked: after it left and 150 s more, {after.Mean:0.000} where it stood, {ringA.Mean:0.000} round it");
+            Info($"wx-acc F5 parked: after it left and 300 s more, {after.Mean:0.000} where it stood, {ringA.Mean:0.000} round it");
             yield return Shot("wxacc-parked-left");
             if (ch == 0)
                 Check("wx-acc F5: the patch fills after the car leaves (80% of the ground round it or more)", after.Count > 0 && after.Mean >= 0.8f * ringA.Mean, $"{after.Mean:0.000} against {ringA.Mean:0.000} mm");
