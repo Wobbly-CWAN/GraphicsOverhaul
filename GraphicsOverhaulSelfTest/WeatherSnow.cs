@@ -54,6 +54,7 @@ namespace GraphicsOverhaulSelfTest
             bool Running() => (bool)S.GetMethod("RunningOn").Invoke(snow, new object[] { Cam() });
             void Cover(float f) => S.GetField("ForceCover").SetValue(snow, f);
             void SetOn(bool b) => on.SetSerializedValue(b ? "true" : "false");
+            SetOn(true);   // off by default since 03a88ce (restored after)
 
             var view = IslandSpots[0];
             yield return MoveTo(view.Stand);

@@ -53,8 +53,8 @@ namespace GraphicsOverhaul
         // Seconds to cover at full snowfall and to melt from covered (outside the snowy places); tracks refill in FillSeconds of
         // full snowfall.
         public float CoverSeconds = 120f, MeltSeconds = 900f, FillSeconds = 90f;
-        // The look: bumps' and grooves' strength, packed snow's albedo factor, fresh snow's smoothness, and its albedo (gamma)
-        // until the game's own snow is measured (GameSnow; this is that on 1.2's snow mountain, the G-buffer's median).
+        // The look: bumps' and grooves' strength, packed snow's albedo factor, and fresh snow's smoothness and albedo (gamma)
+        // until the game's own snow is measured (GameSnow; the albedo is that on 1.2's snow mountain, the G-buffer's median).
         public float BumpStrength = 0.35f, GrooveStrength = 0.6f, PackedFactor = 0.82f, SnowSmooth = 0.3f;
         // After the owner's snow shader workflow: the swells' and grain's strength, the share of cells that glint, a glint's
         // smoothness, the hollows' blue (0 to 1).
@@ -83,6 +83,7 @@ namespace GraphicsOverhaul
         // terrain maps it (fresh snow and the shells take it), and its mean (gamma), read back once. Looked for every few
         // seconds until found; a scene without a snow layer keeps SnowAlbedo.
         public Color GameSnow { get; private set; }
+        public float GameSnowSmooth { get; private set; }
         public bool GameSnowMeasured { get; private set; }
         public string GameSnowFrom { get; private set; } = "none";
         private Texture2D _gameTex;
@@ -91,6 +92,7 @@ namespace GraphicsOverhaul
         private float _gameNext;
         private RenderTexture _gameRt;
         private Color Look => GameSnowMeasured ? GameSnow : SnowAlbedo;
+        private float LookSmooth => GameSnowMeasured ? GameSnowSmooth : SnowSmooth;
         private static readonly int IdGameTex = Shader.PropertyToID("_GOSnowGameTex"), IdGameMap = Shader.PropertyToID("_GOSnowGameMap"),
             IdGameRes = Shader.PropertyToID("_GOSnowGameRes");
 
@@ -116,6 +118,7 @@ namespace GraphicsOverhaul
                     // The terrain's splat UV: (p - its corner) / the tile + the offset / the tile.
                     var o = t.GetPosition();
                     _gameTex = tex; _gameTerrain = t;
+                    GameSnowSmooth = l.smoothness;   // 0 on 1.2, as the G-buffer has it (snowpop-c-win)
                     _gameMap = new Vector4(1f / l.tileSize.x, 1f / l.tileSize.y, (l.tileOffset.x - o.x) / l.tileSize.x, (l.tileOffset.y - o.z) / l.tileSize.y);
                     _gameRes = new Vector4(Mathf.Log(tex.width / l.tileSize.x, 2f), 0f, 0f, 0f);
                     GameSnowFrom = $"terrain layer '{l.name}' ('{tex.name}', {tex.width}x{tex.height}, tile {l.tileSize.x:0.##} x {l.tileSize.y:0.##} m, offset {l.tileOffset}) on '{t.name}' at {o}";
@@ -452,7 +455,7 @@ namespace GraphicsOverhaul
             cb.SetGlobalVector(IdShell, new Vector4(ShellDepth, _accOn ? 1f : cover, reach, ShellLip));
             cb.SetGlobalVector(IdShellAcc, new Vector4(_accOn ? 1f : 0f, _accBase, 0f, 0f));
             var look = Look;
-            cb.SetGlobalVector(IdShellLook, new Vector4(look.r, look.g, look.b, SnowSmooth));
+            cb.SetGlobalVector(IdShellLook, new Vector4(look.r, look.g, look.b, LookSmooth));
             GameSnowGlobals(cb);
             var sh = RenderSettings.ambientProbe;
             for (int c = 0; c < 3; c++)
@@ -577,7 +580,7 @@ namespace GraphicsOverhaul
             cb.SetGlobalVector(IdLevel, new Vector4(cover, BumpStrength, GrooveStrength, PackedFactor));
             cb.SetGlobalVector(IdAcc, new Vector4(_accOn ? 1f : 0f, 0f, 0f, 0f));
             var look = Look;
-            cb.SetGlobalVector(IdLook, new Vector4(look.r, look.g, look.b, SnowSmooth));
+            cb.SetGlobalVector(IdLook, new Vector4(look.r, look.g, look.b, LookSmooth));
             GameSnowGlobals(cb);
             cb.SetGlobalVector(IdFx, new Vector4(DetailStrength, GlintShare, GlintSmooth, HollowBlue));
             cb.SetGlobalVector(IdSwitch, Switch);

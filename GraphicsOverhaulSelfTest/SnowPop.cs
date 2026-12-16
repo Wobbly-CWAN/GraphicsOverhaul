@@ -240,7 +240,7 @@ namespace GraphicsOverhaulSelfTest
                  $"its albedo (gamma; 5th, 25th, 50th, 75th, 95th percentiles) r {Q(R)}, g {Q(G)}, b {Q(B)}, luminance {Q(L)}; its smoothness {Q(Sm)}; " +
                  $"part-way (0.1 to 0.9) by the textured term as before W3 in {oldPart}. The game's snow texture as the snow maps it against the G-buffer there: " +
                  $"correlation {corr:0.00}, within 0.03 in {agree} of {m}. The game's snow measured: {(measured ? $"{game.r:0.000}, {game.g:0.000}, {game.b:0.000}" : "no")} " +
-                 $"from {S.GetProperty("GameSnowFrom").GetValue(_popSnow)}; SnowAlbedo {alb.r:0.00}, {alb.g:0.00}, {alb.b:0.00}");
+                 $"(smoothness {S.GetProperty("GameSnowSmooth").GetValue(_popSnow)}) from {S.GetProperty("GameSnowFrom").GetValue(_popSnow)}; SnowAlbedo {alb.r:0.00}, {alb.g:0.00}, {alb.b:0.00}");
         }
 
         /// <summary>The game's snow materials and terrain layers by name: their colour and their texture's mean (gamma), read

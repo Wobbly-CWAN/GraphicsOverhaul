@@ -188,7 +188,7 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             float3 rgb = lerp(g0.rgb, target, fresh * (1 - textured)) * lerp(1, _GOSnowLevel.w, depth * snow);
             float hollow = saturate((0.45 - d0) * 2.5) * snow * _GOSnowFx.w;
             rgb *= lerp(float3(1, 1, 1), float3(0.86, 0.92, 1.0), hollow);
-            sNew = lerp(g1.a, _GOSnowLook.a, fresh);
+            sNew = lerp(g1.a, _GOSnowLook.a, fresh * (1 - textured));   // the game's snow's own (F11: its layer's, 0)
             // The faded bumps' slope as roughness (Toksvig: the lobe widens by their variance), on the snow's share.
             float a2 = pow(1 - sNew, 4) + slopeVar * snow;
             sNew = 1 - sqrt(sqrt(a2));
