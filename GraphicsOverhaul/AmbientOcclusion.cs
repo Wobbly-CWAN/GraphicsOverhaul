@@ -21,7 +21,8 @@ namespace GraphicsOverhaul
     /// Runs where the lighting owns the camera (the ambient is then the lighting's SH, which the compose pass needs to know),
     /// at the lighting's outdoor share: going indoors, it fades out as the game's MSVO fades back in (its intensity, through a
     /// volume weighted by the same share). Elsewhere (indoors, the lighting off, Game chosen) the game's MSVO is untouched. Proven pieces: T1 (RT3 and RT0.a at
-    /// BeforeReflections), T21 (the port, ResolvedDepth, the y-flipped RT2 normals), all on 1.2 (strategy.md, run C).
+    /// BeforeReflections), T21 (the port, ResolvedDepth, the y-flipped RT2 normals), all on 1.2 (strategy.md, run C). The horizon
+    /// search's normal comes from the depth (DepthNormals; the RT2 one behind it), so it agrees with the horizons (self-test halo).
     /// </summary>
     internal sealed class AmbientOcclusionFeature : IDisposable
     {
@@ -33,6 +34,9 @@ namespace GraphicsOverhaul
         public float ForceAo = -1f;          // the self-test's: at 0 or more, the compose pass uses this AO everywhere
         public float Temporal = 0.1f;        // the share of each frame in the temporal accumulation (1: off, the noise then stays still).
                                              // The owner: "the AO we have looks a bit dirty, it's not a smooth texture but it has splotches"
+        public bool DepthNormals = true;     // the horizon search's normal from the depth, not the G-buffer (Shaders/Gtao.compute's header:
+                                             // a G-buffer normal off the depth's plane leaves a light band along silhouettes, the suspect
+                                             // for the owner's "glowing around the desk", self-test halo); false: the G-buffer's (before)
         /// <summary>Step 1g's linear lighting: on the frames the lighting gives it a camera, its compose replaces the gamma
         /// one here, and its encode runs at AfterLighting.</summary>
         public LinearLighting Linear;
@@ -195,6 +199,7 @@ namespace GraphicsOverhaul
             cb.SetComputeIntParam(cs, "_GTAONoiseIndex", temporal ? p.Frame++ % 64 : 0);
             // RT2's world normals into XeGTAO's view space, y flipped (T21: the mean dot with the depth normals 0.948 flipped).
             cb.SetComputeMatrixParam(cs, "_GTAOWorldToView", Matrix4x4.Scale(new Vector3(1, -1, -1)) * cam.worldToCameraMatrix);
+            cb.SetComputeIntParam(cs, "_GTAODepthNormals", DepthNormals ? 1 : 0);
 
             // Prefilter: the depth's 5 mips in one dispatch (ResolvedDepth: Depth and _CameraDepthTexture read nothing here, T21).
             int kPre = cs.FindKernel("CSPrefilterDepths16x16");
@@ -206,6 +211,7 @@ namespace GraphicsOverhaul
             int kMain = cs.FindKernel(q == AoQuality.Low ? "CSGTAOLow" : q == AoQuality.Medium ? "CSGTAOMedium" : q == AoQuality.High ? "CSGTAOHigh" : "CSGTAOUltra");
             cb.SetComputeTextureParam(cs, kMain, "g_srcWorkingDepth", p.Depth);
             cb.SetComputeTextureParam(cs, kMain, "g_srcNormalmap", BuiltinRenderTextureType.GBuffer2);
+            cb.SetComputeTextureParam(cs, kMain, "g_srcRawDepth", BuiltinRenderTextureType.ResolvedDepth);   // the normals from the depth
             cb.SetComputeTextureParam(cs, kMain, "g_outWorkingAOTerm", p.Ao);
             cb.SetComputeTextureParam(cs, kMain, "g_outWorkingEdges", p.Edges);
             cb.DispatchCompute(cs, kMain, (w + 7) / 8, (h + 7) / 8, 1);

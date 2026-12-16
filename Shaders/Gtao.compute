@@ -7,8 +7,15 @@
 // built-in deferred pipeline on D3D11 for Graphics Overhaul:
 //  - fp32 throughout (no min16float);
 //  - the constants are loose uniforms Unity sets by name, put together into GTAOConstants per kernel;
-//  - normals come from the G-buffer (RT2, world space, ARGB2101010) through a world-to-XeGTAO-view matrix built in C#,
-//    which also carries the y flip if Unity's render textures run bottom-up;
+//  - normals from the depth by default (_GTAODepthNormals 1): XeGTAO's own reconstruction (XeGTAO_ComputeViewspaceNormal,
+//    edge-aware, from the 4 neighbours) on the camera's fp32 depth, in the same view space as the horizon search, so no flip.
+//    The horizons come from the depth, so the normal has to agree with it: with the G-buffer's (smoothed, normal-mapped or
+//    otherwise off from the depth's plane) a plain surface occludes itself, and where a nearer object's silhouette is next
+//    to it, the samples toward that object fall outside the radius and are dropped, the self-occlusion with them: a band
+//    lighter than the open surface along the silhouette (an offline model of this pass shows it from a floor normal leaning
+//    30 degrees; the owner's light fringe round the museum's desk, run halo-a; self-test halo measures it).
+//    _GTAODepthNormals 0 (the self-test's before): the G-buffer's (RT2, world space, ARGB2101010) through a
+//    world-to-XeGTAO-view matrix built in C#, which also carries the y flip if Unity's render textures run bottom-up;
 //  - the Hilbert noise is computed in place (no lookup texture);
 //  - no bent normals and no debug kernels (the self-test's light-c port has them).
 // The final AO term: R8_UINT, visibility x 255 (up to 1.5 x 255 before the clamp; decode min(1, v / 255)).
@@ -52,6 +59,7 @@ float  _GTAOThinOccluderCompensation;
 float  _GTAODepthMIPSamplingOffset;
 int    _GTAONoiseIndex;
 float4x4 _GTAOWorldToView;      // world normal to XeGTAO's view space: x right, y up, z forward (y negated if rows run bottom-up)
+int    _GTAODepthNormals;       // 1: the normal from the depth (the default), 0: the G-buffer's through _GTAOWorldToView
 
 GTAOConstants Consts()
 {
@@ -81,7 +89,7 @@ GTAOConstants Consts()
 SamplerState                g_samplerPointClamp;        // Unity inline sampler: point filtering, clamp
 
 // first pass (XeGTAO_PrefilterDepths16x16)
-Texture2D<float>            g_srcRawDepth;              // the camera's depth (reversed Z on D3D11)
+Texture2D<float>            g_srcRawDepth;              // the camera's depth (reversed Z on D3D11); the main pass's normals too
 RWTexture2D<lpfloat>        g_outWorkingDepthMIP0;      // the 5 mips of the working depth, each bound as its own UAV
 RWTexture2D<lpfloat>        g_outWorkingDepthMIP1;
 RWTexture2D<lpfloat>        g_outWorkingDepthMIP2;
@@ -90,7 +98,7 @@ RWTexture2D<lpfloat>        g_outWorkingDepthMIP4;
 
 // second pass (XeGTAO_MainPass)
 Texture2D<lpfloat>          g_srcWorkingDepth;
-Texture2D<float4>           g_srcNormalmap;             // RT2: world normal * 0.5 + 0.5
+Texture2D<float4>           g_srcNormalmap;             // RT2: world normal * 0.5 + 0.5 (read with _GTAODepthNormals 0)
 RWTexture2D<uint>           g_outWorkingAOTerm;
 RWTexture2D<unorm float>    g_outWorkingEdges;
 
@@ -104,6 +112,18 @@ lpfloat3 LoadNormal( int2 pos )
 {
     float3 normalWS = normalize( g_srcNormalmap.Load( int3( pos, 0 ) ).xyz * 2.0 - 1.0 );
     return (lpfloat3)normalize( mul( (float3x3)_GTAOWorldToView, normalWS ) );
+}
+
+// The normal the horizon search works against (see the header): from the camera's raw depth (fp32; the fp16 working depth
+// is too coarse for it, XeGTAO's note on XE_GTAO_GENERATE_NORMALS_INPLACE), or the G-buffer's.
+lpfloat3 ViewNormal( uint2 pos )
+{
+    lpfloat3 n;
+    [branch] if( _GTAODepthNormals != 0 )
+        n = (lpfloat3)XeGTAO_ComputeViewspaceNormal( pos, Consts(), g_srcRawDepth, g_samplerPointClamp );
+    else
+        n = LoadNormal( int2( pos ) );
+    return n;
 }
 
 lpfloat2 SpatioTemporalNoise( uint2 pixCoord, uint temporalIndex )    // without TAA, temporalIndex is always 0
@@ -124,28 +144,28 @@ void CSPrefilterDepths16x16( uint2 dispatchThreadID : SV_DispatchThreadID, uint2
 void CSGTAOLow( const uint2 pixCoord : SV_DispatchThreadID )
 {
     const GTAOConstants c = Consts();
-    XeGTAO_MainPass( pixCoord, 1, 2, SpatioTemporalNoise( pixCoord, c.NoiseIndex ), LoadNormal( pixCoord ), c, g_srcWorkingDepth, g_samplerPointClamp, g_outWorkingAOTerm, g_outWorkingEdges );
+    XeGTAO_MainPass( pixCoord, 1, 2, SpatioTemporalNoise( pixCoord, c.NoiseIndex ), ViewNormal( pixCoord ), c, g_srcWorkingDepth, g_samplerPointClamp, g_outWorkingAOTerm, g_outWorkingEdges );
 }
 
 [numthreads(XE_GTAO_NUMTHREADS_X, XE_GTAO_NUMTHREADS_Y, 1)]
 void CSGTAOMedium( const uint2 pixCoord : SV_DispatchThreadID )
 {
     const GTAOConstants c = Consts();
-    XeGTAO_MainPass( pixCoord, 2, 2, SpatioTemporalNoise( pixCoord, c.NoiseIndex ), LoadNormal( pixCoord ), c, g_srcWorkingDepth, g_samplerPointClamp, g_outWorkingAOTerm, g_outWorkingEdges );
+    XeGTAO_MainPass( pixCoord, 2, 2, SpatioTemporalNoise( pixCoord, c.NoiseIndex ), ViewNormal( pixCoord ), c, g_srcWorkingDepth, g_samplerPointClamp, g_outWorkingAOTerm, g_outWorkingEdges );
 }
 
 [numthreads(XE_GTAO_NUMTHREADS_X, XE_GTAO_NUMTHREADS_Y, 1)]
 void CSGTAOHigh( const uint2 pixCoord : SV_DispatchThreadID )
 {
     const GTAOConstants c = Consts();
-    XeGTAO_MainPass( pixCoord, 3, 3, SpatioTemporalNoise( pixCoord, c.NoiseIndex ), LoadNormal( pixCoord ), c, g_srcWorkingDepth, g_samplerPointClamp, g_outWorkingAOTerm, g_outWorkingEdges );
+    XeGTAO_MainPass( pixCoord, 3, 3, SpatioTemporalNoise( pixCoord, c.NoiseIndex ), ViewNormal( pixCoord ), c, g_srcWorkingDepth, g_samplerPointClamp, g_outWorkingAOTerm, g_outWorkingEdges );
 }
 
 [numthreads(XE_GTAO_NUMTHREADS_X, XE_GTAO_NUMTHREADS_Y, 1)]
 void CSGTAOUltra( const uint2 pixCoord : SV_DispatchThreadID )
 {
     const GTAOConstants c = Consts();
-    XeGTAO_MainPass( pixCoord, 9, 3, SpatioTemporalNoise( pixCoord, c.NoiseIndex ), LoadNormal( pixCoord ), c, g_srcWorkingDepth, g_samplerPointClamp, g_outWorkingAOTerm, g_outWorkingEdges );
+    XeGTAO_MainPass( pixCoord, 9, 3, SpatioTemporalNoise( pixCoord, c.NoiseIndex ), ViewNormal( pixCoord ), c, g_srcWorkingDepth, g_samplerPointClamp, g_outWorkingAOTerm, g_outWorkingEdges );
 }
 
 [numthreads(XE_GTAO_NUMTHREADS_X, XE_GTAO_NUMTHREADS_Y, 1)]
