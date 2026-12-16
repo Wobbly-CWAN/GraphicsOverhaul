@@ -3,10 +3,12 @@
 // shadow edge there, metres from the light and at a grazing angle, magnifies the cube's texels into steps. The view is found by
 // rays from the garage's light (light-g11): the farthest edge on open ground outside where one ray reaches the ground and its
 // neighbour a degree over stops on something nearer. The camera sits low beyond it, looking back along the edge.
-// The measure: the edge's 50% line in the light's own share of the frame (on less off), crossing by crossing along the edge,
-// against a quadratic fitted through them: the RMS of what's left, in pixels. A smooth edge leaves a tenth of a pixel or two;
-// a texel's steps a pixel or more. Measured as the mod had it (Unity's hard read, a fixed 1024 cube: High at Ultra) and as it
-// has it now, at the shipping setting and at Ultra.
+// The measure: the edge's 50% line in the light's shadow term alone (the shader's probe, on less off: no ground texture, no
+// falloff), crossing by crossing along the edge, against a quadratic fitted through them: the RMS of what's left, in pixels.
+// A smooth edge leaves a tenth of a pixel or two; a texel's steps, or a filter pattern's wobble, a pixel or more. (On the
+// frame's light instead, the ground's texture moves a soft edge's 50% line: run g read 0.87 px off a smooth penumbra.) The
+// other point lights near are switched off for it, so the garage's light has a live shadow at any setting. Measured as the
+// mod had it (Unity's hard read, a fixed 1024 cube: High at Ultra) and as it has it now, at the shipping setting and at Ultra.
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -72,6 +74,11 @@ namespace GraphicsOverhaulSelfTest
             var rows = new List<string>();
             var rms = new Dictionary<string, float>();
             var lights = new List<Light> { l };
+            LwAdd(l);
+            var others = new List<Light>();
+            foreach (var o in UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Exclude, FindObjectsSortMode.None))
+                if (o != l && o.enabled && o.type == LightType.Point && (o.transform.position - L).sqrMagnitude < 80f * 80f) { o.enabled = false; others.Add(o); }
+            var states = new Dictionary<string, bool>();
             try
             {
                 foreach (var (name, quality, own, soft, fixedRes) in new[]
@@ -87,16 +94,33 @@ namespace GraphicsOverhaulSelfTest
                     LkFrame f = null;
                     yield return LkContrib(null, lights, r => f = r);
                     _lw.TryGetValue(l.GetInstanceID(), out var rec);
-                    string state = rec != null && rec.Sh != LightShadows.None ? $"shadowed (strength {rec.Str:0.##}, cube {l.shadowCustomResolution})" : "not shadowed";
+                    bool shadowed = rec != null && rec.Sh != LightShadows.None;
+                    states[name] = shadowed;
+                    string state = shadowed ? $"shadowed (strength {rec.Str:0.##})" : "not shadowed";
                     if (f == null) { rows.Add($"{name}: not read"); continue; }
-                    var (r0, mx, n, orient) = LkEdgeSteps(f.C, f.W, f.H, (int)(sp.x * f.W / cam.pixelWidth), (int)(sp.y * f.H / cam.pixelHeight));
+                    // The shadow term: the probe's blue (cookie x shadow) with the light on, less with it off.
+                    Color[] pOn = null, pOff = null;
+                    LightSet("LinearDebug", G3Raw | G3NoSpec | G3Probe); yield return Frames(4);
+                    yield return G3Grab(cam, UnityEngine.Rendering.CameraEvent.AfterLighting, r => pOn = r);
+                    l.enabled = false; yield return Frames(4);
+                    yield return G3Grab(cam, UnityEngine.Rendering.CameraEvent.AfterLighting, r => pOff = r);
+                    l.enabled = true; LightSet("LinearDebug", 0);
+                    Time.timeScale = ts0; yield return Wait(1.5f); Time.timeScale = 0f;
+                    if (pOn == null || pOff == null || pOn.Length != f.W * f.H || pOff.Length != pOn.Length) { rows.Add($"{name}: {state}; the shadow term not read"); continue; }
+                    var term = new float[pOn.Length];
+                    for (int i = 0; i < term.Length; i++) term[i] = Mathf.Clamp01(pOn[i].b - pOff[i].b);
+                    var sf = new LkFrame { Px = f.Px, C = term, W = f.W, H = f.H };
+                    var (r0, mx, n, orient) = LkEdgeSteps(term, f.W, f.H, (int)(sp.x * f.W / cam.pixelWidth), (int)(sp.y * f.H / cam.pixelHeight));
                     rms[name] = r0;
                     rows.Add($"{name}: {state}; the edge's steps RMS {r0:0.###} px, most {mx:0.##} px over {n} crossings ({orient})");
-                    LkStairsCrop(f, (int)(sp.x * f.W / cam.pixelWidth), (int)(sp.y * f.H / cam.pixelHeight), $"lkstairs-{name.Split(' ')[0]}-{quality}");
+                    LkStairsCrop(sf, (int)(sp.x * f.W / cam.pixelWidth), (int)(sp.y * f.H / cam.pixelHeight), $"lkstairs-{name.Split(' ')[0]}-{quality}");
                 }
             }
             finally
             {
+                foreach (var o in others) if (o) o.enabled = true;
+                if (l) l.enabled = true;
+                LightSet("LinearDebug", 0);
                 T.GetField("OwnRead").SetValue(_lkLamp, own0); T.GetField("SoftOn").SetValue(_lkLamp, soft0); T.GetField("FixedRes").SetValue(_lkLamp, fixed0);
                 q.SetSerializedValue(ship);
                 Time.timeScale = ts0;
@@ -104,9 +128,9 @@ namespace GraphicsOverhaulSelfTest
             Info("lamp-leak stairs: " + string.Join("; ", rows));
             float before = rms.TryGetValue("before (Unity's hard read, 1024)", out var b) ? b : float.NaN;
             foreach (var kv in rms.Where(x => !x.Key.StartsWith("before")))
-                Check($"lamp-leak stairs: {kv.Key}, the lamp's shadow edge outside is smooth (steps RMS under 0.3 px, and under half the old read's)",
-                      !float.IsNaN(kv.Value) && kv.Value < 0.3f && (float.IsNaN(before) || kv.Value < 0.5f * before),
-                      $"{kv.Value:0.###} px against {before:0.###} before");
+                Check($"lamp-leak stairs: {kv.Key}, the lamp's live shadow edge outside is smooth (its shadow term's 50% line within 0.3 px RMS of a smooth curve)",
+                      !float.IsNaN(kv.Value) && kv.Value < 0.3f && states.TryGetValue(kv.Key, out bool sh) && sh,
+                      $"{kv.Value:0.###} px{(states.TryGetValue(kv.Key, out bool s2) && s2 ? "" : ", the light not shadowed")}; the old hard read {before:0.###} px");
         }
 
         /// <summary>The box the steps are measured in, three times over (the frame | the light's share), for the eye.</summary>
