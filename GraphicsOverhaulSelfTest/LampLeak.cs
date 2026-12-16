@@ -91,6 +91,7 @@ namespace GraphicsOverhaulSelfTest
             public float Time = -1f, Fov = -1f;   // the time of day and field of view the view needs (-1: the mode's)
             public readonly List<string> Why = new List<string>();
             public int Leak = -1, LeakU = -1, Lit = -1, LeakBefore = -1, Strict = -1, StrictU = -1, StrictBefore = -1;
+            public int DarkPatch = -1, Px = 0;   // at the shipping quality: the biggest patch the reference lights over the mod, and the frame (px)
             public string Note = "";
         }
         private sealed class LkFrame { public float[] On, C; public Color32[] Px; public int W, H; }
@@ -328,6 +329,11 @@ namespace GraphicsOverhaulSelfTest
                   string.Join(", ", _lkCubesShort));
             Check($"lamp-leak: every view was measured ({views.Count})", measured.Count == views.Count,
                   string.Join(", ", views.Where(v => v.Leak < 0).Select(v => v.Name)));
+            // Light the mod takes away: a light shut in by its own fixture loses its whole pool of light (the jellies' window light,
+            // run s: 25356 to 36064 px in one patch). A thin edge the two shadows put a little apart is far smaller.
+            Check($"lamp-leak: at {Ship} (shipping) no view misses a patch of light the reference has of 1% of the frame or more (it lights {LkThr} over the mod within {LkShift} px)",
+                  measured.Count > 0 && measured.All(v => v.DarkPatch >= 0 && v.DarkPatch * 100 < v.Px),
+                  string.Join(", ", measured.Select(v => $"{v.Name} {v.DarkPatch} of {v.Px / 100}")));
             Check($"lamp-leak: at {Ship} (shipping) no view leaks {LkFail} pixels or more against the reference (lit {LkThr} over what it lights within {LkShift} px)",
                   measured.Count > 0 && measured.All(v => v.Leak < LkFail), string.Join(", ", measured.Select(v => $"{v.Name} {v.Leak} ({v.Strict} strict)")));
             Check($"lamp-leak: at Ultra no view leaks {LkFail} pixels or more against the reference (lit {LkThr} over what it lights within {LkShift} px)",
@@ -1066,7 +1072,7 @@ namespace GraphicsOverhaulSelfTest
                 var dts = new List<float>();
                 var reachMs = new List<double>();
                 var findF = new List<double>();
-                int frames = 0, cmp0 = (int)RT.GetProperty("Compares").GetValue(_lkReach), tail0 = (int)RT.GetProperty("Tails").GetValue(_lkReach), findF0 = findN0;
+                int frames = 0, lists0 = (int)RT.GetProperty("Lists").GetValue(_lkReach), findF0 = findN0;
                 double hookWas = (double)RT.GetProperty("HookMsTotal").GetValue(_lkReach);
                 for (float t = 0f; t < secs; t += Time.unscaledDeltaTime)
                 {
@@ -1110,30 +1116,23 @@ namespace GraphicsOverhaulSelfTest
                 findF.Sort();
                 double fMean = findF.Count > 0 ? findF.Average() : -1, fP99 = findF.Count > 0 ? findF[Math.Min(findF.Count - 1, (int)(0.99 * findF.Count))] : -1;
                 string findText = findF.Count > 0 ? $"{fMean:0.000} ms a frame on average, 99th percentile {fP99:0.000}, worst {findF[findF.Count - 1]:0.000} over {findF.Count} frames; " +
-                                                    $"the roots compared whole {(int)RT.GetProperty("Compares").GetValue(_lkReach) - cmp0} times, their ends on a new count {(int)RT.GetProperty("Tails").GetValue(_lkReach) - tail0} times in {secs:0.0} s" : "no frames";
+                                                    $"the lights listed {(int)RT.GetProperty("Lists").GetValue(_lkReach) - lists0} times in {secs:0.0} s" : "no frames";
                 Check($"lamp-leak flight, {leg.Name}: the light reach's finding of lights, mean under 0.05 ms and 99th percentile under 0.3 ms a frame",
                       findF.Count > 0 && fMean < 0.05 && fP99 < 0.3, findText);
-                // The finders' parts, timed here (5 each, the median): every light in the loaded scenes at once (the old finder's
-                // listing), and the biggest scene's roots fetched and looked up (a whole compare).
+                // The finder's listing alone, timed here (5, the median): every light in the loaded scenes at once.
                 {
                     var sw = new System.Diagnostics.Stopwatch();
-                    var tFind = new List<double>(); var tRoots = new List<double>(); var tFetch = new List<double>();
-                    Scene big = default; int bigN = -1;
-                    for (int si = 0; si < SceneManager.sceneCount; si++) { var sc = SceneManager.GetSceneAt(si); if (sc.isLoaded && sc.rootCount > bigN) { bigN = sc.rootCount; big = sc; } }
-                    var roots = new List<GameObject>(); var ids = new HashSet<int>();
+                    var tFind = new List<double>();
                     int nLights = 0;
                     for (int k = 0; k < 5; k++)
                     {
                         sw.Restart(); nLights = UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Include, FindObjectsSortMode.None).Length; tFind.Add(sw.Elapsed.TotalMilliseconds);
-                        sw.Restart(); roots.Clear(); if (bigN >= 0) big.GetRootGameObjects(roots); tFetch.Add(sw.Elapsed.TotalMilliseconds);
-                        sw.Restart(); roots.Clear(); if (bigN >= 0) big.GetRootGameObjects(roots); foreach (var r in roots) ids.Add(r.GetInstanceID()); tRoots.Add(sw.Elapsed.TotalMilliseconds);
                         yield return null;
                     }
-                    tFind.Sort(); tRoots.Sort(); tFetch.Sort();
-                    Info($"lamp-leak flight, {leg.Name}: FindObjectsByType<Light> (inactive too) {tFind[2]:0.000} ms ({nLights} lights; least {tFind[0]:0.000}, most {tFind[4]:0.000}); " +
-                         $"'{big.name}' roots fetched {tFetch[2]:0.000} ms, fetched and looked up {tRoots[2]:0.000} ms ({bigN} roots)");
+                    tFind.Sort();
+                    Info($"lamp-leak flight, {leg.Name}: FindObjectsByType<Light> (inactive too) {tFind[2]:0.000} ms ({nLights} lights; least {tFind[0]:0.000}, most {tFind[4]:0.000})");
                 }
-                Info($"lamp-leak flight, {leg.Name}: {text}; the light reach's finding of lights (LightReach.cs List and Scan) {(findN > 0 ? findMs / findN : 0):0.000} ms a frame on average " +
+                Info($"lamp-leak flight, {leg.Name}: {text}; the light reach's finding of lights (LightReach.cs Find) {(findN > 0 ? findMs / findN : 0):0.000} ms a frame on average " +
                      $"over {findN} frames, {RT.GetProperty("FindMsMax").GetValue(_lkReach):0.000} at most since the start; its camera hooks in all {(hookN > 0 ? hookMs / hookN : 0):0.000} ms a render " +
                      $"on average, {RT.GetProperty("HookMsMax").GetValue(_lkReach):0.000} at most since the start, {RT.GetProperty("Listed").GetValue(_lkReach)} lights listed");
                 Check($"lamp-leak flight, {leg.Name}: the static cubes' main-thread time a frame drawing, mean under {LkFlightMean} ms and 99th percentile under {LkFlightP99} ms",
@@ -1599,6 +1598,11 @@ namespace GraphicsOverhaulSelfTest
             var diff = LkCompare(real.C, rf.C, w, h);
             v.Leak = diff.Leak; v.Strict = diff.Strict;
             v.Lit = real.C.Count(c => c > LkThr);
+            {
+                var dk = LkCompare(rf.C, real.C, w, h);
+                v.DarkPatch = dk.Comps.Count > 0 ? dk.Comps.Max(c => c.Area) : 0;
+                v.Px = w * h;
+            }
             // The mod's state in that frame (the light watch's records, taken after every mod hook).
             var modShadowed = new HashSet<Light>(lights.Where(l => _lw.TryGetValue(l.GetInstanceID(), out var r) && r.Sh != LightShadows.None && r.Str > 0.5f));
             Info($"lamp-leak {v.Name} at {ship}: leak {diff}; {v.Lit} px lit by the indoor lights; the mod shadows {modShadowed.Count} of them ({string.Join(", ", modShadowed.Select(l => l.name))}), " +
@@ -1684,12 +1688,40 @@ namespace GraphicsOverhaulSelfTest
                     if (k0.Leak >= 50) LkCrops($"{tag}-{ship}-darker", real, rf, k0, 2);
                 }
             }
+            // The shadowed lights' own fixtures and shells cast nothing into the live shadows (LampShadows.OwnOff), as the cubes
+            // and the reference leave them out; the same frame with them casting (as before): what that darkens.
+            {
+                var T = _lkLamp.GetType();
+                int kept = (int)T.GetProperty("LastOwnOff").GetValue(_lkLamp);
+                LkFrame fo = null;
+                if (kept > 0)
+                {
+                    try
+                    {
+                        T.GetField("OwnOff").SetValue(_lkLamp, false);
+                        yield return Frames(3);
+                        yield return LkContrib(null, lights, r => fo = r);
+                    }
+                    finally { T.GetField("OwnOff").SetValue(_lkLamp, true); }
+                    yield return Frames(3);
+                }
+                if (fo != null)
+                {
+                    var dz = LkCompare(fo.C, rf.C, w, h);
+                    var kz = LkCompare(rf.C, fo.C, w, h);
+                    int big = kz.Comps.Count > 0 ? kz.Comps.Max(c => c.Area) : 0;
+                    Info($"lamp-leak own {v.Name} at {ship}: {kept} fixtures and shells of the shadowed lights kept from casting; with them casting: leak {dz.Leak} " +
+                         $"({dz.Strict} strict), darker {dz.Missing} (the biggest patch {big} px); as shipped: leak {diff.Leak}, darker {diff.Missing} (the biggest patch {v.DarkPatch} px)");
+                    if (kz.Leak >= 50) LkCrops($"{tag}-ownin-darker", fo, rf, kz, 2);
+                }
+                else Info($"lamp-leak own {v.Name} at {ship}: {kept} fixtures and shells of the shadowed lights kept from casting");
+            }
             // A view that fails: its leak with the static cubes twice the size (3 MB a cube, not 0.75), so what's left of it at
             // the shipping size can be put down to the cubes' texels (or not).
             if (diff.Leak >= LkFail)
             {
                 var T = _lkLamp.GetType();
-                var rowsR = new List<string> { $"{Shader.GetGlobalVector("_GOLampCube").w:0} (shipping): leak {diff.Leak} ({diff.Strict} strict)" };
+                var rowsR = new List<string> { $"{T.GetProperty("CubeResNow", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)?.GetValue(_lkLamp)} (shipping): leak {diff.Leak} ({diff.Strict} strict)" };
                 try
                 {
                     foreach (int res in new[] { 512 })
@@ -1697,12 +1729,14 @@ namespace GraphicsOverhaulSelfTest
                         T.GetField("FixedCubeRes").SetValue(_lkLamp, res);
                         yield return Frames(3);   // the cubes of the old size dropped
                         yield return LkCubesWait(cam, lights, $"{v.Name} cubes at {res}");
-                        LkFrame fr = null;
+                        // Both frames again: the snow has moved in the wait (the reference of before differed from it all over).
+                        LkFrame fr = null, rfr = null;
                         yield return LkContrib(null, lights, r => fr = r);
-                        if (fr == null) { rowsR.Add($"{res}: not read"); continue; }
-                        var dr = LkCompare(fr.C, rf.C, w, h);
+                        yield return LkContrib(rf0, lights, r => rfr = r);
+                        if (fr == null || rfr == null) { rowsR.Add($"{res}: not read"); continue; }
+                        var dr = LkCompare(fr.C, rfr.C, w, h);
                         rowsR.Add($"{res}: leak {dr.Leak} ({dr.Strict} strict)");
-                        LkOverview($"{tag}-cubes{res}", fr, rf);
+                        LkOverview($"{tag}-cubes{res}", fr, rfr);
                     }
                 }
                 finally { T.GetField("FixedCubeRes").SetValue(_lkLamp, 0); }

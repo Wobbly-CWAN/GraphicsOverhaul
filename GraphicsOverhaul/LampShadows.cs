@@ -107,6 +107,8 @@ namespace GraphicsOverhaul
         public bool GlassOff = true;
         private readonly List<Material> _passOff = new List<Material>();
         public int LastGlassOff { get; private set; }   // the self-test's: glass materials kept from casting on the last camera
+        public bool OwnOff = true;   // the shadowed lights' own fixtures and shells cast nothing while the camera draws (CastBothSides)
+        public int LastOwnOff { get; private set; }     // the self-test's: those kept from casting on the last camera
         public bool LiveOn = true;   // the self-test's switch: off, no live shadows (the static cubes and the guard only)
         public float CasterMinSize = 1.5f;
         /// <summary>The guard (DeferredShading.shader): every point light physical, the height map keeping an indoor light's
@@ -119,7 +121,8 @@ namespace GraphicsOverhaul
         private static readonly int IdLampHeight = Shader.PropertyToID("_GOLampHeight"), IdLampMap = Shader.PropertyToID("_GOLampMap"),
             IdLampTexel = Shader.PropertyToID("_GOLampMapTexel");
         private readonly List<(Renderer R, ShadowCastingMode Was)> _castSaved = new List<(Renderer, ShadowCastingMode)>();
-        private readonly Dictionary<Camera, (int Key, List<Renderer> Near, HashSet<Material> Glass)> _nearCasters = new Dictionary<Camera, (int, List<Renderer>, HashSet<Material>)>();
+        private readonly Dictionary<Camera, (int Key, List<Renderer> Near, HashSet<Material> Glass, List<Renderer> Own)> _nearCasters =
+            new Dictionary<Camera, (int, List<Renderer>, HashSet<Material>, List<Renderer>)>();
         private readonly List<Vector3> _lightsTmp = new List<Vector3>();
         private readonly HashSet<int> _nearSet = new HashSet<int>();
         /// <summary>The self-test's: meshes in the shadowed lights' reach on the last camera, by what they cast (On, Off, TwoSided,
@@ -266,13 +269,17 @@ namespace GraphicsOverhaul
         /// <summary>The meshes within the shadowed lights' reach cast from both sides for this camera (put back in After): those
         /// each light's static cube drew (LampCubes.cs: its reach, no fixture or shell of its own, no glass, no bodies in motion),
         /// less any that is a fixture or shell of another shadowed light (a jelly lamp's body cast both sides darkened its own
-        /// light: lamp-leak run m, JellyLight_1's light 38 px in the frame against the reference's 2380). A light with no cube
-        /// yet keeps Unity's casting. Kept per camera until its lights or their cubes change.</summary>
+        /// light: lamp-leak run m, JellyLight_1's light 38 px in the frame against the reference's 2380). And each shadowed
+        /// light's own fixture and shell (its cube left them out) cast nothing for this camera (OwnOff): Unity draws every caster
+        /// into every live cube, and the near plane (0.2 m) cuts only the part of a fixture that close, so a jelly lamp's body
+        /// still shut in its own light (lamp-leak run s: the jellies' window light gone, JellyLight_1's view 36064 px darker in
+        /// one patch, none with the static cubes alone). As the reference's casters, so the fixture is no caster for the other
+        /// lights either. A light with no cube yet keeps Unity's casting. Kept per camera until its lights or their cubes change.</summary>
         private void CastBothSides(Camera cam, Dictionary<Light, float> fades)
         {
             for (int i = 0; i < 4; i++) LastCasterModes[i] = 0;
             LastTwoSided = 0;
-            if (!TwoSided && !ForceCasters && !GlassOff) return;
+            if (!TwoSided && !ForceCasters && !GlassOff && !OwnOff) return;
             int key = 17;
             foreach (var kv in fades)
                 if (kv.Key && kv.Value > 0f)
@@ -286,24 +293,38 @@ namespace GraphicsOverhaul
                 foreach (var kv in fades) if (kv.Key && kv.Value > 0f) _lightsTmp.Add(kv.Key.transform.position);
                 var near = nc.Near ?? new List<Renderer>();
                 var glass = nc.Glass ?? new HashSet<Material>();
+                var own = nc.Own ?? new List<Renderer>();
                 near.Clear();
                 glass.Clear();
+                own.Clear();
                 _nearSet.Clear();
                 foreach (var kv in fades)
                 {
                     if (!kv.Key || kv.Value <= 0f || !_cubes.TryGetValue(kv.Key, out var cb) || !cb.Ready) continue;
                     glass.UnionWith(cb.Glass);
+                    var p = kv.Key.transform.position;
+                    foreach (var r in cb.Hide)
+                        if (r && (Fixture(r.bounds, p) || Shell(r.bounds, p, ShellReach))) own.Add(r);
                     foreach (var r in cb.Drawn)
                     {
                         if (!r || !_nearSet.Add(r.GetInstanceID())) continue;
                         var b = r.bounds;
-                        bool own = false;
-                        foreach (var lp in _lightsTmp) if (Fixture(b, lp) || Shell(b, lp, ShellReach)) { own = true; break; }
-                        if (!own) near.Add(r);
+                        bool mine = false;
+                        foreach (var lp in _lightsTmp) if (Fixture(b, lp) || Shell(b, lp, ShellReach)) { mine = true; break; }
+                        if (!mine) near.Add(r);
                     }
                 }
-                _nearCasters[cam] = nc = (key, near, glass);
+                _nearCasters[cam] = nc = (key, near, glass, own);
             }
+            LastOwnOff = 0;
+            if (OwnOff)
+                foreach (var r in nc.Own)
+                {
+                    if (!r || r.shadowCastingMode == ShadowCastingMode.Off) continue;
+                    _castSaved.Add((r, r.shadowCastingMode));
+                    r.shadowCastingMode = ShadowCastingMode.Off;
+                    LastOwnOff++;
+                }
             if (GlassOff)
                 foreach (var m in nc.Glass)
                     if (m && m.GetShaderPassEnabled("ShadowCaster")) { m.SetShaderPassEnabled("ShadowCaster", false); _passOff.Add(m); }

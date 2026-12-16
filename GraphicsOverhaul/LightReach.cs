@@ -11,20 +11,17 @@
 //    camera, fading a chunk over 1 s as it enters: at the lamps' physical brightness that edge pops. So the shader fades
 //    every point and spot light by its distance across the outer EdgeFade share of that square, to nothing at its edge. In
 //    the shader, so a light the game has just switched on is faded from its first frame, listed here or not.
-//  - Lights are found by their scenes' roots, inactive ones too, so a light the game blinks by switching its object (an
-//    emergency light's flash) stays listed: each loaded scene's roots once, walked a few a frame (WalkMs, and a 60th of the
-//    queue at least), and every frame each scene's count of roots: on a change, its roots from the last back to the first
-//    seen before (a new root goes to the end of its scene's list: Instantiate, SetParent(null)), each new one (a car spawned
-//    with its lights on) walked at once, before the frame draws it. A whole compare of a big scene's roots (the island's
-//    change most frames: effects, NPCs) cost some 0.3 ms; the fetch alone and a lookup or two, TBD.
-//    One found that way hasn't been drawn yet, and eases in from nothing over RampSeconds with its range stretched.
-//    (Unfound, a light renders at its game range under the stretched falloff, about 1/k^2 of itself: light-reach saw a
-//    police car's headlights jump from 0 to 0.16 at 54 m.) One scene's roots are also compared whole every SweepSeconds in
-//    turn, for a root swapped for another in one frame. What's made under a root already there isn't found (as FieldIndex.cs).
-//    Not FindObjectsByType, which goes through every light loaded, on or off: as a scan every frame and a list every 0.25 s
-//    it cost 0.08 to 0.19 ms a frame on average in lamp-leak's flight (run m, 1.2), 6.6 ms at most.
+//  - Every point and spot light loaded, inactive ones too (so a light the game blinks by switching its object, an emergency
+//    light's flash, stays listed), is listed every ListSeconds and on a scene's load: FindObjectsByType, some 0.15 to 0.27 ms
+//    a call in lamp-leak's flight (run t, the laptop), so about 0.02 ms a frame on average. Until listed, a light renders at
+//    its game range under the stretched falloff, about 1/k^2 of itself (light-reach saw a police car's headlights at 0.16
+//    at 54 m), so one found on eases up from there over RampSeconds with its range stretched, not in a step (lightreach-emit:
+//    a garbage truck's spot 0.16 to 1.00 in one frame). The scenes' roots were tried instead, each new root walked the frame
+//    it came: no light unlisted a frame (light-reach h), but the island's roots change most frames, and a fetch of its 340
+//    roots alone costs 0.09 to 0.24 ms (run t); compared on a change, 0.24 to 0.39 ms a frame on average (lamp-leak s,
+//    1.2), over the 0.05 ms the finder may take.
 //    A light the game switches back on after an OffSeconds pause or more (a street lamp at dusk, a car's) eases in from
-//    nothing the same way; quicker blinks stay crisp.
+//    nothing; quicker blinks stay crisp.
 //  - The point lights on this frame are kept for the lamp shadows (ActivePoints), which found them themselves before.
 using System;
 using System.Collections.Generic;
@@ -40,8 +37,7 @@ namespace GraphicsOverhaul
     {
         public float SpotReach = 2.5f, PointReach = 2f;
         public float EdgeFade = 0.3f;
-        public float WalkMs = 0.05f;        // a newly seen scene's roots walked for lights, this long a frame (or 1/60 of them at least)
-        public float SweepSeconds = 0.25f;  // a scene's roots compared whole, one scene each this often
+        public float ListSeconds = 0.25f;   // every light listed this often (and on a scene's load)
         public float RampSeconds = 0.4f;    // a light found or back on eases in over this (2.5/s at most on its light)
         public float OffSeconds = 1f;       // switched off for this long or more, it eases back in
         private readonly LightingFeature _lighting;
@@ -50,15 +46,10 @@ namespace GraphicsOverhaul
         private readonly HashSet<Light> _known = new HashSet<Light>();
         private int _scannedFrame = -1;
         private readonly UnityEngine.Events.UnityAction<Scene> _onUnloaded;
-        private readonly Scene _ddol;   // the DontDestroyOnLoad scene: not among SceneManager's loaded ones
+        private readonly UnityEngine.Events.UnityAction<Scene, LoadSceneMode> _onLoaded;
         private int _dead;
-        private sealed class SceneRoots { public int Count = -1; public readonly HashSet<int> Ids = new HashSet<int>(); }
-        private readonly Dictionary<int, SceneRoots> _scenes = new Dictionary<int, SceneRoots>();
-        private readonly Queue<GameObject> _walkQueue = new Queue<GameObject>();
-        private readonly List<GameObject> _rootTmp = new List<GameObject>();
-        private readonly List<Light> _lightTmp = new List<Light>();
-        private int _sweepAt;
-        private float _sweptAt;
+        private float _listedAt;
+        private bool _listNow = true;
         private bool _prune;
         private readonly List<Light> _activePoints = new List<Light>();
         private sealed class State { public float Since, From, OffAt = -1f; public bool On; }
@@ -78,10 +69,8 @@ namespace GraphicsOverhaul
         public double HookMsMax { get; private set; }
         public int HookRuns { get; private set; }
         public int Listed => _lights.Count;
-        /// <summary>The self-test's: the scenes' roots compared whole (GetRootGameObjects), since the start.</summary>
-        public int Compares { get; private set; }
-        /// <summary>The self-test's: the ends of scenes' roots looked at on a new count, since the start.</summary>
-        public int Tails { get; private set; }
+        /// <summary>The self-test's: the lights listed (FindObjectsByType), since the start.</summary>
+        public int Lists { get; private set; }
         /// <summary>The point lights on as of this frame's first render (null-checked before use): the lamp shadows' list.</summary>
         public IReadOnlyList<Light> ActivePoints => _activePoints;
         private readonly System.Diagnostics.Stopwatch _findWatch = new System.Diagnostics.Stopwatch(), _hookWatch = new System.Diagnostics.Stopwatch();
@@ -92,16 +81,14 @@ namespace GraphicsOverhaul
         public LightReach(BaseUnityPlugin mod, ManualLogSource log, LightingFeature lighting)
         {
             _lighting = lighting;
-            var probe = new GameObject("GO light reach probe");
-            UnityEngine.Object.DontDestroyOnLoad(probe);
-            _ddol = probe.scene;
-            UnityEngine.Object.Destroy(probe);
             // Before the lamp shadows (-5), which pick lights by their reach, and after the lighting (-10).
             _before = ModCameras.OnBeforeRender(mod, "light reach", Before, -6);
             _after = ModCameras.OnAfterRender(mod, "light reach", After, -6);
-            // A chunk unloaded: its lights are gone; the lists are cleaned on the next render.
-            _onUnloaded = sc => { _scenes.Remove(sc.handle); _prune = true; };
+            // A chunk unloaded: its lights are gone; the lists are cleaned on the next render. One loaded: listed on the next.
+            _onUnloaded = sc => _prune = true;
+            _onLoaded = (sc, mode) => _listNow = true;
             SceneManager.sceneUnloaded += _onUnloaded;
+            SceneManager.sceneLoaded += _onLoaded;
         }
 
         /// <summary>The render distance's square round a camera (half-width, m): the game's lights are on inside it.</summary>
@@ -112,8 +99,8 @@ namespace GraphicsOverhaul
             return gd != null ? 2f * Mathf.Clamp(gd.renderDistance, 0.2f, 1f) * 50f : 100f;
         }
 
-        /// <summary>Once a frame: new roots in the loaded scenes walked for point and spot lights (a new scene's a few a frame, one
-        /// added to a scene seen before at once), and one scene's roots compared whole.</summary>
+        /// <summary>Once a frame: every ListSeconds (or after a scene's load), the point and spot lights loaded, inactive ones too;
+        /// the new ones listed.</summary>
         private void Find()
         {
             if (_scannedFrame == Time.frameCount) return;
@@ -129,74 +116,21 @@ namespace GraphicsOverhaul
                 foreach (var kv in _state) if (!kv.Key) gone.Add(kv.Key);
                 foreach (var l in gone) _state.Remove(l);
             }
-            int n = SceneManager.sceneCount;
-            bool start = _scenes.Count == 0;   // the first frame: everything at once, as it's all on screen already
-            int sweep = -1;
-            if (now - _sweptAt >= SweepSeconds) { _sweptAt = now; sweep = _sweepAt++ % (n + 1); }
-            for (int i = 0; i <= n; i++)
-            {
-                var sc = i < n ? SceneManager.GetSceneAt(i) : _ddol;
-                if (!sc.IsValid() || !sc.isLoaded) continue;
-                if (!_scenes.TryGetValue(sc.handle, out var sr)) _scenes[sc.handle] = sr = new SceneRoots();
-                int rc = sc.rootCount;
-                bool first = sr.Count < 0, whole = first || i == sweep;
-                if (!whole && rc == sr.Count) continue;
-                bool changed = rc != sr.Count;
-                sr.Count = rc;
-                _rootTmp.Clear();
-                sc.GetRootGameObjects(_rootTmp);
-                if (!whole)
-                {
-                    // A new count: the new roots are at the end, back to the first seen before.
-                    Tails++;
-                    for (int k = _rootTmp.Count - 1; k >= 0; k--)
-                    {
-                        var r = _rootTmp[k];
-                        if (!sr.Ids.Add(r.GetInstanceID())) break;
-                        Walk(r, now);
-                    }
-                    continue;
-                }
-                Compares++;
-                foreach (var r in _rootTmp)
-                {
-                    if (sr.Ids.Contains(r.GetInstanceID())) continue;
-                    changed = true;
-                    // A scene loaded since: its roots a few a frame (the game's chunk lights start hidden and fade in over a second,
-                    // DynamicLight). A new root (a car spawned): at once, its lights may be on this frame.
-                    if (first && !start) _walkQueue.Enqueue(r);
-                    else Walk(r, now);
-                }
-                if (changed || sr.Ids.Count != _rootTmp.Count)   // a sweep that met nothing new or gone leaves the set as it was
-                {
-                    sr.Ids.Clear();
-                    foreach (var r in _rootTmp) sr.Ids.Add(r.GetInstanceID());
-                }
-            }
-            // A few a frame: at least a 60th of the queue, so a scene's lights are all found within a second or so (the game's
-            // chunk lights start hidden and fade in over a second); more while under WalkMs.
-            long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-            int least = (_walkQueue.Count + 59) / 60, walked = 0;
-            while (_walkQueue.Count > 0 && (walked < least || (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency < WalkMs))
-            {
-                var r = _walkQueue.Dequeue();
-                walked++;
-                if (r) Walk(r, now);
-            }
-        }
-
-        // A root's point and spot lights, inactive ones too. On: new this frame, not drawn yet, so it eases in from nothing. Off:
-        // off since before it was found, so as after a long pause: it eases in when it comes on (a pooled vehicle's headlights,
-        // a chunk's lights switched on within a second of being listed popped in at full, light-reach d); only a known light the
-        // game switches off and on within OffSeconds stays crisp.
-        private void Walk(GameObject root, float now)
-        {
-            root.GetComponentsInChildren(true, _lightTmp);
-            foreach (var l in _lightTmp)
+            if (!_listNow && now - _listedAt < ListSeconds) return;
+            bool first = Lists == 0;   // the first frame: what's on screen already eases in from nothing
+            _listNow = false;
+            _listedAt = now;
+            Lists++;
+            foreach (var l in UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Include, FindObjectsSortMode.None))
             {
                 if ((l.type != LightType.Spot && l.type != LightType.Point) || !_known.Add(l)) continue;
                 _lights.Add(l);
-                _state[l] = l.isActiveAndEnabled ? new State { Since = now, From = 0f, On = true }
+                // On: drawn unlisted since it came, at about 1/k^2 of itself, so it eases up from there. Off: off since before it
+                // was found, so as after a long pause: it eases in when it comes on (a pooled vehicle's headlights; a chunk's
+                // lights switched on within a second of being listed popped in at full, light-reach d); only a known light the
+                // game switches off and on within OffSeconds stays crisp.
+                float k = l.type == LightType.Spot ? SpotReach : PointReach;
+                _state[l] = l.isActiveAndEnabled ? new State { Since = now, From = first ? 0f : 1f / Mathf.Max(1f, k * k), On = true }
                                                  : new State { Since = now - RampSeconds, From = 1f, On = false, OffAt = now - OffSeconds };
             }
         }
@@ -275,6 +209,7 @@ namespace GraphicsOverhaul
         public void Dispose()
         {
             SceneManager.sceneUnloaded -= _onUnloaded;
+            SceneManager.sceneLoaded -= _onLoaded;
             After(null);
             _before?.Dispose();
             _after?.Dispose();
