@@ -38,6 +38,11 @@ Shader "Hidden/GraphicsOverhaul/Snow"
         float4 _GOSnowFilletBox;          // its box: xy low corner, z side (0: none), w texel (m)
         float4 _GOSnowFilletPar;          // x the step a fillet forms against (m), y its reach (m), zw the wind's way (unit, 0 calm)
         float4 _GOSnowTrackBoxF;          // the fine level's box (z 0: none)
+        sampler2D _GOSnowRoads;           // the road map (pass 15): r a lane's share, g its wheel paths', b the lane's height + 1000
+        float4 _GOSnowRoadBox;            // its box: xy low corner, z side (0: none), w texel (m)
+        float4 _GOSnowRoadLane;           // x a lane's half width, y the wheel paths' offset from its middle, z their half width (m)
+        float4 _GOSnowRoadPar;            // x the cover on a lane (a share of the open ground's), y in its wheel paths, z slush's smoothness
+        float4 _GOSnowSlush;              // rgb slush's tint (times the snow)
         float4 _GOSnowCam;                // xyz the camera, w 1 reversed Z
         float4 _GOSnowRight, _GOSnowUp, _GOSnowFwd;   // the camera's axes; w of right tan(half fov x), of up tan(half fov y)
         float4 _GOSnowClip;               // x near, y far, z width, w height (pixels)
@@ -106,6 +111,19 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             float4 m = tex2Dlod(_GOSnowFillet, float4(uv, 0, 0));
             float2 e2 = min(xz - _GOSnowFilletBox.xy, _GOSnowFilletBox.xy + _GOSnowFilletBox.z - xz);
             return float4(m.r * saturate((min(e2.x, e2.y) - 0.5) / 4), m.g - 1000, m.b, m.a - 1000);
+        }
+
+        // The road map at a point on a surface at height y: (a lane's share, its wheel paths' share), 0 off the lanes, at
+        // another height (a roof over the road, a road under a bridge), or over the box's last 2 m.
+        float2 RoadAt(float3 w)
+        {
+            float2 uv = (w.xz - _GOSnowRoadBox.xy) / _GOSnowRoadBox.z;
+            if (_GOSnowRoadBox.z <= 0 || any(uv <= 0) || any(uv >= 1)) return 0;
+            float4 m = tex2Dlod(_GOSnowRoads, float4(uv, 0, 0));
+            if (m.r <= 0) return 0;
+            float2 e2 = min(w.xz - _GOSnowRoadBox.xy, _GOSnowRoadBox.xy + _GOSnowRoadBox.z - w.xz);
+            float k = saturate((min(e2.x, e2.y) - 0.5) / 2) * (1 - saturate((abs(w.y - (m.b / max(m.r, 1e-3) - 1000)) - 0.6) / 0.4));
+            return float2(m.r, m.g) * k;
         }
 
         // Both levels: the fine one round the camera, blended to the coarse over its last 1.5 m.
@@ -232,7 +250,9 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             // It fills the hollows first, and its edge (under an eave, round a parked car) is sharp and as fine as the pixels
             // up close, where the cover itself is 0.25 to 0.5 m texels (the owner: "pixelated" close to the camera); as the
             // octaves fade with distance the edge softens back to the cover itself, so nothing aliases.
-            float c = level * open * up + hF * level;
+            // On a lane (F16): slush, thinner, and the wheel paths nearly clear; the fillet against a kerb stays (the gutter).
+            float2 rd = RoadAt(w);
+            float c = level * open * up * lerp(1, lerp(_GOSnowRoadPar.x, _GOSnowRoadPar.y, rd.y), rd.x) + hF * level;
             GOBumps fe = dr;
             GO_Octave(fe, w.xz, float2(12, 12), 0.12, fp, float2(3.3, 1.9));
             float soft = lerp(0.08, 1, smoothstep(0.004, 0.03, fp));
@@ -255,7 +275,7 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             // owner's street before W3's smooth look: the pavement only looked snowy through the old grain's sparkle).
             float snowish = max(smoothstep(0.02, 0.06, alb.b - alb.r), smoothstep(0.86, 0.92, lum));
             float textured = up * open * smoothstep(refLum - 0.28, refLum - 0.14, lum) * (1 - smoothstep(0.18, 0.26, chroma))
-                           * (1 - smoothstep(0.03, 0.10, alb.r - alb.b)) * snowish;   // open: not a pale floor indoors
+                           * (1 - smoothstep(0.03, 0.10, alb.r - alb.b)) * snowish * (1 - rd.x);   // open: not a pale floor indoors
             float texturedOld = up * open * smoothstep(0.6, 0.75, lum) * (1 - smoothstep(0.08, 0.16, chroma));
             if (_GOSnowSwitch.x > 1.5) textured = texturedOld;
             else if (_GOSnowSwitch.x > 0.5) textured = 0;
@@ -305,11 +325,11 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             }
             // Fresh cover: toward the game's own snow (F11: one snow material; its texture as the terrain maps it, so where the
             // cover meets the game's snow there's no seam), not over the game's snow itself; packed snow a little darker.
-            float3 target = game * omr;
+            float3 target = game * omr * lerp(float3(1, 1, 1), _GOSnowSlush.rgb, rd.x);   // slush on a lane
             float3 rgb = lerp(g0.rgb, target, fresh * (1 - textured)) * lerp(1, _GOSnowLevel.w, depth * snow);
             float hollow = 0.5 * saturate(-bu.h / 0.2) * snow * _GOSnowFx.w;   // a faint blue in the undulation's dips
             rgb *= lerp(float3(1, 1, 1), float3(0.86, 0.92, 1.0), hollow);
-            sNew = lerp(g1.a, _GOSnowLook.a, fresh * (1 - textured));   // the game's snow's own (F11: its layer's, 0)
+            sNew = lerp(g1.a, lerp(_GOSnowLook.a, _GOSnowRoadPar.z, rd.x), fresh * (1 - textured));   // the game's snow's own (F11: its layer's, 0); slush wet
             sNew = lerp(sNew, _GOSnowTrackLook.x, saturate(depth) * snow);   // a track's floor, compacted: a little shinier
             // The faded bumps' slope as roughness (Toksvig: the lobe widens by their variance), on the snow's share.
             float a2 = pow(1 - sNew, 4) + slopeVar * snow;
@@ -673,6 +693,55 @@ Shader "Hidden/GraphicsOverhaul/Snow"
                     ny = rsqrt(1 + gx * gx + gz * gz);
                 }
                 return float4(h, gr + 1000, ny, t0 + 1000);
+            }
+            ENDCG
+        }
+
+        // 15: the road map: each lane segment from a to b (its path), a capsule LaneHalf wide: r its share (soft at the edge), g
+        // its two wheel paths', b the lane's height x r + 1000 x r (so the blend keeps the height of what it keeps), a 1. Max blend.
+        Pass
+        {
+            BlendOp Max
+            Blend One One
+            CGPROGRAM
+            #pragma vertex vertRoad
+            #pragma fragment fragRoad
+            #pragma target 4.5
+            float4 _GORoadA[64];   // xyz from
+            float4 _GORoadB[64];   // xyz to
+            struct v2r { float4 pos : SV_POSITION; float2 w : TEXCOORD0; nointerpolation float3 a : TEXCOORD1; nointerpolation float3 b : TEXCOORD2; };
+            v2r vertRoad(uint vid : SV_VertexID)
+            {
+                uint s = vid / 6u, corner = vid % 6u;
+                float3 A = _GORoadA[s].xyz, B = _GORoadB[s].xyz;
+                float r = _GOSnowRoadLane.x + 0.3;
+                float2 lo = min(A.xz, B.xz) - r, hi = max(A.xz, B.xz) + r;
+                uint cid = corner < 3u ? corner : corner == 3u ? 0u : corner == 4u ? 2u : 3u;
+                float2 q = float2(cid == 2u || cid == 3u ? hi.x : lo.x, cid == 1u || cid == 2u ? hi.y : lo.y);
+                v2r o;
+                float2 uv = (q - _GOSnowRoadBox.xy) / _GOSnowRoadBox.z;
+                o.pos = A.y < -9000 ? float4(0, 0, -2, 1) : float4(uv * 2 - 1, 0.5, 1);
+                #if UNITY_UV_STARTS_AT_TOP
+                o.pos.y = -o.pos.y;
+                #endif
+                o.w = q; o.a = A; o.b = B;
+                return o;
+            }
+            float4 fragRoad(v2r i) : SV_Target
+            {
+                float2 ab = i.b.xz - i.a.xz;
+                float h = saturate(dot(i.w - i.a.xz, ab) / max(1e-6, dot(ab, ab)));
+                float2 off = i.w - (i.a.xz + h * ab);
+                float d = length(off);
+                float lh = _GOSnowRoadLane.x;
+                float lane = 1 - smoothstep(lh - 0.4, lh + 0.2, d);
+                clip(lane - 1e-3);
+                float2 dir = ab * rsqrt(max(1e-6, dot(ab, ab)));
+                float across = abs(dir.x * off.y - dir.y * off.x);   // from the path, sideways
+                float wh = _GOSnowRoadLane.z;
+                float wheel = 1 - smoothstep(0.5 * wh, wh, abs(across - _GOSnowRoadLane.y));
+                float y = lerp(i.a.y, i.b.y, h);
+                return float4(lane, wheel * lane, (y + 1000) * lane, 1);
             }
             ENDCG
         }

@@ -72,67 +72,97 @@ namespace GraphicsOverhaulSelfTest
                 Info($"snow-look {name}: the eye {eye}, looking at {look}");
             }
 
-            // (1) The village street.
-            yield return View("street", street.Eye, street.Look);
+            // Each view and the GPU times are their own sections ([SelfTest] Only picks them by name).
+            // (1) The village street, and its road without the slush (F16: the lanes cleared to slush, the pavements white).
+            var roadsF = S.GetField("Roads");
+            IEnumerator Street()
+            {
+                yield return View("street", street.Eye, street.Look);
+                int known = (int)S.GetProperty("RoadSegments").GetValue(snow), drawn = (int)S.GetProperty("RoadSegmentsDrawn").GetValue(snow);
+                Info($"snow-look roads: {known} lane segments known, {drawn} in the street's map");
+                Check("snow-look: the island's lanes are known and drawn round the street (F16)", known > 0 && drawn > 0, $"{known} known, {drawn} drawn");
+                roadsF.SetValue(snow, false);
+                yield return Wait(0.5f);
+                yield return Shot("snowlook-street-noroads");
+                roadsF.SetValue(snow, true);
+            }
+            _restore.Add(() => roadsF.SetValue(snow, true));
+            yield return Guard("snow-look street", Street(), 60f);
 
             // The fresh snow's GPU time at the street (the D3D11 timer; per pass, summed over its command buffers): as it is,
             // with the fillet map redrawn every frame (its cost, not every 2 s), without fillets, without the fine track level.
-            yield return Pin(street.Eye, street.Look);
-            yield return Wait(1f);
-            double SnowMs(GpuResult r) => r.Pass.Where(kv => kv.Key.Contains("GraphicsOverhaul fresh snow")).Sum(kv => kv.Value);
-            string Passes(GpuResult r) => string.Join(", ", r.Pass.Where(kv => kv.Key.Contains("snow")).Select(kv => $"{kv.Key} {kv.Value:0.000}"));
-            var every = S.GetField("FilletEvery"); var fh = S.GetField("FilletHeight"); var tf = S.GetField("TrackFineSize");
-            float everyWas = (float)every.GetValue(snow), fhWas = (float)fh.GetValue(snow), tfWas = (float)tf.GetValue(snow);
-            _restore.Add(() => { every.SetValue(snow, everyWas); fh.SetValue(snow, fhWas); tf.SetValue(snow, tfWas); });
-            GpuResult g0 = null, g1 = null, g2 = null, g3 = null;
-            yield return GpuProfile("snow-look street, fresh snow", r => g0 = r);
-            every.SetValue(snow, 0f);
-            yield return GpuProfile("snow-look street, the fillet map every frame", r => g1 = r);
-            every.SetValue(snow, everyWas); fh.SetValue(snow, 0f);
-            yield return GpuProfile("snow-look street, no fillets", r => g2 = r);
-            fh.SetValue(snow, fhWas); tf.SetValue(snow, 0f);
-            yield return GpuProfile("snow-look street, no fine tracks", r => g3 = r);
-            tf.SetValue(snow, tfWas);
-            if (_gpuReady && g0 != null)
+            IEnumerator Gpu()
             {
-                Info($"snow-look GPU at {Screen.width}x{Screen.height}, the fresh snow: {SnowMs(g0):0.000} ms; the fillet map every frame "
-                     + $"{SnowMs(g1):0.000}; no fillets {SnowMs(g2):0.000}; no fine tracks {SnowMs(g3):0.000}");
-                Info($"snow-look GPU passes: {Passes(g0)}");
+                yield return Pin(street.Eye, street.Look);
+                yield return Wait(1f);
+                double SnowMs(GpuResult r) => r.Pass.Where(kv => kv.Key.Contains("GraphicsOverhaul fresh snow")).Sum(kv => kv.Value);
+                string Passes(GpuResult r) => string.Join(", ", r.Pass.Where(kv => kv.Key.Contains("snow")).Select(kv => $"{kv.Key} {kv.Value:0.000}"));
+                var every = S.GetField("FilletEvery"); var fh = S.GetField("FilletHeight"); var tf = S.GetField("TrackFineSize");
+                float everyWas = (float)every.GetValue(snow), fhWas = (float)fh.GetValue(snow), tfWas = (float)tf.GetValue(snow);
+                _restore.Add(() => { every.SetValue(snow, everyWas); fh.SetValue(snow, fhWas); tf.SetValue(snow, tfWas); });
+                GpuResult g0 = null, g1 = null, g2 = null, g3 = null;
+                yield return GpuProfile("snow-look street, fresh snow", r => g0 = r);
+                every.SetValue(snow, 0f);
+                yield return GpuProfile("snow-look street, the fillet map every frame", r => g1 = r);
+                every.SetValue(snow, everyWas); fh.SetValue(snow, 0f);
+                yield return GpuProfile("snow-look street, no fillets", r => g2 = r);
+                fh.SetValue(snow, fhWas); tf.SetValue(snow, 0f);
+                yield return GpuProfile("snow-look street, no fine tracks", r => g3 = r);
+                tf.SetValue(snow, tfWas);
+                if (_gpuReady && g0 != null)
+                {
+                    Info($"snow-look GPU at {Screen.width}x{Screen.height}, the fresh snow: {SnowMs(g0):0.000} ms; the fillet map every frame "
+                         + $"{SnowMs(g1):0.000}; no fillets {SnowMs(g2):0.000}; no fine tracks {SnowMs(g3):0.000}");
+                    Info($"snow-look GPU passes: {Passes(g0)}");
+                }
+                else Info("snow-look GPU: the D3D11 timer isn't running");
             }
-            else Info("snow-look GPU: the D3D11 timer isn't running");
+            yield return Guard("snow-look GPU", Gpu(), 90f);
 
             // (2) A roof edge: the nearest flat roof round the street (2.5 m or more over the stand), seen from 3.5 m outside its
             // edge and a little above it.
-            if (SnowLookRoof(street.Stand, 45f, out var edge, out var outward))
-                yield return View("roof-edge", edge + outward * 3.5f + Vector3.up * 0.7f, edge - outward * 0.6f);
-            else Skip("snow-look: a roof edge near the street", "no flat roof within 45 m");
+            IEnumerator Roof()
+            {
+                if (SnowLookRoof(street.Stand, 45f, out var edge, out var outward))
+                    yield return View("roof-edge", edge + outward * 3.5f + Vector3.up * 0.7f, edge - outward * 0.6f);
+                else Skip("snow-look: a roof edge near the street", "no flat roof within 45 m");
+            }
+            yield return Guard("snow-look roof", Roof(), 60f);
 
             // (3) A wall's foot: the nearest wall from the street's stand, seen from 4 m in front at eye height.
-            if (SnowLookWall(street.Stand, 40f, out var foot, out var normal))
-                yield return View("wall-foot", foot + normal * 4f + Vector3.up * 1.6f, foot + normal * 0.3f + Vector3.up * 0.15f);
-            else Skip("snow-look: a wall near the street", "none within 40 m");
+            IEnumerator Wall()
+            {
+                if (SnowLookWall(street.Stand, 40f, out var foot, out var normal))
+                    yield return View("wall-foot", foot + normal * 4f + Vector3.up * 1.6f, foot + normal * 0.3f + Vector3.up * 0.15f);
+                else Skip("snow-look: a wall near the street", "none within 40 m");
+            }
+            yield return Guard("snow-look wall", Wall(), 60f);
 
             // (4) Tracks up close on open flat ground: a wheel's pair and a line of footprints, looked down at from 1.6 m.
             var village = IslandSpots.First(s => s.Name == "village");
-            if (AccFlatSpot(village.Stand, 30f, out var flat))
+            IEnumerator Tracks()
             {
-                var dir = Vector3.ProjectOnPlane(village.Look - village.Eye, Vector3.up).normalized;
-                var side = Vector3.Cross(Vector3.up, dir);
-                var eye = flat - dir * 1.8f + Vector3.up * 1.6f;
-                yield return Pin(eye, flat + dir * 1.2f);
-                yield return Wait(1f);
-                var add = S.GetMethod("AddStamp");
-                for (int w = -1; w <= 1; w += 2)
-                    add.Invoke(snow, new object[] { flat + side * (0.8f * w) - dir * 3f, flat + side * (0.8f * w) + dir * 6f, 0.13f, 1f });
-                for (int k = 0; k < 8; k++)
+                if (AccFlatSpot(village.Stand, 30f, out var flat))
                 {
-                    var p = flat - side * 1.6f + dir * (0.7f * k - 1.5f) + side * (k % 2 == 0 ? 0.12f : -0.12f);
-                    add.Invoke(snow, new object[] { p, p + dir * 0.12f, 0.06f, 0.7f });
+                    var dir = Vector3.ProjectOnPlane(village.Look - village.Eye, Vector3.up).normalized;
+                    var side = Vector3.Cross(Vector3.up, dir);
+                    var eye = flat - dir * 1.8f + Vector3.up * 1.6f;
+                    yield return Pin(eye, flat + dir * 1.2f);
+                    yield return Wait(1f);
+                    var add = S.GetMethod("AddStamp");
+                    for (int w = -1; w <= 1; w += 2)
+                        add.Invoke(snow, new object[] { flat + side * (0.8f * w) - dir * 3f, flat + side * (0.8f * w) + dir * 6f, 0.13f, 1f });
+                    for (int k = 0; k < 8; k++)
+                    {
+                        var p = flat - side * 1.6f + dir * (0.7f * k - 1.5f) + side * (k % 2 == 0 ? 0.12f : -0.12f);
+                        add.Invoke(snow, new object[] { p, p + dir * 0.12f, 0.06f, 0.7f });
+                    }
+                    yield return Frames(3);
+                    yield return View("tracks", eye, flat + dir * 1.2f);
                 }
-                yield return Frames(3);
-                yield return View("tracks", eye, flat + dir * 1.2f);
+                else Skip("snow-look: flat open ground near the village", "none within 30 m");
             }
-            else Skip("snow-look: flat open ground near the village", "none within 30 m");
+            yield return Guard("snow-look tracks", Tracks(), 60f);
             Unpin();
         }
 

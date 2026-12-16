@@ -34,6 +34,17 @@ Shader "Hidden/GraphicsOverhaul/SnowShell"
             float4 _GOSHAr, _GOSHAg, _GOSHAb, _GOSHBr, _GOSHBg, _GOSHBb, _GOSHC;
 
             float4 _GOShellAcc;         // x 1: the cover per corner from the ground's memory (then _GOShell.y is 1), y a snowy place's base cover
+            sampler2D _GOSnowRoads;     // the road map (Snow.shader pass 15, drawn earlier in this buffer): no shells on a lane (F16)
+            float4 _GOSnowRoadBox;
+            // A lane's share at a point at height y (Snow.shader's RoadAt).
+            float Lane(float3 w)
+            {
+                float2 uv = (w.xz - _GOSnowRoadBox.xy) / _GOSnowRoadBox.z;
+                if (_GOSnowRoadBox.z <= 0 || any(uv <= 0) || any(uv >= 1)) return 0;
+                float4 m = tex2Dlod(_GOSnowRoads, float4(uv, 0, 0));
+                if (m.r <= 0) return 0;
+                return m.r * (1 - saturate((abs(w.y - (m.b / max(m.r, 1e-3) - 1000)) - 0.6) / 0.4));
+            }
             // Where the sky reaches and snow lies; with the ground's memory, x what built up there (the snowy place's base at least).
             float Open(float3 w, float ny)
             {
@@ -100,7 +111,7 @@ Shader "Hidden/GraphicsOverhaul/SnowShell"
                 if (base < 0.004) return;
                 float3 p[3] = { p0, p1, p2 };
                 float o[3], t[3];
-                [unroll] for (int k = 0; k < 3; k++) { o[k] = Open(p[k], nf.y); t[k] = base * o[k] * (0.55 + 0.9 * Swell(p[k].xz)); }
+                [unroll] for (int k = 0; k < 3; k++) { o[k] = Open(p[k], nf.y); t[k] = base * o[k] * (0.55 + 0.9 * Swell(p[k].xz)) * (1 - Lane(p[k])); }
                 if (max(o[0], max(o[1], o[2])) < 0.5) return;
                 float3 nTop = normalize(lerp(nf, float3(0, 1, 0), 0.6));
                 float3 lift = float3(0, 1, 0);

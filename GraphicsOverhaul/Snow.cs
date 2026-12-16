@@ -74,6 +74,20 @@ namespace GraphicsOverhaul
         // moves and every FilletEvery seconds (the field's tiles and the wind change); it fades over its last 4 m.
         public float FilletHeight = 0.35f, FilletReach = 0.6f, FilletStep = 0.35f, FilletWindward = 0.6f;
         public float FilletSize = 64f, FilletTexel = 0.125f, FilletSnap = 8f, FilletEvery = 2f;
+        // Roads cleared to slush (F16, the owner's concept: "roads cleared to slush with tyre tracks, pavements and verges
+        // white"): the game's lanes (Road, its RoadNodeBase path; the same in 1.1) drawn into a map round the camera, LaneHalf m
+        // each side of a lane's path. On a lane the cover is SlushCover of the open ground's (patchy, in the drifts' hollows
+        // first) and in its two wheel paths (WheelOffset m off its middle, WheelHalf wide) WheelCover; the snow there is the
+        // slush: SlushTint x the snow, SlushSmooth (wet). The fillets against a kerb stay (snow pushed to the gutter), and no
+        // shells on a lane. The map keeps the lane's height, so a roof over a road or a road under a bridge isn't taken. Its
+        // side, texel and snap (m); the lanes listed every RoadsEvery s.
+        public float LaneHalf = 1.9f, WheelOffset = 0.8f, WheelHalf = 0.3f, SlushCover = 0.4f, WheelCover = 0.05f, SlushSmooth = 0.55f;
+        public Color SlushTint = new Color(0.62f, 0.6f, 0.57f);
+        public float RoadSize = 96f, RoadTexel = 0.25f, RoadSnap = 8f, RoadsEvery = 10f;
+        public bool Roads = true;
+        /// <summary>The lanes' segments known, and the last map's (the self-test's).</summary>
+        public int RoadSegments => _segA.Count;
+        public int RoadSegmentsDrawn { get; private set; }
         // A wheel's stamp radius: TyreShare x its tyre's width (the visual wheel's narrowest side: the game's wheel collider holds
         // it as its first child), else, with no visual, the old rule from the collider's radius.
         public float FootRadius = 0.13f, FootDepth = 0.6f, WheelDepth = 1f, WheelMinWidth = 0.18f, TyreShare = 0.7f;
@@ -193,8 +207,11 @@ namespace GraphicsOverhaul
         private sealed class View
         {
             public CommandBuffer Cb, ShellCb;
-            public RenderTexture MaskA, MaskB, Tracks, TracksOld, Fine, FineOld, Fillet;
-            public Vector2 Center, FineCenter, FilletCenter;
+            public RenderTexture MaskA, MaskB, Tracks, TracksOld, Fine, FineOld, Fillet, Road;
+            public Vector2 Center, FineCenter, FilletCenter, RoadCenter = new Vector2(1e9f, 1e9f);
+            public Vector4 RoadBox;
+            public bool RoadDirty;
+            public int RoadVersion = -1;
             public float FilletAt = -100f;
             public Vector2 FilletWind;
             public bool TracksReady, FineReady;
@@ -219,6 +236,11 @@ namespace GraphicsOverhaul
         public int WheelsKnown => _wheels.Count;
         public int FeetKnown => _feet.Count;
         private readonly List<(Vector4 A, Vector4 B)> _extra = new List<(Vector4, Vector4)>();
+        // The lanes: every Road's path as segments (from, to), rebuilt when the roads change.
+        private readonly List<Vector4> _segA = new List<Vector4>(), _segB = new List<Vector4>();
+        private readonly HashSet<int> _roadIds = new HashSet<int>(), _roadIdsNow = new HashSet<int>();
+        private float _roadsListed = -100f;
+        private int _roadVersion;
 
         /// <summary>The self-test's: a track from a to b (radius m, depth 0 to 1), stamped next frame.</summary>
         public void AddStamp(Vector3 a, Vector3 b, float radius, float depth) =>
@@ -236,7 +258,10 @@ namespace GraphicsOverhaul
             IdTracksF = Shader.PropertyToID("_GOSnowTracksF"), IdTrackBoxF = Shader.PropertyToID("_GOSnowTrackBoxF"),
             IdCoarse = Shader.PropertyToID("_GOSnowCoarse"), IdCoarseBox = Shader.PropertyToID("_GOSnowCoarseBox"),
             IdTrackLook = Shader.PropertyToID("_GOSnowTrackLook"), IdFillet = Shader.PropertyToID("_GOSnowFillet"),
-            IdFilletBox = Shader.PropertyToID("_GOSnowFilletBox"), IdFilletPar = Shader.PropertyToID("_GOSnowFilletPar");
+            IdFilletBox = Shader.PropertyToID("_GOSnowFilletBox"), IdFilletPar = Shader.PropertyToID("_GOSnowFilletPar"),
+            IdRoads = Shader.PropertyToID("_GOSnowRoads"), IdRoadBox = Shader.PropertyToID("_GOSnowRoadBox"), IdRoadPar = Shader.PropertyToID("_GOSnowRoadPar"),
+            IdRoadLane = Shader.PropertyToID("_GOSnowRoadLane"), IdSlush = Shader.PropertyToID("_GOSnowSlush"),
+            IdRoadA = Shader.PropertyToID("_GORoadA"), IdRoadB = Shader.PropertyToID("_GORoadB");
         private static readonly int[] IdSH =
         {
             Shader.PropertyToID("_GOSHAr"), Shader.PropertyToID("_GOSHAg"), Shader.PropertyToID("_GOSHAb"),
@@ -302,6 +327,7 @@ namespace GraphicsOverhaul
                 foreach (var kv in _tyre) if (!kv.Key) _tyreGone.Add(kv.Key);
                 foreach (var k in _tyreGone) _tyre.Remove(k);
             }
+            if (Roads && Time.unscaledTime - _roadsListed > RoadsEvery) ListRoads();
             _touching.Clear();
             foreach (var w in _wheels)
             {
@@ -367,6 +393,97 @@ namespace GraphicsOverhaul
             _stampB.Add(new Vector4(at.x, at.y, at.z, depth));
         }
 
+        /// <summary>The lanes, when the set of roads changed (a world chunk loaded or went): each Road's nodes to their next.</summary>
+        private void ListRoads()
+        {
+            _roadsListed = Time.unscaledTime;
+            var roads = UnityEngine.Object.FindObjectsOfType<Road>();
+            _roadIdsNow.Clear();
+            foreach (var r in roads) if (r) _roadIdsNow.Add(r.GetInstanceID());
+            if (_roadIdsNow.SetEquals(_roadIds)) return;
+            _roadIds.Clear(); _roadIds.UnionWith(_roadIdsNow);
+            _segA.Clear(); _segB.Clear();
+            foreach (var r in roads)
+            {
+                var nodes = r ? r.GetRoadNodes() : null;
+                if (nodes == null) continue;
+                foreach (var n in nodes)
+                {
+                    if (!n) continue;
+                    var next = n.GetNextNode();
+                    if (!next) continue;
+                    var a = n.GetPosition();
+                    var b = next.GetPosition();
+                    if ((a - b).sqrMagnitude > 80f * 80f || (a - b).sqrMagnitude < 1e-4f) continue;
+                    _segA.Add(new Vector4(a.x, a.y, a.z, 0f));
+                    _segB.Add(new Vector4(b.x, b.y, b.z, 0f));
+                }
+            }
+            _roadVersion++;
+        }
+
+        /// <summary>The road map's box round the camera this frame, and whether it must be drawn again (Before: so the shells'
+        /// buffer, which draws it, and the surface's, which reads it, agree on the box).</summary>
+        private void PlanRoads(Vector3 pos, View v)
+        {
+            if (!Roads || RoadTexel <= 0f || _segA.Count == 0) { v.RoadBox = Vector4.zero; v.RoadDirty = false; return; }
+            int res = Mathf.RoundToInt(RoadSize / RoadTexel);
+            float size = res * RoadTexel;
+            var rc = new Vector2(Mathf.Round(pos.x / RoadSnap) * RoadSnap, Mathf.Round(pos.z / RoadSnap) * RoadSnap);
+            if (!v.Road || v.Road.width != res)
+            {
+                if (v.Road) { v.Road.Release(); UnityEngine.Object.Destroy(v.Road); }
+                v.Road = Rt(res, res, RenderTextureFormat.ARGBFloat, "GraphicsOverhaul snow roads");
+                v.Road.filterMode = FilterMode.Bilinear;
+                v.RoadVersion = -1;
+            }
+            v.RoadDirty = rc != v.RoadCenter || v.RoadVersion != _roadVersion;
+            v.RoadCenter = rc;
+            v.RoadVersion = _roadVersion;
+            v.RoadBox = new Vector4(rc.x - 0.5f * size, rc.y - 0.5f * size, size, RoadTexel);
+        }
+
+        /// <summary>Draws the road map (pass 15: each lane segment in the box, max blend) into cb when it's due.</summary>
+        private void DrawRoads(CommandBuffer cb, View v)
+        {
+            if (!v.RoadDirty || !v.Road) return;
+            v.RoadDirty = false;
+            var box = v.RoadBox;
+            float m = LaneHalf + 1f;
+            float x0 = box.x - m, z0 = box.y - m, x1 = box.x + box.z + m, z1 = box.y + box.z + m;
+            cb.SetRenderTarget(v.Road);
+            cb.ClearRenderTarget(false, true, Color.clear);
+            cb.SetGlobalVector(IdRoadBox, box);
+            cb.SetGlobalVector(IdRoadLane, new Vector4(LaneHalf, WheelOffset, WheelHalf, 0f));
+            int n = 0, drawn = 0;
+            for (int i = 0; i < _segA.Count; i++)
+            {
+                var a = _segA[i]; var b = _segB[i];
+                if (Mathf.Max(a.x, b.x) < x0 || Mathf.Min(a.x, b.x) > x1 || Mathf.Max(a.z, b.z) < z0 || Mathf.Min(a.z, b.z) > z1) continue;
+                _arrA[n] = a; _arrB[n] = b; n++; drawn++;
+                if (n == 64) { FlushRoads(cb, n); n = 0; }
+            }
+            if (n > 0) FlushRoads(cb, n);
+            RoadSegmentsDrawn = drawn;
+        }
+
+        private void FlushRoads(CommandBuffer cb, int n)
+        {
+            for (int k = n; k < 64; k++) { _arrA[k] = new Vector4(0f, -1e4f, 0f, 0f); _arrB[k] = _arrA[k]; }
+            cb.SetGlobalVectorArray(IdRoadA, _arrA);
+            cb.SetGlobalVectorArray(IdRoadB, _arrB);
+            cb.DrawProcedural(Matrix4x4.identity, _mat, 15, MeshTopology.Triangles, n * 6);
+        }
+
+        /// <summary>The road map's globals for a buffer that reads it (the shells', the surface's).</summary>
+        private void RoadGlobals(CommandBuffer cb, View v)
+        {
+            cb.SetGlobalVector(IdRoadBox, v.Road ? v.RoadBox : Vector4.zero);
+            if (v.Road) cb.SetGlobalTexture(IdRoads, v.Road);
+            cb.SetGlobalVector(IdRoadPar, new Vector4(SlushCover, WheelCover, SlushSmooth, 0f));
+            cb.SetGlobalVector(IdSlush, new Vector4(SlushTint.r, SlushTint.g, SlushTint.b, 0f));
+        }
+
         private void Before(ModCamera c)
         {
             var cam = c.Camera;
@@ -395,6 +512,7 @@ namespace GraphicsOverhaul
             }
             try
             {
+                PlanRoads(pos, v);
                 Record(cam, v, cover, fall, dt);
                 RecordShells(cam, v, ForceCover >= 0f ? ForceCover : Mathf.Max(_accOn ? cover : v.Cover, snowyPlace ? ShellSnowyBase : 0f));
                 v.Running = true;
@@ -483,6 +601,9 @@ namespace GraphicsOverhaul
             var cb = v.ShellCb;
             cb.Clear();
             ShellsDrawn = 0;
+            // The road map, before anything reads it (this buffer runs first, at AfterGBuffer).
+            if (_mat) DrawRoads(cb, v);
+            RoadGlobals(cb, v);
             if (!_sky.SnowShellShader || reach <= 0f || max <= 0 || cover < 0.02f) return;
             if (!_shellMat) _shellMat = new Material(_sky.SnowShellShader) { hideFlags = HideFlags.HideAndDontSave, name = "GraphicsOverhaul snow buildup" };
             if (_shellAt >= 0 || Time.unscaledTime - _shellListed > ShellListEvery) ListShells();   // a listing under way goes on
@@ -673,6 +794,7 @@ namespace GraphicsOverhaul
             }
             cb.SetGlobalVector(IdFilletBox, filletBox);
             cb.SetGlobalVector(IdFilletPar, new Vector4(FilletStep, FilletReach, v.FilletWind.x, v.FilletWind.y));
+            RoadGlobals(cb, v);
 
             // The surface.
             var tr = cam.transform;
@@ -756,7 +878,7 @@ namespace GraphicsOverhaul
         {
             v.Cb?.Release();
             v.ShellCb?.Release();
-            foreach (var rt in new[] { v.MaskA, v.MaskB, v.Tracks, v.TracksOld, v.Fine, v.FineOld, v.Fillet })
+            foreach (var rt in new[] { v.MaskA, v.MaskB, v.Tracks, v.TracksOld, v.Fine, v.FineOld, v.Fillet, v.Road })
                 if (rt) { rt.Release(); UnityEngine.Object.Destroy(rt); }
         }
 
