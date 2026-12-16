@@ -3,9 +3,11 @@
 // the edges through which light escapes"; "that light bleed in buildings is so annoying"; and on 2026-12-16 the walls and the
 // ceilings and roofs alike).
 // The measure: each view as the mod renders it against a reference, the same frame where every indoor light in view has an
-// exact shadow: a cube of 1024 a face, cast from both sides by every opaque or cutout mesh in its reach on every layer, glass
-// and the lamp's own small fixture left out, read with no bias but a texel along the surface's normal and 2 cm (the shader's
-// _GOLampRef). The reach and the guard are the mod's in both. Each frame is the indoor lights' share (the frame with them on,
+// exact shadow: a cube twice the mod's size for that light (at most 2048 a face), cast from both sides by every opaque or
+// cutout mesh in its reach on every layer, glass and the lamp's own small fixture left out, read by the shader itself (no
+// Unity scale or fade) with 1 cm of bias and one of its own texels along the surface's normal (rebuilt from depth), and
+// filtered as the mod filters, over the mod's texel at least (the shader's _GOLampRef, mode 3). The reach and the guard are
+// the mod's in both. Each frame is the indoor lights' share (the frame with them on,
 // less the frame with them off), so what the reference changes for other lights (the moon's shadows of the meshes it makes
 // cast) cancels, and so does the light through windows and doors, which is in both. A leak is a pixel the mod lights more
 // than the reference by over LkThr (display luma), in a patch of LkMinArea pixels or more. The exposure is held per view.
@@ -89,10 +91,10 @@ namespace GraphicsOverhaulSelfTest
         private sealed class LkComp { public int Area, X0, Y0, X1, Y1; public float Sum, Max; public long Sx, Sy; public int Cx => (int)(Sx / Math.Max(1, Area)); public int Cy => (int)(Sy / Math.Max(1, Area)); }
         private sealed class LkDiff
         {
-            public int Leak, Over1, Over5, Missing;
+            public int Leak, Over1, Over5, Missing, Rel;   // Rel: leak pixels the mod lights over 1.5 times what the reference does
             public readonly List<LkComp> Comps = new List<LkComp>();
             public readonly List<int> Idx = new List<int>();
-            public override string ToString() => $"{Leak} px in {Comps.Count} patches (pixels over 0.01: {Over1}, over 0.05: {Over5}; darker than the reference: {Missing})";
+            public override string ToString() => $"{Leak} px in {Comps.Count} patches ({Rel} of them lit over 1.5 times the reference's light; pixels over 0.01: {Over1}, over 0.05: {Over5}; darker than the reference: {Missing})";
         }
         private sealed class LkLightRow { public Light L; public LkDiff D; public string State; }
 
@@ -509,6 +511,7 @@ namespace GraphicsOverhaulSelfTest
                 res.Comps.Add(comp);
                 res.Leak += comp.Area;
                 res.Idx.AddRange(members);
+                foreach (int j in members) if (a[j] - b[j] > 0.5f * Mathf.Max(0f, b[j])) res.Rel++;
             }
             res.Comps.Sort((p, q) => q.Sum.CompareTo(p.Sum));
             return res;

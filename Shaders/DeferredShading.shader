@@ -115,9 +115,8 @@ float4 _GOLampRef;            // the self-test's (lamp-leak): x 1 the exact cube
 // A shadowed point light's cube read exactly (lamp-leak's reference): the receiver moved off its surface by a share of a
 // texel along its normal, then a constant bias, and nothing else. Unity's own read (UnitySampleShadowmap) also scales the
 // distance by _LightProjectionParams.w and fades the shadow out at the shadow distance.
-float GOCubeShadowExact(float3 vec, float2 uv, float bias, float texels)
+float GOCubeShadowExact(float3 vec, float3 n, float bias, float texels)
 {
-    float3 n = normalize(tex2D(_CameraGBufferTexture2, uv).xyz * 2 - 1);
     float cw, ch;
     _ShadowMapTexture.GetDimensions(cw, ch);
     float3 a = abs(vec);
@@ -178,15 +177,14 @@ float3 GOOnPlane(float3 u, float3 v, float3 n)
 }
 // floorRes over 0: the filter's least width in texels of a cube that size (the self-test's reference, whose own cube is finer),
 // else of the cube read.
-float GOCubeShadowSoft(float3 vec, float2 uv, float bias, float texels, float emitter, float minTexels, float taps, float floorRes)
+float GOCubeShadowSoft(float3 vec, float3 n, float bias, float texels, float emitter, float minTexels, float taps, float floorRes)
 {
-    float3 n = normalize(tex2D(_CameraGBufferTexture2, uv).xyz * 2 - 1);
     float cw, ch;
     _ShadowMapTexture.GetDimensions(cw, ch);
     float3 a = abs(vec);
     float axis0 = max(a.x, max(a.y, a.z));
     float texel = 2.0 * axis0 / max(1.0, cw);
-    float floorTexel = floorRes > 0.5 ? 2.0 * axis0 / max(1.0, floorRes) : texel;
+    float floorTexel = floorRes > 63.5 && floorRes < 4096.5 ? 2.0 * axis0 / max(64.0, floorRes) : texel;
     float3 v = vec + n * (texels * texel);
     float len = length(v);
     float3 dir = v / max(1e-5, len);
@@ -220,6 +218,32 @@ float GOCubeShadowSoft(float3 vec, float2 uv, float bias, float texels, float em
         lit += UNITY_SAMPLE_TEXCUBE_SHADOW(_ShadowMapTexture, float4(pv, GOCubeDepth(pv, bias)));
     }
     return lit / nt;
+}
+#endif
+
+#if (defined (POINT) || defined (POINT_COOKIE)) && defined (SHADOWS_CUBE) && defined (SHADOWS_CUBE_IN_DEPTH_TEX)
+// The receiver's normal for the cube reads: the surface's own, rebuilt from the depth buffer, not the G-buffer's, which carries
+// the fresh snow's and the wetness's bumps. A bump tilts the read's offset and its plane into the ground and the read shadows
+// the surface itself (lamp-leak: stipple on lit snow, in the reference most). Of each pair of neighbours, the one nearer in
+// depth; where both lie off this surface (an edge one pixel wide, a thin frame) the rebuilt normal strays far from the
+// G-buffer's and the G-buffer's is kept. rayF: the view ray scaled to the far plane (GOLightParams), lin01 the pixel's depth.
+float3 GOShadowNormal(float3 rayF, float2 uv, float lin01, float3 wpos)
+{
+    float3 nG = normalize(tex2D(_CameraGBufferTexture2, uv).xyz * 2 - 1);
+    float3 rx = ddx(rayF), ry = ddy(rayF);
+    float2 ux = ddx(uv), uy = ddy(uv);
+    float zR = Linear01Depth(tex2Dlod(_CameraDepthTexture, float4(uv + ux, 0, 0)).r);
+    float zL = Linear01Depth(tex2Dlod(_CameraDepthTexture, float4(uv - ux, 0, 0)).r);
+    float zU = Linear01Depth(tex2Dlod(_CameraDepthTexture, float4(uv + uy, 0, 0)).r);
+    float zD = Linear01Depth(tex2Dlod(_CameraDepthTexture, float4(uv - uy, 0, 0)).r);
+    float3 q = rayF * lin01;
+    float3 dx = abs(zR - lin01) < abs(lin01 - zL) ? (rayF + rx) * zR - q : q - (rayF - rx) * zL;
+    float3 dy = abs(zU - lin01) < abs(lin01 - zD) ? (rayF + ry) * zU - q : q - (rayF - ry) * zD;
+    float3 nw = mul((float3x3)unity_CameraToWorld, cross(dx, dy));
+    float ln = length(nw);
+    nw = ln > 1e-12 ? nw / ln : nG;
+    nw = dot(nw, _WorldSpaceCameraPos - wpos) < 0 ? -nw : nw;
+    return dot(nw, nG) > 0.5 ? nw : nG;
 }
 #endif
 
@@ -277,16 +301,17 @@ void GOLightParams (unity_v2f_deferred i, out float3 outWorldPos, out float2 out
         falloff = tex2D (_LightTextureB0, d2r2.rr).r;
         shadow = UnityDeferredComputeShadow (tolight, fadeDist, uv);
         #if defined (SHADOWS_CUBE) && defined (SHADOWS_CUBE_IN_DEPTH_TEX)
-        if (_GOLampRef.x > 0.5 && _GOLampRef.x < 1.5) shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowExact(tolight, uv, _GOLampRef.y, _GOLampRef.z));
+        float3 sn = GOShadowNormal(i.ray, uv, depth, wpos);   // here, before any branch: it takes screen derivatives
+        if (_GOLampRef.x > 0.5 && _GOLampRef.x < 1.5) shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowExact(tolight, sn, _GOLampRef.y, _GOLampRef.z));
         else if (_GOLampRef.x > 2.5)
-            shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowSoft(tolight, uv, _GOLampRef.y, _GOLampRef.z, _GOLampSoft.x, _GOLampSoft.y, _GOLampSoft.z,
+            shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowSoft(tolight, sn, _GOLampRef.y, _GOLampRef.z, _GOLampSoft.x, _GOLampSoft.y, _GOLampSoft.z,
                 round((_LightProjectionParams.y / _LightProjectionParams.x - _GOLampSoft.w) * 1e5)));
         else if (_GOLampRef.x < 0.5 && _GOLampShadow.x > 0.5)
         {
             [branch] if (_GOLampSoft.z > 0.5)
-                shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowSoft(tolight, uv, _GOLampShadow.y, _GOLampShadow.z, _GOLampSoft.x, _GOLampSoft.y, _GOLampSoft.z, 0));
+                shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowSoft(tolight, sn, _GOLampShadow.y, _GOLampShadow.z, _GOLampSoft.x, _GOLampSoft.y, _GOLampSoft.z, 0));
             else
-                shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowExact(tolight, uv, _GOLampShadow.y, _GOLampShadow.z));
+                shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowExact(tolight, sn, _GOLampShadow.y, _GOLampShadow.z));
         }
         #endif
         #if defined (POINT_COOKIE)

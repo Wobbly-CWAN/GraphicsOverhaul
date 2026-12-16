@@ -62,6 +62,14 @@ namespace GraphicsOverhaul
         public bool SoftOn = true;   // the self-test's switch: off, hard edges (GOCubeShadowExact)
         public int FixedRes = 0;     // the self-test's: over 0, every cube this size (the footprint's choice ignored)
         public static int Taps(LampShadowQuality q) => q == LampShadowQuality.Low ? 8 : q == LampShadowQuality.Medium ? 12 : 16;
+        /// <summary>The light a point light gives at a place, in the shader's terms: intensity / (1 + 25 d^2 / r^2), r the game's
+        /// range (the reach stretched it).</summary>
+        public float AtCamera(Light l, Vector3 at)
+        {
+            float r = l.range / Mathf.Max(1f, GuardReach);
+            return l.intensity / (1f + 25f * (l.transform.position - at).sqrMagnitude / Mathf.Max(1e-4f, r * r));
+        }
+
         // The cube's size from the light's footprint on screen: about a texel to TexelPixels pixels on what it lights nearest the
         // camera (the worst case: a receiver at its game range from it, as near the camera as that allows), in powers of two
         // from 128 to the quality's most. Small cubes for lights far off, fine ones for lights near or lighting near (lamp-leak:
@@ -152,7 +160,12 @@ namespace GraphicsOverhaul
                     if (l.type == LightType.Point) _points.Add(l);
             }
             if (!_fades.TryGetValue(cam, out var fades)) _fades[cam] = fades = new Dictionary<Light, float>();
-            // The nearest point lights whose reach is in view.
+            // The point lights whose reach is in view, the brightest where the camera stands first: the light each gives there,
+            // intensity / (1 + 25 d^2 / r^2) with the game's range r (the shader's falloff, LightReach.cs), a light chosen last
+            // frame counting a quarter more so two near-equal lights don't trade places back and forth. Not the distance to the
+            // reach's edge: the reach (twice the range, LightReach ran first) holds the camera for most lights in a building, so
+            // that left them tied in the game's own order, and the budget went to lights across the street while the one under
+            // the floor lit the room above through it (lamp-leak: the bank's upstairs, 492736 pixels from one unshadowed lamp).
             GeometryUtility.CalculateFrustumPlanes(cam, _planes);
             var pos = cam.transform.position;
             var chosen = new HashSet<Light>();
@@ -162,7 +175,7 @@ namespace GraphicsOverhaul
                     .Where(l => l && l.isActiveAndEnabled && l.intensity > 0f && l.shadows == LightShadows.None
                                 && (l.transform.position - pos).magnitude - l.range < MaxDistance
                                 && GeometryUtility.TestPlanesAABB(_planes, new Bounds(l.transform.position, Vector3.one * (2f * l.range))))
-                    .OrderBy(l => Mathf.Max(0f, (l.transform.position - pos).magnitude - l.range))
+                    .OrderByDescending(l => AtCamera(l, pos) * (fades.TryGetValue(l, out float was) && was > 0f ? 1.25f : 1f))
                     .Take(budget))
                     chosen.Add(l);
             }
