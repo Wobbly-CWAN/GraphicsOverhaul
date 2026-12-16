@@ -114,7 +114,10 @@ namespace GraphicsOverhaul
         // the rain along a pixel's ray to the scene or the shell's end (so the haze grows smoothly with distance: a sheet with
         // its whole band at one radius drew a seam on the ground that travelled with the camera, F2); Low fewer, thicker
         // shells. Segments round and rows from VeilLow to VeilHigh degrees of elevation, the streaks' contrast (0 a plain
-        // haze). At most 6 shells (Precip.shader's GO_VEIL_SHEETS).
+        // haze). At most 6 shells (Precip.shader's GO_VEIL_SHEETS). Nearly straight down and up: from 10 m up the rays below
+        // -35 degrees (where it stopped) had no veil, so the middle box's capped drops there lost about 0.7 of their light and
+        // the light per metre rose with distance (F2 from 10 m up, wxprecip-w2c-1.1); at eye height those rays meet the ground
+        // before the first sheet, where the depth test drops its pixels early.
         public float[] VeilEdges = { 6f, 12f, 24f, 48f, 96f, 192f, 384f }, VeilEdgesLow = { 6f, 24f, 96f, 384f };
         /// <summary>Snow has no veil for what the cap holds back, so each of the middle box's flakes (k_mid / k_near times a
         /// near flake's light) is drawn wider, at most this many times, until the cap shows as much of its light as the near
@@ -122,8 +125,8 @@ namespace GraphicsOverhaul
         /// F2). The ratio is about 7; 5 keeps at least 0.88 of the near box's light in a blizzard with the wind along the
         /// view, all of it in gentle snow (whose flakes are dots and need about 2.6).</summary>
         public float SnowGrowMax = 5f;
-        public int VeilSegments = 48, VeilRows = 8;
-        public float VeilLow = -35f, VeilHigh = 65f, VeilContrast = 0.6f;
+        public int VeilSegments = 48, VeilRows = 12;
+        public float VeilLow = -85f, VeilHigh = 85f, VeilContrast = 0.6f;
         /// <summary>The veil's streaks by how wide a drawn drop is there (pixels): fully at x and up, a uniform haze at y and
         /// under (at 1440 rows full to 10 m, gone by 17 m): far rain is a grey curtain, its light the same, not a screen door
         /// of crisp lines over the sky.</summary>
