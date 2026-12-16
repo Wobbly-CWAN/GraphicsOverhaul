@@ -159,6 +159,9 @@ namespace GraphicsOverhaulSelfTest
                 if (SnowLookWall(street.Stand, 40f, out var foot, out var normal))
                     yield return View("wall-foot", foot + normal * 4f + Vector3.up * 1.6f, foot + normal * 0.3f + Vector3.up * 0.15f);
                 else Skip("snow-look: a wall near the street", "none within 40 m");
+                // Two bins by a wall up close (snowlook-a6-win's wall view): their lids' small sloped faces, where the slabs'
+                // rounded sides stood out as teeth.
+                yield return View("bins", new Vector3(308.29f, 32.15f, 9.97f), new Vector3(307.66f, 30.70f, 13.62f));
             }
             yield return Guard("snow-look wall", Wall(), 60f);
 
