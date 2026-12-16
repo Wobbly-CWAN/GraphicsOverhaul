@@ -1117,7 +1117,7 @@ namespace GraphicsOverhaulSelfTest
                 // listing), and the biggest scene's roots fetched and looked up (a whole compare).
                 {
                     var sw = new System.Diagnostics.Stopwatch();
-                    var tFind = new List<double>(); var tRoots = new List<double>();
+                    var tFind = new List<double>(); var tRoots = new List<double>(); var tFetch = new List<double>();
                     Scene big = default; int bigN = -1;
                     for (int si = 0; si < SceneManager.sceneCount; si++) { var sc = SceneManager.GetSceneAt(si); if (sc.isLoaded && sc.rootCount > bigN) { bigN = sc.rootCount; big = sc; } }
                     var roots = new List<GameObject>(); var ids = new HashSet<int>();
@@ -1125,12 +1125,13 @@ namespace GraphicsOverhaulSelfTest
                     for (int k = 0; k < 5; k++)
                     {
                         sw.Restart(); nLights = UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Include, FindObjectsSortMode.None).Length; tFind.Add(sw.Elapsed.TotalMilliseconds);
+                        sw.Restart(); roots.Clear(); if (bigN >= 0) big.GetRootGameObjects(roots); tFetch.Add(sw.Elapsed.TotalMilliseconds);
                         sw.Restart(); roots.Clear(); if (bigN >= 0) big.GetRootGameObjects(roots); foreach (var r in roots) ids.Add(r.GetInstanceID()); tRoots.Add(sw.Elapsed.TotalMilliseconds);
                         yield return null;
                     }
-                    tFind.Sort(); tRoots.Sort();
+                    tFind.Sort(); tRoots.Sort(); tFetch.Sort();
                     Info($"lamp-leak flight, {leg.Name}: FindObjectsByType<Light> (inactive too) {tFind[2]:0.000} ms ({nLights} lights; least {tFind[0]:0.000}, most {tFind[4]:0.000}); " +
-                         $"'{big.name}' roots fetched and looked up {tRoots[2]:0.000} ms ({bigN} roots)");
+                         $"'{big.name}' roots fetched {tFetch[2]:0.000} ms, fetched and looked up {tRoots[2]:0.000} ms ({bigN} roots)");
                 }
                 Info($"lamp-leak flight, {leg.Name}: {text}; the light reach's finding of lights (LightReach.cs List and Scan) {(findN > 0 ? findMs / findN : 0):0.000} ms a frame on average " +
                      $"over {findN} frames, {RT.GetProperty("FindMsMax").GetValue(_lkReach):0.000} at most since the start; its camera hooks in all {(hookN > 0 ? hookMs / hookN : 0):0.000} ms a render " +
