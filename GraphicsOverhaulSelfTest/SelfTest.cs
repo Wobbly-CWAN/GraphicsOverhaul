@@ -144,6 +144,7 @@ namespace GraphicsOverhaulSelfTest
                 case "gi-ssgi": yield return Guard("gi-ssgi", GiSsgi(), 900f); break;
                 case "gi-2a": yield return Guard("gi-2a", GiSkyVis(), 900f); break;
                 case "field-cost": yield return Guard("field-cost", FieldCost(), 600f); break;
+                case "field-prof": yield return Guard("field-prof", FieldProf(), 600f); break;
                 case "light-dusk": yield return Guard("light-dusk", LightDusk(), 600f); break;
                 case "light-1d": yield return Guard("light-1d", Light1d(), 2400f); break;
                 case "light-1e": yield return Guard("light-1e", Light1e(), 2400f); break;
