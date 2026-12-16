@@ -232,19 +232,16 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             // The four texels in front: the ground there and the fillet's share, per texel (FilletTexels).
             float4 ft[4]; float fwt[4];
             FilletTexels(front, ft, fwt);
-            float rIn = 0, gIn = 0, wIn = 0;
-            [unroll] for (int j = 0; j < 4; j++)
-            {
-                float tHj = w.y - ft[j].g;
-                float in_ = ft[j].r > 1e-3 && tHj >= -0.15 && tHj <= _GOSnowTrackLook.z ? fwt[j] : 0;
-                rIn += in_ * ft[j].r; gIn += in_ * ft[j].g; wIn += in_;
-            }
-            if (rIn <= 1e-4) return float4(g0.rgb, 0);
-            float gMean = gIn / wIn;
+            // The ground the memory and the sky are read at: the texels' grounds weighed by their fillet's share, so it moves
+            // smoothly as a texel's share comes and goes (an on/off set of texels made it jump a storey: snowpop-w3g4-win).
+            float rW = 0, gW = 0;
+            [unroll] for (int j = 0; j < 4; j++) { rW += fwt[j] * ft[j].r; gW += fwt[j] * ft[j].r * ft[j].g; }
+            if (rW <= 1e-4) return float4(g0.rgb, 0);
+            float gMean = gW / rW;
             float3 gp = float3(front.x, gMean, front.y);
             float lies = _GOSnowSwitch.z > 0.5 ? 1 : GO_KindAt(front).x;
             float level = _GOSnowAcc.x > 0.5 && GO_AccReady() && _GOSnowSwitch.w < 0.5 ? GO_AccLook(gp).snow : _GOSnowLevel.x * lies;
-            float open = _GOSnowSwitch.y > 0.5 ? 1 : max(GO_Open(gp, 1), saturate(rIn / wIn * 3));
+            float open = _GOSnowSwitch.y > 0.5 ? 1 : max(GO_Open(gp, 1), saturate(rW * 3));
             float hk = _GOSnowTrackLook.z * level * open * lies;   // a fillet's height per unit of share
             float foot = z * 2 * _GOSnowUp.w / _GOSnowClip.w;
             // Each texel's own: buried below its fillet's top, taken by how much snow it holds (H over 2 cm), so a wall's foot
@@ -257,7 +254,6 @@ Shader "Hidden/GraphicsOverhaul/Snow"
                 buried += fwt[j2] * saturate((Hj - tHj) / max(0.03, 2 * foot) + 0.5) * saturate((tHj + 0.15) / 0.05) * saturate(Hj / 0.02);
                 H += fwt[j2] * Hj;
             }
-            H /= wIn;
             float tH = w.y - gMean;   // the height over the ground in front
             if (buried < 0.01) return float4(g0.rgb, 0);
             float sl = 2 * H * sqrt(saturate(tH / max(H, 1e-3))) / max(0.1, _GOSnowFilletPar.y);
