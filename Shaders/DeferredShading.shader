@@ -332,22 +332,8 @@ void GOLightParams (unity_v2f_deferred i, out float3 outWorldPos, out float2 out
         half3 lightDir = -normalize (tolight);
         d2r2 = dot(tolight, tolight) * _LightPos.w;
         falloff = tex2D (_LightTextureB0, d2r2.rr).r;
-        shadow = UnityDeferredComputeShadow (tolight, fadeDist, uv);
         #if defined (GO_SHADOW_NORMAL)
         float3 sn = GOShadowNormal(i.ray, uv, depth, wpos);   // here, before any branch: it takes screen derivatives
-        #endif
-        #if defined (SHADOWS_CUBE) && defined (SHADOWS_CUBE_IN_DEPTH_TEX)
-        if (_GOLampRef.x > 0.5 && _GOLampRef.x < 1.5) shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowExact(tolight, sn, _GOLampRef.y, _GOLampRef.z));
-        else if (_GOLampRef.x > 2.5)
-            shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowSoft(tolight, sn, _GOLampRef.y, _GOLampRef.z, _GOLampSoft.x, _GOLampSoft.y, _GOLampSoft.z,
-                round((_LightProjectionParams.y / _LightProjectionParams.x - _GOLampSoft.w) * 1e5)));
-        else if (_GOLampRef.x < 0.5 && _GOLampShadow.x > 0.5)
-        {
-            [branch] if (_GOLampSoft.z > 0.5)
-                shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowSoft(tolight, sn, _GOLampShadow.y, _GOLampShadow.z, _GOLampSoft.x, _GOLampSoft.y, _GOLampSoft.z, 0));
-            else
-                shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowExact(tolight, sn, _GOLampShadow.y, _GOLampShadow.z));
-        }
         #endif
         #if defined (POINT_COOKIE)
         // The mod's static cube (below zero), or the game's own cookie.
@@ -355,6 +341,29 @@ void GOLightParams (unity_v2f_deferred i, out float3 outWorldPos, out float2 out
         float gameCookie = texCUBEbias(_LightTexture0, float4(mul(unity_WorldToLight, half4(wpos,1)).xyz, -8)).w;
         [branch] if (ck < 0 && _GOLampCube.x > 0.5) stat = GOCubeStatic(tolight, sn);
         cookie = ck < 0 ? 1 : gameCookie;
+        #endif
+        #if defined (SHADOWS_CUBE) && defined (SHADOWS_CUBE_IN_DEPTH_TEX)
+        [branch] if (_GOLampRef.x > 0.5 && _GOLampRef.x < 1.5) shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowExact(tolight, sn, _GOLampRef.y, _GOLampRef.z));
+        else if (_GOLampRef.x > 2.5)
+            shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowSoft(tolight, sn, _GOLampRef.y, _GOLampRef.z, _GOLampSoft.x, _GOLampSoft.y, _GOLampSoft.z,
+                round((_LightProjectionParams.y / _LightProjectionParams.x - _GOLampSoft.w) * 1e5)));
+        else if (_GOLampRef.x < 0.5 && _GOLampShadow.x > 0.5)
+        {
+            // Where the light's static cube blocks every tap (the far side of a wall, the next room), its live shadow, whose
+            // casters are the cube's and the bodies that move, is dark too: the read is skipped (most of a stretched light's
+            // pixels; lamp-cost at 1080p: the soft read 1.6 of the 3.3 ms Medium cost in walk01's view).
+            [branch] if (stat >= 0 && stat < 1e-3) shadow = _LightShadowData.r;
+            else
+            {
+                [branch] if (_GOLampSoft.z > 0.5)
+                    shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowSoft(tolight, sn, _GOLampShadow.y, _GOLampShadow.z, _GOLampSoft.x, _GOLampSoft.y, _GOLampSoft.z, 0));
+                else
+                    shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowExact(tolight, sn, _GOLampShadow.y, _GOLampShadow.z));
+            }
+        }
+        else shadow = UnityDeferredComputeShadow (tolight, fadeDist, uv);   // Unity's own read only where the mod's isn't
+        #else
+        shadow = UnityDeferredComputeShadow (tolight, fadeDist, uv);
         #endif
     #else
         half3 lightDir = 0;
