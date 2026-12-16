@@ -18,8 +18,8 @@
 //    (Unfound, a light renders at its game range under the stretched falloff, about 1/k^2 of itself: light-reach saw a
 //    police car's headlights jump from 0 to 0.16 at 54 m.) One scene's roots are also compared whole each frame in turn,
 //    for a root swapped for another in one frame. What's made under a root already there isn't found (as FieldIndex.cs).
-//    Not FindObjectsByType, which goes through every light loaded, on or off: lamp-leak's flight measured it at <scan> ms a
-//    frame and <list> ms each list. A light the game switches back on after an OffSeconds pause or more (a street lamp at
+//    Not FindObjectsByType, which goes through every light loaded, on or off: as a scan every frame and a list every 0.25 s it
+//    cost 0.08 to 0.19 ms a frame on average in lamp-leak's flight (run m, 1.2), 6.6 ms at most. A light the game switches back on after an OffSeconds pause or more (a street lamp at
 //    dusk, a car's) eases in from nothing the same way; quicker blinks stay crisp.
 //  - The point lights on this frame are kept for the lamp shadows (ActivePoints), which found them themselves before.
 using System;
