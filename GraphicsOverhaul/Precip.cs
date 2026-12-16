@@ -114,7 +114,7 @@ namespace GraphicsOverhaul
         // the rain along a pixel's ray to the scene or the shell's end (so the haze grows smoothly with distance: a sheet with
         // its whole band at one radius drew a seam on the ground that travelled with the camera, F2); Low fewer, thicker
         // shells. Segments round and rows from VeilLow to VeilHigh degrees of elevation, the streaks' contrast (0 a plain
-        // haze). At most 6 shells (Precip.shader's GO_VEIL_SHEETS). Nearly straight down and up: from 10 m up the rays below
+        // haze). At most 6 shells, and the near shell (Precip.shader's GO_VEIL_SHEETS). Nearly straight down and up: from 10 m up the rays below
         // -35 degrees (where it stopped) had no veil, so the middle box's capped drops there lost about 0.7 of their light and
         // the light per metre rose with distance (F2 from 10 m up, wxprecip-w2c-1.1); at eye height those rays meet the ground
         // before the first sheet, where the depth test drops its pixels early.
@@ -187,6 +187,8 @@ namespace GraphicsOverhaul
         public bool HideBoxes = false;
         /// <summary>The self-test's: drops and veil drawn under cover too (the height map not read: the layers alone, F2).</summary>
         public bool TestNoCover = false;
+        /// <summary>The self-test's: drops and veil under the static top only (no bodies' roofs from the dynamic layer).</summary>
+        public bool TestNoBodies = false;
         /// <summary>The self-test's: only drops (and veil sheets) at a view depth in this band (m) drawn; y 0 for all.</summary>
         public Vector2 TestBand = Vector2.zero;
         /// <summary>The self-test's: the surface wind forced (m/s), or -1 for the state's.</summary>
@@ -353,7 +355,9 @@ namespace GraphicsOverhaul
         private readonly float[] _d = new float[4];
         private readonly Vector3[] _gVel = new Vector3[4];
         private readonly float[] _gArea = new float[4], _gPath = new float[4];
-        private readonly Vector4[] _grp = new Vector4[4], _disp = new Vector4[4], _sheets = new Vector4[6], _veilRel = new Vector4[4];
+        private readonly Vector4[] _grp = new Vector4[4], _disp = new Vector4[4], _sheets = new Vector4[7], _veilRel = new Vector4[4];
+        /// <summary>The self-test's cover for the shader (_GOPrecipTest.w): 0 as drawn, 1 none, 2 the static top only.</summary>
+        private float TestCover => TestNoCover ? 1f : TestNoBodies ? 2f : 0f;
         private static readonly int IdBox = Shader.PropertyToID("_GOPrecipBox"), IdInner = Shader.PropertyToID("_GOPrecipInner"),
             IdEdge = Shader.PropertyToID("_GOPrecipEdge"), IdDisp = Shader.PropertyToID("_GOPrecipDisp"), IdGroup = Shader.PropertyToID("_GOPrecipGroup"),
             IdVel = Shader.PropertyToID("_GOPrecipVel"), IdSize = Shader.PropertyToID("_GOPrecipSize"), IdLook = Shader.PropertyToID("_GOPrecipLook"),
@@ -617,7 +621,7 @@ namespace GraphicsOverhaul
                     p.SetVector(IdVel, new Vector4(match, Mathf.Max(1f, SnowGrowMax), 0f, shutter));
                     p.SetMatrix(IdViewHalf, viewHalf);
                     p.SetMatrix(IdViewFull, viewFull);
-                    p.SetVector(IdTest, new Vector4(TestKeep, TestShape ? 2f : TestSolid ? 1f : 0f, toLight ? 1f : 0f, TestNoCover ? 1f : 0f));
+                    p.SetVector(IdTest, new Vector4(TestKeep, TestShape ? 2f : TestSolid ? 1f : 0f, toLight ? 1f : 0f, TestCover));
                     p.SetVector(IdSize, new Vector4(width, snow ? MinPixels : RainMinPixels, l == 0 ? (snow ? 0.3f : RainNear) : 2f, 17 + l * 101 + k * 53));
                     p.SetVector(IdLook, new Vector4(snow ? 1f : 0f, cap, snow ? SnowSoft : RainSoft, snow && !TestStill ? SnowFlutter : 0f));
                     p.SetVector(IdMode, new Vector4(segs, forced ? 1f : 0f, TestBand.x, TestBand.y));
@@ -650,12 +654,15 @@ namespace GraphicsOverhaul
                     _sheets[i] = on ? new Vector4(edges[i], edges[i + 1], 31 + i * 17, edges[i] < boxReach ? 2f : 1f) : new Vector4(1f, 1f, 0f, 0f);
                     if (on) sheets = i + 1;
                 }
+                // The near shell, from where the near drops fade in to the first sheet: what the near box's capped drops leave
+                // there (a plain haze; drawn last, the nearest).
+                if (edges[0] > RainNear && sheets < _sheets.Length) _sheets[sheets++] = new Vector4(RainNear, edges[0], 0f, 3f);
                 if (sheets > 0)
                 {
                     var p = v.Props[5];
                     p.SetVectorArray(IdVeilSheet, _sheets);
                     p.SetVector(IdVeil, new Vector4(sheets, VeilSegments, VeilRows, VeilContrast));
-                    p.SetVector(IdVeilFall, new Vector4(sigma, 0f, 0f, rainFall));
+                    p.SetVector(IdVeilFall, new Vector4(sigma, RainNear, 0f, rainFall));
                     p.SetVector(IdVeilLeft, veilLeft);
                     p.SetVectorArray(IdVeilRel, _veilRel);
                     p.SetVector(IdVeilLook, new Vector4(RainWidth, VeilStreakPx.x, VeilStreakPx.y, 0f));
@@ -664,7 +671,7 @@ namespace GraphicsOverhaul
                     p.SetVector(IdVeilMid, boxMid);
                     p.SetVector(IdEdge, edge);
                     p.SetVector(IdMode, new Vector4(0f, forced ? 1f : 0f, TestBand.x, TestBand.y));
-                    p.SetVector(IdTest, new Vector4(0f, 0f, toLight ? 1f : 0f, TestNoCover ? 1f : 0f));
+                    p.SetVector(IdTest, new Vector4(0f, 0f, toLight ? 1f : 0f, TestCover));
                     SetLight(p, ambUp, ambSide, sunCol, sunDir, fog, fogColor, new Vector4(cam.pixelWidth, cam.pixelHeight, pixAt1, RainOverHaze), 0);
                 }
             }

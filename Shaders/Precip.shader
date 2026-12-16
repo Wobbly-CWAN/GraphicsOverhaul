@@ -38,7 +38,7 @@ Shader "Hidden/GraphicsOverhaul/Precip"
     float4 _GOPrecipTest;      // the self-test's: x the share of drops drawn (0 all), y 1 solid magenta capsules (geometry
                                // only), 2 magenta at the capsule's profile alone (its blur's shape, without its opacity),
                                // z 1 white instead (onto black: the light measure, each pixel the coverage), w 1 drawn under
-                               // cover too (the layers alone, F2)
+                               // cover too (the layers alone, F2), 2 under the static top only (no bodies' roofs)
     float4 _GOPrecipSize;      // x width (m), y the least width (pixels), z near fade (m), w the layer's seed
     float4 _GOPrecipEdge;      // x the share of the box's half-width over which drops fade out at its sides, y the same at its
                                // top, z at its bottom (the owner saw the near box's side as "a visible seam that travels with
@@ -73,12 +73,14 @@ Shader "Hidden/GraphicsOverhaul/Precip"
     float4 _GOPrecipSplashDrop;
     float4 _GOPrecipSplashLook;   // x the splashes' alpha
     // The veil (pass 2): per sheet x the inner radius of the shell it stands for (m: it is drawn there), y the outer, z a seed,
-    // w 1 when drawn (2: the boxes reach into it, so the fragment weighs their share). The shells meet, so the rain past the
-    // boxes has no gap and no overlap.
-    #define GO_VEIL_SHEETS 6
+    // w 1 when drawn (2: the boxes reach into it, so the fragment weighs their share; 3: the near shell, from where the near
+    // drops fade in to the first sheet, a plain haze carrying what the near box's capped drops leave there). The shells meet,
+    // so the rain past the boxes has no gap and no overlap.
+    #define GO_VEIL_SHEETS 7
     float4 _GOVeilSheet[GO_VEIL_SHEETS];
     float4 _GOVeil;           // x sheets, y segments round, z rows, w the streaks' contrast (0 a plain haze)
-    float4 _GOVeilFall;       // x rain's extinction (per m, the drawn sizes x the exaggeration), w the fall speed (m/s)
+    float4 _GOVeilFall;       // x rain's extinction (per m, the drawn sizes x the exaggeration), y where the near drops fade
+                              // in (view depth, m: they show from y, fully from 2y), w the fall speed (m/s)
     float4 _GOVeilLook;       // x a drawn drop's width (m); y its width in pixels at which the streaks show fully, z at which
                               // they are gone (a uniform haze: far rain is a curtain, not a screen door)
     // What the boxes' capped drops leave over, per ray (VeilLeft): x the near box's k, y the middle box's, z the drops' opacity
@@ -293,7 +295,7 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 float edge = BoxFade(p, _GOPrecipBox) * (1 - BoxFade(p, _GOPrecipInner));
                 if (edge <= 0.001) return Nothing();
                 // Under a roof, a bridge or a tree: nothing.
-                float surface = _GOPrecipTest.w > 0.5 ? -1e4 : SurfaceAt(p.xz);
+                float surface = _GOPrecipTest.w > 1.5 ? GO_TopPoint(p.xz) : _GOPrecipTest.w > 0.5 ? -1e4 : SurfaceAt(p.xz);
                 if (p.y < surface) return Nothing();
                 // Only where this kind falls: across a rain zone's edge the drops and flakes cross over the sleet band, each
                 // by its own place (and nothing falls in a no-weather volume, an interior's or the mountain base's).
@@ -645,6 +647,8 @@ Shader "Hidden/GraphicsOverhaul/Precip"
         // pattern band-limited to the pixels (a line at least a pixel wide, a soft head) and keeping the band's mean opacity.
         // Where a drop gets well under a pixel wide it fades to that mean: far rain is a grey curtain, not a screen door (the
         // owner's "what are these streaks?" and "very ugly": crisp lines over the whole sky, dotted and in moire up high).
+        // Nearest, a plain shell from where the near drops fade in to the first sheet carries what the near box's capped drops
+        // leave inside it (F2: from 10 m up, looking down the fall, the 2-5 m band kept 0.72 of its light without it).
         Pass
         {
             ZWrite Off ZTest LEqual Cull Off
@@ -684,11 +688,13 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 return 1 - shown / max(want, 1e-9);
             }
 
-            /// The share of the rain at p that is the veil's: what neither box draws, plus the leftover of what they do.
-            float VeilShare(float3 p, float2 left)
+            /// The share of the rain at p (z its view depth) that is the veil's: what neither box draws, plus the leftover of
+            /// what they do (the near box's fading in near the camera as its drops do).
+            float VeilShare(float3 p, float z, float2 left)
             {
                 float en = BoxFade(p, _GOVeilNear), em = BoxFade(p, _GOVeilMid);
-                return (1 - en) * (1 - em) + en * left.x + em * (1 - en) * left.y;
+                float nearIn = saturate((z - _GOVeilFall.y) / max(1e-3, _GOVeilFall.y));
+                return (1 - en) * (1 - em) + en * left.x * nearIn + em * (1 - en) * left.y;
             }
 
             static const float VeilColumns = 1571;   // round a sheet: a column is r x 0.004 m wide (about 4 pixels at 1080 rows)
@@ -717,7 +723,7 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                     float3 kd = GO_KindAt(p.xz);
                     w *= kd.z * (1 - GO_SnowShare(kd));
                 }
-                if (_GOPrecipTest.w < 0.5 && p.y < SurfaceAt(p.xz)) w = 0;
+                if (_GOPrecipTest.w < 0.5 ? p.y < SurfaceAt(p.xz) : _GOPrecipTest.w > 1.5 && p.y < GO_TopPoint(p.xz)) w = 0;
                 float4 c = UnityWorldToClipPos(p);
                 o.pos = c;
                 // The sheet's own coordinates: columns round it (a whole number, so they meet where it closes), slanted by the
@@ -728,7 +734,7 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 o.sheet = float4(a01 * VeilColumns - p.y * slant / cellW, (p.y + _GOVeilFall.w * _Time.y) / (10 * cellW), sh.z, 0);
                 o.screen = ComputeScreenPos(c);
                 o.ray = dir;
-                o.span = float3(sh.xy, sh.w > 1.5 ? 1 : 0);
+                o.span = float3(sh.xy, sh.w > 2.5 ? 2 : sh.w > 1.5 ? 1 : 0);
                 o.left = sh.w > 1.5 ? VeilLeft(dir) : 0;   // smooth over the directions: the grid's corners carry it
                 o.shade = float4(Lit(p, false), w);
                 return o;
@@ -747,11 +753,18 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 float w = i.shade.a;
                 if (i.span.z > 0.5)
                 {
-                    float3 pa = _WorldSpaceCameraPos + dir * (t0 + 0.25 * thick), pb = _WorldSpaceCameraPos + dir * (t0 + 0.75 * thick);
-                    w *= 0.5 * (VeilShare(pa, i.left) + VeilShare(pb, i.left));
+                    float ta = t0 + 0.25 * thick, tb = t0 + 0.75 * thick;
+                    w *= 0.5 * (VeilShare(_WorldSpaceCameraPos + dir * ta, ta * cosv, i.left) + VeilShare(_WorldSpaceCameraPos + dir * tb, tb * cosv, i.left));
                 }
                 float opacity = 1 - exp(-_GOVeilFall.x * thick * w);
                 float depth = (t0 + 0.5 * thick) * cosv;
+                // The near shell is a plain haze: it carries only what the near box's capped drops leave (a few thousandths).
+                if (i.span.z > 1.5)
+                {
+                    if (opacity < 1.0 / 512) discard;
+                    if (_GOPrecipTest.z > 0.5) return float4(1, 1, 1, opacity);
+                    return float4(Fogged(i.shade.rgb, depth), opacity);
+                }
                 // The streaks, band-limited: a line a quarter of a column wide, at least a pixel (its mean kept); a head below
                 // fading up, its edge at least a pixel and a half soft. Where the columns or the streaks' period get down to
                 // a couple of pixels, or a drop well under a pixel wide, the pattern gives way to its mean.
