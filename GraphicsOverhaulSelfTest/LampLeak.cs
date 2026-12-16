@@ -1595,6 +1595,33 @@ namespace GraphicsOverhaulSelfTest
                 yield return Frames(3);
                 Info($"lamp-leak offsets {v.Name} at {ship}: the reads' normal offsets (live and static, texels): {string.Join("; ", rowsO)}");
             }
+            // The cheaper settings lamp-cost weighs: fewer live shadows (the rest on their static cubes), fewer taps in the soft
+            // read, both; the leak each leaves here.
+            {
+                var T = _lkLamp.GetType();
+                var rowsC = new List<string>();
+                try
+                {
+                    foreach (var (live, taps) in new[] { (4, 0), (0, 4), (4, 4) })
+                    {
+                        T.GetField("FixedBudget").SetValue(_lkLamp, live);
+                        T.GetField("FixedTaps").SetValue(_lkLamp, taps);
+                        yield return Wait(1f);   // the live shadows fade over 0.4 s
+                        LkFrame fc = null;
+                        yield return LkContrib(null, lights, r => fc = r);
+                        if (fc == null) continue;
+                        var dc = LkCompare(fc.C, rf.C, w, h);
+                        rowsC.Add($"{(live > 0 ? $"{live} live" : "")}{(live > 0 && taps > 0 ? ", " : "")}{(taps > 0 ? $"{taps} taps" : "")}: leak {dc.Leak} ({dc.Strict} strict)");
+                    }
+                }
+                finally
+                {
+                    T.GetField("FixedBudget").SetValue(_lkLamp, 0);
+                    T.GetField("FixedTaps").SetValue(_lkLamp, 0);
+                }
+                yield return Wait(1f);
+                Info($"lamp-leak cheaper {v.Name} at {ship} (leak {diff.Leak}): {string.Join("; ", rowsC)}");
+            }
             // The nearest cubes read back against the physics rays, under each of a face's 8 orientations: the one the cube was
             // drawn in agrees most (LkCubeOrient).
             if (v.Name == "village-close" || v.Name == "city")
