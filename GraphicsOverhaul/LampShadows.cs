@@ -84,7 +84,7 @@ namespace GraphicsOverhaul
             if (Precip != null && !_keepAdded)
             {
                 _keepAdded = true;
-                Precip.KeepMaps.Add(k => Guard && _lighting.Physical && _lighting.LinearOn(k));
+                Precip.KeepMaps.Add(k => Guard && _lighting.Physical && _lighting.LinearRan(k));   // LinearRan: this runs in Update, before any render sets this frame's LinearFrame
             }
             if (Guard && Precip != null && cam && Precip.MapOf(cam, out var map, out var mbox))
             {
