@@ -29,13 +29,15 @@ Shader "Hidden/GraphicsOverhaul/Precip"
     float4 _GOPrecipDisp[4];   // xyz each size group's displacement (m, kept within the box)
     float4 _GOPrecipGroup[4];  // xyz each size group's velocity (m/s), w its opacity numerator: k x the exaggeration x one real
                                // drop's cross-section (m^2); a drawn drop's opacity is that over the area it's drawn on
-    float4 _GOPrecipVel;       // w the shutter (s: the drop's path over it is drawn); xyz unused
+    float4 _GOPrecipVel;       // w the shutter (s: the drop's path over it is drawn); x the middle box's flakes' light against
+                               // a near flake's (k_mid / k_near; 0 no match), y the most they widen to match it; z unused
     // The camera's view (world to camera) half a shutter and a whole shutter ago, from its pose history (Precip.cs): each point
     // of a streak is where the drop was then, seen by the camera as it was then. The scene itself has no motion blur, so a
     // turning camera streaks the drops while the scene stays sharp: that is what a shutter does to the drops alone.
     float4x4 _GOPrecipViewHalf, _GOPrecipViewFull;
     float4 _GOPrecipTest;      // the self-test's: x the share of drops drawn (0 all), y 1 solid magenta capsules (geometry
-                               // only), 2 magenta at the capsule's profile alone (its blur's shape, without its opacity)
+                               // only), 2 magenta at the capsule's profile alone (its blur's shape, without its opacity),
+                               // z 1 white instead (onto black: the light measure, each pixel the coverage)
     float4 _GOPrecipSize;      // x width (m), y the least width (pixels), z near fade (m), w the layer's seed
     float4 _GOPrecipEdge;      // x the share of the box's half-width over which drops fade out at its sides, y the same at its
                                // top, z at its bottom (the owner saw the near box's side as "a visible seam that travels with
@@ -326,7 +328,17 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 // Its opacity: what it stands for over the area it's drawn on (its width x its path, or a dot when the path is
                 // shorter than it is wide), at most the cap (the rest is the veil's).
                 float wW = _GOPrecipSize.x * size;
-                float opacity = min(_GOPrecipLook.y, _GOPrecipGroup[g].w * size * size / (wW * max(L, wW)));
+                float want = _GOPrecipGroup[g].w * size * size;
+                // Snow's middle box (no veil for what the cap holds back): its flake is k_mid / k_near near flakes. Where the
+                // cap would show less of it than the near box shows of a flake this size on this path, it's drawn wider (its
+                // path kept) until it shows as much, at most _GOPrecipVel.y times: the boxes hand over at one light (F2).
+                if (_GOPrecipVel.x > 0)
+                {
+                    float A = wW * max(L, wW);
+                    float At = min(want / _GOPrecipLook.y, _GOPrecipVel.x * A);
+                    if (At > A) wW = min(At <= L * L ? At / max(L, 1e-6) : sqrt(At), wW * _GOPrecipVel.y);
+                }
+                float opacity = min(_GOPrecipLook.y, want / (wW * max(L, wW)));
                 float pix = zMid * _GOPrecipScreen.z;
                 float wPix = wW / pix;
                 float wDraw = max(wPix, _GOPrecipSize.y);
@@ -387,19 +399,20 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 float scene = LinearEyeDepth(SAMPLE_DEPTH_TEXTURE_PROJ(_CameraDepthTexture, UNITY_PROJ_COORD(i.screen)));
                 float soft = saturate((scene - i.depth) / max(1e-3, _GOPrecipLook.z));
                 float a = i.shade.a * edge * along * soft;
+                float3 tc = _GOPrecipTest.z > 0.5 ? float3(1, 1, 1) : float3(1, 0, 1);   // the light measure's white
                 if (_GOPrecipTest.y > 1.5)   // the self-test's shape: the capsule's profile alone (its blur), magenta
                 {
                     float sa = i.shade.a > 0 ? edge * soft : 0;
                     if (sa < 1.0 / 512) discard;
-                    return float4(1, 0, 1, sa);
+                    return float4(tc, sa);
                 }
                 if (_GOPrecipTest.y > 0.5)   // the self-test's geometry: the capsule's core, solid magenta
                 {
                     if (i.shade.a <= 0 || edge < 0.5 || soft < 0.5) discard;
-                    return float4(1, 0, 1, 1);
+                    return float4(tc, 1);
                 }
                 if (a < 1.0 / 512) discard;
-                return float4(i.shade.rgb, a);
+                return float4(_GOPrecipTest.z > 0.5 ? float3(1, 1, 1) : i.shade.rgb, a);
             }
             ENDCG
         }
@@ -684,6 +697,7 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 float opacity = 1 - exp(-_GOVeilFall.x * thick * w);
                 float a = saturate(opacity * pat);
                 if (a < 1.0 / 512) discard;
+                if (_GOPrecipTest.z > 0.5) return float4(1, 1, 1, a);   // the self-test's light measure
                 return float4(Fogged(i.shade.rgb, (t0 + 0.5 * thick) * cosv), a);
             }
             ENDCG

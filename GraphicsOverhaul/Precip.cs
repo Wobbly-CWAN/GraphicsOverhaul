@@ -111,9 +111,12 @@ namespace GraphicsOverhaul
         // shells. Segments round and rows from VeilLow to VeilHigh degrees of elevation, the streaks' contrast (0 a plain
         // haze). At most 6 shells (Precip.shader's GO_VEIL_SHEETS).
         public float[] VeilEdges = { 6f, 12f, 24f, 48f, 96f, 192f, 384f }, VeilEdgesLow = { 6f, 24f, 96f, 384f };
-        /// <summary>The middle box's flakes grow (at most this many times wider) where the cap would show less of the true
-        /// snow than the near box does, so the two hand over at one density (snow has no veil for the leftover).</summary>
-        public float SnowGrowMax = 3f;
+        /// <summary>Snow has no veil for what the cap holds back, so each of the middle box's flakes (k_mid / k_near times a
+        /// near flake's light) is drawn wider, at most this many times, until the cap shows as much of its light as the near
+        /// box shows of a flake of its size and path (Precip.shader, per flake: the boxes hand over at one light per metre,
+        /// F2). The ratio is about 7; 5 keeps at least 0.88 of the near box's light in a blizzard with the wind along the
+        /// view, all of it in gentle snow (whose flakes are dots and need about 2.6).</summary>
+        public float SnowGrowMax = 5f;
         public int VeilSegments = 48, VeilRows = 8;
         public float VeilLow = -35f, VeilHigh = 65f, VeilContrast = 0.6f;
         // The wind's eddies (Precip.shader's Eddies): their reach (m) in calm air, a rain storm and a blizzard, and their rate.
@@ -178,6 +181,11 @@ namespace GraphicsOverhaul
         /// <summary>The self-test's: drops drawn as their profile alone (the blur's shape, magenta, without their opacity).</summary>
         public bool TestShape = false;
         public float TestKeep = 0f;
+        /// <summary>The self-test's light measure: TestLightCam's drops and veil drawn white onto TestLight (cleared black)
+        /// instead of onto its frame, so each pixel holds their coverage (1 - the product of (1 - alpha)), linear, free of what's
+        /// behind them and of the post stack. The frame itself shows none.</summary>
+        public RenderTexture TestLight = null;
+        public Camera TestLightCam = null;
 
         /// <summary>A camera's numbers on its last frame (the self-test's; one object per camera, filled in place).</summary>
         public sealed class Stats
@@ -190,7 +198,8 @@ namespace GraphicsOverhaul
             /// <summary>Over rain's shutter, the camera's turn (degrees) and move (m) from its pose history; the history's starts
             /// again after a jump (counted).</summary>
             public float Turned, Moved;
-            /// <summary>The fog end drawn with (after the whiteout); the snow's middle flakes' growth (1 none).</summary>
+            /// <summary>The fog end drawn with (after the whiteout); the snow's middle flakes' light against a near flake's
+            /// (k_mid / k_near, which their growth makes up; 0 none).</summary>
             public float FogEnd, SnowGrow;
             public int Jumps;
             /// <summary>The fog colour drawn with, the snow's (the light at the flakes x the albedo), the snow's share of
@@ -467,6 +476,7 @@ namespace GraphicsOverhaul
             stats.VeilSigma = 0f;
             for (int i = 0; i < 4; i++) v.Count[i] = 0;
             float scale = QualityScale(_quality.Value);
+            bool toLight = TestLight != null && cam == TestLightCam;
             float pixAt1 = 2f * Mathf.Tan(0.5f * cam.fieldOfView * Mathf.Deg2Rad) / Mathf.Max(1, cam.pixelHeight);
             float rows = cam.pixelHeight / 1080f;
             var dof = new Vector4(DofFocus, DofAperture * rows, DofKeep, DofMax * rows);
@@ -507,9 +517,7 @@ namespace GraphicsOverhaul
                 float shutter = snow ? Mathf.Lerp(SnowShutterMin, RainShutter, Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(SnowShutterCalm, SnowShutterWind, wind))) : RainShutter;
                 float width = snow ? SnowWidth * Mathf.Clamp(meanSize / SnowWidthAt, 0.6f, 1.4f) : RainWidth;
                 float boost = snow ? SnowBoost : RainBoost, cap = snow ? SnowCap : RainCap;
-                var typical = new Vector3(wd.x * wind, -meanFall, wd.y * wind) - v.CamVel;
-                float typL = typical.magnitude * shutter;
-                float shownNear = 1f;
+                float kNear = 0f;
                 // The camera as it was half a shutter and a shutter ago.
                 var viewHalf = ViewThen(v, cam, nowToWorld, now - 0.5f * shutter);
                 var viewFull = ViewThen(v, cam, nowToWorld, now - shutter);
@@ -552,17 +560,11 @@ namespace GraphicsOverhaul
                     }
                     float shown = wantAll > 0f ? shownAll / wantAll : 1f;
                     float left = 1f - shown;
-                    // Snow has no veil: where the middle box's cap shows less of the true snow than the near box's does, its
-                    // flakes are drawn wider (each a few flakes' light at the cap), so the boxes hand over at one density.
-                    float lw = width, grow = 1f;
-                    if (snow && l == 0) shownNear = shown;
-                    else if (snow && shown < shownNear)
-                    {
-                        float more = shownNear / Mathf.Max(1e-4f, shown);
-                        grow = Mathf.Min(SnowGrowMax, typL > width ? more : Mathf.Sqrt(more));
-                        lw = width * grow;
-                    }
-                    if (snow && l == 1) stats.SnowGrow = grow;
+                    // Snow has no veil: the middle box's flakes match the near box's light per flake (the shader widens each
+                    // as far as its own size and path need; one width for the box overshot some and fell short of others).
+                    if (l == 0) kNear = kk;
+                    float match = snow && l == 1 && kNear > 0f ? kk / kNear : 0f;
+                    if (snow && l == 1) stats.SnowGrow = match;
                     if (!snow) { if (l == 0) { leftNear = left; stats.RainK0 = kk; stats.RainLeft0 = left; } else { leftMid = left; stats.RainK1 = kk; stats.RainLeft1 = left; } }
                     else if (l == 0) stats.SnowK0 = kk; else stats.SnowK1 = kk;
                     if (n <= 0) continue;
@@ -573,11 +575,11 @@ namespace GraphicsOverhaul
                     p.SetVector(IdEdge, edge);
                     p.SetVectorArray(IdDisp, _disp);
                     p.SetVectorArray(IdGroup, _grp);
-                    p.SetVector(IdVel, new Vector4(0f, 0f, 0f, shutter));
+                    p.SetVector(IdVel, new Vector4(match, Mathf.Max(1f, SnowGrowMax), 0f, shutter));
                     p.SetMatrix(IdViewHalf, viewHalf);
                     p.SetMatrix(IdViewFull, viewFull);
-                    p.SetVector(IdTest, new Vector4(TestKeep, TestShape ? 2f : TestSolid ? 1f : 0f, 0f, 0f));
-                    p.SetVector(IdSize, new Vector4(lw, snow ? MinPixels : RainMinPixels, l == 0 ? (snow ? 0.3f : RainNear) : 2f, 17 + l * 101 + k * 53));
+                    p.SetVector(IdTest, new Vector4(TestKeep, TestShape ? 2f : TestSolid ? 1f : 0f, toLight ? 1f : 0f, 0f));
+                    p.SetVector(IdSize, new Vector4(width, snow ? MinPixels : RainMinPixels, l == 0 ? (snow ? 0.3f : RainNear) : 2f, 17 + l * 101 + k * 53));
                     p.SetVector(IdLook, new Vector4(snow ? 1f : 0f, cap, snow ? SnowSoft : RainSoft, snow && !TestStill ? SnowFlutter : 0f));
                     p.SetVector(IdMode, new Vector4(segs, forced ? 1f : 0f, TestBand.x, TestBand.y));
                     p.SetVector(IdDof, dof);
@@ -620,6 +622,7 @@ namespace GraphicsOverhaul
                     p.SetVector(IdVeilMid, boxMid);
                     p.SetVector(IdEdge, edge);
                     p.SetVector(IdMode, new Vector4(0f, forced ? 1f : 0f, TestBand.x, TestBand.y));
+                    p.SetVector(IdTest, new Vector4(0f, 0f, toLight ? 1f : 0f, 0f));
                     SetLight(p, ambUp, ambSide, sunCol, sunDir, fog, fogColor, new Vector4(cam.pixelWidth, cam.pixelHeight, pixAt1, RainOverHaze), 0);
                 }
             }
@@ -646,10 +649,12 @@ namespace GraphicsOverhaul
             // Far to near, as transparent things go: the veil, the middle boxes, the impacts on the ground, the near boxes.
             if (!HideDrops)
             {
+                if (toLight) { v.Cb.SetRenderTarget(TestLight); v.Cb.ClearRenderTarget(false, true, Color.clear); }
                 if (sheets > 0 && !HideVeil) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 2, MeshTopology.Triangles, sheets * VeilSegments * VeilRows * 6, 1, v.Props[5]);
                 for (int k = 0; k < 2; k++) if (v.Count[k * 2 + 1] > 0) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 0, MeshTopology.Triangles, v.Count[k * 2 + 1] * 6, 1, v.Props[k * 2 + 1]);
                 if (splashes > 0 && !HideSplashes) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 1, MeshTopology.Triangles, splashes * (1 + crown + flung) * 6, 1, v.Props[4]);
                 for (int k = 0; k < 2; k++) if (v.Count[k * 2] > 0) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 0, MeshTopology.Triangles, v.Count[k * 2] * 6, 1, v.Props[k * 2]);
+                if (toLight) v.Cb.SetRenderTarget(BuiltinRenderTextureType.CameraTarget, BuiltinRenderTextureType.CameraTarget);
             }
             v.Splashes = splashes;
         }
