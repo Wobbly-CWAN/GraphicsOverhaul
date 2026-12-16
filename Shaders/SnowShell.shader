@@ -113,6 +113,12 @@ Shader "Hidden/GraphicsOverhaul/SnowShell"
                 float o[3], t[3];
                 [unroll] for (int k = 0; k < 3; k++) { o[k] = Open(p[k], nf.y); t[k] = base * o[k] * (0.55 + 0.9 * Swell(p[k].xz)) * (1 - Lane(p[k])); }
                 if (max(o[0], max(o[1], o[2])) < 0.5) return;
+                // Small, faceted tops (a bin's lid: snowlook-a6-win) took a slab as deep as a roof's on triangles a few cm across,
+                // and each sloped facet's rounded side bulged out over its lower neighbour: white teeth round the lid. A slab is
+                // at most 0.3 of its triangle's shortest edge deep, and only near-flat faces get the rounded overhang.
+                float emin = min(length(p1 - p0), min(length(p2 - p1), length(p0 - p2)));
+                [unroll] for (int k2 = 0; k2 < 3; k2++) t[k2] = min(t[k2], 0.3 * emin);
+                float lipK = _GOShell.w * smoothstep(0.88, 0.98, nf.y);
                 float3 nTop = normalize(lerp(nf, float3(0, 1, 0), 0.6));
                 float3 lift = float3(0, 1, 0);
                 // The top.
@@ -131,9 +137,9 @@ Shader "Hidden/GraphicsOverhaul/SnowShell"
                     [unroll] for (int j = 0; j <= GO_SHELL_BANDS; j++)
                     {
                         float f = 3.14159265 * j / GO_SHELL_BANDS, sf = sin(f), cf = cos(f);
-                        float3 nb = j == 0 ? nTop : normalize(outw * (0.5 * sf) + float3(0, _GOShell.w * cf, 0));
-                        s.Append(Out(p[a] + lift * (t[a] * 0.5 * (1 + cf)) + outw * (_GOShell.w * t[a] * sf), nb, o[a]));
-                        s.Append(Out(p[b] + lift * (t[b] * 0.5 * (1 + cf)) + outw * (_GOShell.w * t[b] * sf), nb, o[b]));
+                        float3 nb = j == 0 ? nTop : normalize(outw * (0.5 * sf) + float3(0, max(lipK, 0.05) * cf, 0));
+                        s.Append(Out(p[a] + lift * (t[a] * 0.5 * (1 + cf)) + outw * (lipK * t[a] * sf), nb, o[a]));
+                        s.Append(Out(p[b] + lift * (t[b] * 0.5 * (1 + cf)) + outw * (lipK * t[b] * sf), nb, o[b]));
                     }
                     s.RestartStrip();
                 }

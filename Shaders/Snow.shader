@@ -468,7 +468,7 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             {
                 uint s = vid / 6u, corner = vid % 6u;
                 float4 A = _GOStampA[s], B = _GOStampB[s];
-                float2 lo = min(A.xz, B.xz) - 1.6 * A.w, hi = max(A.xz, B.xz) + 1.6 * A.w;   // the rim reaches 1.6 radii
+                float2 lo = min(A.xz, B.xz) - 2.1 * A.w, hi = max(A.xz, B.xz) + 2.1 * A.w;   // the rim reaches 2.1 radii
                 uint cid = corner < 3u ? corner : corner == 3u ? 0u : corner == 4u ? 2u : 3u;
                 float2 q = float2(cid == 2u || cid == 3u ? hi.x : lo.x, cid == 1u || cid == 2u ? hi.y : lo.y);
                 v2t o;
@@ -487,10 +487,12 @@ Shader "Hidden/GraphicsOverhaul/Snow"
                 float d = length(i.w - (i.a.xz + h * ab));
                 float x = d / i.a.w;
                 float k = 1 - smoothstep(0.55, 1.0, x);   // a flat floor, soft walls
-                float rim = smoothstep(0.8, 1.1, x) * (1 - smoothstep(1.15, 1.45, x));   // pushed snow just outside, soft
-                // The ground's height written out past the rim (to 1.6 radii), so a texel at the rim's end isn't blended with an
-                // unwritten one (the surface's height match then cut the slope on the texel grid: a serrated outer edge).
-                clip(1.6 - x);
+                // Pushed snow just outside, its outer slope over 0.75 radii: over 0.3 (4 cm for a tyre) it was about a fine
+                // texel wide, and the bilinear map's slope steps at each texel, so a track running across the grid showed a
+                // serrated outer edge (snowlook-a34-win, a6-win). The ground's height written out past it (to 2.1 radii), so a
+                // texel at its end isn't blended with an unwritten one.
+                float rim = smoothstep(0.8, 1.1, x) * (1 - smoothstep(1.15, 1.9, x));
+                clip(2.1 - x);
                 float y = lerp(i.a.y, i.b.y, h);
                 return float4(i.b.w * k, y + 1000, i.b.w * rim, 0);
             }
