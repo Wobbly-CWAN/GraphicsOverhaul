@@ -144,6 +144,7 @@ namespace GraphicsOverhaulSelfTest
             }
 
             // ---- 3. the normals at the leaking pixels ----
+            float nShare = -1f; int nJudged = 0;
             {
                 var top = leaking[0];
                 string note = null; float share = -1f; int judgedN = 0;
@@ -153,6 +154,7 @@ namespace GraphicsOverhaulSelfTest
                 if (share < 0f) Skip("lamp-leak cause: the G-buffer normals agree with the surfaces at the leaking pixels", note ?? "not read");
                 else Check("lamp-leak cause: the G-buffer normals agree with the surfaces at the leaking pixels (under 10% face the lamp while the surface faces away)",
                            judgedN >= 20 && share < 0.1f, $"{share:P1} of {judgedN} judged pixels; {note}");
+                nShare = share; nJudged = judgedN;
             }
 
             // ---- 4. our settings ----
@@ -213,6 +215,8 @@ namespace GraphicsOverhaulSelfTest
                 causes.Add($"reach: with the reach off the leak falls {found.All} to {counts["reach off"].All} (unshadowed lights leak further when stretched)");
             if (counts["all shadowed, bias halved"].All >= 0 && counts["all shadowed, bias halved"].All < 0.7f * counts["building's lights all shadowed"].All)
                 causes.Add($"bias: halving it takes the shadowed leak {counts["building's lights all shadowed"].All} to {counts["all shadowed, bias halved"].All}");
+            if (nJudged >= 20 && nShare >= 0.1f)
+                causes.Add($"normals: at {nShare:P0} of {nJudged} leaking pixels the G-buffer's normal faces the lamp while the surface faces away (fix the normals in the G-buffer)");
             Info($"lamp-leak cause verdict for {view.Name} ({state}): {(causes.Count == 0 ? "no single cause stands out; see the numbers above" : string.Join("; ", causes))}");
             _lkWatchR = null;
             _lkCasters = null;
