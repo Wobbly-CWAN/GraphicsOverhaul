@@ -19,6 +19,8 @@
 //               the old rule, night, the gamma path, back out; the road tunnel and the museum not sealed (Sealed.cs).
 //   lamp-leak   light escaping buildings at night: fixed and scouted views against a reference with exact shadows for every
 //               indoor light, the leak's cause by view and by light, gaps and normals (LampLeak.cs, LampLeakCause.cs).
+//   lamp-cost   the lamp shadows' GPU time at the copy's own resolution, by setting and tap count, at night in walk03's and
+//               walk01's views, against the GPU's headroom (LampLeak.cs LampCost).
 //   light-reach the lamps' falloff past the game's range, and lights popping in on a flight through town (LightReachTest.cs).
 //   light-scenes the lighting in the arcade lobby, an arcade game, the village and Space (LightScenes.cs; its own Run).
 //   wx-splash   the rain's impacts rising off the ground and their secondary droplets (WeatherSplash.cs).

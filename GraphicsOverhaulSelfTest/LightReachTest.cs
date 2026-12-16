@@ -293,7 +293,7 @@ namespace GraphicsOverhaulSelfTest
             LightSet("LinearDebug", G3Raw | G3NoSpec); yield return Frames(4);
             yield return G3Grab(cam, CameraEvent.AfterLighting, r => xOff = Read(r));
             lampL.enabled = true;
-            yield return G3Wait(1.3f);   // LightReach lists the lights 4 times a second and eases a new one in over 0.4 s
+            yield return G3Wait(1.3f);   // LightReach finds a new root's lights the frame it appears and eases a light switched on after a second off in over 0.4 s
             yield return G3Grab(cam, CameraEvent.AfterLighting, r => xOn = Read(r));
             yield return Shot($"reach-{label}");
             LightSet("LinearDebug", G3Raw | G3NoSpec | G3Probe); yield return Frames(4);
