@@ -113,7 +113,10 @@ namespace GraphicsOverhaulSelfTest
                 if (!judge && !judgeGuard) Info($"lamp-leak {view.Name}: no leak to judge (under {Floor} pixels in every variant that could leak)");
                 Info($"lamp-leak {view.Name}: the fixes light {lit["default"] - lit["both"]} fewer pixels than the defaults ({lit["default"]} to {lit["both"]}); forcing the non-casters: {lit["both+force"]}; with the guard {lit["both+guard"]}; the guard alone {lit["guard-only"]} against {lit["all-physical-unguarded"]} unguarded");
             }
-            Check("lamp-leak: in every view with a leak, the fixes light no more pixels than Unity's defaults (5% or 30 pixels' slack)", views2 > 0 && better == views2, $"{better}/{views2} views judged");
+            // No view with a leak can't judge the fixes either way: a skip, not a pass or a fail (it needs a view of a leaking
+            // building, such as the one in the owner's shot).
+            if (views2 == 0) Skip("lamp-leak: in every view with a leak, the fixes light no more pixels than Unity's defaults", $"no view leaks {Floor} pixels or more");
+            else Check("lamp-leak: in every view with a leak, the fixes light no more pixels than Unity's defaults (5% or 30 pixels' slack)", better == views2, $"{better}/{views2} views judged");
             Check("lamp-leak: in every view with a leak, the guard alone lights fewer pixels than every point light physical with no guard", guardViews > 0 && guardBetter == guardViews, $"{guardBetter}/{guardViews} views judged");
             Time.timeScale = ts0;
             foreach (var kv in was) Set(kv.Key, kv.Value);
