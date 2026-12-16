@@ -267,6 +267,11 @@ namespace GraphicsOverhaul
         private NativeArray<Matrix4x4> _jobBox, _jobWorld;
         private NativeArray<Vector3> _jobPos;
         private bool _taaStale = true, _jobBroken, _jobRunning;
+        private TransformAccessArray _taaNext;
+        private List<Body> _jobList, _nextList;
+        private int _nextAt;
+        /// <summary>Transforms added to the bodies' job's next array a frame.</summary>
+        public int JobAddsPerFrame = 128;
         private JobHandle _jobHandle;
         private List<Body> _bodies = new List<Body>(), _bodiesNext = new List<Body>();
         private readonly Dictionary<Rigidbody, Body> _bodyOf = new Dictionary<Rigidbody, Body>();
@@ -1610,9 +1615,10 @@ namespace GraphicsOverhaul
                 Add(Part.Job, j0);
             }
             if (_dynBoxes.Count == 0 || _bodies.Count == 0) return;
-            for (int i = 0; i < _bodies.Count; i++)
+            var list = job ? _jobList : _bodies;
+            for (int i = 0; i < list.Count; i++)
             {
-                var b = _bodies[i];
+                var b = list[i];
                 bool near = NearDyn(b.LastPos, NearMargin);
                 if (!near && i % Mathf.Max(1, FarEvery) != _trackPhase) continue;
                 Vector3 pos;
@@ -1636,8 +1642,8 @@ namespace GraphicsOverhaul
             if (_jobBroken || _dynBoxes.Count == 0 || _bodies.Count == 0) return;
             try
             {
-                if (_taaStale || !_taa.isCreated) BodiesForJob();
-                if (_bodies.Count == 0) return;
+                BodiesForJob();
+                if (_jobList == null || _jobList.Count == 0 || !_taa.isCreated) return;
                 _jobHandle = new BodyJob { Box = _jobBox, World = _jobWorld, Pos = _jobPos }.ScheduleReadOnly(_taa, 32);
                 _jobRunning = true;
                 JobHandle.ScheduleBatchedJobs();
@@ -1647,7 +1653,7 @@ namespace GraphicsOverhaul
                 _log.LogWarning($"Occlusion: the bodies' job failed ({e.GetType().Name}: {e.Message}); they're read one by one");
                 _jobBroken = true;
                 JobDone();
-                try { FreeJob(); } catch { }
+                try { FreeJob(); FreeNext(); } catch { }
             }
         }
 
@@ -1658,25 +1664,50 @@ namespace GraphicsOverhaul
             try { _jobHandle.Complete(); } catch { }
         }
 
-        // The job's arrays for the bodies as listed now (every MoverListEvery s, when the list changed).
+        // The job's transforms for the bodies as listed now (every MoverListEvery s, when the list changed): a new array filled
+        // JobAddsPerFrame transforms a frame (all at once was a 1.2 ms frame for 670 bodies, fieldcost-c), the old one used
+        // meanwhile, then the arrays swapped. Track goes through the bodies in the job's order (_jobList).
         private void BodiesForJob()
         {
+            if (_taaStale && _nextList == null)
+            {
+                _taaStale = false;
+                _nextList = new List<Body>(_bodies.Count);
+                foreach (var b in _bodies) if (b.Rb && b.Tr) _nextList.Add(b);
+                _taaNext = new TransformAccessArray(_nextList.Count);
+                _nextAt = 0;
+            }
+            if (_nextList == null) return;
+            int stop = Math.Min(_nextList.Count, _nextAt + JobAddsPerFrame);
+            for (; _nextAt < stop; _nextAt++)
+            {
+                var tr = _nextList[_nextAt].Tr;
+                if (!tr) { _nextList.RemoveAt(_nextAt--); stop--; continue; }   // gone meanwhile
+                _taaNext.Add(tr);
+            }
+            if (_nextAt < _nextList.Count) return;
             FreeJob();
-            _bodies.RemoveAll(b => !b.Rb || !b.Tr);   // gone since the listing
-            int n = _bodies.Count;
-            var trs = new Transform[n];
-            for (int i = 0; i < n; i++) trs[i] = _bodies[i].Tr;
-            _taa = new TransformAccessArray(trs);
+            int n = _nextList.Count;
+            _taa = _taaNext;
+            _taaNext = default;
             _jobBox = new NativeArray<Matrix4x4>(n, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
-            for (int i = 0; i < n; i++) _jobBox[i] = _bodies[i].Box;
+            for (int i = 0; i < n; i++) _jobBox[i] = _nextList[i].Box;
             _jobWorld = new NativeArray<Matrix4x4>(n, Allocator.Persistent);
             _jobPos = new NativeArray<Vector3>(n, Allocator.Persistent);
-            _taaStale = false;
+            _jobList = _nextList;
+            _nextList = null;
+        }
+
+        private void FreeNext()
+        {
+            if (_taaNext.isCreated) _taaNext.Dispose();
+            _nextList = null;
         }
 
         private void FreeJob()
         {
             JobDone();
+            _jobList = null;
             if (_taa.isCreated) _taa.Dispose();
             if (_jobBox.IsCreated) _jobBox.Dispose();
             if (_jobWorld.IsCreated) _jobWorld.Dispose();
@@ -1795,6 +1826,7 @@ namespace GraphicsOverhaul
             if (_tools) UnityEngine.Object.Destroy(_tools);
             _parkedBuf?.Release(); _movingBuf?.Release();
             FreeJob();
+            FreeNext();
             foreach (var st in _stage) if (st) { st.Release(); UnityEngine.Object.Destroy(st); }
             foreach (var c in _cut) if (c) UnityEngine.Object.Destroy(c);
             _cb.Release();
