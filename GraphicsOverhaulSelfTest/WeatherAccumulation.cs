@@ -1,13 +1,17 @@
 // Graphics Overhaul self-test, mode wx-acc: the ground remembers (Accumulation.cs, weather-design.md 3.3, step W3a).
 // A storm from the game's weather, the weather state's clock frozen and stepped (TestStep, at most 5 s a frame), the
-// accumulation read back through its View (water, snow, top and porosity per 0.5 m texel round a point). The channel is the
-// kind lying at the place (1.2's village holds snow, the rest rain): the same pause and refill either way.
-//  - F5, a car parked before the rain: the patch under it stays dry while the ground round it builds; right after it drives
-//    off the patch is still dry; after more rain it has caught up (water) or built at the open rate (snow).
-//  - F5, a car driven through the rain: no dry trail along its path (the path's middle against the ground beside it).
-//  - F5, a car under an underpass: the deck above it builds as the deck round it (a body covers only what it sits on).
+// accumulation read back through its View (water, snow, top and porosity per 0.5 m texel round a point, through the field's
+// index as the shaders read it). Every read logs what came back at its probe points and how many texels were current.
+//  - F19 and F17's ground part, first, under the scene's own kinds: across the edge of a weather volume that differs from
+//    the scene's default (1.2: the jungle's rain in the snow; 1.1: a snow volume in the rain) the snow ramps over 15 m or
+//    more, and none builds deep in a rain zone.
+//  - Then rain is made to lie everywhere the default rules (the game's WeatherSystem default set to Rain for the test), so
+//    1.2's snowy island tests the water too.
+//  - F5 with the test's own car (a kinematic 1.8 x 1.4 x 4.2 m box body with no collider: the field lists it as a body,
+//    nothing collides with it): parked on flat open ground before the rain, the patch under it stays dry while round it
+//    builds, still dry right after it drives off, caught up after more rain; driven through the rain, no dry trail; parked
+//    under an underpass, the deck above builds as the deck round it.
 //  - F7's ground part: water collects where it can't run off (hollows over flat ground over slopes, sealed texels).
-//  - F19 and F17's ground part: across the jungle's edge (1.2) the snow ramps over 15 m or more, none deep in the jungle.
 //  - Porosity (the owner: "Dirt doesn't reflect as much as the road"): a road next to dirt or grass, wet from the same rain:
 //    the road's G-buffer smoothness clearly above the dirt's, the dirt darkening at least as much. The patch is listed.
 //  - Costs: the update's main-thread time, the porosity's, and the wet pass's GPU time with the memory on and off.
@@ -25,12 +29,14 @@ namespace GraphicsOverhaulSelfTest
     public partial class SelfTest
     {
         private object _accF, _accSt;
+        private Rigidbody _accCar;
 
         private T AccGet<T>(string name) => (T)_accF.GetType().GetProperty(name).GetValue(_accF);
         private void AccReset(float film, float pit, float snow) => _accF.GetType().GetMethod("Reset").Invoke(_accF, new object[] { film, pit, snow });
         private void AccStep(double s) => _accSt.GetType().GetMethod("TestStep").Invoke(_accSt, new object[] { s });
         private float AccRate() => (float)_accSt.GetType().GetProperty("Rate").GetValue(_accSt);
         private string AccKind(Vector3 p) => _accSt.GetType().GetMethod("KindAt").Invoke(_accSt, new object[] { p }).ToString();
+        private bool AccParkedNow(Rigidbody rb) => (bool)_accF.GetType().GetMethod("IsParked").Invoke(_accF, new object[] { rb });
 
         /// <summary>The weather state's clock run on by seconds, at most 5 s a frame (the accumulation steps each frame).</summary>
         private IEnumerator AccRain(float seconds)
@@ -39,12 +45,26 @@ namespace GraphicsOverhaulSelfTest
             yield return null;
         }
 
-        /// <summary>The state round a point: per texel (water mm, snow mm, top m, porosity); null when it isn't ready.</summary>
-        private (Color[] Px, Vector2 Lo, float Texel, int N) AccMap(Vector3 c, float side = 64f)
+        /// <summary>After a move: the camera's fine tiles drawn and stepped (9 or more), or 15 s.</summary>
+        private IEnumerator AccWaitTiles(string label)
+        {
+            float t0 = Time.unscaledTime;
+            yield return WaitFor(() => AccGet<bool>("Ready") && AccGet<int>("Stepped") >= 9, 15f);
+            Info($"wx-acc {label}: {AccGet<int>("Stepped")} slots stepped after {Time.unscaledTime - t0:0.0} s (ready {AccGet<bool>("Ready")})");
+        }
+
+        /// <summary>The state round a point: per texel (water mm, snow mm, top m, porosity), r -1 where the tile isn't in the
+        /// index and -2 where it isn't current; null when the accumulation isn't ready. Logs what it found.</summary>
+        private (Color[] Px, Vector2 Lo, float Texel, int N) AccMap(string label, Vector3 c, float side = 64f)
         {
             int n = Mathf.RoundToInt(side / 0.5f);
+            bool ready = AccGet<bool>("Ready");
             var rt = _accF.GetType().GetMethod("View").Invoke(_accF, new object[] { new Vector2(c.x, c.z), side, n }) as RenderTexture;
-            if (!rt) return (null, Vector2.zero, 0.5f, n);
+            if (!rt)
+            {
+                Info($"wx-acc {label}: no state to read (ready {ready}, slots stepped {AccGet<int>("Stepped")})");
+                return (null, Vector2.zero, 0.5f, n);
+            }
             var was = RenderTexture.active;
             RenderTexture.active = rt;
             var tex = new Texture2D(n, n, TextureFormat.RGBAFloat, false, true);
@@ -53,16 +73,26 @@ namespace GraphicsOverhaulSelfTest
             RenderTexture.active = was;
             var px = tex.GetPixels();
             UnityEngine.Object.Destroy(tex);
+            int ok = px.Count(p => p.r >= 0f), noTile = px.Count(p => p.r < -0.5f && p.r > -1.5f), stale = px.Count(p => p.r < -1.5f);
+            Info($"wx-acc {label}: the state round ({c.x:0}, {c.z:0}), {side:0} m: {ok} texels current, {noTile} with no tile in the index, {stale} not stepped this frame ({px.Length})");
             return (px, new Vector2(c.x - side / 2, c.z - side / 2), side / n, n);
         }
 
         private static Color AccAt((Color[] Px, Vector2 Lo, float Texel, int N) m, float x, float z)
         {
             int i = Mathf.FloorToInt((x - m.Lo.x) / m.Texel), j = Mathf.FloorToInt((z - m.Lo.y) / m.Texel);
-            return m.Px == null || i < 0 || j < 0 || i >= m.N || j >= m.N ? new Color(-1, -1, -20000, 0) : m.Px[j * m.N + i];
+            return m.Px == null || i < 0 || j < 0 || i >= m.N || j >= m.N ? new Color(-3, -3, -20000, 0) : m.Px[j * m.N + i];
         }
 
-        /// <summary>The mean of one channel over the texels within r of a point (and over r0), at the point's height (0.3 m).</summary>
+        /// <summary>Logs one probe point's texel as read back, against the static top a ray finds there.</summary>
+        private void AccProbe((Color[] Px, Vector2 Lo, float Texel, int N) m, string label, Vector3 p)
+        {
+            var c = AccAt(m, p.x, p.z);
+            string what = c.r <= -2.5f ? "outside the map read" : c.r <= -1.5f ? "its slot not stepped this frame" : c.r < 0f ? "no tile in the index" : "current";
+            Info($"wx-acc probe {label} ({p.x:0.0}, {p.y:0.00}, {p.z:0.0}): {what}; water {c.r:0.000} mm, snow {c.g:0.000} mm, top {c.b:0.00} (a ray: {AccGround(p + Vector3.up * 0.5f):0.00}), porosity {c.a:0.00}");
+        }
+
+        /// <summary>The mean of one channel over the texels from r0 to r1 round a point whose top is within 0.3 m of h.</summary>
         private static (float Mean, int Count) AccMean((Color[] Px, Vector2 Lo, float Texel, int N) m, Vector3 p, float r0, float r1, int ch, float h)
         {
             float sum = 0f; int n = 0;
@@ -76,6 +106,76 @@ namespace GraphicsOverhaulSelfTest
                     sum += c[ch]; n++;
                 }
             return (n > 0 ? sum / n : -1f, n);
+        }
+
+        // The highest static surface under a point (from 3 m over it; a body's own colliders and anything moving left out):
+        // what the field sees as the top there.
+        private static float AccGround(Vector3 p, Rigidbody skip = null)
+        {
+            var hits = Physics.RaycastAll(p + Vector3.up * 3f, Vector3.down, 10f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore);
+            float best = float.NaN;
+            foreach (var h in hits)
+            {
+                if (h.rigidbody && (h.rigidbody == skip || !h.rigidbody.isKinematic || h.rigidbody.gameObject.layer == LayerMask.NameToLayer("Player"))) continue;
+                if (skip && h.collider.transform.IsChildOf(skip.transform)) continue;
+                if (float.IsNaN(best) || h.point.y > best) best = h.point.y;
+            }
+            return best;
+        }
+
+        // Flat open ground near a point: a flat static top with nothing over it, the same height 4 m round it on 8 sides.
+        private static bool AccFlatSpot(Vector3 c, float reach, out Vector3 spot)
+        {
+            spot = default; float best = float.MaxValue;
+            for (float dz = -reach; dz <= reach; dz += 2f)
+                for (float dx = -reach; dx <= reach; dx += 2f)
+                {
+                    var top = new Vector3(c.x + dx, c.y + 60f, c.z + dz);
+                    if (!Physics.Raycast(top, Vector3.down, out var hit, 160f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore)) continue;
+                    if (hit.normal.y < 0.98f || hit.rigidbody && !hit.rigidbody.isKinematic) continue;
+                    bool flat = true;
+                    for (int k = 0; k < 8 && flat; k++)
+                    {
+                        var q = hit.point + Quaternion.Euler(0f, k * 45f, 0f) * Vector3.forward * 4f;
+                        flat = Physics.Raycast(new Vector3(q.x, top.y, q.z), Vector3.down, out var h2, 160f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore)
+                               && Mathf.Abs(h2.point.y - hit.point.y) < 0.15f && h2.normal.y > 0.97f;
+                    }
+                    if (!flat) continue;
+                    float d = dx * dx + dz * dz;
+                    if (d < best) { best = d; spot = hit.point; }
+                }
+            return best < float.MaxValue;
+        }
+
+        /// <summary>The test's car: a kinematic box body (1.8 x 1.4 x 4.2 m, a cube's renderer, no collider) standing on a point,
+        /// facing along fwd. The field lists it as a body like any car; nothing collides with it, so it goes where it's put.</summary>
+        private Rigidbody AccSpawnCar(Vector3 ground, Vector3 fwd)
+        {
+            if (!_accCar)
+            {
+                var go = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                go.name = "GO wx-acc car";
+                UnityEngine.Object.Destroy(go.GetComponent<Collider>());
+                go.transform.localScale = new Vector3(1.8f, 1.4f, 4.2f);
+                _accCar = go.AddComponent<Rigidbody>();
+                _accCar.isKinematic = true;
+                _accCar.useGravity = false;
+                _restore.Add(() => { if (_accCar) UnityEngine.Object.Destroy(_accCar.gameObject); _accCar = null; });
+                Info("wx-acc: spawned the test's car, a kinematic 1.8 x 1.4 x 4.2 m box body with a cube's renderer and no collider");
+            }
+            var rot = Quaternion.LookRotation(new Vector3(fwd.x, 0f, fwd.z).normalized);
+            _accCar.transform.SetPositionAndRotation(ground + Vector3.up * 0.75f, rot);
+            _accCar.position = ground + Vector3.up * 0.75f; _accCar.rotation = rot;
+            return _accCar;
+        }
+
+        /// <summary>Waits until the accumulation lists the car as parked (the field lists bodies every 3 s, it every 2 s).</summary>
+        private IEnumerator AccUntilParked(string label, Rigidbody car)
+        {
+            float t0 = Time.unscaledTime;
+            yield return WaitFor(() => AccParkedNow(car), 12f);
+            bool parked = AccParkedNow(car);
+            Check($"wx-acc {label}: the car counts as parked", parked, $"after {Time.unscaledTime - t0:0.0} s; parked bodies sent {AccGet<int>("Parked")}");
         }
 
         private IEnumerator WxAcc()
@@ -98,8 +198,10 @@ namespace GraphicsOverhaulSelfTest
             int was = Array.IndexOf(all, ws.GetCurrentWeatherData());
             var testClock = _accSt.GetType().GetMethod("TestClock");
             var hide = _precip?.GetType().GetField("HideDrops");
+            var defaultWas = ws.defaultRainingType;
             _restore.Add(() =>
             {
+                if (UnitySingleton<WeatherSystem>.InstanceExists) UnitySingleton<WeatherSystem>.Instance.defaultRainingType = defaultWas;
                 testClock.Invoke(_accSt, new object[] { null });
                 _accF.GetType().GetField("Enabled").SetValue(_accF, true);
                 W.GetField("ForceLevel").SetValue(wet, -1f);
@@ -118,130 +220,113 @@ namespace GraphicsOverhaulSelfTest
             yield return WaitFor(() => AccRate() > 1f, 30f);
             testClock.Invoke(_accSt, new object[] { (double?)0.0 });   // frozen: only TestStep moves it
             hide?.SetValue(_precip, true);
-            Info($"wx-acc: storm, the weather's rate {AccRate():0.0} mm/h");
+            Info($"wx-acc: storm, the weather's rate {AccRate():0.0} mm/h; the scene's default kind {defaultWas}");
 
+            yield return AccEdge(Cam);
+            // Rain lies wherever the default rules from here on (1.2's island is snow by default); the field's new tiles take it.
+            ws.defaultRainingType = WeatherRainingType.Rain;
+            Info($"wx-acc: the scene's default kind set to Rain for the rest (was {defaultWas})");
+            yield return Wait(6f);   // the field lists the weather volumes every 5 s; tiles drawn from now on take the new default
             yield return AccParked(Cam);
             yield return AccDrivenThrough(Cam);
             yield return AccUnderpass(Cam);
             yield return AccHollows(Cam);
-            yield return AccEdge(Cam);
             yield return AccPorosity(Cam, wet);
             yield return AccCosts(Cam);
-        }
-
-        // The nearest body (a car, a crate) to a point within reach, as wx-occ picks it.
-        private static Rigidbody AccBody(Vector3 c, float reach)
-        {
-            Rigidbody near = null; float nd = reach;
-            foreach (var rb in UnityEngine.Object.FindObjectsByType<Rigidbody>(FindObjectsSortMode.None))
-            {
-                if (!rb || rb.gameObject.layer == LayerMask.NameToLayer("Player") || rb.gameObject.layer == LayerMask.NameToLayer("Ragdoll")) continue;
-                var rs = rb.GetComponentsInChildren<Renderer>();
-                if (rs.Length == 0) continue;
-                var b = rs[0].bounds; foreach (var r in rs) b.Encapsulate(r.bounds);
-                if (b.size.magnitude < 2.5f || b.size.magnitude > 30f) continue;
-                float d = Vector2.Distance(new Vector2(rb.position.x, rb.position.z), new Vector2(c.x, c.z));
-                if (d < nd) { nd = d; near = rb; }
-            }
-            return near;
-        }
-
-        // The highest static surface under a point (from 3 m over it; a body's own colliders and anything moving left out):
-        // what the field sees as the top there, so a car on a deck reads the deck.
-        private static float AccGround(Vector3 p, Rigidbody skip = null)
-        {
-            var hits = Physics.RaycastAll(p + Vector3.up * 3f, Vector3.down, 10f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore);
-            float best = float.NaN;
-            foreach (var h in hits)
-            {
-                if (h.rigidbody && (h.rigidbody == skip || !h.rigidbody.isKinematic || h.rigidbody.gameObject.layer == LayerMask.NameToLayer("Player"))) continue;
-                if (skip && h.collider.transform.IsChildOf(skip.transform)) continue;
-                if (float.IsNaN(best) || h.point.y > best) best = h.point.y;
-            }
-            return best;
         }
 
         // ---- F5: parked before the rain, then driven off ----
         private IEnumerator AccParked(Func<Camera> Cam)
         {
             var spot = IslandSpots.First(s => s.Name == "village");
-            yield return MoveTo(spot.Stand);
-            yield return Pin(spot.Eye, spot.Look);
-            var car = AccBody(spot.Look, 30f);
-            if (!car) { Skip("wx-acc F5 parked: a body near the village's view", "none within 30 m"); yield break; }
-            var start = car.position;
-            float h = AccGround(start, car);
+            // A spot's Look is where its camera aims (the village's is 250 m off): everything here is found round its Stand.
+            if (!AccFlatSpot(spot.Stand, 30f, out var start)) { Skip("wx-acc F5 parked: flat open ground near the village's stand", "none within 30 m"); yield break; }
+            var dir = Vector3.ProjectOnPlane(spot.Look - spot.Eye, Vector3.up).normalized;
+            var side = Vector3.Cross(Vector3.up, dir);
+            yield return MoveTo(start - dir * 10f + side * 5f);
+            yield return Pin(start - dir * 14f + Vector3.up * 9f, start);
+            yield return AccWaitTiles("F5 parked");
+            var car = AccSpawnCar(start, dir);
+            yield return AccUntilParked("F5 parked", car);
             string kind = AccKind(start);
             int ch = kind == "Snow" ? 1 : 0;
             string unit = ch == 1 ? "snow" : "water";
+            float h = start.y;
             AccReset(0f, 0f, 0f);
-            yield return Wait(2f);   // seen still: parked
+            yield return null; yield return null;
             yield return AccRain(150f);
-            var m = AccMap(start);
+            var m = AccMap("F5 parked", start);
+            AccProbe(m, "under the car", start);
+            AccProbe(m, "5 m beside it", start + side * 5f);
             var patch = AccMean(m, start, 0f, 0.6f, ch, h); var ring = AccMean(m, start, 4f, 7f, ch, h);
-            Info($"wx-acc F5 parked: {car.name} at {start} ({kind}), ground {h:0.00}; after 150 s of storm {unit} under it {patch.Mean:0.000} mm ({patch.Count} texels), round it {ring.Mean:0.000} mm ({ring.Count}); parked bodies sent {AccGet<int>("Parked")}");
+            Info($"wx-acc F5 parked: the car at {start} ({kind}); after 150 s of storm {unit} under it {patch.Mean:0.000} mm ({patch.Count} texels), round it {ring.Mean:0.000} mm ({ring.Count}); parked bodies sent {AccGet<int>("Parked")}");
             yield return Shot("wxacc-parked");
             Check("wx-acc F5: the patch under a car parked before the rain stays dry (10% of the ground round it or less)",
-                patch.Count > 0 && ring.Count > 0 && ring.Mean > 0.05f && patch.Mean <= 0.1f * ring.Mean, $"{patch.Mean:0.000} under it, {ring.Mean:0.000} round it ({unit}, mm)");
+                patch.Count > 0 && ring.Count > 0 && ring.Mean > 0.05f && patch.Mean <= 0.1f * ring.Mean, $"{patch.Mean:0.000} under it ({patch.Count}), {ring.Mean:0.000} round it ({ring.Count}) ({unit}, mm)");
 
-            var dest = start + Vector3.ProjectOnPlane(Cam().transform.right, Vector3.up).normalized * 12f;
-            yield return DriveBody(car, dest, 8f);
-            m = AccMap(start);
+            yield return DriveBody(car, car.position + side * 12f, 8f);
+            m = AccMap("F5 left", start);
             var left = AccMean(m, start, 0f, 0.6f, ch, h); var ringL = AccMean(m, start, 4f, 7f, ch, h);
             Check("wx-acc F5: right after the car drives off its patch is still dry (20% of the ground round it or less)",
-                left.Count > 0 && left.Mean <= 0.2f * ringL.Mean, $"{left.Mean:0.000} where it stood, {ringL.Mean:0.000} round it");
+                left.Count > 0 && ringL.Count > 0 && left.Mean <= 0.2f * ringL.Mean, $"{left.Mean:0.000} where it stood, {ringL.Mean:0.000} round it");
             yield return AccRain(150f);
-            m = AccMap(start);
+            m = AccMap("F5 refilled", start);
+            AccProbe(m, "where the car stood", start);
             var after = AccMean(m, start, 0f, 0.6f, ch, h); var ringA = AccMean(m, start, 4f, 7f, ch, h);
             Info($"wx-acc F5 parked: after it left and 150 s more, {after.Mean:0.000} where it stood, {ringA.Mean:0.000} round it");
             yield return Shot("wxacc-parked-left");
             if (ch == 0)
-                Check("wx-acc F5: the patch fills after the car leaves (80% of the ground round it or more)", after.Mean >= 0.8f * ringA.Mean, $"{after.Mean:0.000} against {ringA.Mean:0.000} mm");
+                Check("wx-acc F5: the patch fills after the car leaves (80% of the ground round it or more)", after.Count > 0 && after.Mean >= 0.8f * ringA.Mean, $"{after.Mean:0.000} against {ringA.Mean:0.000} mm");
             else
                 Check("wx-acc F5: the patch builds at the open rate after the car leaves (80% of the ground round it's gain or more)",
-                    after.Mean - left.Mean >= 0.8f * (ringA.Mean - ringL.Mean), $"gained {after.Mean - left.Mean:0.000} against {ringA.Mean - ringL.Mean:0.000} mm");
+                    after.Count > 0 && after.Mean - left.Mean >= 0.8f * (ringA.Mean - ringL.Mean), $"gained {after.Mean - left.Mean:0.000} against {ringA.Mean - ringL.Mean:0.000} mm");
         }
 
         // ---- F5: driven through the rain: no dry trail ----
         private IEnumerator AccDrivenThrough(Func<Camera> Cam)
         {
             var spot = IslandSpots.First(s => s.Name == "village");
-            var car = AccBody(spot.Look, 40f);
-            if (!car) { Skip("wx-acc F5 driven: a body near the village's view", "none within 40 m"); yield break; }
-            var from = car.position;
-            var dir = Vector3.ProjectOnPlane(Cam().transform.right, Vector3.up).normalized;
-            var to = from - dir * 24f;
-            int ch = AccKind(from) == "Snow" ? 1 : 0;
+            if (!AccFlatSpot(spot.Stand, 30f, out var mid)) { Skip("wx-acc F5 driven: flat open ground near the village's stand", "none within 30 m"); yield break; }
+            var dir = Vector3.ProjectOnPlane(spot.Look - spot.Eye, Vector3.up).normalized;
+            var sideV = Vector3.Cross(Vector3.up, dir);
+            var from = mid - dir * 12f;
+            yield return MoveTo(mid + sideV * 8f);
+            yield return Pin(mid + sideV * 14f + Vector3.up * 10f, mid);
+            yield return AccWaitTiles("F5 driven");
+            var car = AccSpawnCar(from, dir);
+            yield return AccUntilParked("F5 driven", car);
+            int ch = AccKind(mid) == "Snow" ? 1 : 0;
             AccReset(0f, 0f, 0f);
             yield return null; yield return null;
             // 0.5 s of the weather's clock per physics step while it drives: about 75 s of storm over the 24 m.
-            yield return DriveBody(car, to, 8f, f => AccStep(0.5));
+            yield return DriveBody(car, car.position + dir * 24f, 8f, f => AccStep(0.5));
             yield return null; yield return null;
-            var m = AccMap(from - dir * 12f);
-            var side = Vector3.Cross(Vector3.up, dir);
+            var m = AccMap("F5 driven", mid);
+            AccProbe(m, "on the path", mid);
+            AccProbe(m, "4 m beside the path", mid + sideV * 4f);
             float path = 0f, beside = 0f; int np = 0, nb = 0;
             for (float t = 6f; t <= 18f; t += 0.5f)
             {
-                var p = from - dir * t;
-                float h = AccGround(p);
+                var p = from + dir * t;
+                float h = AccGround(p + Vector3.up * 0.5f);
                 if (float.IsNaN(h)) continue;
                 var c = AccAt(m, p.x, p.z);
                 if (c.r >= 0f && Mathf.Abs(c.b - h) < 0.3f) { path += c[ch]; np++; }
                 foreach (float s in new[] { -4f, 4f })
                 {
-                    var q = p + side * s;
+                    var q = p + sideV * s;
                     var cq = AccAt(m, q.x, q.z);
                     if (cq.r >= 0f && Mathf.Abs(cq.b - h) < 0.3f) { beside += cq[ch]; nb++; }
                 }
             }
             path = np > 0 ? path / np : -1f; beside = nb > 0 ? beside / nb : -1f;
-            Info($"wx-acc F5 driven: {car.name} 24 m at 8 m/s through {AccRate():0.0} mm/h; along the path's middle {path:0.000} mm ({np} texels), 4 m beside it {beside:0.000} mm ({nb})");
+            Info($"wx-acc F5 driven: the car 24 m at 8 m/s through {AccRate():0.0} mm/h; along the path's middle {path:0.000} mm ({np} texels), 4 m beside it {beside:0.000} mm ({nb})");
             yield return Shot("wxacc-driven");
             Check("wx-acc F5: a car driven through leaves no dry trail (the path's middle 95% of beside it or more)",
-                np > 4 && nb > 4 && beside > 0.02f && path >= 0.95f * beside, $"{path:0.000} on the path, {beside:0.000} beside");
+                np > 4 && nb > 4 && beside > 0.02f && path >= 0.95f * beside, $"{path:0.000} on the path ({np}), {beside:0.000} beside ({nb})");
         }
 
-        // An underpass: a point with two flat static surfaces over each other 3 to 10 m apart (a deck over a road).
+        // An underpass: a flat static surface with a flat deck 3 to 10 m over it and room for a car, near a point.
         private static bool AccFindUnderpass(Vector3 c, float reach, out Vector3 low, out Vector3 deck)
         {
             low = deck = Vector3.zero; float best = float.MaxValue;
@@ -255,6 +340,7 @@ namespace GraphicsOverhaulSelfTest
                     {
                         float gap = hits[i].point.y - hits[i + 1].point.y;
                         if (gap < 3f || gap > 10f) continue;
+                        if (hits[i].point.y < hits[0].point.y - 0.5f) break;   // the deck must be the top there
                         float d = dx * dx + dz * dz;
                         if (d < best) { best = d; deck = hits[i].point; low = hits[i + 1].point; }
                         break;
@@ -268,47 +354,50 @@ namespace GraphicsOverhaulSelfTest
         {
             Vector3 low = default, deck = default; string where = null;
             foreach (var s in IslandSpots.Where(x => x.Name == "city" || x.Name == "street" || x.Name == "village"))
-                if (AccFindUnderpass(s.Look, 60f, out low, out deck)) { where = s.Name; break; }
+                if (AccFindUnderpass(s.Stand, 60f, out low, out deck)) { where = s.Name; break; }
             if (where == null) { Skip("wx-acc F5 underpass: an underpass (a deck 3 to 10 m over a road) near the city, street or village", "none found on a 3 m grid within 60 m"); yield break; }
             yield return MoveTo(deck + Vector3.right * 6f);
             yield return Pin(deck + new Vector3(0f, 12f, -14f), deck);
-            var car = AccBody(low, 80f);
-            if (!car) { Skip("wx-acc F5 underpass: a body to park under it", "none within 80 m"); yield break; }
-            yield return DriveBody(car, low + Vector3.up * 1f, 40f);
+            yield return AccWaitTiles("F5 underpass");
+            var car = AccSpawnCar(low, Vector3.forward);
+            yield return AccUntilParked("F5 underpass", car);
             int ch = AccKind(deck) == "Snow" ? 1 : 0;
             AccReset(0f, 0f, 0f);
-            yield return Wait(2f);
+            yield return null; yield return null;
             yield return AccRain(120f);
-            float off = Vector2.Distance(new Vector2(car.position.x, car.position.z), new Vector2(low.x, low.z));
-            int parked = AccGet<int>("Parked");
-            Check("wx-acc F5 underpass: the car is under the deck and counts as parked", off < 1.5f && car.position.y < deck.y && parked > 0,
-                $"{off:0.0} m from the spot, its height {car.position.y:0.0} under the deck's {deck.y:0.0}; parked bodies sent {parked}");
-            var m = AccMap(deck);
-            var over = AccMean(m, deck, 0f, 0.6f, ch, deck.y); var round = AccMean(m, deck, 2f, 4f, ch, deck.y);
-            Info($"wx-acc F5 underpass ({where}): deck at {deck} over {low.y:0.0}, {car.name} parked under it; the deck over the car {over.Mean:0.000} mm, round it {round.Mean:0.000} mm");
+            var m = AccMap("F5 underpass", deck);
+            AccProbe(m, "the deck over the car", deck);
+            AccProbe(m, "the deck 3 m off", deck + Vector3.right * 3f);
+            float top = AccAt(m, deck.x, deck.z).b;   // the field's top there, as the step sees it
+            var over = AccMean(m, deck, 0f, 0.6f, ch, top); var round = AccMean(m, deck, 2f, 4f, ch, top);
+            Info($"wx-acc F5 underpass ({where}): deck at {deck} (the field's top {top:0.00}) over {low.y:0.0}, the car parked under it; the deck over the car {over.Mean:0.000} mm ({over.Count}), round it {round.Mean:0.000} mm ({round.Count})");
             yield return Shot("wxacc-underpass");
             Check("wx-acc F5: a car under an underpass leaves the deck above it as wet as round it (90% or more)",
-                over.Count > 0 && round.Count > 0 && round.Mean > 0.02f && over.Mean >= 0.9f * round.Mean, $"{over.Mean:0.000} over the car, {round.Mean:0.000} round it");
+                over.Count > 0 && round.Count > 0 && round.Mean > 0.02f && over.Mean >= 0.9f * round.Mean, $"{over.Mean:0.000} over the car ({over.Count}), {round.Mean:0.000} round it ({round.Count})");
         }
 
         // ---- F7's ground part: water stands where it can't run off ----
         private IEnumerator AccHollows(Func<Camera> Cam)
         {
-            var spot = IslandSpots.FirstOrDefault(s => AccKind(s.Look) == "Rain");
-            if (spot == null) { Skip("wx-acc F7 ground: a place where rain lies", "none of the island spots"); yield break; }
+            var spot = IslandSpots.First(s => s.Name == "village");
             yield return MoveTo(spot.Stand);
             yield return Pin(spot.Eye, spot.Look);
+            yield return AccWaitTiles("F7");
             AccReset(0f, 0f, 0f);
-            yield return null;
+            yield return null; yield return null;
             yield return AccRain(300f);
-            var m = AccMap(spot.Look, 64f);
+            var m = AccMap("F7", spot.Stand, 64f);
+            AccProbe(m, "the stand", spot.Stand);
+            if (m.Px == null) { Check("wx-acc F7: the state is read", false); yield break; }
             var pit = new List<float>(); var flat = new List<float>(); var slope = new List<float>();
+            int sealedN = 0;
             for (int j = 1; j < m.N - 1; j++)
                 for (int i = 1; i < m.N - 1; i++)
                 {
                     var c = m.Px[j * m.N + i];
                     if (c.r < 0f || c.b < -10000f || c.a > 0.3f) continue;   // sealed texels only
-                    float lo = float.MaxValue, hi = float.MinValue;
+                    sealedN++;
+                    float lo = float.MaxValue, hi = 0f;
                     for (int dj = -1; dj <= 1; dj++)
                         for (int di = -1; di <= 1; di++)
                         {
@@ -317,13 +406,13 @@ namespace GraphicsOverhaulSelfTest
                             if (hn < -10000f) continue;
                             lo = Mathf.Min(lo, hn - c.b); hi = Mathf.Max(hi, Mathf.Abs(hn - c.b));
                         }
-                    if (lo >= 0.003f) pit.Add(c.r);
-                    else if (hi < 0.002f) flat.Add(c.r);
-                    else if (hi > 0.03f && hi < 0.3f) slope.Add(c.r);
+                    if (lo >= 0.003f && lo < 1e6f) pit.Add(c.r);                   // the step's own hollow: every neighbour 3 mm higher
+                    else if (hi < 0.015f) flat.Add(c.r);                          // under 3% a texel
+                    else if (hi > 0.05f && hi < 0.3f) slope.Add(c.r);             // 10% to 60%, under the step water won't cross
                 }
             float Med(List<float> v) { if (v.Count == 0) return -1f; v.Sort(); return v[v.Count / 2]; }
             float mp = Med(pit), mf = Med(flat), ms = Med(slope);
-            Info($"wx-acc F7 ground ({spot.Name}): after 300 s of storm, sealed texels' water (median): hollows {mp:0.000} mm ({pit.Count}), flat {mf:0.000} ({flat.Count}), slopes {ms:0.000} ({slope.Count}); the open levels {AccGet<float>("FilmOpen"):0.000} flat, {AccGet<float>("PitOpen"):0.000} hollow");
+            Info($"wx-acc F7 ground (village): after 300 s of storm, of {sealedN} sealed texels the water (median): hollows {mp:0.000} mm ({pit.Count}), flat {mf:0.000} ({flat.Count}), slopes {ms:0.000} ({slope.Count}); the open levels {AccGet<float>("FilmOpen"):0.000} flat, {AccGet<float>("PitOpen"):0.000} hollow");
             yield return Shot("wxacc-hollows");
             if (pit.Count < 3) Skip("wx-acc F7: water collects in hollows", $"{pit.Count} hollow texels in view");
             else Check("wx-acc F7: water collects in hollows (their median over 1.5x the flat's)", mp > 1.5f * mf, $"{mp:0.000} against {mf:0.000} mm");
@@ -331,25 +420,41 @@ namespace GraphicsOverhaulSelfTest
             else Check("wx-acc F7: water runs off slopes (their median under the flat's)", ms < mf, $"{ms:0.000} on slopes, {mf:0.000} flat");
         }
 
-        // ---- F19 / F17's ground part: the jungle's edge ----
+        // ---- F19 / F17's ground part: the edge of a weather volume that differs from the scene's default ----
         private IEnumerator AccEdge(Func<Camera> Cam)
         {
-            var jungle = IslandSpots.First(s => s.Name == "jungle");
-            if (AccKind(jungle.Look) != "Rain") { Skip("wx-acc F19: the jungle's edge", $"rain doesn't lie in the jungle here ({AccKind(jungle.Look)})"); yield break; }
-            Vector3 edge = default, dir = default; bool found = false;
-            for (int a = 0; a < 16 && !found; a++)
+            var ws = UnitySingleton<WeatherSystem>.Instance;
+            var def = ws.GetDefaultRainingType();
+            Vector3 edge = default, dir = default; string inKind = null; string vol = null;
+            foreach (var t in UnityEngine.Object.FindObjectsOfType<WeatherTrigger>(false))
             {
-                var d = Quaternion.Euler(0f, a * 22.5f, 0f) * Vector3.forward;
-                for (float r = 10f; r <= 250f; r += 5f)
-                    if (AccKind(jungle.Look + d * r) == "Snow") { edge = jungle.Look + d * (r - 2.5f); dir = d; found = true; break; }
+                var k = t.GetWeatherRainingType();
+                if (k == def || k == WeatherRainingType.None) continue;
+                var c = G14Inside(t);
+                if (c == null || AccKind(c.Value) != k.ToString()) continue;
+                for (int a = 0; a < 16 && vol == null; a++)
+                {
+                    var d = Quaternion.Euler(0f, a * 22.5f, 0f) * Vector3.forward;
+                    for (float r = 10f; r <= 400f; r += 5f)
+                    {
+                        var p = c.Value + d * r;
+                        if (AccKind(p) == k.ToString()) continue;
+                        float g = Physics.Raycast(new Vector3(p.x, 400f, p.z), Vector3.down, out var gh, 800f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore) ? gh.point.y : float.NaN;
+                        if (AccKind(p) == def.ToString() && !float.IsNaN(g)) { edge = new Vector3(p.x - d.x * 2.5f, g, p.z - d.z * 2.5f); dir = d; inKind = k.ToString(); vol = t.name; }
+                        break;
+                    }
+                }
+                if (vol != null) break;
             }
-            if (!found) { Skip("wx-acc F19: the jungle's edge", "no snow within 250 m of the jungle spot"); yield break; }
+            if (vol == null) { Skip("wx-acc F19: the edge of a weather volume on the ground", $"no volume of another kind than the default ({def}) with an edge on ground within 400 m of its centre"); yield break; }
             yield return MoveTo(edge + Vector3.up * 2f);
             yield return Pin(edge + new Vector3(0f, 25f, 0f) - dir * 20f, edge);
+            yield return AccWaitTiles("F19");
             AccReset(0f, 0f, 0f);
-            yield return null;
+            yield return null; yield return null;
             yield return AccRain(240f);
-            var m = AccMap(edge, 96f);
+            var m = AccMap("F19", edge, 96f);
+            AccProbe(m, "the edge", edge);
             var prof = new List<(float T, float Snow, float Water)>();
             for (float t = -40f; t <= 40f; t += 1f)
             {
@@ -357,16 +462,20 @@ namespace GraphicsOverhaulSelfTest
                 var c = AccAt(m, p.x, p.z);
                 if (c.r >= 0f) prof.Add((t, c.g, c.r));
             }
-            if (prof.Count < 40) { Skip("wx-acc F19: the profile across the edge", $"{prof.Count} texels kept along 80 m"); yield break; }
+            if (prof.Count < 40) { Skip("wx-acc F19: the profile across the edge", $"{prof.Count} texels current along 80 m"); yield break; }
+            // Inside the volume is t < 0. The snow's 10% and 90% points, whichever side it lies.
             float top = prof.Max(x => x.Snow);
+            bool snowOut = inKind == "Rain";
+            var ordered = snowOut ? prof.OrderBy(x => x.T).ToList() : prof.OrderByDescending(x => x.T).ToList();
+            float t10 = ordered.Where(x => x.Snow >= 0.1f * top).Select(x => x.T).DefaultIfEmpty(float.NaN).First();
+            float t90 = ordered.Where(x => x.Snow >= 0.9f * top).Select(x => x.T).DefaultIfEmpty(float.NaN).First();
             float inside = prof.Where(x => x.T <= -25f).Select(x => x.Snow).DefaultIfEmpty(-1f).Max();
-            float t10 = prof.Where(x => x.Snow >= 0.1f * top).Select(x => x.T).DefaultIfEmpty(float.NaN).Min();
-            float t90 = prof.Where(x => x.Snow >= 0.9f * top).Select(x => x.T).DefaultIfEmpty(float.NaN).Min();
-            Info($"wx-acc F19 edge at {edge} heading {Mathf.Atan2(dir.x, dir.z) * Mathf.Rad2Deg:0}°: snow rises from 10% at {t10:0} m to 90% at {t90:0} m (deepest {top:0.0} mm); deepest 25 m or more into the jungle {inside:0.00} mm; " +
+            Info($"wx-acc F19 edge of '{vol}' ({inKind} inside, {def} outside) at {edge} heading {Mathf.Atan2(dir.x, dir.z) * Mathf.Rad2Deg:0}°: snow from 10% at {t10:0} m to 90% at {t90:0} m (deepest {top:0.0} mm); 25 m or more inside {inside:0.00} mm; " +
                  string.Join(" ", prof.Where(x => ((int)x.T) % 5 == 0).Select(x => $"{x.T:0}:{x.Snow:0.0}/{x.Water:0.00}")));
             yield return Shot("wxacc-edge");
-            Check("wx-acc F19: rain turns to snow over 15 m or more on the ground", !float.IsNaN(t10) && !float.IsNaN(t90) && t90 - t10 >= 15f, $"{t90 - t10:0} m");
-            Check("wx-acc F17: no snow builds deep in the jungle (2% of the deepest or less, the deepest over 2 mm)", top > 2f && inside >= 0f && inside <= 0.02f * top, $"{inside:0.00} of {top:0.0} mm");
+            Check("wx-acc F19: rain turns to snow over 15 m or more on the ground", top > 2f && !float.IsNaN(t10) && !float.IsNaN(t90) && Mathf.Abs(t90 - t10) >= 15f, $"{Mathf.Abs(t90 - t10):0} m, the deepest {top:0.0} mm");
+            if (inKind == "Rain")
+                Check("wx-acc F17: no snow builds deep in the rain zone (2% of the deepest or less, the deepest over 2 mm)", top > 2f && inside >= 0f && inside <= 0.02f * top, $"{inside:0.00} of {top:0.0} mm");
         }
 
         // A road (General, sealed) next to dirt or grass (porous), both flat and open, a few metres apart, near a point.
@@ -428,9 +537,9 @@ namespace GraphicsOverhaulSelfTest
         {
             (bool Ok, Vector3 Road, Vector3 Soil, string RoadLabel, string SoilLabel) patch = default;
             string where = null;
-            foreach (var s in IslandSpots.Where(x => AccKind(x.Look) == "Rain"))
+            foreach (var s in IslandSpots.Where(x => AccKind(x.Stand) == "Rain"))
             {
-                patch = AccFindPatch(s.Look);
+                patch = AccFindPatch(s.Stand);
                 if (patch.Ok) { where = s.Name; break; }
             }
             if (where == null) { Skip("wx-acc porosity: a road next to dirt or grass where rain lies", "none found within 45 m of the island spots where rain lies"); yield break; }
@@ -442,8 +551,9 @@ namespace GraphicsOverhaulSelfTest
             var eye = mid + Vector3.up * 7f + back * 9f;
             if (Physics.Linecast(eye, patch.Road + Vector3.up * 0.1f) || Physics.Linecast(eye, patch.Soil + Vector3.up * 0.1f)) eye = mid + Vector3.up * 7f - back * 9f;
             yield return Pin(eye, mid);
+            yield return AccWaitTiles("porosity");
             AccReset(1f, 2f, 0f);
-            yield return null;
+            yield return null; yield return null;
             yield return AccRain(60f);
             var cam = Cam();
             var W = wet.GetType();
@@ -455,7 +565,8 @@ namespace GraphicsOverhaulSelfTest
             yield return Wait(0.3f);
             Color[][] wetG = null; yield return AccReadGBuffer(cam, r => wetG = r);
             yield return Shot("wxacc-porosity-wet");
-            var m = AccMap(mid, 32f);
+            var m = AccMap("porosity", mid, 32f);
+            AccProbe(m, "the road", patch.Road); AccProbe(m, "the soil", patch.Soil);
             var cr = AccAt(m, patch.Road.x, patch.Road.z); var cs = AccAt(m, patch.Soil.x, patch.Soil.z);
             if (dry == null || wetG == null) { Check("wx-acc porosity: the G-buffer is read", false); yield break; }
             int w = cam.pixelWidth, h = cam.pixelHeight;
@@ -481,17 +592,18 @@ namespace GraphicsOverhaulSelfTest
         // ---- costs ----
         private IEnumerator AccCosts(Func<Camera> Cam)
         {
-            var upd = new List<double>(); var por = new List<double>(); int stepped = 0;
+            var upd = new List<double>(); var por = new List<double>(); var bod = new List<double>(); int stepped = 0;
             var p = _accF.GetType().GetProperty("Porosity").GetValue(_accF);
             for (int i = 0; i < 120; i++)
             {
                 AccStep(0.1);
                 yield return null;
                 upd.Add(AccGet<double>("LastUpdateMs"));
+                bod.Add(AccGet<double>("LastBodyMs"));
                 por.Add((double)p.GetType().GetProperty("LastMs").GetValue(p));
                 stepped = Math.Max(stepped, AccGet<int>("Stepped"));
             }
-            Info($"wx-acc costs: the update {upd.Average():0.000} ms mean, {upd.Max():0.000} worst on the main thread; the porosity {por.Average():0.000} mean, {por.Max():0.000} worst; " +
+            Info($"wx-acc costs: the update {upd.Average():0.000} ms mean, {upd.Max():0.000} worst on the main thread, of which the bodies {bod.Average():0.000} mean, {bod.Max():0.000} worst; the porosity {por.Average():0.000} mean, {por.Max():0.000} worst; " +
                  $"{stepped} slots stepped ({stepped * 4096} texels), {AccGet<int>("Parked")} parked bodies");
             GpuResult on = null, off = null;
             yield return GpuProfile("wx-acc on", r => on = r);
