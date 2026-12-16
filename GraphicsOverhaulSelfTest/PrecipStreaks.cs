@@ -22,6 +22,38 @@ namespace GraphicsOverhaulSelfTest
     {
         private void PSet(string field, object value) => _precip.GetType().GetField(field).SetValue(_precip, value);
         private object PGet(string field) => _precip.GetType().GetField(field).GetValue(_precip);
+        private static Camera Player0() => ModCameras.All.FirstOrDefault(c => c.LocalPlayerId == 0)?.Camera;
+
+        /// <summary>The drops' light on the (frozen) frame, through Precip's TestLight: the camera's drops and veil drawn white
+        /// onto black before the post stack, so each pixel is their coverage (1 - the product of (1 - alpha)), linear and free
+        /// of what's behind them. Rows from the bottom, as a screenshot's. A screenshot's change can't stand in for it: after
+        /// the post stack a unit of alpha moved red-minus-green by 21 to 41 of 255 depending on the scene (wxprecip-f2), and
+        /// a drop's change depends on what's behind it.</summary>
+        private IEnumerator LightGrab(Camera cam, Action<float[], int, int> done)
+        {
+            if (!cam) { done(null, 0, 0); yield break; }
+            int w = cam.pixelWidth, h = cam.pixelHeight;
+            var rt = new RenderTexture(w, h, 0, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
+            rt.Create();
+            Action undo = () => { PSet("TestLight", null); PSet("TestLightCam", null); };
+            _restore.Add(undo);
+            PSet("TestLight", rt); PSet("TestLightCam", cam);
+            yield return null; yield return null;
+            var prev = RenderTexture.active;
+            RenderTexture.active = rt;
+            var tex = new Texture2D(w, h, TextureFormat.RGBAHalf, false, true);
+            tex.ReadPixels(new Rect(0, 0, w, h), 0, 0, false);
+            RenderTexture.active = prev;
+            undo();
+            _restore.Remove(undo);
+            var raw = tex.GetRawTextureData<ushort>();
+            var v = new float[w * h];
+            for (int i = 0; i < v.Length && 4 * i < raw.Length; i++) v[i] = Mathf.HalfToFloat(raw[4 * i]);
+            UnityEngine.Object.Destroy(tex);
+            rt.Release();
+            UnityEngine.Object.Destroy(rt);
+            done(v, w, h);
+        }
 
         /// <summary>Moves the pinned camera along pose(seconds since the start) for at least `seconds`, then stops time on the
         /// frame the last pose is set, so the frozen frames keep the motion in the pose history.</summary>
@@ -44,31 +76,44 @@ namespace GraphicsOverhaulSelfTest
         private struct Streak { public Vector2 Mid, Dir; public float Length, Width; public int Pixels; }
 
         /// <summary>The streaks on the frozen frame, alone in a depth band (m), a share of the drops drawn (0 all). Solid: the
-        /// capsules' cores, each pixel counting once; shape: their profiles (the blur's), each pixel weighted by how much it
-        /// rose. Width: the short extent of a uniform bar with the same second moment across.</summary>
+        /// capsules' cores, each pixel counting once (magenta on a screenshot); shape: their profiles (the blur's) through the
+        /// light measure, each pixel weighted by its value and cut at ShapeCut, as DiscWidth models it. Width: the short
+        /// extent of a uniform bar with the same second moment across.</summary>
         private IEnumerator StreaksIn(Vector2 band, float keep, Action<List<Streak>> done, bool shape = false)
         {
             PSet("TestBand", band); PSet("TestKeep", keep); PSet(shape ? "TestShape" : "TestSolid", true);
-            PSet("HideSplashes", true); PSet("HideVeil", true); PSet("HideDrops", true);
-            yield return null; yield return null;
-            yield return G13Grab();
-            var a = _g13Grab.GetPixels32();
-            PSet("HideDrops", false);
-            yield return null; yield return null;
-            yield return G13Grab();
-            var b = _g13Grab.GetPixels32();
-            int w = _g13Grab.width, h = _g13Grab.height;
+            PSet("HideSplashes", true); PSet("HideVeil", true);
+            int w = 0, h = 0;
+            bool[] mask;
+            float[] rise;
+            if (shape)
+            {
+                float[] lv = null;
+                yield return LightGrab(Player0(), (x, ww, hh) => { lv = x; w = ww; h = hh; });
+                mask = new bool[w * h];
+                rise = new float[w * h];
+                for (int i = 0; lv != null && i < mask.Length; i++) { mask[i] = lv[i] > ShapeCut; rise[i] = lv[i]; }
+            }
+            else
+            {
+                PSet("HideDrops", true);
+                yield return null; yield return null;
+                yield return G13Grab();
+                var a = _g13Grab.GetPixels32();
+                PSet("HideDrops", false);
+                yield return null; yield return null;
+                yield return G13Grab();
+                var b = _g13Grab.GetPixels32();
+                w = _g13Grab.width; h = _g13Grab.height;
+                mask = new bool[w * h];
+                rise = new float[w * h];
+                for (int i = 0; i < mask.Length && i < a.Length && i < b.Length; i++)
+                    mask[i] = (b[i].r - b[i].g) - (a[i].r - a[i].g) > 80;   // magenta over anything grey
+                for (int i = 0; i < rise.Length; i++) rise[i] = 1f;
+            }
             PSet("TestBand", Vector2.zero); PSet("TestKeep", 0f); PSet("TestSolid", false); PSet("TestShape", false);
             PSet("HideSplashes", false); PSet("HideVeil", false);
 
-            var mask = new bool[w * h];
-            var rise = new float[w * h];
-            for (int i = 0; i < mask.Length && i < a.Length && i < b.Length; i++)
-            {
-                int up = (b[i].r - b[i].g) - (a[i].r - a[i].g);   // magenta over anything grey
-                mask[i] = up > (shape ? 6 : 80);
-                rise[i] = shape ? up : 1f;
-            }
             var outv = new List<Streak>();
             var stack = new Stack<int>();
             for (int i0 = 0; i0 < mask.Length; i0++)
@@ -106,6 +151,9 @@ namespace GraphicsOverhaulSelfTest
             }
             done(outv);
         }
+
+        /// <summary>The least profile value a shape streak's pixel counts at (the light measure's, so the model's own cut).</summary>
+        private const float ShapeCut = 6f / 255f;
 
         /// <summary>The width a still drop's disc shows (the short extent of a uniform bar with its second moment): the frag's
         /// profile, 1 out to r - s falling to 0 at r + s, round, what's under `cut` not seen.</summary>
@@ -145,8 +193,8 @@ namespace GraphicsOverhaulSelfTest
             undo();
             _restore.Remove(undo);
 
-            const float cut = 6f / 255f, zMid = 1.56f;   // drops per metre of depth grow as z^2: the band's median depth
-            float rows = _g13Grab.height / 1080f;
+            const float cut = ShapeCut, zMid = 1.56f;   // drops per metre of depth grow as z^2: the band's median depth
+            float rows = c.pixelHeight / 1080f;
             float coc = Mathf.Min(dmax * rows, apWas * rows * Mathf.Abs(1f / zMid - 1f / focus));
             float w0 = Median(sharp.Select(k => k.Width).ToList()), w1 = Median(soft.Select(k => k.Width).ToList());
             // The core's radius whose sharp disc is w0 wide (the width grows with it).
