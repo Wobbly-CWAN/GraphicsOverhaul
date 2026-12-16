@@ -142,6 +142,7 @@ namespace GraphicsOverhaulSelfTest
                 case "inside": yield return Guard("inside", Inside(), 600f); break;
                 case "sealed": yield return Guard("sealed", SealedTest(), 900f); break;
                 case "gi-ssgi": yield return Guard("gi-ssgi", GiSsgi(), 900f); break;
+                case "gi-cards": yield return Guard("gi-cards", GiCards(), 600f); break;
                 case "gi-2a": yield return Guard("gi-2a", GiSkyVis(), 900f); break;
                 case "field-cost": yield return Guard("field-cost", FieldCost(), 600f); break;
                 case "field-prof": yield return Guard("field-prof", FieldProf(), 600f); break;
