@@ -65,7 +65,7 @@ namespace GraphicsOverhaul
 
         private sealed class Cube
         {
-            public RenderTexture Rt; public int Res, Redraws, Items, Draws, Skinned; public Vector3 Pos; public bool Ready, Stale; public float DrawnAt;
+            public RenderTexture Rt; public int Res, Redraws, Items, Draws, Skinned, Terrains; public Vector3 Pos; public bool Ready, Stale; public float DrawnAt;
             public readonly List<Renderer> Hide = new List<Renderer>();     // left out: its fixture, shells, the bodies in motion
             public readonly List<Renderer> Shells = new List<Renderer>();   // of those, what encloses it
             public readonly HashSet<int> DrawnIds = new HashSet<int>();     // the renderers drawn (the self-test's)
@@ -98,6 +98,76 @@ namespace GraphicsOverhaul
             public bool FaceOpen;    // the face was cleared (its draws go on next frame)
         }
         private Job _job;
+
+        // The terrains round the job's light (not renderers: the index has none), each a grid on its heightmap's samples over the
+        // light's reach, at most TerrainCells a side, lowered TerrainDrop (Unity draws the terrain simplified, a little off its
+        // samples: the ground the light falls on stays in front of the grid). Lamp-leak run m: a yard below a house on a slope
+        // lit by its lights through the hill (the physics rays from the yard met the terrain first on 87 of 304, the cube saw
+        // through on 176).
+        public int TerrainCells = 128;
+        public float TerrainDrop = 0.25f;
+        private struct TerrainDraw { public Texture Height, Holes; public Vector4 Pos, Size, Grid; public int Mask; }
+        private readonly List<TerrainDraw> _terrainDraws = new List<TerrainDraw>();
+        private MaterialPropertyBlock _terrainMpb;
+        private static readonly int IdTerrainHeight = Shader.PropertyToID("_GOTerrainHeight"), IdTerrainHoles = Shader.PropertyToID("_GOTerrainHoles"),
+            IdTerrainPos = Shader.PropertyToID("_GOTerrainPos"), IdTerrainSize = Shader.PropertyToID("_GOTerrainSize"),
+            IdTerrainGrid = Shader.PropertyToID("_GOTerrainGrid"), IdTerrainDrop = Shader.PropertyToID("_GOTerrainDrop");
+        public int LastTerrains { get; private set; }
+
+        private void ListTerrains(Vector3 p, float r)
+        {
+            _terrainDraws.Clear();
+            foreach (var t in Terrain.activeTerrains)
+            {
+                if (!t || !t.isActiveAndEnabled) continue;
+                var td = t.terrainData;
+                var hm = td ? td.heightmapTexture : null;
+                if (!hm) continue;
+                var tp = t.GetPosition(); var sz = td.size;
+                float xa = Mathf.Max(tp.x, p.x - r), xb = Mathf.Min(tp.x + sz.x, p.x + r);
+                float za = Mathf.Max(tp.z, p.z - r), zb = Mathf.Min(tp.z + sz.z, p.z + r);
+                if (xa >= xb || za >= zb) continue;
+                int res = td.heightmapResolution;
+                float cell = sz.x / Mathf.Max(1, res - 1);
+                float span = Mathf.Max(xb - xa, zb - za);
+                if (span / cell > TerrainCells) cell *= Mathf.Ceil(span / cell / TerrainCells);
+                float x0 = tp.x + Mathf.Floor((xa - tp.x) / cell) * cell, z0 = tp.z + Mathf.Floor((za - tp.z) / cell) * cell;
+                int n = Mathf.Min(TerrainCells, Mathf.CeilToInt(Mathf.Max(xb - x0, zb - z0) / cell));
+                var lb = td.bounds;
+                var b = new Bounds();
+                b.SetMinMax(new Vector3(x0, tp.y + lb.min.y - TerrainDrop, z0), new Vector3(x0 + n * cell, tp.y + lb.max.y, z0 + n * cell));
+                int mask = FaceMask(b, p);
+                if (mask == 0) continue;
+                var holes = td.holesTexture;
+                _terrainDraws.Add(new TerrainDraw
+                {
+                    Height = hm, Holes = holes ? holes : Texture2D.whiteTexture, Mask = mask,
+                    Pos = new Vector4(tp.x, tp.y, tp.z, res), Size = new Vector4(sz.x, sz.y, sz.z, sz.y / (32766f / 65535f)),
+                    Grid = new Vector4(x0, z0, cell, n),
+                });
+            }
+        }
+
+        private int DrawTerrains(CommandBuffer cb, int face)
+        {
+            int draws = 0;
+            foreach (var d in _terrainDraws)
+            {
+                if ((d.Mask & (1 << face)) == 0 || !d.Height) continue;
+                _terrainMpb ??= new MaterialPropertyBlock();
+                _terrainMpb.Clear();
+                _terrainMpb.SetTexture(IdTerrainHeight, d.Height);
+                _terrainMpb.SetTexture(IdTerrainHoles, d.Holes ? d.Holes : Texture2D.whiteTexture);
+                _terrainMpb.SetVector(IdTerrainPos, d.Pos);
+                _terrainMpb.SetVector(IdTerrainSize, d.Size);
+                _terrainMpb.SetVector(IdTerrainGrid, d.Grid);
+                _terrainMpb.SetFloat(IdTerrainDrop, TerrainDrop);
+                int n = (int)d.Grid.w;
+                cb.DrawProcedural(Matrix4x4.identity, _cubeMat, 2, MeshTopology.Triangles, n * n * 6, 1, _terrainMpb);
+                draws++;
+            }
+            return draws;
+        }
         private readonly FieldIndex.Walk _walk = new FieldIndex.Walk();
         private struct Item { public Renderer R; public int Mask; public Prep P; }
         private sealed class Prep { public MeshFilter Mf; public Mesh Mesh; public int[] Kind, Sub; }   // per material: -1 none, 0 plain, k cut by _cubeCut[k]
@@ -251,6 +321,8 @@ namespace GraphicsOverhaul
                 foreach (var ln in new[] { "Player", "Ragdoll", "Character" }) { int n = LayerMask.NameToLayer(ln); if (n >= 0) _charMask |= 1 << n; }
             }
             _job.Bodies = Physics.OverlapSphereNonAlloc(pos, _job.Reach, _overlap, ~0, QueryTriggerInteraction.Ignore);
+            ListTerrains(pos, _job.Reach);
+            LastTerrains = _terrainDraws.Count;
             var index = Occ.Renderers;
             float cs = index.CellSize, r = _job.Reach;
             float x0 = Mathf.Floor((pos.x - r) / cs) * cs, z0 = Mathf.Floor((pos.z - r) / cs) * cs;
@@ -327,9 +399,15 @@ namespace GraphicsOverhaul
                     if (!j.FaceOpen || !target)
                     {
                         cb.SetRenderTarget(new RenderTargetIdentifier(_spare, 0, (CubemapFace)j.Face));
-                        if (!j.FaceOpen) { cb.ClearRenderTarget(false, true, Color.clear); j.FaceOpen = true; j.Item = 0; }   // 0: nothing there
                         cb.SetGlobalVector(IdCubeCenter, new Vector4(j.P.x, j.P.y, j.P.z, j.Reach));
                         cb.SetGlobalFloat(IdCubeFace, j.Face);
+                        if (!j.FaceOpen)
+                        {
+                            cb.ClearRenderTarget(false, true, Color.clear);   // 0: nothing there
+                            j.FaceOpen = true;
+                            j.Item = 0;
+                            draws += DrawTerrains(cb, j.Face);
+                        }
                         target = true;
                     }
                     int bit = 1 << j.Face;
@@ -499,6 +577,7 @@ namespace GraphicsOverhaul
             c.Rt = _spare;
             _spare = was;
             c.Pos = _job.P;
+            c.Terrains = _terrainDraws.Count;
             c.DrawnIds.Clear();
             c.Drawn.Clear();
             foreach (var it in _items)
@@ -564,7 +643,7 @@ namespace GraphicsOverhaul
             var tagList = new List<string>();
             foreach (var kv in tags) tagList.Add($"'{kv.Key}' {kv.Value}");
             return $"{casters} casters in its reach {reach:0.#} m; drawn {Time.unscaledTime - c.DrawnAt:0} s ago, {c.Redraws} redraws (last: {c.Why ?? "none"}), " +
-                   $"{c.Items} renderers in {c.Draws} draws, {c.Skinned} skinned left out; " +
+                   $"{c.Items} renderers in {c.Draws} draws, {c.Terrains} terrains, {c.Skinned} skinned left out; " +
                    $"bodies {c.Bodies.Count} ({string.Join(", ", held.GetRange(0, Mathf.Min(10, held.Count)))}); hidden {hid.Count} ({string.Join(", ", hid.GetRange(0, Mathf.Min(8, hid.Count)))}); " +
                    $"shells {shells.Count} ({string.Join("; ", shells)}); holding it but drawn {round.Count} ({string.Join("; ", round.Take(6))}); " +
                    $"materials by RenderType: {string.Join(", ", tagList)}; not drawn for their RenderType or queue: {tagMiss.Count} ({Top(tagMiss)}); " +

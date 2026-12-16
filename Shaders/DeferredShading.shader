@@ -253,7 +253,7 @@ float3 GOShadowNormal(float3 rayF, float2 uv, float lin01, float3 wpos)
 #endif
 
 // The static occlusion cubes (LampCubes.cs, LampCube.shader): a light the live shadows leave out carries, as its cookie, a
-// cube of the distances from it to the opaque scene, drawn once, stored as -1 / (1 + d) (below zero: no game cookie is; 0:
+// cube of the distances from it to the opaque scene and the terrain, stored as -1 / (1 + d) (below zero: no game cookie is; 0:
 // nothing there). x 1 they're read, y the bias (m), z the receiver's offset along its normal (cube texels), w the cubes' size.
 float4 _GOLampCube;
 #if defined (POINT_COOKIE)

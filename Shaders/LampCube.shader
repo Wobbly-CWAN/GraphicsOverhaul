@@ -2,7 +2,9 @@
 // drawn one face at a time from a command buffer, each surface's distance from the light written as -1 / (1 + d), from both
 // sides. Below zero, unlike any cookie, so the deferred shader (DeferredShading.shader) knows the cube for its own; the clear,
 // 0, is nothing there, and the nearest wins by a min blend (no depth buffer). Pass 0 draws a surface whole, pass 1 cuts it by
-// its own texture (the game's cutouts: _MainTex or _MainTexture, and _Cutoff, copied from its material).
+// its own texture (the game's cutouts: _MainTex or _MainTexture, and _Cutoff, copied from its material). Pass 2 draws a
+// terrain (not a renderer) round the light from its heightmap: a grid on the heightmap's own samples, lowered a little so the
+// ground lit by the light stays in front of it, its holes cut.
 // No camera draws these, so the face's projection is made here, as the cube map lays a face out (the same on D3D and OpenGL:
 // +X: s from -z, t from -y; -X: z, -y; +Y: x, z; -Y: x, -z; +Z: x, -y; -Z: -x, -y; t = 0 is the face's first row), with
 // the near plane at 5 cm and the far at the light's reach.
@@ -68,6 +70,32 @@ Shader "Hidden/GraphicsOverhaul/LampCube"
         clip(min(tex2D(_MainTex, i.uv.xy).a, tex2D(_MainTexture, i.uv.zw).a) - _Cutoff);
         return float4(-1.0 / (1.0 + distance(i.w, _GOCubeCenter.xyz)), 0, 0, 1);
     }
+
+    sampler2D _GOTerrainHeight, _GOTerrainHoles;
+    float4 _GOTerrainPos;    // xyz the terrain's corner, w the heightmap's resolution
+    float4 _GOTerrainSize;   // xyz its size (m), w the height scale (size.y / the heightmap's 0.5 full scale)
+    float4 _GOTerrainGrid;   // xy the grid's low corner (x, z), z its cell (m), w its cells a side
+    float _GOTerrainDrop;    // how far the grid is lowered (m)
+    v2f vertTerrain(uint id : SV_VertexID)
+    {
+        static const uint2 corner[6] = { uint2(0, 0), uint2(1, 0), uint2(1, 1), uint2(0, 0), uint2(1, 1), uint2(0, 1) };
+        uint n = (uint)(_GOTerrainGrid.w + 0.5), q = id / 6;
+        float2 xz = _GOTerrainGrid.xy + (float2(q % n, q / n) + corner[id % 6]) * _GOTerrainGrid.z;
+        float2 uv = saturate((xz - _GOTerrainPos.xz) / _GOTerrainSize.xz);   // off the terrain: onto its edge, no area
+        float res = _GOTerrainPos.w;
+        float h = UnpackHeightmap(tex2Dlod(_GOTerrainHeight, float4((uv * (res - 1) + 0.5) / res, 0, 0)));
+        v2f o;
+        o.w = float3(_GOTerrainPos.x + uv.x * _GOTerrainSize.x, _GOTerrainPos.y + h * _GOTerrainSize.w - _GOTerrainDrop,
+                     _GOTerrainPos.z + uv.y * _GOTerrainSize.z);
+        o.pos = GOCubeClip(o.w);
+        return o;
+    }
+    float4 fragTerrain(v2f i) : SV_Target
+    {
+        float2 uv = (i.w.xz - _GOTerrainPos.xz) / _GOTerrainSize.xz;
+        clip(tex2Dlod(_GOTerrainHoles, float4(uv, 0, 0)).r - 0.5);
+        return float4(-1.0 / (1.0 + distance(i.w, _GOCubeCenter.xyz)), 0, 0, 1);
+    }
     ENDCG
     SubShader
     {
@@ -80,6 +108,12 @@ Shader "Hidden/GraphicsOverhaul/LampCube"
             CGPROGRAM
             #pragma vertex vertCut
             #pragma fragment fragCut
+            ENDCG }
+        Pass { ZWrite Off ZTest Always Cull Off BlendOp Min Blend One One
+            CGPROGRAM
+            #pragma vertex vertTerrain
+            #pragma fragment fragTerrain
+            #pragma target 4.5
             ENDCG }
     }
 }
