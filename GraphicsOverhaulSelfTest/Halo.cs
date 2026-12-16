@@ -341,10 +341,11 @@ namespace GraphicsOverhaulSelfTest
                     if (hit.rigidbody && !hit.rigidbody.isKinematic) continue;   // a ragdoll's or a prop's: may be posed off its drawing
                     hits.Add((x, y, Vector3.Dot(hit.point - st.Pos, st.Fwd), hit.normal.y > 0.95f, hit.point.y));
                 }
-            // The floor's height: the commonest up-facing hit (5 cm bins) within 1 m of the rig's; the rig's floor is the highest
-            // under a roof near its stand, which can be a rug or a step (halo-c: 59.24 against no hits within 15 cm).
+            // The floor's height: the commonest up-facing hit (5 cm bins) from 2 m under the rig's to 0.5 m over it. The rig's floor
+            // is the highest under a roof near its stand, which can be a step or the desk's own top (halo-c: 59.24 with no hits
+            // within 15 cm; halo-d, within 1 m: 58.71, the desk's top, with the hall's floor about 57.7).
             float rigFloor = floorRay;
-            var bins = hits.Where(r => r.Up && Mathf.Abs(r.Py - rigFloor) < 1f).GroupBy(r => Mathf.RoundToInt(r.Py * 20f)).OrderByDescending(g => g.Count()).FirstOrDefault();
+            var bins = hits.Where(r => r.Up && r.Py > rigFloor - 2f && r.Py < rigFloor + 0.5f).GroupBy(r => Mathf.RoundToInt(r.Py * 20f)).OrderByDescending(g => g.Count()).FirstOrDefault();
             if (bins != null) floorRay = bins.Average(r => r.Py);
             var rays = hits.Select(r => (r.X, r.Y, r.Zr, Floor: r.Up && Mathf.Abs(r.Py - floorRay) < 0.15f)).ToList();
             int nFloor = rays.Count(r => r.Floor);
