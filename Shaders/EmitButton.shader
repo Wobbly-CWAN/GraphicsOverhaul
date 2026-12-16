@@ -14,10 +14,10 @@ Shader "Hidden/GraphicsOverhaul/EmitButton"
         _Glossiness ("Smoothness", Range(0, 1)) = 0
         _Metallic ("Metallic", Range(0, 1)) = 0
         [HDR] _EmissionColor ("Emission", Color) = (0, 0, 0, 1)
-        _GOCoreRadius ("Core radius (object space)", Float) = 0.03
+        _GOCoreRadius ("Core radius (object space)", Float) = 0.016
         _GOFaceZ ("The front face starts below this z (object space)", Float) = -0.16
-        _GOBody ("The lens's share of the core's light", Float) = 0.015
-        _GOHot ("The core's white share", Float) = 0
+        _GOBody ("The lens's share of the core's light", Float) = 0.0003
+        _GOHot ("The core's white share", Float) = 0.1
     }
     SubShader
     {

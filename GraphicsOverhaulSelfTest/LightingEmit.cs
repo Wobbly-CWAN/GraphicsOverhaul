@@ -53,7 +53,7 @@ namespace GraphicsOverhaulSelfTest
             return d;
         }
 
-        private sealed class EmitClassResult { public string Class; public int Px; public float X, Want, Cd, Ring, Halo, Delta; }
+        private sealed class EmitClassResult { public string Class; public int Px; public float X, Want, Cd, Ring, Halo, Delta, Peak, Median; }
 
         /// <summary>Mutes each class in turn and measures its pixels' light, and the halo and light round them.</summary>
         private IEnumerator EmitClasses(string view, EmitFrame on, IEnumerable<string> classes, List<EmitClassResult> got)
@@ -86,7 +86,7 @@ namespace GraphicsOverhaulSelfTest
                 var ring = EmitRing(on, m, 3, 12, all);
                 var r = new EmitClassResult
                 {
-                    Class = kv.Key, Px = m.Count, X = Pct(xs, 0.98f), Want = Mathf.PI * cd / 6400f * on.Kx,
+                    Class = kv.Key, Px = m.Count, X = Pct(xs, 0.98f), Peak = xs.Max(), Median = Pct(xs, 0.5f), Want = Mathf.PI * cd / 6400f * on.Kx,
                     Ring = ring.Count > 0 ? ring.Average(i => on.Lum(i)) : float.NaN,
                     Halo = ring.Count > 0 ? ring.Average(i => on.HaloLum(i)) : float.NaN,
                     Delta = ring.Count > 0 ? ring.Average(i => EmitDelta(on, i, EmEnc)) : float.NaN,
@@ -410,7 +410,15 @@ namespace GraphicsOverhaulSelfTest
                         var btn = rb.FirstOrDefault(r => r.Class == "buttonlens") ?? rb.FirstOrDefault(r => r.Class == "button");
                         Check("light-emit: button-night shows the button class (the garage and machine buttons)", btn != null, btn == null ? "not found by muting" : $"{btn.Px} px");
                         if (btn != null)
-                            Check($"light-emit: button-night, the lens ({btn?.Class}) shows its class's light, a lit button and not a lamp (p98 within a factor of 2.5)", btn.X > btn.Want / 2.5f && btn.X < btn.Want * 2.5f, $"x {btn.X:G4}, want {btn.Want:G4}");
+                        {
+                            // The lens (owner, tuned live 2026-12-16): the core at the class's light, the rest of the lens a deep, dark
+                            // colour; the core is a small part of it, so its brightest pixel is the class, not the p98.
+                            float want = btn.Want;
+                            Check($"light-emit: button-night, the lens's core ({btn.Class}) shows its class's light, a lit button and not a lamp (its brightest within a factor of 2.5)",
+                                  btn.Peak > want / 2.5f && btn.Peak < want * 2.5f, $"x {btn.Peak:G4}, want {want:G4}");
+                            if (btn.Class == "buttonlens")
+                                Check("light-emit: button-night, the rest of the lens is deep and dark (its median under 1/200 of the core)", btn.Median < btn.Peak / 200f, $"median x {btn.Median:G4}, core {btn.Peak:G4}");
+                        }
                     }
                     Time.timeScale = ts0;
                 }
