@@ -124,7 +124,10 @@ namespace GraphicsOverhaul
         // Depth of field on the drops, as a lens focused on the player (the owner's snow reference: near flakes are soft discs):
         // the focus (m), the blur circle's diameter (pixels at 1 m, at 1080 rows), the least alpha share a blurred drop keeps,
         // the largest blur (pixels at 1080 rows).
-        public float DofFocus = 6f, DofAperture = 12f, DofKeep = 0.15f, DofMax = 60f;
+        // 12 px was a 35 mm f/2.8's aperture at the game's 60 degrees: a flake 2 m off blurred 5 px at 1440 rows, too little to
+        // see (the owner's blizzard shot: near flakes sharp as confetti). 40 is about an 85 mm f/1.8's (43 mm across): at 1440
+        // rows a flake 1 m off is a 45 px soft disc, 2 m 18 px, 3 m 9 px, sharp from about 4 to 12 m.
+        public float DofFocus = 6f, DofAperture = 40f, DofKeep = 0.15f, DofMax = 90f;
         // Snowflakes (the owner: "a bit of randomness instead of perfect rectangles or squares"): the size spread (a factor of
         // 2^spread either way), the share of clumps and how much bigger, the outline's irregularity.
         public float FlakeSpread = 0.8f, FlakeClumps = 0.06f, FlakeClumpSize = 2.5f, FlakeIrregular = 1f;

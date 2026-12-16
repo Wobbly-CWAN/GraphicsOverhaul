@@ -23,6 +23,28 @@ namespace GraphicsOverhaulSelfTest
 {
     public partial class SelfTest
     {
+        /// <summary>How sharp the drops' edges are: the frame minus the bare frame (luminance), over the pixels that changed by
+        /// more than 2/255, the mean |Laplacian| over the mean |change|. Lower is softer.</summary>
+        private static (float Sharp, int Pixels) DropSharpness(Texture2D bare, Texture2D frame)
+        {
+            int w = bare.width, h = bare.height;
+            var a = bare.GetPixels32(); var b = frame.GetPixels32();
+            var d = new float[w * h];
+            for (int i = 0; i < d.Length; i++)
+                d[i] = ((b[i].r - a[i].r) * 0.2126f + (b[i].g - a[i].g) * 0.7152f + (b[i].b - a[i].b) * 0.0722f) / 255f;
+            double lap = 0, mag = 0; int n = 0;
+            for (int y = 1; y < h - 1; y++)
+                for (int x = 1; x < w - 1; x++)
+                {
+                    int i = y * w + x;
+                    if (Mathf.Abs(d[i]) <= 2f / 255f) continue;
+                    lap += Mathf.Abs(4f * d[i] - d[i - 1] - d[i + 1] - d[i - w] - d[i + w]);
+                    mag += Mathf.Abs(d[i]);
+                    n++;
+                }
+            return (n > 0 && mag > 0 ? (float)(lap / mag) : float.NaN, n);
+        }
+
         private object _precip;
 
         private (string Kind, float Amount, float Storm, float Wind, int Drops, float FogEnd) PrecipState(Camera cam)
@@ -394,6 +416,23 @@ namespace GraphicsOverhaulSelfTest
                 Check("wx-precip: rain storm: the fog is the air's (no whiteout in rain)", airFog > 0f && Mathf.Abs(s2.FogEnd - airFog) < 1f, $"{s2.FogEnd:0} against the air's {airFog:0} (the game's {RenderSettings.fogEndDistance:0})");
             }
             yield return Shot("wxp-storm-noon-medium");
+            // Depth of field on the drops (the owner's blizzard shot: near flakes sharp as confetti). The drops alone (the frame
+            // against one with them hidden), their edges' sharpness (the mean |Laplacian| over the drops' pixels over their mean
+            // change) with the blur off, then on: on is softer.
+            {
+                var PT = _precip.GetType(); var dofF = PT.GetField("DofAperture"); var hideD = PT.GetField("HideDrops");
+                float apWas = (float)dofF.GetValue(_precip);
+                Texture2D bare = null, sharp = null, soft = null;
+                hideD.SetValue(_precip, true); yield return Wait(0.3f); yield return Capture(t => bare = t);
+                hideD.SetValue(_precip, false); dofF.SetValue(_precip, 0f); yield return Wait(0.3f); yield return Capture(t => sharp = t);
+                dofF.SetValue(_precip, apWas); yield return Wait(0.3f); yield return Capture(t => soft = t);
+                var off = DropSharpness(bare, sharp);
+                var on = DropSharpness(bare, soft);
+                UnityEngine.Object.Destroy(bare); UnityEngine.Object.Destroy(sharp); UnityEngine.Object.Destroy(soft);
+                Info($"wx-precip storm: the drops' edge sharpness {off.Sharp:0.000} without depth of field ({off.Pixels} drop pixels), {on.Sharp:0.000} with it ({on.Pixels}); aperture {apWas} px at 1 m");
+                Check("wx-precip: storm: depth of field softens the drops (edge sharpness down 20% or more)", off.Pixels > 1000 && on.Pixels > 1000 && on.Sharp < 0.8f * off.Sharp,
+                    $"{off.Sharp:0.000} to {on.Sharp:0.000}");
+            }
             // The height map and the splashes; outside in the storm, hiding the drops changes the frame (the indoor check's control).
             var mc = MapAgainstColliders(Cam());
             Info($"wx-precip the height map against the colliders: {mc.Close} of {mc.Count} within 0.75 m; worst {mc.Worst}");
