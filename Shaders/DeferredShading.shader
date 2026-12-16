@@ -107,10 +107,10 @@ float4 _GOLampShadow;         // LampShadows.cs: x 1 the mod reads its shadowed 
 float4 _GOLampSoft;           // LampShadows.cs: x the emitter's radius (m), y the filter's least width (cube texels), z taps (0: hard
                               // edges, GOCubeShadowExact); w the self-test reference's base near plane: it adds the mod's cube size
                               // x 1e-5 m to each light's, so its finer cube filters over the mod's texel
-float4 _GOLampRef;            // the self-test's (lamp-leak): x 1 the exact cube test for shadowed point lights (2 Unity's own read, 0 the
-                              // mod's choice), y its constant bias
-                              // (m), z its normal offset (texels) (x 3: the soft read with the mod's emitter and taps, at _GOLampSoft.w's least width); w the probe for shadowed point lights (others write 0): 1 Unity's
-                              // projection terms, 2 its bias terms, 3 the cube's size and the fade (decoded in LampLeak.cs)
+float4 _GOLampRef;            // the self-test's (lamp-leak): x 1 the exact cube test for shadowed point lights, 3 the soft read with
+                              // the mod's emitter and taps at _GOLampSoft.w's least width, 2 Unity's own read, 0 the mod's choice;
+                              // y its constant bias (m), z its normal offset (texels); w the probe for shadowed point lights (others
+                              // write 0): 1 Unity's projection terms, 2 its bias terms, 3 the cube's size and the fade (LampLeak.cs)
 
 #if (defined (POINT) || defined (POINT_COOKIE)) && defined (SHADOWS_CUBE) && defined (SHADOWS_CUBE_IN_DEPTH_TEX)
 // A shadowed point light's cube read exactly (lamp-leak's reference): the receiver moved off its surface by a share of a

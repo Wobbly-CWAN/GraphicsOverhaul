@@ -1562,8 +1562,8 @@ namespace GraphicsOverhaulSelfTest
             var modShadowed = new HashSet<Light>(lights.Where(l => _lw.TryGetValue(l.GetInstanceID(), out var r) && r.Sh != LightShadows.None && r.Str > 0.5f));
             Info($"lamp-leak {v.Name} at {ship}: leak {diff}; {v.Lit} px lit by the indoor lights; the mod shadows {modShadowed.Count} of them ({string.Join(", ", modShadowed.Select(l => l.name))}), " +
                  $"{LkGet("LastCount")} lights in all");
-            // The static cubes alone (no live shadows), under each way of reading a direction's texel (LampCubes.cs CubeMap),
-            // against the same reference: the right reading leaves the least difference both ways.
+            // The nearest cubes read back against the physics rays, under each of a face's 8 orientations: the one the cube was
+            // drawn in agrees most (LkCubeOrient).
             if (v.Name == "village-close" || v.Name == "city")
                 foreach (var l in lights.Where(x => x && LkIsCube(x)).OrderBy(x => (x.transform.position - v.Eye).sqrMagnitude).Take(3).ToList())
                 {

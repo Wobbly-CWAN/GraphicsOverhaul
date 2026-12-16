@@ -248,7 +248,13 @@ namespace GraphicsOverhaul
                 _addedTmp.Clear();
             }
 
-            if (_job.L != null && !JobStillGood()) _job = default;
+            if (_job.L != null && !JobStillGood())
+            {
+                // Dropped half drawn (its light went off, as the game's chunks turn lights off, or moved): the cube keeps its old
+                // picture, but its lists were begun again, so it's drawn again whole when its light is back.
+                if (_job.C != null && _job.C.Ready) { _job.C.Stale = true; _job.C.Why = "its drawing was stopped"; }
+                _job = default;
+            }
             if (_job.L != null || StartNext(res)) Work(index);
             CheckStale();   // with what's left of the budget
             Account();
@@ -469,7 +475,6 @@ namespace GraphicsOverhaul
             c.Items = _items.Count;
         }
 
-        /// <summary>The bounds hold the light (within 5 cm) and every side of them is within reach of it.</summary>
         /// <summary>As lamp-leak's reference (LampLeak.cs LkRefPrep): a mesh under 2 m within 0.3 m of the light is its fixture.</summary>
         public static bool Fixture(Bounds b, Vector3 p) => b.SqrDistance(p) < 0.09f && Mathf.Max(b.size.x, Mathf.Max(b.size.y, b.size.z)) < 2f;
 

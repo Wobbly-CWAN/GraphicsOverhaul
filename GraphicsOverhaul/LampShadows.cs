@@ -330,7 +330,7 @@ namespace GraphicsOverhaul
 
         public void Update()
         {
-            if (_fades.Count > 0) foreach (var c in _fades.Keys.ToList()) if (!c) { _fades.Remove(c); _stepped.Remove(c); }
+            if (_fades.Count > 0) foreach (var c in _fades.Keys.ToList()) if (!c) { _fades.Remove(c); _stepped.Remove(c); _nearCasters.Remove(c); }
             UpdateCubes();
         }
 
