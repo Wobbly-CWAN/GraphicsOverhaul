@@ -123,7 +123,7 @@ namespace GraphicsOverhaulSelfTest
             switch (cmd)
             {
                 case "help":
-                    answer("ok spots | goto <spot> | stand x y z | pin ex ey ez lx ly lz | unpin | where | time <deg> | weather clear|light fog|heavy fog|light|storm | " +
+                    answer("ok spots | goto <spot> | stand x y z | pin ex ey ez lx ly lz | unpin | where | time <deg> | sun | weather clear|light fog|heavy fog|light|storm | " +
                            "clouds clear|auto | freeze on|off | cfg <section> <key> [value] | get <_field.member> | set <_field.member> <value> | dump <_field> | " +
                            "mat <name part> <prop> [value] | shadermat <shader part> <prop> <value> | global <prop> <value> | find <name part> [x y z] | shot <name> | wait <s> | frames <n> | quit");
                     yield break;
@@ -161,6 +161,15 @@ namespace GraphicsOverhaulSelfTest
                     var cam = ModCameras.All.FirstOrDefault(c => c.LocalPlayerId == 0)?.Camera;
                     answer(cam ? $"ok camera {S(cam.transform.position)} forward {S(cam.transform.forward)}, time {S(ModTime.TimeOfDay)}, day {ModTime.IsDay}, {cam.pixelWidth}x{cam.pixelHeight}"
                                : "error no camera");
+                    yield break;
+                }
+                case "sun":
+                {
+                    // The sun's direction of travel (from the sun toward the ground) and its height, to aim a view at a sunlit patch.
+                    var sun = RenderSettings.sun;
+                    if (!sun) { answer("error no sun light"); yield break; }
+                    var f = sun.transform.forward;
+                    answer($"ok sun travels {S(f)}, elevation {S(Mathf.Asin(-f.y) * Mathf.Rad2Deg)} deg, intensity {S(sun.intensity)}, shadows {sun.shadows}, time {S(ModTime.TimeOfDay)}");
                     yield break;
                 }
                 case "time":
