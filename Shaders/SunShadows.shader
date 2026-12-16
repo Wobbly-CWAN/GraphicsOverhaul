@@ -84,12 +84,11 @@ float4 _GOSunTaps;   // x search taps (each a gather of 4), y filter taps; z the
 float4 _GOSunBias;   // x the receiver's offset along its normal (texels, at a grazing light); y a constant bias (m);
                      // z the receiver plane's steepest slope; w debug: 1 no contact, 2 contact only, 3 the cascade / 4,
                      // 4 the blocker's distance / 50 m, 5 the filter's radius / 32 texels, 6 Unity's read, 7 the
-                     // projection's v against the pixel's (0.5: the same), 8 the atlas's size / 8192, 9 v, 10 u,
-                     // 11 the share of a wide penumbra read from the next cascade / 2 + 0.5 where it holds the point
+                     // projection's v against the pixel's (0.5: the same), 8 the atlas's size / 8192, 9 v, 10 u
 float4 _GOContact;   // x the march's length (m), y its steps (0: off), z the thickness assumed behind a surface (m),
                      // w where it fades out (m from the camera)
-float4 _GOSunFilter; // x 1: a wide penumbra read from the next cascade; y the filter's most taps as a multiple of the
-                     // level's (more as the penumbra widens, so they stay about 2 texels apart; 1: fixed)
+float4 _GOSunFilter; // y the filter's most taps as a multiple of the level's (more as the penumbra widens, so they stay
+                     // about 2 texels apart; 1: fixed)
 
 #if defined(UNITY_REVERSED_Z)
 #define GO_TOWARD 1.0     // depth grows toward the light
@@ -267,14 +266,10 @@ float GOFilter(GOReceiver R, float radUV)
 }
 
 // One cascade's soft read. n: the receiver's normal; nl: n . (toward the light).
-struct GOShadowOut2 { float up; float inNext; };
-static GOShadowOut2 goLast;   // the debug view's: the share read from the next cascade, and whether it holds the point
-
 GOShadowOut GOCascadeShadow(int c, float3 wpos, float3 n, float nl)
 {
     GOShadowOut o;
     o.blocker = 0; o.radius = 0;
-    goLast.up = 0; goLast.inNext = 0;
     GOReceiver R = GOReceiverIn(c, wpos, n, nl);
     float3 sc = R.sc;
     float2 g = R.g;
@@ -305,30 +300,12 @@ GOShadowOut GOCascadeShadow(int c, float3 wpos, float3 n, float nl)
     o.blocker = blkSum / blkN / zPerM;
     if (blkN > total - 0.5) { o.s = 0; return o; }
 
-    // The filter, as wide as the penumbra. Its taps lie about 2 texels apart at most: farther apart, a texel's steps show
-    // through as a ripple along the edge (no TAA here to smooth a rotated pattern). So a penumbra too wide for the taps
-    // is read from the next cascade, whose texels are coarser, where it holds that point (blended over half as wide again).
-    float radM = clamp(o.blocker * tanH, minUV / uvPerM, searchUV / uvPerM);
-    float radUV = radM * uvPerM;
+    // The filter, as wide as the penumbra, over this cascade. Not the next, coarser one for a wide penumbra: what shows a
+    // texel's steps is a step against the filter's width, so the finest map steps least (the laptop's sun-shadows runs:
+    // a 10-degree sun's edge rippled 3.7% read from the next cascade, 0.6% from its own with taps to match).
+    float radUV = clamp(o.blocker * tanH * uvPerM, minUV, searchUV);
     o.radius = radUV / texel;
-    float most = 1.1 * sqrt(_GOSunTaps.y);   // texels: 2 sqrt(taps / pi)
-    float up = saturate((o.radius - most) / (0.5 * most));
-    goLast.up = up;
-    o.s = up < 1 ? GOFilter(R, radUV) : 1;
-#if defined(SHADOWS_SPLIT_SPHERES) && !defined(SHADOWS_SINGLE_CASCADE)
-    int cn = c + 1;
-    float3 dn = wpos - unity_ShadowSplitSpheres[min(cn, 3)].xyz;
-    goLast.inNext = cn < (int)_GOSunTaps.w && dot(dn, dn) < unity_ShadowSplitSqRadii[min(cn, 3)] ? 1 : 0;
-    if (_GOSunFilter.x > 0.5 && up > 0 && cn < (int)_GOSunTaps.w && dot(dn, dn) < unity_ShadowSplitSqRadii[min(cn, 3)])
-    {
-        GOReceiver Rn = GOReceiverIn(cn, wpos, n, nl);
-        float sn = GOFilter(Rn, max(radM * Rn.uvPerM, minUV));
-        o.s = up < 1 ? lerp(o.s, sn, up) : sn;
-    }
-    else if (up >= 1) o.s = GOFilter(R, radUV);
-#else
-    if (up >= 1) o.s = GOFilter(R, radUV);
-#endif
+    o.s = GOFilter(R, radUV);
     return o;
 }
 
@@ -420,7 +397,6 @@ fixed4 frag_go(v2f i) : SV_Target
     }
     if (dbg == 4) return r.blocker / 50.0;
     if (dbg == 5) return r.radius / 32.0;
-    if (dbg == 11) return goLast.up * 0.5 + goLast.inNext * 0.5;
     float contact = nl > 0.02 ? GOContactShadow(i.uv.xy, vpos, wpos.xyz, n, L) : 0;
     if (dbg == 2) return 1 - contact;
     if (dbg == 7)

@@ -81,7 +81,7 @@ namespace GraphicsOverhaulSelfTest
                 _ssProbeBuf?.Release();
                 if (_ssMaskRt) { _ssMaskRt.Release(); UnityEngine.Object.Destroy(_ssMaskRt); }
                 SsHold(false);
-                SsSet("Promote", true); SsSet("TapsMost", 2.5f);
+                SsSet("TapsMost", 2.5f);
                 foreach (var o in _ssMade) if (o) UnityEngine.Object.Destroy(o);
                 SsSet("Debug", 0); SsSet("UnityRead", false);
                 _ssQ.SetSerializedValue(qWas); _ssC.SetSerializedValue(cWas);
@@ -155,6 +155,9 @@ namespace GraphicsOverhaulSelfTest
 
             // Orientation: the copy's rows, the projection the contact march uses, the atlas's size.
             yield return SsPose(_ssO - _ssHS * 10f + Vector3.up * 6f, _ssO);
+            yield return SsReadProbe("armed, before a level change");
+            yield return SsLevel("Off"); yield return Frames(5); yield return SsLevel("Medium"); yield return Frames(5);
+            yield return SsReadProbe("after Off and back to Medium");
             SsSet("Debug", 9);
             var v = new float[0];
             yield return SsMask(m => v = m);
@@ -510,19 +513,19 @@ namespace GraphicsOverhaulSelfTest
             var shader0 = GraphicsSettings.GetCustomShader(BuiltinShaderType.ScreenSpaceShadows);
             // Each state held 4 real seconds first: the auto exposure adapts to the frame on the real clock.
             Texture2D a = null, m = null, b = null, c = null;
-            float[] ma = null, mm = null, mb = null;
+            float[] ma = null, mm = null, mb = null, mc = null;
             yield return SsLevel("Off"); yield return Wait(4f);
             SsHold(true);   // from Off's own exposure, for every state below
             yield return Frames(3); yield return SsMask(x => ma = x); yield return Capture(t => a = t);
+            // The frame's own drift over about as long as the round trip to Medium and back takes.
+            yield return Wait(9f); yield return SsMask(x => mc = x); yield return Capture(t => c = t);
             var modeOff = GraphicsSettings.GetShaderMode(BuiltinShaderType.ScreenSpaceShadows);
             var resOff = _ssLight.shadowResolution;
             yield return SsLevel("Medium"); yield return Wait(4f); yield return SsMask(x => mm = x); yield return Capture(t => m = t);
             var modeOn = GraphicsSettings.GetShaderMode(BuiltinShaderType.ScreenSpaceShadows);
             var shaderOn = GraphicsSettings.GetCustomShader(BuiltinShaderType.ScreenSpaceShadows);
             var resOn = _ssLight.shadowResolution;
-            float[] mc = null;
             yield return SsLevel("Off"); yield return Wait(4f); yield return SsMask(x => mb = x); yield return Capture(t => b = t);
-            yield return Wait(2f); yield return SsMask(x => mc = x); yield return Capture(t => c = t);
             var modeOff2 = GraphicsSettings.GetShaderMode(BuiltinShaderType.ScreenSpaceShadows);
             var resOff2 = _ssLight.shadowResolution;
             float Diff(Texture2D x, Texture2D y)
@@ -533,10 +536,11 @@ namespace GraphicsOverhaulSelfTest
             }
             // The share of the mask's pixels that differ by over 0.02.
             float MaskDiff(float[] x, float[] y) { int k = 0; for (int i = 0; i < x.Length; i++) if (Mathf.Abs(x[i] - y[i]) > 0.02f) k++; return (float)k / x.Length; }
-            float ab = Diff(a, b), bc = Diff(b, c), am = Diff(a, m), mab = MaskDiff(ma, mb), mbc = MaskDiff(mb, mc), mam = ma.Zip(mm, (x, y) => Mathf.Abs(x - y)).Average();
+            // After: Off after Medium against Off 9 s after the first (c); noise: the first against c.
+            float ab = Diff(c, b), bc = Diff(a, c), am = Diff(c, m), mab = MaskDiff(mc, mb), mbc = MaskDiff(ma, mc), mam = mc.Zip(mm, (x, y) => Mathf.Abs(x - y)).Average();
             Info($"sun identity: slot Off {modeOff}, on {modeOn} '{shaderOn?.name}', Off again {modeOff2} (at the run's start {mode0} '{shader0?.name}'); " +
-                 $"the sun's resolution Off {resOff}, on {resOn}, Off again {resOff2}; the mask's pixels differing by over 0.02, Off against Off after Medium {mab:P3}, Off against itself 2 s on {mbc:P3}; the mask Off against Medium: mean {mam:0.0000}; " +
-                 $"the frame's mean difference Off against Off after Medium {ab:0.00000}, Off against itself 2 s on {bc:0.00000}, Off against Medium {am:0.00000}");
+                 $"the sun's resolution Off {resOff}, on {resOn}, Off again {resOff2}; the mask's pixels differing by over 0.02, Off against Off after Medium {mab:P3}, Off against itself 9 s on {mbc:P3}; the mask Off against Medium: mean {mam:0.0000}; " +
+                 $"the frame's mean difference Off against Off after Medium {ab:0.00000}, Off against itself 9 s on {bc:0.00000}, Off against Medium {am:0.00000}");
             Check("sun identity: Off gives the slot back to the game's own shader", modeOff != BuiltinShaderMode.UseCustom && modeOff2 != BuiltinShaderMode.UseCustom && modeOn == BuiltinShaderMode.UseCustom
                   && shaderOn && shaderOn.name == "Hidden/GraphicsOverhaul/SunShadows", $"{modeOff}, {modeOn} '{shaderOn?.name}', {modeOff2}");
             Check("sun identity: Off puts the sun's map resolution back", resOff == resOff2, $"{resOff}, on {resOn}, {resOff2}");
@@ -612,26 +616,14 @@ namespace GraphicsOverhaulSelfTest
                     }
                     if (k == 0 && pose == "near")
                     {
-                        // The filter's parts at the most grazing edge, Medium: without reading wide penumbrae from the next
-                        // cascade, without more taps for them, neither; and the debug views (dumped beside the shots).
+                        // The most grazing edge at Medium with the level's taps only (no more for a wide penumbra).
                         yield return SsLevel("Medium");
-                        foreach (var (label, promote, most) in new[] { ("no next cascade", false, 2.5f), ("fixed taps", true, 1f), ("neither", false, 1f) })
-                        {
-                            SsSet("Promote", promote); SsSet("TapsMost", most);
-                            float[] mk = null;
-                            yield return SsMask(x => mk = x);
-                            var (rip, wid, nr) = SsRipple(mk, _ssMaskRt.width, _ssMaskRt.height, (int)sp.x, (int)sp.y);
-                            parts.Add($"Medium {label} ripple {rip:0.0000} (10-90 {wid:0.0} px)");
-                        }
-                        SsSet("Promote", true); SsSet("TapsMost", 2.5f);
-                        foreach (var (dbg, nm) in new[] { (0, "mask"), (3, "cascade"), (4, "blocker"), (5, "radius"), (11, "next") })
-                        {
-                            SsSet("Debug", dbg);
-                            float[] mk = null;
-                            yield return SsMask(x => mk = x);
-                            SsSaveMask(mk, $"sun-stairs-near-Medium-{nm}");
-                        }
-                        SsSet("Debug", 0);
+                        SsSet("TapsMost", 1f);
+                        float[] mk = null;
+                        yield return SsMask(x => mk = x);
+                        var (rip, wid, nr) = SsRipple(mk, _ssMaskRt.width, _ssMaskRt.height, (int)sp.x, (int)sp.y);
+                        parts.Add($"Medium with the level's taps only: ripple {rip:0.0000} (10-90 {wid:0.0} px)");
+                        SsSet("TapsMost", 2.5f);
                     }
                     lines.Add(string.Join(", ", parts));
                     Time.timeScale = 1f;
