@@ -179,7 +179,7 @@ namespace GraphicsOverhaulSelfTest
             Check("light-emit: the lens bloom's dump reads back (walk04)", f1 != null && f1.X != null && f1.Kx > 0f, f1 == null ? "none" : $"Kx {f1.Kx:G4}, cap x {f1.Cap:G4}, shares {f1.W0:0.###}");
             if (f1 == null) yield break;
             var r1 = results["walk04"] = new List<EmitClassResult>();
-            yield return EmitClasses("walk04", f1, new[] { "string", "bulb", "headlight", "tail", "brake", "lamphead", "window", "signal", "cone", "lamp", "indicator", "neon", "sign" }, r1);
+            yield return EmitClasses("walk04", f1, new[] { "string", "bulb", "fairground", "headlight", "tail", "brake", "lamphead", "window", "signal", "cone", "lamp", "indicator", "neon", "sign" }, r1);
             var ex1 = new HashSet<int>();
             float ground1 = EmitGround(f1, ex1);
             Info($"emit walk04: the street (lower quarter, median) x {ground1:G4} = {f1.Cd(ground1):G4} cd/m2; Kx {f1.Kx:G4}");
@@ -190,7 +190,7 @@ namespace GraphicsOverhaulSelfTest
                 Check($"light-emit: walk04 {r.Class} far brighter than the street (x 50 or more)", r.X > 50f * ground1, $"{r.X / Mathf.Max(1e-6f, ground1):G3}x");
                 Check($"light-emit: walk04 {r.Class} glows (its ring gains 2/255 or more on screen)", r.Delta >= 2f / 255f, $"+{r.Delta * 255f:0.0}/255");
             }
-            foreach (var want in new[] { "string", "bulb" })
+            foreach (var want in new[] { "string", "fairground" })
                 if (!r1.Any(r => r.Class == want)) Check($"light-emit: walk04 shows the {want} class (the Christmas strings and the ferris wheel / stars)", false, "not found by muting");
 
             // Frame time: the bloom Off, Low and High (vsync off).
@@ -247,7 +247,7 @@ namespace GraphicsOverhaulSelfTest
             if (f2 != null)
             {
                 var r2 = results["village-night"] = new List<EmitClassResult>();
-                yield return EmitClasses("village-night", f2, new[] { "window", "lamphead", "cone", "bulb", "string", "headlight", "lamp" }, r2);
+                yield return EmitClasses("village-night", f2, new[] { "window", "lamphead", "cone", "bulb", "fairground", "string", "headlight", "tail", "brake", "lamp", "lampdim", "strip", "panel", "sign", "neon", "signal", "indicator", "emergency", "screen", "marker" }, r2);
                 float ground2 = EmitGround(f2, new HashSet<int>());
                 Info($"emit village-night: the ground (lower quarter, median) x {ground2:G4} = {f2.Cd(ground2):G4} cd/m2; Kx {f2.Kx:G4}, beta {EmBeta():G3}/m");
                 var lamp = r2.FirstOrDefault(r => r.Class == "lamphead");

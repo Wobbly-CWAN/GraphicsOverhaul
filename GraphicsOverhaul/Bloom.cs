@@ -33,7 +33,9 @@ namespace GraphicsOverhaul
         public float Diffusion = 7f;      // PPv2's spread, 1 to 10
 
         // ---- the air's glow (D70: haze and fog widen the glow around lights), on top of the lens's (Intensity, Diffusion) ----
-        public float GlowDistance = 50f;  // a light this far away (m): the air between scatters 1 - exp(-3 x d / the fog end)
+        public float GlowDistance = 20f;  // a light this far away (m): the air between scatters 1 - exp(-3 x d / the fog end).
+                                          // 50 m veiled a whole fairground purple in light rain (air share 0.26, emit-d); the lights
+                                          // that glow are mostly the near ones. Per pixel by its own depth is the right model (later).
         public float HazeGlow = 0.5f;     // the share of that scattered light in the glow (fog droplets scatter forward, g ~0.85)
         public float HazeSpread = 2f;     // the air's glow is this many diffusion steps wider than the lens's (each step doubles)
         /// <summary>The bloom's intensity and diffusion now: the lens's plus the air's, from the sky's haze.</summary>

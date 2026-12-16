@@ -85,9 +85,12 @@ namespace GraphicsOverhaul
             Add(new Class("window", 6f, "measured district average (physical-values.md 7)"));
             Add(new Class("sign", 100f, "measured lit signs, 25 to 400 (physical-values.md 7)"));
             Add(new Class("neon", 1000f, "15 mm tube, 10 W/m x 15 lm/W = 150 lm/m over 0.047 m2/m"));
-            Add(new Class("string", 150f, "a 7 W C9 bulb x 12 = 84 lm, drawn ~0.3 m across: both faces 0.12 m2, coloured glass x0.7"));
-            Add(new Class("bulb", 200f, "a 15 W fairground or festoon bulb x 12 = 180 lm, drawn ~0.3 m across: a globe of 0.28 m2"));
-            Add(new Class("lamphead", 14000f, "street lamp 6,700 lm (physical-values.md 6) out of a 0.15 m2 diffuser"));
+            // Tuned with the owner (2026-12-16, emit-d's sheet: "Christmas lights are too bright, carousel lights not enough",
+            // "street lights are not bright enough"): the strings as LED sets, the fairground's bulbs as real incandescents.
+            Add(new Class("string", 50f, "a 0.5 W LED C9 x 80 = 40 lm, drawn ~0.3 m across: both faces 0.12 m2, coloured glass x0.7"));
+            Add(new Class("bulb", 80f, "a 3 W LED festoon bulb x 80 = 240 lm... drawn ~0.3 m across, frosted: about 80"));
+            Add(new Class("fairground", 1500f, "a 25 W fairground bulb x 12 = 300 lm out of a clear 6 cm globe, drawn larger: about 1,500"));
+            Add(new Class("lamphead", 28000f, "street lamp 13,000 lm (a 100 W LED main-road head, LampLux 40) out of a 0.15 m2 diffuser"));
             Add(new Class("lamp", 3500f, "15 W LED x 90 = 1,350 lm from a 20 cm frosted globe, 0.126 m2"));
             Add(new Class("lampdim", 1000f, "5 W LED x 90 = 450 lm from a 20 cm globe"));
             Add(new Class("strip", 3000f, "36 W fluorescent x 80 = 2,900 lm behind a 6 cm x 1.2 m opal cover, 0.3 m2"));
@@ -159,7 +162,7 @@ namespace GraphicsOverhaul
             new Rule("Props Emissive 1.5", "panel", Kind.Strength, "_EmmisiveStrength"),  // Door, Rocket Interior
             new Rule("Space_Props Emissive", "panel", Kind.Strength, "_EmmisiveStrength"),
             new Rule("Space Station Decals Cutout Emmissive", "string", Kind.Strength, "_EmmissionStrength"),   // MallTreeLights
-            new Rule("FairGround Animated Lights", "bulb", Kind.Strength, "_Emission"),   // the ferris wheel's bulbs
+            new Rule("FairGround Animated Lights", "fairground", Kind.Strength, "_Emission"),   // the ferris wheel's bulbs
             // forward, HDR on the vertex colour
             new Rule("Particle Billboard Replace Emissive", "firework", Kind.ForwardStrength, "_Emission"),   // fireworks, ship trails
             new Rule("Particle Billboard Replace Emissive light", "effect", Kind.ForwardStrength, "_Emission"), // blasts, thrusters

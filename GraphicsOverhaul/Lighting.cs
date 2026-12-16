@@ -145,7 +145,8 @@ namespace GraphicsOverhaul
         /// <summary>The compensation curve's slope (1 - alpha): log2 of the exposure falls this much per stop of light. The
         /// exposure meter adapts a sealed room by it, so the room shows as the outdoors would at the same light.</summary>
         public float CurveSlope => Physical && _p.Valid ? 1f - _p.Alpha : 0.64f;
-        public float LampLux = 20f;      // a street lamp's pool centre (lux): Portland's residential lamps measured 23.7 (physical-values.md 6)
+        public float LampLux = 40f;      // a street lamp's pool centre (lux): a main road's 30 to 50 (residential measured 23.7,
+                                         // physical-values.md 6; the owner: "street lights are not bright enough")
         public float LampRef = 0.0427f;  // the median village lamp's value at its pool centre in the shader's units (falloff mode 0; light-g8 a:
                                          // 16 lit lamps 8.4 m up, two kinds: 0.478 at intensity 1, 0.023 to 0.043 at 0.25 to 0.33)
         /// <summary>The lamps' scale in the linear shader now: today's LampScale, or on the physical model LampLux at LampRef,
