@@ -739,6 +739,7 @@ namespace GraphicsOverhaulSelfTest
                     string why = null;
                     yield return LkPixelCause(cam, l, d.Idx, w, h, x => why = x);
                     Info($"lamp-leak why {v.Name} ({label}) '{WxPath(l.transform)}' ({d.Leak} px): {why}");
+                    if (LkIsCube(l)) Info($"lamp-leak cube census {v.Name} ({label}) '{WxPath(l.transform)}': {_lkLamp.GetType().GetMethod("CubeCensus").Invoke(_lkLamp, new object[] { l })}");
                     v.Why.Add($"{label} '{l.name}' {why}");
                 }
             }

@@ -11,6 +11,7 @@
 // it (and the guard).
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using UnityEngine;
 using UnityEngine.Rendering;
 
@@ -215,6 +216,50 @@ namespace GraphicsOverhaul
                 var rb = _overlap[i] ? _overlap[i].attachedRigidbody : null;
                 if (rb && !rb.isKinematic && _bodies.Add(rb)) hide.AddRange(rb.GetComponentsInChildren<Renderer>());
             }
+        }
+
+        /// <summary>The self-test's: what a light's cube leaves out (the renderers it hid; the light's shadow casters in its reach that
+        /// the replacement shader doesn't draw, for their RenderType, or its camera doesn't, for their layer), biggest first.</summary>
+        public string CubeCensus(Light l)
+        {
+            if (!l || !_cubes.TryGetValue(l, out var c)) return "no cube";
+            var p = l.transform.position;
+            float reach = l.range * Mathf.Max(1f, GuardReach) * 1.05f;
+            var drawn = new HashSet<string> { "Opaque", "TransparentCutout", "TreeOpaque", "TreeBark", "TreeLeaf", "TreeTransparentCutout" };
+            int mask = _cubeMask & ~_charMask;
+            var tags = new Dictionary<string, int>();
+            var tagMiss = new List<KeyValuePair<float, string>>();
+            var layerMiss = new List<KeyValuePair<float, string>>();
+            int casters = 0;
+            foreach (var r in Object.FindObjectsByType<Renderer>(FindObjectsInactive.Exclude, FindObjectsSortMode.None))
+            {
+                if (!r || !r.enabled || r.shadowCastingMode == ShadowCastingMode.Off || !(r is MeshRenderer || r is SkinnedMeshRenderer)) continue;
+                var b = r.bounds;
+                if (b.SqrDistance(p) > reach * reach || (l.cullingMask & (1 << r.gameObject.layer)) == 0) continue;
+                casters++;
+                float sz = b.size.magnitude;
+                if ((mask & (1 << r.gameObject.layer)) == 0)
+                {
+                    layerMiss.Add(new KeyValuePair<float, string>(sz, $"'{r.name}' layer {LayerMask.LayerToName(r.gameObject.layer)} {sz:0.0} m"));
+                    continue;
+                }
+                foreach (var m in r.sharedMaterials)
+                {
+                    if (!m) continue;
+                    string t = m.GetTag("RenderType", false, "");
+                    tags[t] = tags.TryGetValue(t, out int k) ? k + 1 : 1;
+                    if (!drawn.Contains(t))
+                        tagMiss.Add(new KeyValuePair<float, string>(sz, $"'{r.name}' '{(m.shader ? m.shader.name : "?")}' '{t}' queue {m.renderQueue} {sz:0.0} m {(c.Hide.Contains(r) ? "(hidden)" : "")}"));
+                }
+            }
+            string Top(List<KeyValuePair<float, string>> xs) => string.Join(", ", xs.OrderByDescending(x => x.Key).Take(6).Select(x => x.Value));
+            var hid = new List<string>();
+            foreach (var r in c.Hide) if (r) hid.Add($"'{r.name}' {r.bounds.size.magnitude:0.0} m{(r.GetComponentInParent<Rigidbody>() ? " (a body)" : "")}");
+            var tagList = new List<string>();
+            foreach (var kv in tags) tagList.Add($"'{kv.Key}' {kv.Value}");
+            return $"{casters} casters in its reach {reach:0.#} m; hidden {c.Hide.Count} ({string.Join(", ", hid.GetRange(0, Mathf.Min(8, hid.Count)))}); " +
+                   $"materials by RenderType: {string.Join(", ", tagList)}; not drawn for their RenderType: {tagMiss.Count} ({Top(tagMiss)}); " +
+                   $"for their layer: {layerMiss.Count} ({Top(layerMiss)})";
         }
 
         private void FreeCube(Light l)
