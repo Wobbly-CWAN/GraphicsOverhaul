@@ -8,7 +8,7 @@
 // wider than 8 cells in the big list every tile looks at. An LOD group's renderers count only at the level a tile's scale
 // picks, as the tile camera picked them (screen height size / side x 4, Occlusion.TileLodBias): the fine tiles and the coarse
 // apart. A destroyed renderer is dropped where a tile's draw meets it; one moved is listed again where it is.
-// Made at runtime: each loaded scene's roots are looked at again, a scene a check (all of them every RootCheckSeconds), and a
+// Made at runtime: each loaded scene's roots are looked at again, a scene a check (all of them every RootCheckSeconds, 1 s), and a
 // root that wasn't there the time before is walked like a scene's (what Instantiate or new GameObject makes as a new root).
 // What's made under a root that was there already isn't found (a limit; the bodies' layer has what moves). Run wxacc-main-1.2:
 // without it, the test's pits (a new root) never reached the field.
@@ -72,7 +72,7 @@ namespace GraphicsOverhaul
         public long Walked;
         // ---- the roots looked at again
         /// <summary>Every loaded scene's roots are looked at again within this (one scene a check).</summary>
-        public float RootCheckSeconds = 0.5f;
+        public float RootCheckSeconds = 1f;   // 0.5 s cost 0.011 ms a frame still, 0.031 flying (fieldcost-field3-1.2)
         private float _rootCheckAt;
         private int _rootScene;
         private readonly Dictionary<int, HashSet<int>> _rootsOf = new Dictionary<int, HashSet<int>>();   // scene handle -> its roots' ids
