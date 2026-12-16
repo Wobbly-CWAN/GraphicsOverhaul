@@ -1047,29 +1047,34 @@ namespace GraphicsOverhaulSelfTest
                 float kb = IlGet<float>("KxBase");
                 series.Add((IlLum(Mean()) / Mathf.Max(kb, 1e-30f), SkyUp() / Mathf.Max(Kx(), 1e-30f)));
             }
-            // Steps compared where both are above 2% of their own peak (near none at the end of the sweep, a relative step is the
-            // noise of a tiny number: run interior-light-c's worst steps were 100% on both), after the first frames (the jump
-            // to the sweep's start). Over two frames: the sky's SH is updated every other frame and the window light follows
-            // it a frame apart, so a one-frame step compares one's move with the other's pause (run interior-light-e: the
-            // light's 10.5% where the sky held still, its 13.6% the frame after; over the two the light moved 11%, the sky 13.5%).
+            // Where both are above 2% of their own peak (near none at the end of the sweep, a relative step is the noise of a tiny
+            // number: run interior-light-c's worst steps were 100% on both), after the first frames (the jump to the sweep's start).
+            // A step is a frame off the line through its neighbours two frames either side (the sky's SH moves every other
+            // frame, and the window light follows it a frame apart), relative to the light, against the same for the sky. Not
+            // the two-frame change itself: at sunset the sun's bounce falls faster than the sky (run interior-light-g: the light
+            // fell 8.6% over two frames where the sky fell 3.5%, with no step in it).
             float peakE = series.Max(x => x.E), peakSky = series.Max(x => x.Sky);
-            float worstE = 0f, worstSky = 0f, worstExcess = 0f;
+            float worstE = 0f, worstSky = 0f, worstExcess = 0f, worstMove = 0f, worstMoveSky = 0f;
             int worstAt = -1, counted = 0;
-            for (int i = 4; i < series.Count; i++)
+            float Off(Func<(float E, float Sky), float> f, int i) => Mathf.Abs(f(series[i]) - 0.5f * (f(series[i - 2]) + f(series[i + 2]))) / Mathf.Max(f(series[i]), 1e-30f);
+            for (int i = 4; i < series.Count - 2; i++)
             {
-                if (Mathf.Min(series[i].E, series[i - 2].E) < 0.02f * peakE || Mathf.Min(series[i].Sky, series[i - 2].Sky) < 0.02f * peakSky) continue;
+                bool lit = true;
+                for (int j = i - 2; j <= i + 2; j++) lit &= series[j].E >= 0.02f * peakE && series[j].Sky >= 0.02f * peakSky;
+                if (!lit) continue;
                 counted++;
-                float se = Mathf.Abs(series[i].E - series[i - 2].E) / Mathf.Max(series[i].E, series[i - 2].E);
-                float ss = Mathf.Abs(series[i].Sky - series[i - 2].Sky) / Mathf.Max(series[i].Sky, series[i - 2].Sky);
+                float se = Off(x => x.E, i), ss = Off(x => x.Sky, i);
                 worstE = Mathf.Max(worstE, se); worstSky = Mathf.Max(worstSky, ss);
+                worstMove = Mathf.Max(worstMove, Mathf.Abs(series[i].E - series[i - 2].E) / Mathf.Max(series[i].E, series[i - 2].E));
+                worstMoveSky = Mathf.Max(worstMoveSky, Mathf.Abs(series[i].Sky - series[i - 2].Sky) / Mathf.Max(series[i].Sky, series[i - 2].Sky));
                 if (se - ss > worstExcess) { worstExcess = se - ss; worstAt = i; }
             }
-            string around = worstAt < 0 ? "" : "; round the worst (time, light, sky): " + string.Join(" ", Enumerable.Range(Math.Max(0, worstAt - 3), Math.Min(series.Count, worstAt + 3) - Math.Max(0, worstAt - 3))
+            string around = worstAt < 0 ? "" : "; round the worst (time, light, sky): " + string.Join(" ", Enumerable.Range(Math.Max(0, worstAt - 3), Math.Min(series.Count, worstAt + 4) - Math.Max(0, worstAt - 3))
                 .Select(i => $"{168f + 18f * i / 240f:0.00}:{series[i].E / Mathf.Max(peakE, 1e-30f):0.0000}/{series[i].Sky / Mathf.Max(peakSky, 1e-30f):0.0000}"));
-            Check("interior-light day: through sunset the window light steps no more than the sky over two frames (by 5% at most), with no capture",
+            Check("interior-light day: through sunset the window light has no step between frames (no frame off the line through its neighbours by over 5% more than the sky's), with no capture",
                   counted > 60 && worstExcess < 0.05f && IlGet<int>("ProbesCaptured") == cap0,
-                  $"{series.Count} frames ({counted} above 2% of their peaks): the window light's worst step {worstE:P1}, the sky's {worstSky:P1}, the worst excess {worstExcess:P1}" +
-                  $"{around}; {IlGet<int>("ProbesCaptured") - cap0} probes captured, {IlGet<int>("SunMapsDrawn") - maps0} light maps drawn");
+                  $"{series.Count} frames ({counted} above 2% of their peaks): the light's worst frame off its neighbours' line {worstE:P1}, the sky's {worstSky:P1}, the worst excess {worstExcess:P1}; " +
+                  $"over two frames the light moved {worstMove:P1} at most, the sky {worstMoveSky:P1}{around}; {IlGet<int>("ProbesCaptured") - cap0} probes captured, {IlGet<int>("SunMapsDrawn") - maps0} light maps drawn");
             yield return SetTimeAndWait(90f);
             Unpin();
         }
