@@ -467,8 +467,10 @@ Shader "Hidden/GraphicsOverhaul/Snow"
                 float d = length(i.w - (i.a.xz + h * ab));
                 float x = d / i.a.w;
                 float k = 1 - smoothstep(0.55, 1.0, x);   // a flat floor, soft walls
-                float rim = smoothstep(0.8, 1.1, x) * (1 - smoothstep(1.15, 1.6, x));   // pushed snow just outside, soft
-                clip(max(k, rim) - 0.01);
+                float rim = smoothstep(0.8, 1.1, x) * (1 - smoothstep(1.15, 1.45, x));   // pushed snow just outside, soft
+                // The ground's height written out past the rim (to 1.6 radii), so a texel at the rim's end isn't blended with an
+                // unwritten one (the surface's height match then cut the slope on the texel grid: a serrated outer edge).
+                clip(1.6 - x);
                 float y = lerp(i.a.y, i.b.y, h);
                 return float4(i.b.w * k, y + 1000, i.b.w * rim, 0);
             }
