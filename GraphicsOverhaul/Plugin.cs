@@ -36,6 +36,7 @@ namespace GraphicsOverhaul
         private ConfigEntry<PrecipQuality> _precipQuality;
         private PrecipFeature _precip;
         private OcclusionFeature _occ;
+        private SkyVisibility _skyVis;
         private WeatherState _state;
         private WeatherAir _air;
         private ConfigEntry<bool> _wetOn;
@@ -148,6 +149,7 @@ namespace GraphicsOverhaul
             _snow.SnowNear = p => _occ.Near(p, Precip.Snow);
             _wet.RainNear = p => _occ.Near(p, Precip.Rain);
             _wet.Snow = _snow;   // the snow owns the pixels it covers; the wetness leaves them alone
+            _skyVis = new SkyVisibility(this, Log, _sky, _lighting, _occ);   // the sky's visibility for the linear compose (step 2a)
             PassOrder.Start(this);   // last, so its check runs after every feature recorded
             Log.LogInfo($"Graphics Overhaul {MyPluginInfo.PLUGIN_VERSION} on game {GameInfo.Version} ({GameInfo.Flavour}): sky {(_sky.Ready ? _skyMode.Value.ToString() : "off (no shaders)")}, " +
                         $"clouds {(_clouds.Ready ? (_cloudsOn.Value ? _cloudQuality.Value + " quality" : "off") : "off (no shaders)")}; lighting {(_lightingOn.Value ? "on" : "off")}, " +
@@ -199,6 +201,7 @@ namespace GraphicsOverhaul
             _lampShadows?.Update();
             _precip?.Update();
             _occ?.Update();      // the height maps, for whoever asked (the drops, the wetness, the snow, the lamp guard)
+            _skyVis?.Update();   // the sky's visibility over the coarse tiles the field just drew
             _wet?.Update();
             _snow?.Update();
         }
@@ -214,6 +217,7 @@ namespace GraphicsOverhaul
             _snow?.Dispose();
             _wet?.Dispose();
             _precip?.Dispose();
+            _skyVis?.Dispose();
             _occ?.Dispose();
             _bloom?.Dispose();
             _ssgi?.Dispose();

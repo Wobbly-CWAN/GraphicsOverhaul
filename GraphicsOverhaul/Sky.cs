@@ -113,6 +113,8 @@ namespace GraphicsOverhaul
         /// <summary>The screen-space GI's kernels (Ssgi.compute) and its full-resolution passes (Ssgi.shader).</summary>
         public ComputeShader SsgiCompute { get; private set; }
         public Shader SsgiShader { get; private set; }
+        /// <summary>The sky's visibility over the height field's coarse tiles (SkyVis.compute, step 2a).</summary>
+        public ComputeShader SkyVisCompute { get; private set; }
         /// <summary>Texel copies out of a camera's G-buffer and depth through named globals (GBufferCopy.shader), for captures
         /// that read them back (the self-test's gi-b, the bake's G-buffer cube).</summary>
         public Shader GBufferCopyShader { get; private set; }
@@ -213,6 +215,7 @@ namespace GraphicsOverhaul
                 else if (c.name == "Gtao") GtaoCompute = c;
                 else if (c.name == "CloudShadow") ShadowCompute = c;
                 else if (c.name == "Ssgi") SsgiCompute = c;
+                else if (c.name == "SkyVis") SkyVisCompute = c;
             }
             if (!Ready)
             {

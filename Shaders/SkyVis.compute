@@ -1,0 +1,124 @@
+// Graphics Overhaul: the sky's visibility over one coarse tile of the occlusion field (the lighting plan's step 2a, first
+// slice; SkyVisibility.cs runs it once when the tile is drawn, and again when a neighbour is). The format it writes and the
+// read are in SkyVis.cginc.
+// CSMarch, per texel of the slot (the tile plus a texel of apron all round): from the top there, the horizon in each of N
+// directions over a log-spaced march out to the reach, as a slope above the texel's own plane (so a planar hillside is open
+// and only what rises above it occludes). From the slopes:
+//   - the share seen facing up, mean of cos^2 of the horizon's elevation (the cosine-weighted sky above it);
+//   - the share seen by a wall, mean of 1 - (2e + sin 2e) / pi (a vertical face's cosine-weighted sky above elevation e), and
+//     its first harmonic over the directions, so a wall facing away from its own building sees only the sky in front of it;
+//   - the occluders' height above the plane, the occlusion-weighted mean, so a point rising from the street sees more sky;
+//   - the cover's reach: per direction, how far until the top falls CoverDrop below this texel's (a roof's or deck's edge),
+//     summed as the sky a point 4 m under the cover would see under the edges, then turned back into one distance.
+// The occlusion atlas's coarse tiles are read through a 3 x 3 table of their slots (this tile and its neighbours), set per
+// dispatch, so a step costs one load. A neighbour not drawn reads as no occluder and no edge.
+// CSProbe (the self-test's): the read at a list of points and normals, as the compose would make it.
+#pragma kernel CSMarch
+#pragma kernel CSProbe
+#include "SkyVis.cginc"
+
+Texture2D<float2> _GOSkyOccAtlas;   // the occlusion tiles: R the top + 20000 (0 nothing drawn)
+float4 _GOSkyNb[9];                 // the 3 x 3 coarse tiles round this one, row by row from low z: (slot x, slot y), x < 0 not drawn
+float4 _GOSkyTile;                  // x, z of the tile's low corner (m), its side (m), a texel (m)
+float4 _GOSkyMarch;                 // directions, steps, reach (m), the drop that ends a cover (m)
+float4 _GOSkyOut;                   // xy the slot's corner in the product (texels), z a slot's side (texels), w a tile's side in the atlas (texels)
+RWTexture2D<uint2> _GOSkyVisOut;
+
+float TopAt(float2 xz)
+{
+    float2 rel = (xz - _GOSkyTile.xy) / _GOSkyTile.z;
+    int2 tt = (int2)floor(rel);
+    if (any(tt < -1) || any(tt > 1)) return -1e4;
+    float4 nb = _GOSkyNb[(tt.y + 1) * 3 + (tt.x + 1)];
+    if (nb.x < 0) return -1e4;
+    int n = (int)_GOSkyOut.w;
+    int2 loc = clamp((int2)floor((rel - (float2)tt) * n), 0, n - 1);
+    float h = _GOSkyOccAtlas.Load(int3((int2)nb.xy * n + loc, 0)).r - 20000;
+    return h < -9000 ? -1e4 : h;
+}
+
+// The plane's slope along one axis from the texels either side: the mean of the two one-sided slopes where they agree (a
+// hillside, a pitched roof), else none (a wall's foot, a roof's edge), at most 50 degrees.
+float Slope(float lo, float mid, float hi, float texel)
+{
+    if (lo < -9000 || hi < -9000) return 0;
+    float a = (mid - lo) / texel, b = (hi - mid) / texel;
+    if (abs(a - b) > 0.35) return 0;
+    return clamp(0.5 * (a + b), -1.2, 1.2);
+}
+
+uint Byte(float x) { return (uint)round(saturate(x) * 255.0); }
+
+[numthreads(8, 8, 1)]
+void CSMarch(uint3 id : SV_DispatchThreadID)
+{
+    uint side = (uint)_GOSkyOut.z;
+    if (id.x >= side || id.y >= side) return;
+    uint2 dst = (uint2)_GOSkyOut.xy + id.xy;
+    float texel = _GOSkyTile.w;
+    float2 xz = _GOSkyTile.xy + ((float2)id.xy - 0.5) * texel;   // texel 0 is the neighbour's last one
+    float t0 = TopAt(xz);
+    if (t0 < -9000)
+    {
+        // Nothing drawn: reads open.
+        _GOSkyVisOut[dst] = uint2(f32tof16(-1e4) | (Byte(1) << 24), 255u | (Byte(1) << 8) | (128u << 16) | (128u << 24));
+        return;
+    }
+    float2 g = float2(Slope(TopAt(xz - float2(texel, 0)), t0, TopAt(xz + float2(texel, 0)), texel),
+                      Slope(TopAt(xz - float2(0, texel)), t0, TopAt(xz + float2(0, texel)), texel));
+    int dirs = (int)_GOSkyMarch.x, steps = (int)_GOSkyMarch.y;
+    float reach = _GOSkyMarch.z, drop = _GOSkyMarch.w;
+    float ratio = exp2(log2(max(reach / texel, 1.0)) / max(1, steps - 1));   // log-spaced: texel, ..., reach
+    float up = 0, wall = 0, occSum = 0, hSum = 0, coverRef = 0;
+    float2 lean = 0;
+    [loop] for (int i = 0; i < dirs; i++)
+    {
+        float ang = (i + 0.5) * 6.2831853 / dirs;
+        float2 dir = float2(cos(ang), sin(ang));
+        float gd = dot(g, dir);
+        float smax = 0, hmax = 0, edge = 1e4, d = texel;
+        [loop] for (int j = 0; j < steps; j++)
+        {
+            float h = TopAt(xz + dir * d);
+            if (h > -9000)
+            {
+                float s = (h - t0) / d - gd;
+                if (s > smax) { smax = s; hmax = h - t0 - gd * d; }
+                if (edge > 9000 && h < t0 - drop) edge = d;
+            }
+            d *= ratio;
+        }
+        float vUp = 1 / (1 + smax * smax);              // cos^2 of the horizon's elevation
+        float e = atan(smax);
+        float vWall = 1 - (2 * e + sin(2 * e)) / 3.14159265;
+        up += vUp;
+        wall += vWall;
+        lean += vWall * dir;
+        float occ = 1 - vUp;
+        occSum += occ;
+        hSum += occ * max(0, hmax);
+        coverRef += 16.0 / (16.0 + edge * edge);         // a point 4 m under the cover, under this direction's edge
+    }
+    up /= dirs; wall /= dirs; lean *= 2.0 / dirs; coverRef /= dirs;
+    float H = occSum > 1e-4 ? hSum / occSum : 0;
+    float reachD = 4.0 * sqrt(max(0, 1 / max(coverRef, 1e-6) - 1));
+    uint x = (f32tof16(t0) & 0xffff) | (Byte(H / 510.0) << 16) | (Byte(wall) << 24);
+    uint y = (uint)round(clamp(reachD, 0, 255)) | (Byte(up) << 8) | (Byte(lean.x * 0.5 + 0.5) << 16) | (Byte(lean.y * 0.5 + 0.5) << 24);
+    _GOSkyVisOut[dst] = uint2(x, y);
+}
+
+StructuredBuffer<float4> _GOSkyProbePos;   // xyz a point
+StructuredBuffer<float4> _GOSkyProbeNrm;   // xyz its normal
+RWStructuredBuffer<float4> _GOSkyProbeOut; // x the visibility (no fade), y the open share, z 1 where its tile is computed
+int _GOSkyProbeCount;
+
+[numthreads(64, 1, 1)]
+void CSProbe(uint3 id : SV_DispatchThreadID)
+{
+    if ((int)id.x >= _GOSkyProbeCount) return;
+    float3 n = _GOSkyProbeNrm[id.x].xyz;
+    n = dot(n, n) > 1e-6 ? normalize(n) : float3(0, 1, 0);
+    float open, found;
+    float v = GO_SkyVisCore(_GOSkyProbePos[id.x].xyz, n, 0, open, found);
+    _GOSkyProbeOut[id.x] = float4(lerp(1, v, saturate(_GOSkyVisOn.y)), open, found, 0);
+}

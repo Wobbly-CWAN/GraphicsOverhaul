@@ -5,7 +5,7 @@
 //   camera target (RT3). It takes out the ambient the G-buffer pass wrote (diffuse x matOcc x G(SH(n)), with the SH's L2 band
 //   out of the game's probe so per-vertex and per-pixel agree: run light-g0), which leaves the emission, then writes RT3 as
 //   linear, pre-exposed light:
-//     albedo x (1 - F0) x matOcc x AO x SHlin(n) + emission
+//     albedo x (1 - F0) x matOcc x AO x the sky's light (SHlin(n) x the height field's visibility, SkyVis.cginc) + emission
 //   The albedo comes back from RT0 / (1 - max RT1) (RT0 holds albedo x the gamma dielectric's 0.7791), then pow 2.2; F0 is
 //   RT1 decoded from sRGB (the gamma dielectric 0.2209 is 0.04). SHlin is the sky's light in the curve's units (a white card
 //   under irradiance E shows (1 - exp(-x))^(1/2.2) with x = E/pi x exposure, 1b's construction). The emission, first form:
@@ -61,6 +61,7 @@ Shader "Hidden/GraphicsOverhaul/Linear"
             Texture2D<float4> _GOGBuf2;     // RT2: world normal x 0.5 + 0.5
             Texture2D<uint> _GOAo;          // XeGTAO's final term: visibility x 255
             float _GOAoStrength, _GOAoForce;
+            #include "SkyVis.cginc"         // the sky's visibility from the height field (step 2a)
             float4 _GOSHAr, _GOSHAg, _GOSHAb, _GOSHBr, _GOSHBg, _GOSHBb, _GOSHC;                       // the game's probe (what the G-buffer pass saw)
             float4 _GOLinSHAr, _GOLinSHAg, _GOLinSHAb, _GOLinSHBr, _GOLinSHBg, _GOLinSHBb, _GOLinSHC;  // the sky's light, linear, pre-exposed
 
@@ -106,6 +107,11 @@ Shader "Hidden/GraphicsOverhaul/Linear"
                 float3 f0 = FromSrgb(g1.rgb);
                 float3 n = normalize(nRaw);
                 float3 sky = max(0, SH(n, _GOLinSHAr, _GOLinSHAg, _GOLinSHAb, _GOLinSHBr, _GOLinSHBg, _GOLinSHBb, _GOLinSHC));
+                // The sky's light at this point (SkyVis.cginc): the height field's visibility x the sky today, the interior and
+                // tunnel probes' later. The sky's share only, not the sun, the lamps or the emission.
+                float vis;
+                sky = GO_SkyLight(p, _GOLinDepth.Load(int3(p, 0)), n, sky, vis);
+                if (_GOSkyVisOn.z > 0.5) return float4(vis.xxx, src.a);   // the self-test's view of the visibility
                 float3 diffuse = albedo * (1 - Max3(f0)) * g0.a * Ao(p) * sky;
 
                 // The emission: its look when alone kept (the encode's inverse) up to white; above, the chroma's inverse x the
