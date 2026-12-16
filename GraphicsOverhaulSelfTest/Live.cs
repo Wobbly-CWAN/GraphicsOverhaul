@@ -123,9 +123,9 @@ namespace GraphicsOverhaulSelfTest
             switch (cmd)
             {
                 case "help":
-                    answer("ok spots | goto <spot> | stand x y z | pin ex ey ez lx ly lz | unpin | where | time <deg> | weather clear|light fog|heavy fog|light|storm | " +
+                    answer("ok spots | goto <spot> | stand x y z | pin ex ey ez lx ly lz | unpin | where | time <deg> | sun | weather clear|light fog|heavy fog|light|storm | " +
                            "clouds clear|auto | freeze on|off | cfg <section> <key> [value] | get <_field.member> | set <_field.member> <value> | dump <_field> | " +
-                           "mat <name part> <prop> [value] | shadermat <shader part> <prop> <value> | global <prop> <value> | shot <name> | wait <s> | frames <n> | quit");
+                           "mat <name part> <prop> [value] | shadermat <shader part> <prop> <value> | global <prop> <value> | find <name part> [x y z] | shot <name> | wait <s> | frames <n> | quit");
                     yield break;
                 case "spots":
                     answer("ok " + string.Join(", ", IslandSpots.Concat(InteriorSpots).Select(s => s.Name)));
@@ -161,6 +161,15 @@ namespace GraphicsOverhaulSelfTest
                     var cam = ModCameras.All.FirstOrDefault(c => c.LocalPlayerId == 0)?.Camera;
                     answer(cam ? $"ok camera {S(cam.transform.position)} forward {S(cam.transform.forward)}, time {S(ModTime.TimeOfDay)}, day {ModTime.IsDay}, {cam.pixelWidth}x{cam.pixelHeight}"
                                : "error no camera");
+                    yield break;
+                }
+                case "sun":
+                {
+                    // The sun's direction of travel (from the sun toward the ground) and its height, to aim a view at a sunlit patch.
+                    var sun = RenderSettings.sun;
+                    if (!sun) { answer("error no sun light"); yield break; }
+                    var f = sun.transform.forward;
+                    answer($"ok sun travels {S(f)}, elevation {S(Mathf.Asin(-f.y) * Mathf.Rad2Deg)} deg, intensity {S(sun.intensity)}, shadows {sun.shadows}, time {S(ModTime.TimeOfDay)}");
                     yield break;
                 }
                 case "time":
@@ -336,6 +345,20 @@ namespace GraphicsOverhaulSelfTest
                     answer(File.Exists(file) ? $"ok {file}" : "error no picture written");
                     yield break;
                 }
+                case "find":
+                {
+                    // find <name part> [x y z]: the nearest loaded objects whose name has it (to the point, or the camera), with their
+                    // position, forward and parent.
+                    if (a.Length < 2) { answer("error find <name part> [x y z]"); yield break; }
+                    var cam = ModCameras.All.FirstOrDefault(c => c.LocalPlayerId == 0)?.Camera;
+                    Vector3 at = a.Length >= 5 ? new Vector3(F(a[2]), F(a[3]), F(a[4])) : cam ? cam.transform.position : Vector3.zero;
+                    var hits = UnityEngine.Object.FindObjectsOfType<Transform>()
+                        .Where(t => t.name.IndexOf(a[1], StringComparison.OrdinalIgnoreCase) >= 0)
+                        .OrderBy(t => (t.position - at).sqrMagnitude).Take(8)
+                        .Select(t => $"{t.name} under '{(t.parent ? t.parent.name : "-")}' at {S(t.position)} fwd {S(t.forward)} ({S((t.position - at).magnitude)} m)");
+                    answer("ok " + string.Join("\n", hits));
+                    yield break;
+                }
                 case "wait":
                     yield return Wait(F(a[1]));
                     answer("ok");
@@ -365,6 +388,13 @@ namespace GraphicsOverhaulSelfTest
         private static object LiveMember(object o, string name, out Type type, out Action<object> setter)
         {
             const BindingFlags all = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
+            if (o is IDictionary dict && dict.Contains(name))
+            {
+                // A dictionary's entry by its key (the emission classes: get _emission.Classes.lamphead.Kelvin); read-only itself.
+                var v = dict[name];
+                type = v?.GetType() ?? typeof(object); setter = null;
+                return v;
+            }
             var t = o.GetType();
             var f = t.GetField(name, all);
             if (f != null)

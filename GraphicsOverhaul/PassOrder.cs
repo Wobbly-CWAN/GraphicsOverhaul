@@ -49,6 +49,8 @@ namespace GraphicsOverhaul
             public const int ExposureMeter = 10;
             /// <summary>AfterForwardAlpha: the precipitation streaks, over the transparents.</summary>
             public const int Precip = 0;
+            /// <summary>AfterForwardAlpha: the lens bloom on the physical model reads the finished frame: after the streaks.</summary>
+            public const int Bloom = 10;
         }
 
         private sealed class Entry

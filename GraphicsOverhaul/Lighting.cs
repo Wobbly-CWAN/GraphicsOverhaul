@@ -145,7 +145,9 @@ namespace GraphicsOverhaul
         /// <summary>The compensation curve's slope (1 - alpha): log2 of the exposure falls this much per stop of light. The
         /// exposure meter adapts a sealed room by it, so the room shows as the outdoors would at the same light.</summary>
         public float CurveSlope => Physical && _p.Valid ? 1f - _p.Alpha : 0.64f;
-        public float LampLux = 20f;      // a street lamp's pool centre (lux): Portland's residential lamps measured 23.7 (physical-values.md 6)
+        public float LampLux = 25f;      // a street lamp's pool centre (lux): residential measured 23.7, main roads 30 to 50
+                                         // (physical-values.md 6; the owner: "not bright enough" at 20, "a bit too bright" at 40,
+                                         // "still too bright" at 30, with its head)
         public float LampRef = 0.0427f;  // the median village lamp's value at its pool centre in the shader's units (falloff mode 0; light-g8 a:
                                          // 16 lit lamps 8.4 m up, two kinds: 0.478 at intensity 1, 0.023 to 0.043 at 0.25 to 0.33)
         /// <summary>The lamps' scale in the linear shader now: today's LampScale, or on the physical model LampLux at LampRef,
@@ -153,9 +155,11 @@ namespace GraphicsOverhaul
         public float WindowCd = 6f;      // a lit home window (cd/m2): measured district average, Výškovice (physical-values.md 7)
         /// <summary>The home window's emission (`Room_Night_Light`, light-g8 c): the anchor every emission keeps its game ratio to.</summary>
         public static readonly Color WindowEmission = new Color(1.478f, 1.292f, 0.594f);
+        /// <summary>Whether the physical model is on and has its values (the emission classes and the lens bloom follow it).</summary>
+        public bool PhysicalNow => Physical && _p.Valid;
         /// <summary>The emission's scale in the compose now: today's EmissionScale, or on the physical model the home window at
         /// WindowCd (a Lambertian surface of luminance L lights the curve like a white card under pi x L lux), riding Kx.</summary>
-        public float EmissionScaleNow => Physical && _p.Valid
+        public float EmissionScaleNow => PhysicalNow
             ? EmissionScale * (Mathf.PI * WindowCd / LuxPerUnit) * Kx / Mathf.Max(1e-6f, EmissionLum(WindowEmission, EmissionPower))
             : EmissionScale;
         /// <summary>The compose's emission at scale 1 (Linear.shader), as luminance: the encode's inverse of the chroma (clamped

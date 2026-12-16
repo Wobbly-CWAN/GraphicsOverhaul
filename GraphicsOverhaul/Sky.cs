@@ -102,6 +102,11 @@ namespace GraphicsOverhaul
         /// <summary>The linear lighting's compose and encode (Linear.shader, step 1g's option (B)).</summary>
         public Shader LinearShader { get; private set; }
         public Shader MeterShader { get; private set; }
+        /// <summary>The lens bloom on the physical model (LensBloom.shader).</summary>
+        public Shader LensBloomShader { get; private set; }
+        /// <summary>The flame particles at their class's luminance (EmitParticle.shader, Emission.cs).</summary>
+        public Shader EmitParticleShader { get; private set; }
+        public Shader EmitButtonShader { get; private set; }
         public Shader PrecipShader { get; private set; }
         public Shader PrecipHeightShader { get; private set; }
         public Shader OcclusionToolsShader { get; private set; }
@@ -210,6 +215,9 @@ namespace GraphicsOverhaul
                 else if (s.name == "Hidden/GraphicsOverhaul/DeferredReflections") DeferredReflShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/Linear") LinearShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/Meter") MeterShader = s;
+                else if (s.name == "Hidden/GraphicsOverhaul/LensBloom") LensBloomShader = s;
+                else if (s.name == "Hidden/GraphicsOverhaul/EmitParticle") EmitParticleShader = s;
+                else if (s.name == "Hidden/GraphicsOverhaul/EmitButton") EmitButtonShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/Precip") PrecipShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/PrecipHeight") PrecipHeightShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/OcclusionTools") OcclusionToolsShader = s;
