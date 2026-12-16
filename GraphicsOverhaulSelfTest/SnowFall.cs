@@ -67,10 +67,13 @@ namespace GraphicsOverhaulSelfTest
             PSet("ForceKind", "snow");
             testClock.Invoke(state, new object[] { (double?)1.0 });
 
+            // Each weather, the night street and the lamp are their own sections ([SelfTest] Only picks them by name).
             var cases = new[] { ("light snow", -1f, light), ("heavy snow", 1f, light), ("blizzard", -1f, storm) };
             var seen = new List<string>();
-            foreach (var (name, amount, wi) in cases)
+            int ran = 0;
+            IEnumerator Case(string name, float amount, int wi)
             {
+                ran++;
                 ws.ServerSetWeatherByIndex(wi, true);
                 Force(clouds, null);
                 yield return Frames(2);
@@ -78,7 +81,7 @@ namespace GraphicsOverhaulSelfTest
                 clouds.GetType().GetMethod("Snap")?.Invoke(clouds, null);
                 PSet("ForceAmount", amount);
                 yield return Pin(street.Eye, street.Look);
-                yield return Wait(4f);
+                yield return Wait(2.5f);   // the whiteout's ease (2 s) and the pose history
                 string slug = name.Replace(' ', '-');
                 Info($"snow-fall {name}: {PrecipText(Cam())}; {StatsText(Cam())}");
                 FallExplain(name, Cam());
@@ -108,21 +111,29 @@ namespace GraphicsOverhaulSelfTest
                 yield return GpuProfile($"snow-fall {name}", r => g = r);
                 if (_gpuReady && g != null) Info($"snow-fall GPU {name} at {Screen.width}x{Screen.height}: precipitation {g.Of("GraphicsOverhaul precipitation"):0.000} ms");
             }
-            Check("snow-fall: flakes counted in every weather and motion (6 cases)", seen.Count == 6, string.Join("; ", seen));
+            foreach (var (name, amount, wi) in cases) yield return Guard($"snow-fall {name}", Case(name, amount, wi), 120f);
+            if (ran > 0) Check($"snow-fall: flakes counted in every weather and motion run ({2 * ran} cases)", seen.Count == 2 * ran, string.Join("; ", seen));
 
             // A street lamp at night in light snow: the nearest spot light to the street that points down from 3 to 10 m over the
             // ground under it with the sky open above it (snowfall-before took a house's eave light), seen from 7 m.
-            ws.ServerSetWeatherByIndex(light, true);
-            yield return Frames(2);
-            testStep.Invoke(state, new object[] { 600.0 });
-            PSet("ForceAmount", -1f);
-            yield return SetTimeAndWait(210f);
-            yield return Wait(2f);
-            yield return Pin(street.Eye, street.Look);
-            yield return Wait(2f);
-            Info($"snow-fall night street: {PrecipText(Cam())}");
-            yield return Shot("snowfall-night-street");
-            yield return FallVisible("light snow at night on the street");
+            IEnumerator Night()
+            {
+                ws.ServerSetWeatherByIndex(light, true);
+                yield return Frames(2);
+                testStep.Invoke(state, new object[] { 600.0 });
+                PSet("ForceAmount", -1f);
+                yield return SetTimeAndWait(210f);
+            }
+            IEnumerator NightStreet()
+            {
+                yield return Night();
+                yield return Pin(street.Eye, street.Look);
+                yield return Wait(2.5f);
+                Info($"snow-fall night street: {PrecipText(Cam())}");
+                yield return Shot("snowfall-night-street");
+                yield return FallVisible("light snow at night on the street");
+            }
+            yield return Guard("snow-fall night street", NightStreet(), 90f);
             bool StreetLamp(Light l)
             {
                 if (l.type != LightType.Spot || !l.isActiveAndEnabled || l.intensity <= 0f || l.transform.forward.y > -0.7f) return false;
@@ -131,22 +142,27 @@ namespace GraphicsOverhaulSelfTest
                 if (!Physics.Raycast(lp - Vector3.up * 0.3f, Vector3.down, out var gh, 15f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore)) return false;
                 return gh.distance > 2.7f && gh.distance < 10f;
             }
-            var lamp = UnityEngine.Object.FindObjectsOfType<Light>().Where(StreetLamp)
-                .OrderBy(l => (l.transform.position - street.Stand).sqrMagnitude).FirstOrDefault();
-            if (lamp && (lamp.transform.position - street.Stand).magnitude < 120f)
+            IEnumerator Lamp()
             {
-                var lp = lamp.transform.position;
-                var ground = PopEye(lp, 0f);
-                var away = Vector3.ProjectOnPlane(street.Eye - lp, Vector3.up).normalized;
-                if (away.sqrMagnitude < 0.5f) away = -dir;
-                var eye = PopEye(lp + away * 7f, 1.7f);
-                yield return Pin(eye, ground + Vector3.up * 2f);
-                yield return Wait(2f);
-                Info($"snow-fall lamp: {lamp.name} at {lp}, seen from {eye}; {PrecipText(Cam())}");
-                yield return Shot("snowfall-lamp-night");
-                yield return FallVisible("light snow at night under a lamp");
+                yield return Night();
+                var lamp = UnityEngine.Object.FindObjectsOfType<Light>().Where(StreetLamp)
+                    .OrderBy(l => (l.transform.position - street.Stand).sqrMagnitude).FirstOrDefault();
+                if (lamp && (lamp.transform.position - street.Stand).magnitude < 120f)
+                {
+                    var lp = lamp.transform.position;
+                    var ground = PopEye(lp, 0f);
+                    var away = Vector3.ProjectOnPlane(street.Eye - lp, Vector3.up).normalized;
+                    if (away.sqrMagnitude < 0.5f) away = -dir;
+                    var eye = PopEye(lp + away * 7f, 1.7f);
+                    yield return Pin(eye, ground + Vector3.up * 2f);
+                    yield return Wait(2.5f);
+                    Info($"snow-fall lamp: {lamp.name} at {lp}, seen from {eye}; {PrecipText(Cam())}");
+                    yield return Shot("snowfall-lamp-night");
+                    yield return FallVisible("light snow at night under a lamp");
+                }
+                else Skip("snow-fall: a street lamp near the street at night", "no spot light pointing down from 3 to 10 m within 120 m");
             }
-            else Skip("snow-fall: a street lamp near the street at night", "no spot light pointing down from 3 to 10 m within 120 m");
+            yield return Guard("snow-fall lamp", Lamp(), 90f);
             Unpin();
         }
 
