@@ -314,10 +314,22 @@ namespace GraphicsOverhaul
             _rends.LodBias = TileLodBias;
             _rends.FineSide = FineTile; _rends.CoarseSide = CoarseTile; _rends.CellSize = FineTile;
             // A new world: its renderers listed from scratch, every tile drawn again.
-            _onWorld = k => { _rends.Clear(); foreach (var sl in _slots) if (sl.Used) sl.DrawnAt = -1e6f; foreach (var j in _job) if (j != null) j.Dirtied = true; };
+            _onWorld = k => OnWorld();
             ModWorld.Loaded += _onWorld;
         }
         private readonly Action<WorldKind> _onWorld;
+
+        private void OnWorld()
+        {
+            _rends.Clear();
+            _matKind.Clear();
+            for (int i = 1; i < _cut.Count; i++) if (_cut[i]) UnityEngine.Object.Destroy(_cut[i]);
+            _cut.RemoveRange(1, _cut.Count - 1);
+            // Another world's tiles are no use here: all missing again (the readers wait for a camera's own tile).
+            for (int l = 0; l < 2; l++) if (_job[l] != null) Abort(_job[l]);   // its walk was over the old world's renderers
+            for (int i = 0; i < _slots.Length; i++) if (_slots[i] != null && _slots[i].Used) Forget(i);
+            _indexDirty = true;
+        }
 
         // ---------------------------------------------------------------- readers
 
