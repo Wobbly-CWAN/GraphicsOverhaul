@@ -155,9 +155,28 @@ namespace GraphicsOverhaulSelfTest
 
             // Orientation: the copy's rows, the projection the contact march uses, the atlas's size.
             yield return SsPose(_ssO - _ssHS * 10f + Vector3.up * 6f, _ssO);
-            yield return SsReadProbe("armed, before a level change");
-            yield return SsLevel("Off"); yield return Frames(5); yield return SsLevel("Medium"); yield return Frames(5);
-            yield return SsReadProbe("after Off and back to Medium");
+            // The light's buffers haven't run by this point in any run yet, though they do from the first section on (and at
+            // once when moved to the moon). Kicks in turn until the probe answers, and which one did, for the record.
+            var kicks = new (string Name, Func<IEnumerator> Do)[]
+            {
+                ("a few frames", () => Frames(5)),
+                ("the buffers taken off the light and put back", () => { SsDisarm(); SsArm(); return Frames(5); }),
+                ("4 real seconds", () => Wait(4f)),
+                ("the slot given back and taken again", () => SsKickSlot()),
+                ("the clock moved and back", () => SsKickTime()),
+                ("a look at the village and back", () => SsKickView()),
+            };
+            string kicked = null;
+            foreach (var (name, k) in kicks)
+            {
+                yield return k();
+                var pa = new Vector4[26];
+                yield return Frames(3);
+                _ssProbeBuf.GetData(pa);
+                Info($"sun-shadows: the probe after {name}: marker {(pa[25] == new Vector4(1, 2, 3, 4) ? "there" : "missing")}");
+                if (pa[25] == new Vector4(1, 2, 3, 4)) { kicked = name; break; }
+            }
+            Info($"sun-shadows: the light's buffers ran after {kicked ?? "none of the kicks"}");
             SsSet("Debug", 9);
             var v = new float[0];
             yield return SsMask(m => v = m);
@@ -202,6 +221,16 @@ namespace GraphicsOverhaulSelfTest
         // ---------------------------------------------------------------- instruments
 
         private void SsSet(string field, object value) => _ss.GetType().GetField(field).SetValue(_ss, value);
+
+        private IEnumerator SsKickSlot() { yield return SsLevel("Off"); yield return Frames(5); yield return SsLevel("Medium"); yield return Frames(5); }
+        private IEnumerator SsKickTime() { Time.timeScale = 1f; yield return SetTimeAndWait(27f); yield return SetTimeAndWait(25f); Time.timeScale = 0f; }
+        private IEnumerator SsKickView()
+        {
+            var close = Over("village-close", new Vector3(293, 31, 10), 9f, new Vector3(240, 26, -40));
+            yield return SsPose(close.Eye, close.Look);
+            yield return Wait(2f);
+            yield return SsPose(_ssO - _ssHS * 10f + Vector3.up * 6f, _ssO);
+        }
 
         /// <summary>Holds player 1's exposure where it is (true) or lets it adapt again (false): the meter's deadband would
         /// otherwise leave it elsewhere after a level's shadows changed the frame and went back.</summary>
@@ -787,7 +816,7 @@ namespace GraphicsOverhaulSelfTest
                     acne[q] = lit.Count > 0 ? (float)lit.Count(pt => A(pt.x, pt.y) < 0.85f) / lit.Count : float.NaN;
                     leak[q] = dark.Count > 0 ? (float)dark.Count(pt => A(pt.x, pt.y) > 0.3f) / dark.Count : float.NaN;
                     fs.Add($"{q}: acne {acne[q] * 100f:0.00}% of {lit.Count} clearly lit, leaks {leak[q] * 100f:0.00}% of {dark.Count} clearly shadowed");
-                    if (q != "Off" || t > 20f) yield return Shot($"sun-acne-t{t:0}-{q}");
+                    if (t < 20f) yield return Shot($"sun-acne-t{t:0}-{q}");
                 }
                 Info($"sun acne, the sun {e:0.0} degrees up: " + string.Join("; ", fs));
                 foreach (var q in new[] { "Medium", "Ultra" })
@@ -917,7 +946,7 @@ namespace GraphicsOverhaulSelfTest
                 var at = _ssO + _ssHS * 3f - _ssAX * 6f;
                 var plank = SsBox("plank", at + Vector3.up * 0.0125f, new Vector3(1.2f, 0.025f, 0.4f), rot);
                 var pebble = SsBox("pebble", at + _ssAX * 0.9f + Vector3.up * 0.03f, Vector3.one * 0.06f, rot);
-                var rod = SsBox("rod", at - _ssAX * 0.9f + Vector3.up * 0.01f, new Vector3(0.6f, 0.02f, 0.02f), Quaternion.LookRotation(_ssAX, Vector3.up));
+                var rod = SsBox("rod", at - _ssAX * 0.9f + Vector3.up * 0.01f, new Vector3(0.6f, 0.02f, 0.02f), rot);   // lying across the light
                 Physics.SyncTransforms();
                 var pts = new (string name, Vector3 p)[]
                 {
@@ -1021,6 +1050,7 @@ namespace GraphicsOverhaulSelfTest
             var views = new (string name, Spot spot, float time)[]
             {
                 ("street-morning", IslandSpots[1], 15f),
+                ("street-low-sun", IslandSpots[1], 7f),
                 ("village-close", Over("village-close", new Vector3(293, 31, 10), 9f, new Vector3(240, 26, -40)), 25f),
                 ("village-low-sun", IslandSpots[0], 12f),
             };

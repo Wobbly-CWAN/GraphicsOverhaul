@@ -311,13 +311,15 @@ GOShadowOut GOCascadeShadow(int c, float3 wpos, float3 n, float nl)
 
 // Contact shadows: from the receiver toward the light, through the depth buffer. A step behind what the depth buffer shows
 // there, by less than the assumed thickness, is a hit; a hit's weight falls over the march's last third, so the contact
-// shadow ends softly where the cascades' own take over. Returns 0 (lit) to 1 (shadowed).
+// shadow ends softly where the cascades' own take over. The steps bunch toward the start (the k-th at (k/n)^2 of the
+// length), where the small things this is for are: a 2.5 cm plank or a 6 cm pebble is a step or two deep, missed
+// between even steps of 4 cm (the laptop's sun-shadows runs). Returns 0 (lit) to 1 (shadowed).
 float GOContactShadow(float2 uv0, float3 vpos, float3 wpos, float3 n, float3 L)
 {
     float steps = _GOContact.y;
     float fade = 1 - saturate((vpos.z - _GOContact.w * 0.75) / (_GOContact.w * 0.25));
     if (steps < 0.5 || fade <= 0) return 0;
-    float3 s = wpos + n * (0.01 + 0.002 * vpos.z);
+    float3 s = wpos + n * (0.002 + 0.0006 * vpos.z);
     float3 e = s + L * _GOContact.x;
     // Camera space (z forward, as vpos), then the camera's projection (view space looks down -z).
     float3 sC = mul(unity_WorldToCamera, float4(s, 1)).xyz, eC = mul(unity_WorldToCamera, float4(e, 1)).xyz;
@@ -331,13 +333,13 @@ float GOContactShadow(float2 uv0, float3 vpos, float3 wpos, float3 n, float3 L)
     [loop] for (float k = 1; k <= steps; k++)
     {
         float t = k / steps;
-        float4 h = lerp(hs, he, t);
+        float4 h = lerp(hs, he, t * t);
         if (h.w <= 1e-4) break;
         float2 uv = uv0 + (h.xy / h.w * 0.5 + 0.5 - base);
         if (any(uv < 0) || any(uv > 1)) break;
         float scene = LinearEyeDepth(SAMPLE_DEPTH_TEXTURE_LOD(_CameraDepthTexture, float4(uv, 0, 0)));
         float dz = h.w - scene;   // the ray's eye depth (w) behind the surface seen there
-        float bias = 0.004 + 0.002 * h.w;
+        float bias = 0.0015 + 0.0012 * h.w;
         float hit = saturate((dz - bias) / bias) * (1 - saturate((dz - _GOContact.z) / (0.5 * _GOContact.z)));
         occ = max(occ, hit * saturate((1 - t) * 3));
     }
