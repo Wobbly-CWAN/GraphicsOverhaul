@@ -46,7 +46,8 @@ namespace GraphicsOverhaulSelfTest
         private Vector4[] _ssK = new Vector4[26];   // the probe's constants, as last read
         private static readonly string[] SsLevels = { "Off", "Low", "Medium", "High", "Ultra" };
         private const int SsRayMask = ~((1 << 2) | (1 << 5));
-        private Camera.CameraCallback _ssPre, _ssPost;
+        private Camera.CameraCallback _ssPre;
+        private Dictionary<string, int> _ssCount;
 
         private IEnumerator SunShadowsTest()
         {
@@ -75,7 +76,6 @@ namespace GraphicsOverhaulSelfTest
                 Time.timeScale = ts0;
                 SsDisarm();
                 if (_ssPre != null) Camera.onPreCull -= _ssPre;
-                if (_ssPost != null) Camera.onPostRender -= _ssPost;
                 foreach (var (_, cb) in _ssCbs) cb.Release();
                 _ssCbs.Clear();
                 _ssProbeBuf?.Release();
@@ -117,10 +117,16 @@ namespace GraphicsOverhaulSelfTest
             _ssProbeCb.DispatchCompute(probe, pk, 1, 1, 1);
             _ssCbs.Add((LightEvent.AfterScreenspaceMask, _ssGrab));
             _ssCbs.Add((LightEvent.BeforeScreenspaceMask, _ssProbeCb));
-            _ssPre = c => { if (c == _ssCam) SsArm(); };
-            _ssPost = c => { if (c == _ssCam) SsDisarm(); };
+            // Held on the light for the whole run (added and removed round player 1's render they never ran: the light's
+            // buffers are taken before the cameras' callbacks). So the copy is whichever camera drew the light's mask last:
+            // the cameras that cull this frame are logged.
+            _ssPre = c => { if (_ssCount != null) _ssCount[c ? c.name : "?"] = _ssCount.TryGetValue(c ? c.name : "?", out var k) ? k + 1 : 1; };
             Camera.onPreCull += _ssPre;
-            Camera.onPostRender += _ssPost;
+            SsArm();
+            _ssCount = new Dictionary<string, int>();
+            yield return Frames(10);
+            Info($"sun-shadows: cameras culling over 10 frames: {string.Join(", ", _ssCount.Select(kv => $"'{kv.Key}' {kv.Value}"))}");
+            _ssCount = null;
 
             // The stage: a floor 40 m up (higher if anything stands between it and a low sun).
             var tex = new Texture2D(4, 4, TextureFormat.RGBA32, false);
@@ -204,7 +210,7 @@ namespace GraphicsOverhaulSelfTest
         }
 
         /// <summary>The light the instruments hang on.</summary>
-        private void SsUse(Light l) { SsDisarm(); _ssLight = l; }
+        private void SsUse(Light l) { SsDisarm(); _ssLight = l; SsArm(); }
 
         private void SsAxes()
         {
@@ -885,13 +891,15 @@ namespace GraphicsOverhaulSelfTest
             var close = Over("village-close", new Vector3(293, 31, 10), 9f, new Vector3(240, 26, -40));
             yield return SsPose(close.Eye, close.Look);
             yield return Wait(1f);
-            // Stamps round the sun's map and its mask (player 1's camera only), read from the timer's rows.
+            // Stamps round the sun's map and its mask, read from the timer's rows (the last camera to draw the sun's shadows
+            // in a frame: player 1's, by the cameras logged in the setup).
             int mMap0 = GpuMarker(), mMap1 = GpuMarker(), mMask0 = GpuMarker(), mMask1 = GpuMarker();
             CommandBuffer Stamp(int m) { var cb = new CommandBuffer { name = "GO gpu stamp" }; cb.IssuePluginEventAndData(D3DTimer.CallbackPtr, D3DTimer.Id(D3DTimer.OpStampAuto, 0, m), IntPtr.Zero); return cb; }
             var stamps = new[] { (LightEvent.BeforeShadowMap, Stamp(mMap0)), (LightEvent.AfterShadowMap, Stamp(mMap1)), (LightEvent.BeforeScreenspaceMask, Stamp(mMask0)), (LightEvent.AfterScreenspaceMask, Stamp(mMask1)) };
             SsDisarm();
             _ssCbs.RemoveAll(x => x.Cb == _ssGrab);   // the grab would count in the mask's time
             _ssCbs.AddRange(stamps);
+            SsArm();
             var rows = new List<string>();
             try
             {
@@ -927,6 +935,7 @@ namespace GraphicsOverhaulSelfTest
                 SsDisarm();
                 foreach (var s in stamps) { _ssCbs.Remove(s); s.Item2.Release(); }
                 _ssCbs.Add((LightEvent.AfterScreenspaceMask, _ssGrab));
+                SsArm();
             }
             foreach (var r in rows) Info($"sun cost ({SystemInfo.graphicsDeviceName}, {_ssCam.pixelWidth}x{_ssCam.pixelHeight}): {r}");
             _ssFloor.SetActive(true);
