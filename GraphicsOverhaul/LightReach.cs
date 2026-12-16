@@ -12,6 +12,7 @@ using BepInEx;
 using BepInEx.Logging;
 using ModdingToolkit;
 using UnityEngine;
+using UnityEngine.SceneManagement;
 
 namespace GraphicsOverhaul
 {
@@ -28,6 +29,7 @@ namespace GraphicsOverhaul
         private readonly ModCameraHook _before, _after;
         private readonly List<Light> _lights = new List<Light>();
         private float _listedAt = -100f;
+        private readonly UnityEngine.Events.UnityAction<Scene, LoadSceneMode> _onLoaded;
         private readonly List<(Light L, float Range)> _saved = new List<(Light, float)>();
         private static readonly int IdReach = Shader.PropertyToID("_GOLightReach");
         /// <summary>The self-test's: the lights stretched for the last camera.</summary>
@@ -39,6 +41,11 @@ namespace GraphicsOverhaul
             // Before the lamp shadows (-5), which pick lights by their reach, and after the lighting (-10).
             _before = ModCameras.OnBeforeRender(mod, "light reach", Before, -6);
             _after = ModCameras.OnAfterRender(mod, "light reach", After, -6);
+            // A chunk of the world loads as a scene, with its lights: list them on the next render, not up to a second later.
+            // Until listed a light isn't stretched or edge-faded while the shader assumes it is, so it shows shrunk and at full
+            // strength at the render distance's edge, then drops to its fade (the owner: lights popping in while driving).
+            _onLoaded = (sc, mode) => _listedAt = -100f;
+            SceneManager.sceneLoaded += _onLoaded;
         }
 
         private void Before(ModCamera c)
@@ -89,6 +96,7 @@ namespace GraphicsOverhaul
 
         public void Dispose()
         {
+            SceneManager.sceneLoaded -= _onLoaded;
             After(null);
             _before?.Dispose();
             _after?.Dispose();
