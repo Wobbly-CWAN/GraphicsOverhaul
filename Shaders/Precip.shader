@@ -103,6 +103,11 @@ Shader "Hidden/GraphicsOverhaul/Precip"
     // connected to the environment"): x the share of flakes kept at the camera, y the view depth by which all are (m), z how
     // long a flake that has landed rests where it landed (s, fading), w 1: the sun's light on a flake through the field (shade).
     float4 _GOPrecipNear;
+    // Snow further out (the owner: "like 3m in front it's not snowing anymore... going further forward"): a flake is drawn x
+    // times its width from y m out to z (beyond the depth of field): a near-box flake's light is held back by the cap (each
+    // stands for tens of real ones), so a wider flake carries more of it and reads as a flake, not a faint pixel. w: the far
+    // box's widest flake (pixels; 0 the other boxes).
+    float4 _GOPrecipFar;
     UNITY_DECLARE_DEPTH_TEXTURE(_CameraDepthTexture);
 
     float3 Hash3(uint n)
@@ -313,6 +318,11 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 // one density with no step (F2).
                 float edge = BoxFade(p, _GOPrecipBox) * (1 - BoxFade(p, _GOPrecipInner));
                 if (edge <= 0.001) return Nothing();
+                // Behind the camera or well off the screen (past its edges by 0.6 of the view plus 0.6 of a clip unit, room for
+                // a near flake's blur, its rest spot and its streak over the shutter): nothing, before the costly part (the
+                // field, the kinds, the path, the light). About three quarters of each box is out of the view.
+                float4 cv = UnityWorldToClipPos(p);
+                if (cv.w < 0 || abs(cv.x) > 1.6 * cv.w + 0.6 || abs(cv.y) > 1.6 * cv.w + 0.6) return Nothing();
                 // Under a roof, a bridge or a tree: nothing. A snowflake lands and stops: past the surface it rests where it
                 // crossed it (the field's top there: the ground, a roof, a tree) for _GOPrecipNear.z seconds, fading, so flakes
                 // end on what they fall on rather than in the air.
@@ -385,6 +395,7 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 // Its opacity: what it stands for over the area it's drawn on (its width x its path, or a dot when the path is
                 // shorter than it is wide), at most the cap (the rest is the veil's).
                 float wW = _GOPrecipSize.x * size;
+                if (snow && _GOPrecipFar.x > 1) wW *= lerp(1, _GOPrecipFar.x, smoothstep(_GOPrecipFar.y, _GOPrecipFar.z, zMid));
                 float want = _GOPrecipGroup[g].w * size * size;
                 // Snow's middle box (no veil for what the cap holds back): its flake is k_mid / k_near near flakes. Where the
                 // cap would show less of it than the near box shows of a flake this size on this path, it's drawn wider (its
@@ -395,6 +406,9 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                     float At = min(want / _GOPrecipLook.y, _GOPrecipVel.x * A);
                     if (At > A) wW = min(At <= L * L ? At / max(L, 1e-6) : sqrt(At), wW * _GOPrecipVel.y);
                 }
+                // The far box: at most _GOPrecipFar.w pixels wide (it stands for hundreds of flakes; wider they'd read as
+                // blobs): fainter towards its near side, where the middle box still draws.
+                if (_GOPrecipFar.w > 0) wW = min(wW, max(_GOPrecipSize.x * size, _GOPrecipFar.w * zMid * _GOPrecipScreen.z));
                 float opacity = min(_GOPrecipLook.y, want / (wW * max(L, wW)));
                 float pix = zMid * _GOPrecipScreen.z;
                 float wPix = wW / pix;

@@ -44,7 +44,7 @@ namespace GraphicsOverhaulSelfTest
             if (st == null) return "no stats";
             return $"R {SF<float>(st, "Rate"):0.0} mm/h, share {SF<float>(st, "Share"):0.00}, rain {SF<bool>(st, "RainOn")} ({SF<int>(st, "RainDrops")} drops, k {SF<float>(st, "RainK0"):0.0}/{SF<float>(st, "RainK1"):0.0}, " +
                    $"left over {SF<float>(st, "RainLeft0"):0.00}/{SF<float>(st, "RainLeft1"):0.00}, shutter 1/{1f / Mathf.Max(1e-4f, SF<float>(st, "RainShutter")):0} s, fall {SF<float>(st, "RainFall"):0.0} m/s), " +
-                   $"snow {SF<bool>(st, "SnowOn")} ({SF<int>(st, "SnowDrops")} flakes, k {SF<float>(st, "SnowK0"):0}/{SF<float>(st, "SnowK1"):0}, shutter 1/{1f / Mathf.Max(1e-4f, SF<float>(st, "SnowShutter")):0} s), " +
+                   $"snow {SF<bool>(st, "SnowOn")} ({SF<int>(st, "SnowDrops")} flakes, k {SF<float>(st, "SnowK0"):0}/{SF<float>(st, "SnowK1"):0}{(st != null && st.GetType().GetField("SnowK2") != null && SF<float>(st, "SnowK2") > 0f ? $"/{SF<float>(st, "SnowK2"):0}" : "")}, shutter 1/{1f / Mathf.Max(1e-4f, SF<float>(st, "SnowShutter")):0} s), " +
                    $"veil {SF<int>(st, "Sheets")} sheets at {SF<float>(st, "VeilSigma") * 1000f:0.00}/km, impacts {SF<int>(st, "Splashes")} ({SF<float>(st, "SplashRate"):0.0}/m2/s of a true {SF<float>(st, "Flux"):0}), " +
                    $"air {SF<float>(st, "AirSigma") * 1000f:0.0}/km, snow {SF<float>(st, "SnowSigma") * 1000f:0.0}/km, camera {SF<Vector3>(st, "CamVel").magnitude:0.0} m/s";
         }

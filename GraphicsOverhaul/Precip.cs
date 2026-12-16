@@ -107,7 +107,9 @@ namespace GraphicsOverhaul
         // Layers: the box's size (m) and its drops at Medium (the quality scales them); the count is the budget and k absorbs
         // the rest. Two boxes: past them rain is the veil and snow the whiteout (the far layer drew 60,000 sub-pixel quads).
         public float[] LayerBox = { 16f, 50f };
-        public int[] RainLayerDrops = { 32000, 90000 }, SnowLayerDrops = { 16000, 70000 };
+        // Snow's: 16000 and 70000 before the owner's "a bit less dense but going further forward" (2026-12-16), with the
+        // flakes past 3 m drawn wider (SnowFarGrow).
+        public int[] RainLayerDrops = { 32000, 90000 }, SnowLayerDrops = { 12000, 56000 };
         /// <summary>How much of each box lies below the camera (the rest above): drops under the ground are culled, so a box
         /// centred on the camera wasted half of them.</summary>
         public float BoxBelow = 0.3f, BoxBelowMax = 0.75f, BoxGround = 2f;
@@ -171,6 +173,15 @@ namespace GraphicsOverhaul
         // rising to all by SnowNearFull m; a landed flake rests where it landed for SnowRest s, fading; the sun's light on a
         // flake goes through the field (in a building's shadow a flake is lit by the sky alone).
         public float SnowNearKeep = 0.3f, SnowNearFull = 3f, SnowRest = 0.6f;
+        // Snow further out: a flake drawn SnowFarGrow times as wide from SnowGrowFrom to SnowGrowTo m (smoothly), so past the
+        // depth of field it still reads as a flake: below a pixel it was a faint dot and the snow seemed to stop 3 m out.
+        public float SnowFarGrow = 2f, SnowGrowFrom = 3f, SnowGrowTo = 15f;
+        // Snow's far box, past the middle one (the owner: "going further forward"; the middle box ends about 40 m ahead and
+        // the fog 90 to 150 m out): SnowFarBox m across, SnowFarAhead of it ahead, SnowFarDrops at Medium, one segment each,
+        // grown to the near box's light at most SnowFarGrowMax times and SnowFarMaxPx pixels (at 1080 rows), so it fades in
+        // fainter than the middle box where they meet and its flakes get smaller and fainter into the fog. 0 drops: none.
+        public float SnowFarBox = 112f, SnowFarAhead = 0.4f, SnowFarGrowMax = 32f, SnowFarMaxPx = 2.5f;
+        public int SnowFarDrops = 20000;
         public bool SnowShade = true;
         // Rain's impacts: slots in a box round the camera (at Medium; x the level), each showing for SplashLife, as many as the
         // true impact rate's budgeted share. An impact is a crown of sheets (CrownRadius, CrownHeight m, CrownLife s: real ones
@@ -224,7 +235,7 @@ namespace GraphicsOverhaul
         public sealed class Stats
         {
             public float Rate, Share, RainCount, SnowCount, Flux, SplashRate, VeilSigma, SnowSigma, AirSigma, RainShutter, SnowShutter;
-            public float RainK0, RainK1, RainLeft0, RainLeft1, SnowK0, SnowK1, RainFall, SnowFall;
+            public float RainK0, RainK1, RainLeft0, RainLeft1, SnowK0, SnowK1, SnowK2, RainFall, SnowFall;
             public int RainDrops, SnowDrops, Sheets, Splashes;
             public bool RainOn, SnowOn;
             public Vector3 CamVel;
@@ -249,8 +260,8 @@ namespace GraphicsOverhaul
         private sealed class View
         {
             public CommandBuffer Cb;
-            public MaterialPropertyBlock[] Props;   // [kind x 2 + layer]: rain near, rain middle, snow near, snow middle; 4 the splashes, 5 the veil
-            public Vector3[,,] Disp = new Vector3[2, 2, 4];   // kind, layer, size group
+            public MaterialPropertyBlock[] Props;   // [kind x 2 + layer]: rain near, rain middle, snow near, snow middle; 4 the splashes, 5 the veil, 6 snow far
+            public Vector3[,,] Disp = new Vector3[2, 3, 4];   // kind, layer, size group
             public Precip Kind = Precip.None;
             public float Amount, Storm, Heavy, Wind = -1f, LastTime = -1f, Share, SnowAir;
             public int Drops;
@@ -262,7 +273,7 @@ namespace GraphicsOverhaul
             public float Burst;
             public int Splashes;
             public Vector3 LastPos, CamVel;
-            public Vector4 BoxNear, BoxMid;
+            public Vector4 BoxNear, BoxMid, BoxFar;
             public bool HasPos;
             // The camera's poses (newest at HHead), for the streaks.
             public const int Hist = 16;
@@ -270,7 +281,7 @@ namespace GraphicsOverhaul
             public readonly Vector3[] HP = new Vector3[Hist];
             public readonly Quaternion[] HR = new Quaternion[Hist];
             public int HN, HHead;
-            public readonly int[] Count = new int[4];   // what each layer draws this frame
+            public readonly int[] Count = new int[5];   // what each layer draws this frame (Props' order; 4 snow far)
             public readonly Stats Stats = new Stats();
         }
         private readonly Dictionary<Camera, View> _views = new Dictionary<Camera, View>();
@@ -378,7 +389,7 @@ namespace GraphicsOverhaul
             IdEdge = Shader.PropertyToID("_GOPrecipEdge"), IdDisp = Shader.PropertyToID("_GOPrecipDisp"), IdGroup = Shader.PropertyToID("_GOPrecipGroup"),
             IdVel = Shader.PropertyToID("_GOPrecipVel"), IdSize = Shader.PropertyToID("_GOPrecipSize"), IdLook = Shader.PropertyToID("_GOPrecipLook"),
             IdMode = Shader.PropertyToID("_GOPrecipMode"), IdDof = Shader.PropertyToID("_GOPrecipDof"), IdFlake = Shader.PropertyToID("_GOPrecipFlake"),
-            IdNear = Shader.PropertyToID("_GOPrecipNear"),
+            IdNear = Shader.PropertyToID("_GOPrecipNear"), IdFar = Shader.PropertyToID("_GOPrecipFar"),
             IdAmbUp = Shader.PropertyToID("_GOPrecipAmbUp"), IdAmbSide = Shader.PropertyToID("_GOPrecipAmbSide"), IdSun = Shader.PropertyToID("_GOPrecipSun"),
             IdSunDir = Shader.PropertyToID("_GOPrecipSunDir"), IdFog = Shader.PropertyToID("_GOPrecipFog"), IdFogColor = Shader.PropertyToID("_GOPrecipFogColor"),
             IdScreen = Shader.PropertyToID("_GOPrecipScreen"), IdLightPos = Shader.PropertyToID("_GOPrecipLightPos"), IdLightCol = Shader.PropertyToID("_GOPrecipLightCol"),
@@ -400,7 +411,7 @@ namespace GraphicsOverhaul
             if (v.Cb == null)
             {
                 v.Cb = new CommandBuffer { name = "GraphicsOverhaul precipitation" };
-                v.Props = new MaterialPropertyBlock[6];
+                v.Props = new MaterialPropertyBlock[7];
                 for (int i = 0; i < v.Props.Length; i++) v.Props[i] = new MaterialPropertyBlock();
                 PassOrder.Place(cam, CameraEvent.AfterForwardAlpha, v.Cb, PassOrder.Rank.Precip);
             }
@@ -530,7 +541,8 @@ namespace GraphicsOverhaul
             stats.SnowCount = PrecipPhysics.SnowCount(rs);
             stats.Flux = PrecipPhysics.RainFlux(rate);
             stats.VeilSigma = 0f;
-            for (int i = 0; i < 4; i++) v.Count[i] = 0;
+            for (int i = 0; i < v.Count.Length; i++) v.Count[i] = 0;
+            stats.SnowK2 = 0f;
             float scale = QualityScale(_quality.Value);
             bool toLight = TestLight != null && cam == TestLightCam;
             float pixAt1 = 2f * Mathf.Tan(0.5f * cam.fieldOfView * Mathf.Deg2Rad) / Mathf.Max(1, cam.pixelHeight);
@@ -541,9 +553,10 @@ namespace GraphicsOverhaul
             // The ground under the camera (one ray a frame): from high up a box reaches down to it, so flakes end on the
             // ground rather than at the box's bottom in mid-air.
             float gap = Physics.Raycast(pos, Vector3.down, out var gHit, 300f, ~0, QueryTriggerInteraction.Ignore) ? pos.y - gHit.point.y : 0f;
-            var boxNear = BoxAt(pos, ahead, LayerBox[0], gap);
-            var boxMid = BoxAt(pos, ahead, LayerBox[1], gap);
-            v.BoxNear = boxNear; v.BoxMid = boxMid;
+            var boxNear = BoxAt(pos, ahead, LayerBox[0], gap, BoxAhead);
+            var boxMid = BoxAt(pos, ahead, LayerBox[1], gap, BoxAhead);
+            var boxFar = BoxAt(pos, ahead, SnowFarBox, gap, SnowFarAhead);
+            v.BoxNear = boxNear; v.BoxMid = boxMid; v.BoxFar = boxFar;
             var edge = new Vector4(EdgeSoft, TopSoft, BottomSoft, 0f);
             float rainFall = 6f;
             Vector2 rainWind = Vector2.zero;
@@ -608,9 +621,9 @@ namespace GraphicsOverhaul
                 eddy *= TestStill ? 0f : Mathf.Clamp01(v.Amount / 0.35f);
                 var turb = new Vector4(eddy, EddyRate * (1f + 0.5f * storm), snow ? EddyVertical : 0f, 1.7f);
                 var screen = new Vector4(cam.pixelWidth, cam.pixelHeight, pixAt1, snow ? SnowOverHaze : RainOverHaze);
-                for (int l = 0; l < 2; l++)
+                for (int l = 0; l < (snow && SnowFarDrops > 0 ? 3 : 2); l++)
                 {
-                    float S = LayerBox[l];
+                    float S = l < 2 ? LayerBox[l] : SnowFarBox;
                     for (int g = 0; g < 4; g++)
                     {
                         var dd = v.Disp[k, l, g] + _gVel[g] * dt;
@@ -619,7 +632,7 @@ namespace GraphicsOverhaul
                         _disp[g] = new Vector4(dd.x, dd.y, dd.z, 0f);
                     }
                     float vol = S * S * S;
-                    float budget = (snow ? SnowLayerDrops[l] : RainLayerDrops[l]) * scale;
+                    float budget = (l == 2 ? SnowFarDrops : snow ? SnowLayerDrops[l] : RainLayerDrops[l]) * scale;
                     // Rain: as many as the budget (k absorbs the rest). Snow: fewer below SnowFull, not fainter.
                     float kMin = snow ? Mathf.Max(1f, PrecipPhysics.SnowCount(SnowFull) * vol / Mathf.Max(1f, budget)) : 1f;
                     float nFull = Mathf.Min(budget, rho * vol / kMin);
@@ -639,19 +652,20 @@ namespace GraphicsOverhaul
                     // Snow has no veil: the middle box's flakes match the near box's light per flake (the shader widens each
                     // as far as its own size and path need; one width for the box overshot some and fell short of others).
                     if (l == 0) kNear = kk;
-                    float match = snow && l == 1 && kNear > 0f ? kk / kNear : 0f;
+                    float match = snow && l >= 1 && kNear > 0f ? kk / kNear : 0f;
                     if (snow && l == 1) stats.SnowGrow = match;
                     if (!snow) { if (l == 0) { veilLeft.x = kk; stats.RainK0 = kk; stats.RainLeft0 = left; } else { veilLeft.y = kk; stats.RainK1 = kk; stats.RainLeft1 = left; } }
-                    else if (l == 0) stats.SnowK0 = kk; else stats.SnowK1 = kk;
+                    else if (l == 0) stats.SnowK0 = kk; else if (l == 1) stats.SnowK1 = kk; else stats.SnowK2 = kk;
                     if (n <= 0) continue;
                     int segs = l != 0 || _quality.Value == PrecipQuality.Low ? 1 : snow ? (Ribbons ? 3 : 1) : Mathf.Clamp(RainSegments, 1, 3);
-                    var p = v.Props[k * 2 + l];
-                    p.SetVector(IdBox, l == 0 ? boxNear : boxMid);
-                    p.SetVector(IdInner, l == 0 ? Vector4.zero : boxNear);
+                    int slot = l == 2 ? 6 : k * 2 + l;
+                    var p = v.Props[slot];
+                    p.SetVector(IdBox, l == 0 ? boxNear : l == 1 ? boxMid : boxFar);
+                    p.SetVector(IdInner, l == 0 ? Vector4.zero : l == 1 ? boxNear : boxMid);
                     p.SetVector(IdEdge, edge);
                     p.SetVectorArray(IdDisp, _disp);
                     p.SetVectorArray(IdGroup, _grp);
-                    p.SetVector(IdVel, new Vector4(match, Mathf.Max(1f, SnowGrowMax), 0f, shutter));
+                    p.SetVector(IdVel, new Vector4(match, Mathf.Max(1f, l == 2 ? SnowFarGrowMax : SnowGrowMax), 0f, shutter));
                     p.SetMatrix(IdViewHalf, viewHalf);
                     p.SetMatrix(IdViewFull, viewFull);
                     p.SetVector(IdTest, new Vector4(TestKeep, TestShape ? 2f : TestSolid ? 1f : 0f, toLight ? 1f : 0f, TestCover));
@@ -661,9 +675,10 @@ namespace GraphicsOverhaul
                     p.SetVector(IdDof, dof);
                     p.SetVector(IdFlake, new Vector4(FlakeSpread, FlakeClumps, FlakeClumpSize, FlakeIrregular));
                     p.SetVector(IdNear, snow ? new Vector4(SnowNearKeep, SnowNearFull, TestStill ? 0f : SnowRest, SnowShade ? 1f : 0f) : Vector4.zero);
+                    p.SetVector(IdFar, snow ? new Vector4(SnowFarGrow, SnowGrowFrom, SnowGrowTo, l == 2 ? SnowFarMaxPx * rows : 0f) : Vector4.zero);
                     SetLight(p, ambUp, ambSide, sunCol, sunDir, fog, fogColor, screen, lamps);
                     p.SetVector(IdTurb, turb);
-                    v.Count[k * 2 + l] = n * segs;
+                    v.Count[l == 2 ? 4 : k * 2 + l] = n * segs;
                     v.Drops += n;
                     if (snow) stats.SnowDrops += n; else stats.RainDrops += n;
                 }
@@ -741,6 +756,7 @@ namespace GraphicsOverhaul
                 if (sheets > 0 && !HideVeil) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 2, MeshTopology.Triangles, sheets * VeilSegments * VeilRows * 6, 1, v.Props[5]);
                 if (!HideBoxes)
                 {
+                    if (v.Count[4] > 0) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 0, MeshTopology.Triangles, v.Count[4] * 6, 1, v.Props[6]);
                     for (int k = 0; k < 2; k++) if (v.Count[k * 2 + 1] > 0) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 0, MeshTopology.Triangles, v.Count[k * 2 + 1] * 6, 1, v.Props[k * 2 + 1]);
                     if (splashes > 0 && !HideSplashes) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 1, MeshTopology.Triangles, splashes * (1 + crown + flung) * 6, 1, v.Props[4]);
                     for (int k = 0; k < 2; k++) if (v.Count[k * 2] > 0) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 0, MeshTopology.Triangles, v.Count[k * 2] * 6, 1, v.Props[k * 2]);
@@ -810,15 +826,17 @@ namespace GraphicsOverhaul
         /// <summary>A layer's box: S across, ahead of the camera by BoxAhead of it, BoxBelow of it under the camera, more (to
         /// BoxBelowMax) when the ground is further down than that (gap: the camera over the ground, m), reaching BoxGround m
         /// under it.</summary>
-        private Vector4 BoxAt(Vector3 pos, Vector3 ahead, float S, float gap)
+        private Vector4 BoxAt(Vector3 pos, Vector3 ahead, float S, float gap, float share)
         {
-            var mid = pos + ahead * (S * BoxAhead);
+            var mid = pos + ahead * (S * share);
             float below = Mathf.Clamp((gap + BoxGround) / S, BoxBelow, Mathf.Max(BoxBelow, BoxBelowMax));
             return new Vector4(mid.x - S / 2f, pos.y - S * below, mid.z - S / 2f, S);
         }
 
         /// <summary>A camera's boxes on its last frame (the self-test's: corner, size), near and middle.</summary>
         public (Vector4 Near, Vector4 Mid) BoxesOf(Camera c) => c && _views.TryGetValue(c, out var v) ? (v.BoxNear, v.BoxMid) : (Vector4.zero, Vector4.zero);
+        /// <summary>A camera's snow far box on its last frame (corner, size).</summary>
+        public Vector4 FarBoxOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.BoxFar : Vector4.zero;
 
         private void SetLight(MaterialPropertyBlock p, Color ambUp, Color ambSide, Color sunCol, Vector4 sunDir, Vector4 fog, Color fogColor, Vector4 screen, int lamps)
         {
