@@ -375,7 +375,7 @@ namespace GraphicsOverhaulSelfTest
         /// <summary>The veil's look in a windy rain storm at eye height, looking a little up the most open way (the owner, of a
         /// storm sky covered in crisp streaks: "what are these streaks?", then of the same sky in dotted lines and moire: "very
         /// ugly"). On the light measure with the boxes hidden (the veil alone): over the sky its high frequencies (mean
-        /// |Laplacian| over the mean coverage, on pixels whose 3x3 is all sky) under VeilHfMax, logged with the drops too; past
+        /// |Laplacian| over the mean coverage, on pixels whose 3x3 lies past 400 m: the sky) under VeilHfMax, logged with the drops too; past
         /// VeilFarFrom (the depth band) its streaks along each row (the coverage less its 17-pixel running mean, rms over the
         /// mean, on runs open past the band) under VeilFarMax: far rain is a haze. On the frame (screenshots with the boxes and
         /// without): the near drops' contrast over the sky and over the ground, logged. Shots with all and with the veil alone,
@@ -423,7 +423,8 @@ namespace GraphicsOverhaulSelfTest
             }
             // All of it the rays' way up (bottom-up, as a screenshot).
             if (DepthFlipped(z, w, h, c)) { FlipRows(z, w, h); FlipRows(veil, w, h); FlipRows(all, w, h); FlipRows(far, w, h); }
-            float skyFrom = 0.5f * c.farClipPlane;
+            // "Sky": past the veil's last shell (384 m), so the veil's whole depth is in front (whether the sky writes depth or not).
+            const float skyFrom = 400f;
             var sky = new bool[w * h];
             for (int i = 0; i < sky.Length; i++) sky[i] = z[i] > skyFrom;
             float hfVeil = Hf(veil, sky, w, h, out int nHf, out float meanVeil), hfAll = Hf(all, sky, w, h, out _, out float meanAll);

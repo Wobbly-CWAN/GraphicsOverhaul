@@ -159,8 +159,8 @@ namespace GraphicsOverhaulSelfTest
                     var ray = cam.ScreenPointToRay(new Vector3(x + 0.5f, y + 0.5f, 0f));
                     float want = Physics.Raycast(ray, out var hit, far, ~0, QueryTriggerInteraction.Ignore) ? hit.distance * Vector3.Dot(ray.direction, fwd) : -1f;
                     float u = z[y * w + x], f = z[(h - 1 - y) * w + x];
-                    if (want < 0f ? u > far : Mathf.Abs(u - want) < 0.1f * want + 0.3f) agree++;
-                    if (want < 0f ? f > far : Mathf.Abs(f - want) < 0.1f * want + 0.3f) agreeF++;
+                    if (want < 0f ? u > 300f : Mathf.Abs(u - want) < 0.1f * want + 0.3f) agree++;   // a miss: the sky (or a dome)
+                    if (want < 0f ? f > 300f : Mathf.Abs(f - want) < 0.1f * want + 0.3f) agreeF++;
                 }
             return agreeF > agree;
         }
