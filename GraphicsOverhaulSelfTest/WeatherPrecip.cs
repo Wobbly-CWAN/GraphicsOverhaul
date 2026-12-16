@@ -17,6 +17,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Linq;
 using ModdingToolkit;
 using UnityEngine;
@@ -66,9 +67,12 @@ namespace GraphicsOverhaulSelfTest
         /// band's drops in pixels still counted. Snow has no veil past the middle box (the whiteout carries it), so with
         /// snowCore only rays in the middle box's unfaded core at both the band's ends count: the near box and its handover lie
         /// inside it, the middle box's own fade into the whiteout doesn't. Steps: moments averaged, time running stepSeconds
-        /// between them so the drops move on (few drops a band, as in light snow, are noisy). noCover: drops and veil drawn
-        /// under cover too (the height map not read), the layers alone.</summary>
-        private IEnumerator BandShares((float A, float B)[] bands, Action<float[]> done, bool snowCore = false, int steps = 1, float stepSeconds = 3f, bool noCover = false)
+        /// between them so the drops move on (few drops a band, as in light snow, are noisy). Cover: 0 as drawn, 1 drops and
+        /// veil drawn under cover too (the height map not read: the layers alone), 2 under the static top only (no bodies'
+        /// roofs). The weather state's clock is the caller's to stop (FreezeWeather): its gusts on the shared clock change a
+        /// blizzard's paths, so its near flakes' capped light, while time stands still for the drops (wxprecip-w2d-1.2: the
+        /// same frame's 2-5 m band 2.2 times as bright a second later).</summary>
+        private IEnumerator BandShares((float A, float B)[] bands, Action<float[]> done, bool snowCore = false, int steps = 1, float stepSeconds = 2f, int cover = 0)
         {
             var cam = Player0();
             var outv = new float[bands.Length];
@@ -77,7 +81,8 @@ namespace GraphicsOverhaulSelfTest
             float ts = Time.timeScale;
             Time.timeScale = 0f;
             PSet("HideSplashes", true);
-            PSet("TestNoCover", noCover);
+            PSet("TestNoCover", cover == 1);
+            PSet("TestNoBodies", cover == 2);
             yield return null; yield return null;
             int w = cam.pixelWidth, h = cam.pixelHeight, cw = (w + 15) / 16, ch = (h + 15) / 16;
             var dirs = new Vector3[cw * ch];
@@ -140,6 +145,7 @@ namespace GraphicsOverhaulSelfTest
             PSet("TestBand", Vector2.zero);
             PSet("HideSplashes", false);
             PSet("TestNoCover", false);
+            PSet("TestNoBodies", false);
             Time.timeScale = ts;
             for (int i = 0; i < bands.Length; i++)
                 outv[i] = n[i] > 1000 ? (float)(open[i] / n[i]) / (bands[i].B - bands[i].A) : -1f;
@@ -204,15 +210,19 @@ namespace GraphicsOverhaulSelfTest
         private const float F1Seen = 0.05f;
 
         /// <summary>The drops' light on the frozen frame (time stopped): the light measure summed (pixels of full coverage) and
-        /// the share of pixels at F1Seen or more.</summary>
-        private IEnumerator LightTotals(Action<(double Light, float Seen)> done)
+        /// the share of pixels at F1Seen or more. Part: 0 all, 1 the boxes' drops alone, 2 the veil alone.</summary>
+        private IEnumerator LightTotals(Action<(double Light, float Seen)> done, int part = 0)
         {
             float ts = Time.timeScale;
             Time.timeScale = 0f;
             PSet("HideSplashes", true);
+            PSet("HideVeil", part == 1);
+            PSet("HideBoxes", part == 2);
             float[] v = null;
             yield return LightGrab(Player0(), (x, w, h) => v = x);
             PSet("HideSplashes", false);
+            PSet("HideVeil", false);
+            PSet("HideBoxes", false);
             Time.timeScale = ts;
             double sum = 0; int seen = 0;
             if (v != null) foreach (var x in v) { sum += x; if (x >= F1Seen) seen++; }
@@ -221,16 +231,22 @@ namespace GraphicsOverhaulSelfTest
 
         /// <summary>F2's verdict: no step where the layers meet. Real rain's coverage per metre isn't flat (it falls with the fog
         /// and the cap), so each band is held against a smooth curve through its neighbours: the line in log(coverage) against
-        /// distance fitted through up to two bands each side, within tol of it. A curve falling 30% a band, linear fog or an
-        /// exponential fall pass; a 1.5x spike or a 0.6x step fail.</summary>
+        /// distance fitted through up to two bands each side, within tol of it; an end band, with neighbours on one side only,
+        /// through three (a line through two extrapolated their noise two and a half times: wxprecip-w2d-1.2's light snow, 1.23x
+        /// at 2-5 m from bands 0.91x and 1.0x of their mean). A curve falling 30% a band, linear fog or an exponential fall pass;
+        /// a 1.5x spike or a 0.6x step fail.</summary>
         private void BandCheck(string label, (float A, float B)[] bands, float[] v, float tol)
         {
             var bad = new List<string>();
             for (int i = 0; i < v.Length; i++)
             {
                 if (v[i] <= 0f) continue;
-                double n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+                bool below = false, above = false;
                 for (int j = i - 2; j <= i + 2; j++)
+                    if (j != i && j >= 0 && j < v.Length && v[j] > 0f) { if (j < i) below = true; else above = true; }
+                int reach = below && above ? 2 : 3;
+                double n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+                for (int j = i - reach; j <= i + reach; j++)
                 {
                     if (j == i || j < 0 || j >= v.Length || v[j] <= 0f) continue;
                     double x = 0.5 * (bands[j].A + bands[j].B), y = Math.Log(v[j]);
@@ -249,22 +265,27 @@ namespace GraphicsOverhaulSelfTest
                   (bad.Count > 0 ? "off: " + string.Join(", ", bad) + "; " : "") + "x1e-4 per m: " + all);
         }
 
-        /// <summary>F2's light as drawn beside the layers' own (drawn under cover too): what the cover takes per band, and the
-        /// share of each band's air the camera's height map puts under cover (points along rays on a 32-pixel grid that reach
-        /// past the band, by the colliders).</summary>
-        private void CoverInfo(string label, (float A, float B)[] bands, float[] layers, float[] drawn)
+        /// <summary>F2's light as drawn and under the static top alone, each beside the layers' own (drawn under cover too):
+        /// what the cover takes per band and how much of it the bodies' roofs take; with the share of each band's air the
+        /// camera's static map and its dynamic layer (the bodies' boxes from above) put under cover (points along rays on a
+        /// 32-pixel grid that reach past the band, by the colliders), and the bodies whose boxes hold most of those points.</summary>
+        private void CoverInfo(string label, (float A, float B)[] bands, float[] layers, float[] drawn, float[] stat)
         {
             if (layers == null || drawn == null) return;
-            var under = new string[bands.Length];
             var cam = Player0();
-            var hm = cam ? PrecipHeight(cam) : (Vector4.zero, null, 0);
+            if (!cam) return;
+            var hm = PrecipHeight(cam);
             float[] map = hm.Map ? ReadMap(hm.Map) : null;
+            var dyn = DynLayer(cam);
+            float[] dmap = dyn.Map ? ReadRaw(dyn.Map) : null;
+            var bodies = BodyBoxes();
+            var held = new Dictionary<string, int>();
+            var under = new string[bands.Length];
+            var fwd = cam.transform.forward;
             for (int i = 0; i < bands.Length; i++)
             {
                 under[i] = "-";
-                if (map == null || hm.Box.w < 0.5f) continue;
-                int all = 0, covered = 0;
-                var fwd = cam.transform.forward;
+                int all = 0, coveredS = 0, coveredD = 0;
                 for (int y = 16; y < cam.pixelHeight; y += 32)
                     for (int x = 16; x < cam.pixelWidth; x += 32)
                     {
@@ -275,16 +296,90 @@ namespace GraphicsOverhaulSelfTest
                         for (int k = 0; k < 6; k++)
                         {
                             var pt = ray.origin + ray.direction * (Mathf.Lerp(bands[i].A, bands[i].B, (k + 0.5f) / 6f) * per);
-                            float m = MapAt(map, hm.Map.width, hm.Box, pt.x, pt.z);
-                            if (float.IsNaN(m)) continue;
                             all++;
-                            if (pt.y < m) covered++;
+                            float m = map != null ? MapAt(map, hm.Map.width, hm.Box, pt.x, pt.z) : float.NaN;
+                            if (!float.IsNaN(m) && pt.y < m) coveredS++;
+                            float d = dmap != null ? MapAt(dmap, dyn.Map.width, dyn.Box, pt.x, pt.z) : float.NaN;
+                            if (float.IsNaN(d) || pt.y >= d) continue;
+                            coveredD++;
+                            foreach (var b in bodies)
+                                if (pt.x >= b.Lo.x && pt.x <= b.Hi.x && pt.z >= b.Lo.z && pt.z <= b.Hi.z && pt.y < b.Hi.y)
+                                    held[b.Name] = held.TryGetValue(b.Name, out int n) ? n + 1 : 1;
                         }
                     }
-                if (all > 0) under[i] = $"{(float)covered / all:P0}";
+                if (all > 0) under[i] = $"{(float)coveredS / all:P0}/{(float)coveredD / all:P0}";
             }
-            Info($"wx-precip F2 {label}: as drawn (the cover's height map read), x1e-4 per m, its share of the layers' own and the band's air under the map: " +
-                 string.Join(", ", bands.Select((b, i) => $"{b.A:0}-{b.B:0} m " + (drawn[i] < 0f ? "-" : $"{drawn[i] * 1e4f:0.00} ({(layers[i] > 0f ? drawn[i] / layers[i] : 0f):0.00}, {under[i]})"))));
+            string Ratio(float[] a, int i) => layers[i] > 0f && a != null && a[i] >= 0f ? (a[i] / layers[i]).ToString("0.00") : "-";
+            Info($"wx-precip F2 {label}: as drawn, x1e-4 per m, then its share of the layers' own, under the static top alone, and the band's air under the static map / the bodies' boxes: " +
+                 string.Join(", ", bands.Select((b, i) => $"{b.A:0}-{b.B:0} m " + (drawn[i] < 0f ? "-" : $"{drawn[i] * 1e4f:0.00} ({Ratio(drawn, i)}, {Ratio(stat, i)}, {under[i]})"))) +
+                 $"; {bodies.Count} bodies near" + (held.Count > 0 ? ", holding most: " + string.Join(", ", held.OrderByDescending(kv => kv.Value).Take(4).Select(kv =>
+                 {
+                     var b = bodies.First(x => x.Name == kv.Key);
+                     return $"{kv.Key} ({kv.Value} points; box {b.Hi.x - b.Lo.x:0.0} x {b.Hi.y - b.Lo.y:0.0} x {b.Hi.z - b.Lo.z:0.0} m, top {b.Hi.y:0.0})";
+                 })) : ""));
+        }
+
+        /// <summary>The camera's dynamic layer (the bodies' boxes from above: R their top, -1e4 none) and its box.</summary>
+        private (Vector4 Box, RenderTexture Map) DynLayer(Camera cam)
+        {
+            var occ = _precip.GetType().GetField("_occ", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(_precip);
+            var t = occ?.GetType().GetMethod("DynOf")?.Invoke(occ, new object[] { cam });
+            if (t == null) return (Vector4.zero, null);
+            var tt = t.GetType();
+            return ((Vector4)tt.GetField("Item1").GetValue(t), (RenderTexture)tt.GetField("Item2").GetValue(t));
+        }
+
+        /// <summary>The bodies near the cameras' dynamic layers, each as its box's world bounds and its name.</summary>
+        private List<(string Name, Vector3 Lo, Vector3 Hi)> BodyBoxes()
+        {
+            var list = new List<(string, Vector3, Vector3)>();
+            var occ = _precip.GetType().GetField("_occ", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(_precip);
+            if (!(occ?.GetType().GetField("_near", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(occ) is System.Collections.IList near)) return list;
+            foreach (var b in near)
+            {
+                var bt = b.GetType();
+                var rb = bt.GetField("Rb").GetValue(b) as Rigidbody;
+                var tr = bt.GetField("Tr").GetValue(b) as Transform;
+                if (!rb || !tr) continue;
+                var m = tr.localToWorldMatrix * (Matrix4x4)bt.GetField("Box").GetValue(b);
+                Vector3 lo = Vector3.positiveInfinity, hi = Vector3.negativeInfinity;
+                for (int c = 0; c < 8; c++)
+                {
+                    var q = m.MultiplyPoint3x4(new Vector3((c & 1) == 0 ? -0.5f : 0.5f, (c & 2) == 0 ? -0.5f : 0.5f, (c & 4) == 0 ? -0.5f : 0.5f));
+                    lo = Vector3.Min(lo, q); hi = Vector3.Max(hi, q);
+                }
+                list.Add(($"{rb.name}#{list.Count}", lo, hi));
+            }
+            return list;
+        }
+
+        /// <summary>A float map's red channel as it is.</summary>
+        private static float[] ReadRaw(RenderTexture rt)
+        {
+            var was = RenderTexture.active;
+            RenderTexture.active = rt;
+            var tex = new Texture2D(rt.width, rt.height, TextureFormat.RGBAFloat, false);
+            tex.ReadPixels(new Rect(0, 0, rt.width, rt.height), 0, 0);
+            tex.Apply();
+            RenderTexture.active = was;
+            var px = tex.GetPixels();
+            UnityEngine.Object.Destroy(tex);
+            var h = new float[px.Length];
+            for (int i = 0; i < px.Length; i++) h[i] = px[i].r;
+            return h;
+        }
+
+        /// <summary>The weather state's clock stopped (its test clock at 0) until the returned action runs: its gusts, bursts
+        /// and veer hold, so frames taken seconds apart have one wind.</summary>
+        private Action FreezeWeather()
+        {
+            var state = ModField("_state");
+            var tc = state?.GetType().GetMethod("TestClock");
+            if (tc == null) return () => { };
+            tc.Invoke(state, new object[] { 0.0 });
+            Action back = () => tc.Invoke(state, new object[] { null });
+            _restore.Add(back);
+            return () => { back(); _restore.Remove(back); };
         }
 
         /// <summary>The most open heading from an eye (of 16, tilted down by tilt degrees): its direction and how far it runs.</summary>
@@ -637,8 +732,11 @@ namespace GraphicsOverhaulSelfTest
             }
 
             // F2: no step by distance where the boxes meet, at eye height on the street and from 10 m up. Checked on the layers
-            // alone (drawn under cover too); the light as drawn logged beside it, with what the cover takes per band (wxprecip-
-            // w2c-1.2: every case dipped at 18-24 m on 1.2, where the island's street has trees, lamps and the snow's shells).
+            // alone (drawn under cover too); the light as drawn and under the static top alone logged beside it, with what the
+            // cover takes per band (wxprecip-w2c-1.2: every case dipped at 18-24 m on 1.2, where the island's street has trees,
+            // lamps and the snow's shells; w2d-1.2: as drawn from 10 m up a quarter of the layers' light past 11 m, with 1 % of
+            // the air under the static map). The weather's clock stands still over each case's frames (its gusts move a
+            // blizzard's light), and each case averages moments (a band's few near flakes are noisy).
             {
                 var street = IslandSpots[1];
                 var bands = new[] { (2f, 5f), (5f, 8f), (8f, 11f), (11f, 14f), (14f, 18f), (18f, 24f), (24f, 32f), (32f, 44f) };
@@ -648,18 +746,21 @@ namespace GraphicsOverhaulSelfTest
                     var (dir, run) = OpenHeading(eye, up > 0f ? 25f : 3f, 300f);
                     yield return Pin(eye, eye + dir * 30f);
                     yield return Wait(1.5f);
-                    float[] v = null, drawn = null;
+                    float[] v = null, drawn = null, stat = null;
                     var stF2 = PrecipStats(Cam());
                     bool snowOnly = SF<int>(stF2, "SnowDrops") > 0 && SF<int>(stF2, "RainDrops") == 0;
-                    yield return BandShares(bands, x => v = x, snowOnly, noCover: true);
-                    yield return BandShares(bands, x => drawn = x, snowOnly);
+                    var thaw = FreezeWeather();
+                    yield return BandShares(bands, x => v = x, snowOnly, 3, cover: 1);
+                    yield return BandShares(bands, x => stat = x, snowOnly, 3, cover: 2);
+                    yield return BandShares(bands, x => drawn = x, snowOnly, 3);
                     Info($"wx-precip F2 {(up > 0f ? "10 m up" : "eye height")}: open {run:0} m; {StatsText(Cam())}");
-                    CoverInfo(up > 0f ? "10 m up" : "eye height", bands, v, drawn);
+                    thaw();
+                    CoverInfo(up > 0f ? "10 m up" : "eye height", bands, v, drawn, stat);
                     BandCheck(up > 0f ? "from 10 m up" : "at eye height", bands, v, 0.2f);
                     yield return Shot($"wxp-f2-{(up > 0f ? "up" : "eye")}");
                 }
                 // Light snow in calm air too, at eye height: its flakes are dots (1/180 s), so the middle box's widen by about
-                // the root of k_mid / k_near (2.6) where a blizzard's streaks widen up to 5x; fewer flakes, so three moments.
+                // the root of k_mid / k_near (2.6) where a blizzard's streaks widen up to 5x; fewer flakes, so six moments.
                 {
                     var forcedWas = (A: PGet("ForceAmount"), K: PGet("ForceKind"), S: PGet("ForceStorm"), W: PGet("ForceWind"));
                     Action back = () => { PSet("ForceAmount", forcedWas.A); PSet("ForceKind", forcedWas.K); PSet("ForceStorm", forcedWas.S); PSet("ForceWind", forcedWas.W); };
@@ -669,11 +770,14 @@ namespace GraphicsOverhaulSelfTest
                     var (dir, run) = OpenHeading(eye, 3f, 300f);
                     yield return Pin(eye, eye + dir * 30f);
                     yield return Wait(2f);
-                    float[] v = null, drawn = null;
-                    yield return BandShares(bands, x => v = x, true, 3, noCover: true);
-                    yield return BandShares(bands, x => drawn = x, true, 3);
+                    float[] v = null, drawn = null, stat = null;
+                    var thaw = FreezeWeather();
+                    yield return BandShares(bands, x => v = x, true, 6, cover: 1);
+                    yield return BandShares(bands, x => stat = x, true, 6, cover: 2);
+                    yield return BandShares(bands, x => drawn = x, true, 6);
                     Info($"wx-precip F2 light snow: open {run:0} m; {StatsText(Cam())}");
-                    CoverInfo("light snow", bands, v, drawn);
+                    thaw();
+                    CoverInfo("light snow", bands, v, drawn, stat);
                     BandCheck("in light snow in calm air", bands, v, 0.2f);
                     back();
                     _restore.Remove(back);
@@ -682,9 +786,11 @@ namespace GraphicsOverhaulSelfTest
 
             // F1: from a camera moving at 25 m/s the drops keep their light. A shutter spreads a streak's light along its path
             // (camera-relative: slanted toward it and longer), it doesn't lose any, and a longer path leaves less of it over the
-            // cap. The wind is held so both frames have the same shutter (wxprecip-f2-1.2: the F2 frames just before had a gale,
-            // 1/45 s and blowing snow, the moving frame 1/139 s and none); the light measure counts what a screenshot's
-            // threshold lost.
+            // cap (the veil carries that). The wind is held so both frames have the same shutter (wxprecip-f2-1.2: the F2 frames
+            // just before had a gale, 1/45 s and blowing snow, the moving frame 1/139 s and none), the weather's clock stands
+            // still (its veer turns the wind), and both frames are at the move's end, the same view: from its start the street
+            // ran 40 m further, so rays reached further through the rain (wxprecip-w2d-1.1: 0.79x). The light measure counts
+            // what a screenshot's threshold lost; the drops' and the veil's shares logged apart.
             {
                 var street = IslandSpots[1];
                 var (dir, run) = OpenHeading(street.Eye, 0f, 120f);
@@ -693,33 +799,45 @@ namespace GraphicsOverhaulSelfTest
                 Action unwind = () => PSet("ForceWind", windWas);
                 _restore.Add(unwind);
                 PSet("ForceWind", F1Wind);
+                var thaw = FreezeWeather();
                 yield return Pin(street.Eye, street.Eye + flat * 30f + Vector3.down * 3f);
                 yield return Wait(1.5f);
-                (double Light, float Seen) standing = (-1, 0f), moving = (-1, 0f);
-                yield return LightTotals(f => standing = f);
-                var stStill = PrecipStats(Cam());
-                bool snowF1 = SF<int>(stStill, "SnowDrops") > 0;
-                float tStill = SF<float>(stStill, snowF1 ? "SnowShutter" : "RainShutter");
                 float go = Mathf.Min(40f, run - 5f) / 25f;
                 if (go > 0.6f && _focusGo != null)
                 {
+                    (double Light, float Seen) standing = (-1, 0f), moving = (-1, 0f), stillDrops = (-1, 0f), stillVeil = (-1, 0f), moveDrops = (-1, 0f), moveVeil = (-1, 0f);
                     // Time stops on the frame the move ends, so the frozen frames keep the motion (the pose history).
                     float tsF = Time.timeScale;
                     var rotF = _focusGo.transform.rotation;
                     yield return MoveThenFreeze(e => (street.Eye + flat * (25f * e), rotF), go);
                     var stMove = PrecipStats(Cam());
+                    bool snowF1 = SF<int>(stMove, "SnowDrops") > 0;
                     var camV = SF<Vector3>(stMove, "CamVel");
                     float tMove = SF<float>(stMove, snowF1 ? "SnowShutter" : "RainShutter");
+                    string statsMove = StatsText(Cam());
                     yield return LightTotals(f => moving = f);
+                    yield return LightTotals(f => moveDrops = f, 1);
+                    yield return LightTotals(f => moveVeil = f, 2);
                     yield return Shot("wxp-f1-moving");
+                    // Standing where the move ended: the pose held while time runs, so the history holds still.
                     Time.timeScale = tsF > 0f ? tsF : 1f;
+                    yield return Wait(2f);
+                    var stStill = PrecipStats(Cam());
+                    float tStill = SF<float>(stStill, snowF1 ? "SnowShutter" : "RainShutter");
+                    float vStill = SF<Vector3>(stStill, "CamVel").magnitude;
+                    yield return LightTotals(f => standing = f);
+                    yield return LightTotals(f => stillDrops = f, 1);
+                    yield return LightTotals(f => stillVeil = f, 2);
                     double ratio = standing.Light > 0 ? moving.Light / standing.Light : 0;
-                    Info($"wx-precip F1: the drops' light standing {standing.Light:0} px, moving {moving.Light:0} px ({ratio:0.00}x); pixels at {F1Seen:P0} coverage or more standing {standing.Seen:P2}, moving {moving.Seen:P2}; shutter 1/{1f / Mathf.Max(1e-4f, tStill):0} s and 1/{1f / Mathf.Max(1e-4f, tMove):0} s (wind held at {F1Wind} m/s); the camera's velocity {camV.magnitude:0.0} m/s; {StatsText(Cam())}");
+                    Info($"wx-precip F1: the drops' light standing {standing.Light:0} px (the boxes' drops {stillDrops.Light:0}, the veil {stillVeil.Light:0}; camera {vStill:0.0} m/s), " +
+                         $"moving {moving.Light:0} px (drops {moveDrops.Light:0}, veil {moveVeil.Light:0}) ({ratio:0.00}x); pixels at {F1Seen:P0} coverage or more standing {standing.Seen:P2}, moving {moving.Seen:P2}; " +
+                         $"shutter 1/{1f / Mathf.Max(1e-4f, tStill):0} s and 1/{1f / Mathf.Max(1e-4f, tMove):0} s (wind held at {F1Wind} m/s); the camera's velocity {camV.magnitude:0.0} m/s; moving: {statsMove}");
                     Check("wx-precip: F1: the drops see the camera's own motion (25 m/s)", Mathf.Abs(camV.magnitude - 25f) < 4f, $"{camV.magnitude:0.0} m/s");
-                    Check("wx-precip: F1: from a camera moving at 25 m/s the drops keep their light (at least 80% of standing's: a shutter spreads a streak's light, it doesn't lose it)",
+                    Check("wx-precip: F1: from a camera moving at 25 m/s the drops keep their light (at least 80% of standing's at the same place: a shutter spreads a streak's light, it doesn't lose it)",
                           standing.Light > 0 && ratio >= 0.8, $"standing {standing.Light:0} px, moving {moving.Light:0} px ({ratio:0.00}x); at {F1Seen:P0} or more {standing.Seen:P2} and {moving.Seen:P2}");
                 }
                 else Skip("wx-precip: F1: from a camera moving at 25 m/s the drops keep their light", $"no open run from the street ({run:0} m)");
+                thaw();
                 unwind();
                 _restore.Remove(unwind);
                 yield return Pin(view.Eye, view.Look);
