@@ -249,42 +249,11 @@ float3 GOShadowNormal(float3 rayF, float2 uv, float lin01, float3 wpos)
 }
 #endif
 
-// The static occlusion cubes (LampShadows.cs, LampCube.shader): a light the live shadows leave out carries, as its cookie, a
+// The static occlusion cubes (LampCubes.cs, LampCube.shader): a light the live shadows leave out carries, as its cookie, a
 // cube of the distances from it to the opaque scene, drawn once, stored as -1 / (1 + d) (below zero: no game cookie is; 0:
 // nothing there). x 1 they're read, y the bias (m), z the receiver's offset along its normal (cube texels), w the cubes' size.
 float4 _GOLampCube;
-float _GOLampCubeMap;         // how a direction finds its texel (LampCubes.cs CubeMap): 0 as drawn, 1 rows flipped, 2 columns, 3 both, 4 top and bottom swapped
 #if defined (POINT_COOKIE)
-// The direction whose texel the sampler reads, for a direction d under the cubes' mapping: each face's (s, t) as the D3D cube
-// lays it out, flipped or swapped as _GOLampCubeMap says, and put back together.
-float3 GOCubeLookup(float3 d)
-{
-    float m = _GOLampCubeMap;
-    if (m < 0.5) return d;
-    float3 a = abs(d);
-    if (m > 3.5) return a.y >= a.x && a.y >= a.z ? float3(d.x, -d.y, -d.z) : d;   // the other face, at the same (s, t)
-    bool fr = m > 0.5 && m < 1.5 || m > 2.5, fc = m > 1.5;   // rows (t), columns (s)
-    float3 r;
-    if (a.x >= a.y && a.x >= a.z)
-    {
-        float sc = d.x > 0 ? -d.z : d.z, tc = -d.y;
-        sc = fc ? -sc : sc; tc = fr ? -tc : tc;
-        r = d.x > 0 ? float3(d.x, -tc, -sc) : float3(d.x, -tc, sc);
-    }
-    else if (a.y >= a.z)
-    {
-        float sc = d.x, tc = d.y > 0 ? d.z : -d.z;
-        sc = fc ? -sc : sc; tc = fr ? -tc : tc;
-        r = d.y > 0 ? float3(sc, d.y, tc) : float3(sc, d.y, -tc);
-    }
-    else
-    {
-        float sc = d.z > 0 ? d.x : -d.x, tc = -d.y;
-        sc = fc ? -sc : sc; tc = fr ? -tc : tc;
-        r = d.z > 0 ? float3(sc, -tc, d.z) : float3(-sc, -tc, d.z);
-    }
-    return r;
-}
 static const float2 GOQuad[4] = { float2(-0.5, -0.5), float2(0.5, -0.5), float2(-0.5, 0.5), float2(0.5, 0.5) };
 // How much of the light reaches the pixel past what its static cube recorded: four taps half a texel round its direction
 // (a fixed pattern), each lit where the receiver, moved off its surface, is no farther than the nearest surface there.
@@ -300,7 +269,7 @@ float GOCubeStatic(float3 vec, float3 n)
     float lit = 0;
     [unroll] for (int k = 0; k < 4; k++)
     {
-        float r = texCUBElod(_LightTexture0, float4(GOCubeLookup(v + (t1 * GOQuad[k].x + t2 * GOQuad[k].y) * texel), 0)).r;
+        float r = texCUBElod(_LightTexture0, float4(v + (t1 * GOQuad[k].x + t2 * GOQuad[k].y) * texel, 0)).r;
         float occ = r < 0 ? -1.0 / min(-1e-6, r) - 1.0 : 1e6;
         lit += len - _GOLampCube.y <= occ ? 1 : 0;
     }

@@ -1,12 +1,13 @@
-// A point light's static occlusion cube (LampShadows.cs, the lights its live shadows leave out): a camera at the light renders
-// the opaque scene into a cube with this in place of its shaders, writing each surface's distance from the light as
-// -1 / (1 + d), from both sides. Below zero, unlike any cookie, so the deferred shader (DeferredShading.shader) knows the cube
-// for its own; the clear, 0, is nothing there. The nearest wins by the depth test. Opaque surfaces and trees as drawn, cutouts
-// cut by their own texture; glass and other transparent things are left out (their RenderType has no subshader here).
+// A point light's static occlusion cube (LampCubes.cs, the lights its live shadows leave out): the opaque scene's renderers
+// drawn one face at a time from a command buffer, each surface's distance from the light written as -1 / (1 + d), from both
+// sides. Below zero, unlike any cookie, so the deferred shader (DeferredShading.shader) knows the cube for its own; the clear,
+// 0, is nothing there, and the nearest wins by a min blend (no depth buffer). Pass 0 draws a surface whole, pass 1 cuts it by
+// its own texture (the game's cutouts: _MainTex or _MainTexture, and _Cutoff, copied from its material).
+// No camera draws these, so the face's projection is made here, as the cube map lays a face out (the same on D3D and OpenGL:
+// +X: s from -z, t from -y; -X: z, -y; +Y: x, z; -Y: x, -z; +Z: x, -y; -Z: -x, -y; t = 0 is the face's first row), with
+// the near plane at 5 cm and the far at the light's reach.
 Shader "Hidden/GraphicsOverhaul/LampCube"
 {
-    // A replacement shader takes the material's values only for the names it declares: the game's colour textures are
-    // _MainTex or _MainTexture (as PrecipHeight.shader).
     Properties
     {
         _MainTex ("", 2D) = "white" {}
@@ -15,13 +16,37 @@ Shader "Hidden/GraphicsOverhaul/LampCube"
     }
     CGINCLUDE
     #include "UnityCG.cginc"
-    float4 _GOCubeCenter;   // the light's position
+    float4 _GOCubeCenter;   // the light's position, and its reach (the far plane)
+    float _GOCubeFace;      // 0 to 5: +X, -X, +Y, -Y, +Z, -Z
+
+    float4 GOCubeClip(float3 w)
+    {
+        float3 d = w - _GOCubeCenter.xyz;
+        int f = (int)(_GOCubeFace + 0.5);
+        float sc, tc, ma;
+        if (f == 0)      { sc = -d.z; tc = -d.y; ma =  d.x; }
+        else if (f == 1) { sc =  d.z; tc = -d.y; ma = -d.x; }
+        else if (f == 2) { sc =  d.x; tc =  d.z; ma =  d.y; }
+        else if (f == 3) { sc =  d.x; tc = -d.z; ma = -d.y; }
+        else if (f == 4) { sc =  d.x; tc = -d.y; ma =  d.z; }
+        else             { sc = -d.x; tc = -d.y; ma = -d.z; }
+        const float n = 0.05;
+        float far = max(_GOCubeCenter.w, 1.0);
+        float z = (ma - n) * far / (far - n);   // 0 at the near plane, ma (w) at the far
+        // s across from the left; t down from the first row, which D3D's clip space puts at y = +1 and OpenGL's at -1.
+    #if UNITY_UV_STARTS_AT_TOP
+        return float4(sc, -tc, z, ma);
+    #else
+        return float4(sc, tc, 2.0 * z - ma, ma);
+    #endif
+    }
+
     struct v2f { float4 pos : SV_POSITION; float3 w : TEXCOORD0; };
     v2f vert(float4 v : POSITION)
     {
         v2f o;
-        o.pos = UnityObjectToClipPos(v);
         o.w = mul(unity_ObjectToWorld, v).xyz;
+        o.pos = GOCubeClip(o.w);
         return o;
     }
     float4 frag(v2f i) : SV_Target { return float4(-1.0 / (1.0 + distance(i.w, _GOCubeCenter.xyz)), 0, 0, 1); }
@@ -33,8 +58,8 @@ Shader "Hidden/GraphicsOverhaul/LampCube"
     v2c vertCut(float4 v : POSITION, float2 uv : TEXCOORD0)
     {
         v2c o;
-        o.pos = UnityObjectToClipPos(v);
         o.w = mul(unity_ObjectToWorld, v).xyz;
+        o.pos = GOCubeClip(o.w);
         o.uv = float4(TRANSFORM_TEX(uv, _MainTex), TRANSFORM_TEX(uv, _MainTexture));
         return o;
     }
@@ -46,53 +71,12 @@ Shader "Hidden/GraphicsOverhaul/LampCube"
     ENDCG
     SubShader
     {
-        Tags { "RenderType" = "Opaque" }
-        Pass { ZWrite On ZTest LEqual Cull Off
+        Pass { ZWrite Off ZTest Always Cull Off BlendOp Min Blend One One
             CGPROGRAM
             #pragma vertex vert
             #pragma fragment frag
             ENDCG }
-    }
-    SubShader
-    {
-        Tags { "RenderType" = "TransparentCutout" }
-        Pass { ZWrite On ZTest LEqual Cull Off
-            CGPROGRAM
-            #pragma vertex vertCut
-            #pragma fragment fragCut
-            ENDCG }
-    }
-    SubShader
-    {
-        Tags { "RenderType" = "TreeOpaque" }
-        Pass { ZWrite On ZTest LEqual Cull Off
-            CGPROGRAM
-            #pragma vertex vert
-            #pragma fragment frag
-            ENDCG }
-    }
-    SubShader
-    {
-        Tags { "RenderType" = "TreeBark" }
-        Pass { ZWrite On ZTest LEqual Cull Off
-            CGPROGRAM
-            #pragma vertex vert
-            #pragma fragment frag
-            ENDCG }
-    }
-    SubShader
-    {
-        Tags { "RenderType" = "TreeLeaf" }
-        Pass { ZWrite On ZTest LEqual Cull Off
-            CGPROGRAM
-            #pragma vertex vertCut
-            #pragma fragment fragCut
-            ENDCG }
-    }
-    SubShader
-    {
-        Tags { "RenderType" = "TreeTransparentCutout" }
-        Pass { ZWrite On ZTest LEqual Cull Off
+        Pass { ZWrite Off ZTest Always Cull Off BlendOp Min Blend One One
             CGPROGRAM
             #pragma vertex vertCut
             #pragma fragment fragCut

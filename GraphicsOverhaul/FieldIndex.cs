@@ -32,7 +32,7 @@ namespace GraphicsOverhaul
             public int Id, Layer;
             public Bounds B;
             public byte Lod = 3;     // 1 drawn in the fine tiles, 2 in the coarse
-            public int StampF, StampC;   // the last fine and coarse walks that met it (it sits in every cell its bounds cross)
+            public int StampF, StampC, StampL;   // the last fine, coarse and lamp-cube walks that met it (it sits in every cell its bounds cross)
             public bool Big, Listed, Gone;
             public int X0, Z0, X1, Z1;   // the cells it's listed in
             public int[] Draw, Sub;  // per material: -1 none, 0 the plain pass, k > 0 cut out with material k; its sub-mesh (Prepare)
@@ -84,13 +84,18 @@ namespace GraphicsOverhaul
         // Where renderers listed since the last TakeAdded lie: their bounds' union on the ground per 256 m of it (two far apart
         // mustn't mark everything between).
         private readonly Dictionary<long, Rect> _addedAt = new Dictionary<long, Rect>();
+        private readonly Dictionary<long, Rect> _addedCubes = new Dictionary<long, Rect>();   // the same, for the lamp cubes (LampCubes.cs)
 
         /// <summary>Where renderers listed after the first find lie, once each (the tiles there are to be drawn again).</summary>
-        public bool TakeAdded(List<Rect> into)
+        public bool TakeAdded(List<Rect> into) => Take(_addedAt, into);
+        /// <summary>The same for the lamp cubes (their own copy: the cubes there are to be drawn again).</summary>
+        public bool TakeAddedCubes(List<Rect> into) => Take(_addedCubes, into);
+
+        private static bool Take(Dictionary<long, Rect> added, List<Rect> into)
         {
-            if (_addedAt.Count == 0) return false;
-            into.AddRange(_addedAt.Values);
-            _addedAt.Clear();
+            if (added.Count == 0) return false;
+            into.AddRange(added.Values);
+            added.Clear();
             return true;
         }
 
@@ -236,10 +241,14 @@ namespace GraphicsOverhaul
         {
             var rr = Rect.MinMaxRect(b.min.x, b.min.z, b.max.x, b.max.z);
             long k = CellKey(Mathf.FloorToInt(b.center.x / 256f), Mathf.FloorToInt(b.center.z / 256f));
-            _addedAt[k] = _addedAt.TryGetValue(k, out var a)
+            Union(_addedAt, k, rr);
+            Union(_addedCubes, k, rr);
+        }
+
+        private static void Union(Dictionary<long, Rect> added, long k, Rect rr) =>
+            added[k] = added.TryGetValue(k, out var a)
                 ? Rect.MinMaxRect(Mathf.Min(a.xMin, rr.xMin), Mathf.Min(a.yMin, rr.yMin), Mathf.Max(a.xMax, rr.xMax), Mathf.Max(a.yMax, rr.yMax))
                 : rr;
-        }
 
         // The level of an LOD group a tile of a side would draw (-1 none), and its renderers' bits.
         private void Group(LODGroup g)
@@ -355,7 +364,7 @@ namespace GraphicsOverhaul
         {
             public int X0, Z0, N;       // the tile's first cell and its side in cells
             public Rect Rect;
-            public int Stamp, Cell, At;
+            public int Stamp, Cell, At, Slot;   // Slot: 0 the fine tiles' walk, 1 the coarse, 2 the lamp cubes' (LampCubes.cs)
             public byte Bit;
             public List<Entry> List;    // the list it's in
             /// <summary>In its last list (the big one): the next entries may be its last.</summary>
@@ -363,9 +372,13 @@ namespace GraphicsOverhaul
         }
 
         private int _stamp;
-        private readonly Walk[] _walks = new Walk[2];   // the walk going on for each layer
+        private readonly Walk[] _walks = new Walk[3];   // the walk going on for each layer, and the lamp cubes'
 
-        public void Begin(Walk w, Rect tile, bool coarse)
+        public void Begin(Walk w, Rect tile, bool coarse) => Begin(w, tile, coarse ? 1 : 0);
+
+        /// <summary>A walk over a square of whole cells (tile's side a multiple of CellSize) for a slot: 0 the fine tiles, 1 the
+        /// coarse, 2 the lamp cubes (the LOD levels the fine tiles draw). Each slot has its own stamp, so walks don't meet.</summary>
+        public void Begin(Walk w, Rect tile, int slot)
         {
             w.X0 = Mathf.FloorToInt(tile.xMin / CellSize + 0.01f);
             w.Z0 = Mathf.FloorToInt(tile.yMin / CellSize + 0.01f);
@@ -373,8 +386,9 @@ namespace GraphicsOverhaul
             w.Rect = tile;
             w.Stamp = ++_stamp;
             w.Cell = 0; w.At = 0; w.List = null;
-            w.Bit = (byte)(coarse ? 2 : 1);
-            _walks[coarse ? 1 : 0] = w;
+            w.Bit = (byte)(slot == 1 ? 2 : 1);
+            w.Slot = slot;
+            _walks[slot] = w;
         }
 
         /// <summary>The next entry over the tile for its layer (by the bounds it was listed with), null when the walk is done.</summary>
@@ -391,8 +405,9 @@ namespace GraphicsOverhaul
                 {
                     var e = l[w.At++];
                     if ((e.Lod & w.Bit) == 0) continue;
-                    if (w.Bit == 1) { if (e.StampF == w.Stamp) continue; e.StampF = w.Stamp; }
-                    else { if (e.StampC == w.Stamp) continue; e.StampC = w.Stamp; }
+                    if (w.Slot == 0) { if (e.StampF == w.Stamp) continue; e.StampF = w.Stamp; }
+                    else if (w.Slot == 1) { if (e.StampC == w.Stamp) continue; e.StampC = w.Stamp; }
+                    else { if (e.StampL == w.Stamp) continue; e.StampL = w.Stamp; }
                     var b = e.B;
                     if (b.max.x < w.Rect.xMin || b.min.x > w.Rect.xMax || b.max.z < w.Rect.yMin || b.min.z > w.Rect.yMax) continue;
                     return e;
@@ -404,8 +419,8 @@ namespace GraphicsOverhaul
 
         public void Clear()
         {
-            _cells.Clear(); _big.Clear(); _known.Clear(); _lodOf.Clear(); _asleep.Clear(); _addedAt.Clear();
-            _walks[0] = _walks[1] = null;
+            _cells.Clear(); _big.Clear(); _known.Clear(); _lodOf.Clear(); _asleep.Clear(); _addedAt.Clear(); _addedCubes.Clear();
+            _walks[0] = _walks[1] = _walks[2] = null;
             _found = null; _groups = null; _scenes.Clear(); _rootQueue.Clear(); _stack.Clear(); _rootsOf.Clear();
             _started = false;
             Serial++;

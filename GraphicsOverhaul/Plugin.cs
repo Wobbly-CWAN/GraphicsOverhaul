@@ -145,7 +145,7 @@ namespace GraphicsOverhaul
             _occ.KindAt = _state.KindAt;
             _weather.CoverOf = _air.CoverOf = _occ.CoverOf;   // one cover: the sound loops and the air's rain haze follow it
             _precip = new PrecipFeature(this, Log, _sky, _clouds, _weather, _lighting, _precipQuality, _occ);
-            if (_lampShadows != null) { _lampShadows.Precip = _precip; _lampShadows.Sky = _sky; }
+            if (_lampShadows != null) { _lampShadows.Precip = _precip; _lampShadows.Sky = _sky; _lampShadows.Occ = _occ; }
             _wet = new WetnessFeature(this, Log, _sky, _lighting, _weather, _precip, _ao, _wetOn, _wetReflQuality);
             _snow = new SnowFeature(this, Log, _sky, _weather, _precip, _ao, _snowOn, _precipQuality);
             _precip.State = _wet.State = _snow.State = _state;   // one weather for the drops, the wet ground and the snow

@@ -148,6 +148,11 @@ namespace GraphicsOverhaul
         /// <summary>Who needs only the coarse tiles round a camera (the GI's sky visibility): they're drawn and refreshed as for
         /// the others, with no fine tiles and no dynamic layer, and the readers stay off for that camera unless KeepMaps keeps it.</summary>
         public readonly List<Func<Camera, bool>> KeepCoarse = new List<Func<Camera, bool>>();
+        /// <summary>Who draws from the renderers' index themselves (the lamp cubes, LampCubes.cs): any of them asking keeps it
+        /// listing when no camera keeps a map.</summary>
+        public readonly List<Func<bool>> KeepIndex = new List<Func<bool>>();
+        /// <summary>The renderers the field draws from, by place (for KeepIndex's askers; walk slot 2 is theirs).</summary>
+        internal FieldIndex Renderers => _rends;
         /// <summary>After a coarse tile (tile x, z) is drawn into its slot, outside any camera's render; the flag is set when the
         /// tile is new to its slot or a load marked it, clear for the age refresh (likely the same as before).</summary>
         public event Action<int, int, bool> CoarseTileDrawn;
@@ -810,7 +815,19 @@ namespace GraphicsOverhaul
                 Look(cam, v, now);
                 if (v.Mode == Mode.Full) _dynBoxes.Add(new Vector3(v.DynC.x, v.DynC.y, 0.5f * DynSide + 15f));
             }
-            if (!any) { LastUpdateMs = _watch.Elapsed.TotalMilliseconds; return; }
+            if (!any)
+            {
+                bool index = false;
+                foreach (var k in KeepIndex) if (k()) { index = true; break; }
+                if (index)
+                {
+                    long i0 = Stopwatch.GetTimestamp();
+                    _rends.Step(_watch, _watch.Elapsed.TotalMilliseconds + (_rends.Ready ? ListRendMs : FirstListMs));
+                    Add(Part.Census, i0);
+                }
+                LastUpdateMs = _watch.Elapsed.TotalMilliseconds;
+                return;
+            }
             try
             {
                 Setup();

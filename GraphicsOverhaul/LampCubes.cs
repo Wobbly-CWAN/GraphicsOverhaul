@@ -2,19 +2,28 @@
 // lights a frame (each costs a cube's casters drawn on the CPU every frame); the rest stood under the guard, whose top-down
 // height map can't tell one storey from the next or one room from another under the same roof: lamp-leak found a light under
 // the bank's floor lighting the room above through it (108527 pixels at Medium, every one over 1.5 times the reference).
-// So each point light near the camera gets, once, a small cube of the distances from it to the opaque scene (LampCube.shader:
-// a hidden camera at the light, one face a frame, the nearest lights first), which it carries as its cookie; the deferred
-// shader (DeferredShading.shader GOCubeStatic) compares each pixel's distance with it and lights only what the light sees.
+// So each point light near the camera gets, once, a small cube of the distances from it to the opaque scene, which it carries
+// as its cookie; the deferred shader (DeferredShading.shader GOCubeStatic) compares each pixel's distance with it and lights
+// only what the light sees.
+// Drawn as the height field draws its tiles (Occlusion.cs): from the field's index of the renderers by place (FieldIndex.cs),
+// renderer by renderer into a command buffer, a slice a frame within CubeBudgetMs of the main thread, with no camera and so no
+// cull of the whole scene (a camera's RenderToCubemap cost 1.7 to 1.9 ms of the main thread a face, 34 ms at worst: lamp-leak
+// run l). The shader (LampCube.shader) projects each face itself and keeps the nearest distance by a min blend; a cube is drawn
+// into a spare and swapped in whole, so a light never reads a half-drawn one.
 // What it holds is what was at rest there when drawn (doors, parked vehicles, props included), without the characters, the
-// bodies in motion, or the lamp's own small fixture; the live shadows add the movers and the soft edges for the lights that
-// count most. A cube is drawn again when a body it holds moves (a door swung, a car driven off: else the cube keeps their old
-// place, lamp-leak's village-close) or one it left out comes to rest, checked a few hundred bodies a frame. A light that moves
-// is drawn again, and one that keeps moving keeps the guard. A light with a cookie of its own keeps it (and the guard).
+// bodies in motion, skinned meshes, the glass, or what encloses the light closely (its own small fixture, a lamp's shell: the
+// jelly lamps lit nothing round them); the live shadows add the movers and the soft edges for the lights that count most. A
+// cube is drawn again when a body it holds moves (a door swung, a car driven off: else the cube keeps their old place, lamp-leak's
+// village-close), one it left out comes to rest, or the index lists renderers in its reach (a chunk's objects coming on),
+// checked a few hundred bodies a frame. A light that moves is drawn again, and one that keeps moving keeps the guard. A light
+// with a cookie of its own keeps it (and the guard).
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using UnityEngine;
 using UnityEngine.Rendering;
+using Object = UnityEngine.Object;
 
 namespace GraphicsOverhaul
 {
@@ -22,32 +31,44 @@ namespace GraphicsOverhaul
     {
         /// <summary>Set by the plugin: the bundle's shaders (LampCube).</summary>
         public SkyFeature Sky;
+        /// <summary>Set by the plugin: the height field, whose renderers' index the cubes draw from.</summary>
+        public OcclusionFeature Occ;
         public bool CubeOn = true;   // the shader reads them (the self-test's switch: the cubes stay drawn either way)
-        // Half floats (-1 / (1 + d) to about 1 cm at 20 m) with a 16-bit depth buffer: 128 a face on Low, 0.4 MB a cube (the kids'
-        // 4 GB card); 256 from Medium, 1.6 MB a cube, 50 to 80 MB for the 34 to 51 cubes of the village and city views, 150 MB
-        // at the cap. At 128 a texel is 20 cm at 13 m, and the read's normal offset of a texel moved a wall's edge some 5 px at
-        // 30 m (lamp-leak village-close, the garage's jambs); at 256, 10 cm.
+        // Half floats (-1 / (1 + d) to about 1 cm at 20 m), no depth buffer (the blend keeps the nearest): 128 a face on Low,
+        // 0.2 MB a cube (the kids' 4 GB card); 256 from Medium, 0.8 MB a cube, 25 to 40 MB for the 34 to 51 cubes of the village
+        // and city views, 75 MB at the cap. At 128 a texel is 20 cm at 13 m, and the read's normal offset of a texel moved a
+        // wall's edge some 5 px at 30 m (lamp-leak village-close, the garage's jambs); at 256, 10 cm.
         public static int CubeRes(LampShadowQuality q) => q == LampShadowQuality.Low ? 128 : 256;
         public float CubeRadius = 100f;   // lights within this of the camera (on x and z: the game's lit square, LightReach.Edge)
         public int MaxCubes = 96;
         public float CubeBias = 0.03f, CubeNormalTexels = 1f;
-        // How the shader reads a direction's texel (DeferredShading.shader GOCubeLookup): 0 as drawn; 1 each face's rows
-        // flipped, 2 its columns, 3 both, 4 the top and bottom faces swapped. The self-test's: lamp-leak compares them.
-        public int CubeMap = 0;
-        /// <summary>The self-test's: faces drawn by the last Update, the CPU time it took, the cubes ready.</summary>
-        public int LastCubeFaces { get; private set; }
+        /// <summary>The cubes' main-thread time a frame (ms): the walk, the draws recorded and the buffer's run.</summary>
+        public float CubeBudgetMs = 0.3f;
+        /// <summary>A renderer whose bounds hold the light with every side within this (m) encloses it (a lamp's shell): not a
+        /// caster for that light. A room's walls stand farther off on some side.</summary>
+        public float ShellReach = 1.5f;
+        private const float CubeNear = 0.05f;
+        /// <summary>The self-test's: the draws recorded and the main-thread time of the last Update's cube work; the cubes
+        /// ready, finished, and the time over the frames that worked.</summary>
+        public int LastCubeDraws { get; private set; }
         public double LastCubeMs { get; private set; }
         public int CubesReady { get; private set; }
+        public int CubesDrawn { get; private set; }
+        public long CubeDrawsTotal { get; private set; }
         public double CubeMsTotal { get; private set; }
         public double CubeMsMax { get; private set; }
-        public int CubeFacesTotal { get; private set; }
+        public int CubeFrames { get; private set; }
+        public bool CubeBusy => _job.L != null;
+        public void ResetCubeCosts() { CubesDrawn = 0; CubeDrawsTotal = 0; CubeMsTotal = 0; CubeMsMax = 0; CubeFrames = 0; }
         private const string CubeName = "GraphicsOverhaul lamp cube";
         public static bool IsCube(Texture t) => t && t.name == CubeName;
 
         private sealed class Cube
         {
-            public RenderTexture Rt; public int Faces, Res, Redraws; public Vector3 Pos; public bool Ready, Stale; public float DrawnAt;
-            public readonly List<Renderer> Hide = new List<Renderer>();
+            public RenderTexture Rt; public int Res, Redraws, Items, Draws, Skinned; public Vector3 Pos; public bool Ready, Stale; public float DrawnAt;
+            public readonly List<Renderer> Hide = new List<Renderer>();     // left out: its fixture, shells, the bodies in motion
+            public readonly List<Renderer> Shells = new List<Renderer>();   // of those, what encloses it
+            public readonly HashSet<int> DrawnIds = new HashSet<int>();     // the renderers drawn (the self-test's)
             public readonly List<Held> Bodies = new List<Held>();   // the bodies in its reach when drawn: at rest (drawn) or moving (left out)
             public string Why;                                      // the last redraw's cause (the self-test's)
             public readonly HashSet<Rigidbody> Restless = new HashSet<Rigidbody>();   // moved again within 3 s of a redraw: left out for good
@@ -58,19 +79,44 @@ namespace GraphicsOverhaul
         public int StaleChecks = 300;
         private readonly Dictionary<Light, Cube> _cubes = new Dictionary<Light, Cube>();
         private readonly HashSet<Light> _movers = new HashSet<Light>();
-        private Camera _cubeCam;
         private Vector3 _cubeAt;
         private bool _cubeAtSet;
         private int _cubeMask = ~0, _charMask = -1;
-        private MeshRenderer[] _allRenderers;
-        private float _allRenderersAt = -100f;
         private readonly Collider[] _overlap = new Collider[1024];
         private readonly HashSet<Rigidbody> _bodies = new HashSet<Rigidbody>();
-        private readonly List<Renderer> _hiddenNow = new List<Renderer>();
-        private static readonly int IdCubeCenter = Shader.PropertyToID("_GOCubeCenter"), IdLampCube = Shader.PropertyToID("_GOLampCube"),
-            IdLampCubeMap = Shader.PropertyToID("_GOLampCubeMap");
+        private static readonly int IdCubeCenter = Shader.PropertyToID("_GOCubeCenter"), IdCubeFace = Shader.PropertyToID("_GOCubeFace"),
+            IdLampCube = Shader.PropertyToID("_GOLampCube"), IdCutoff = Shader.PropertyToID("_Cutoff");
 
-        private bool CubesWanted => _quality.Value != LampShadowQuality.Off && Sky != null && Sky.LampCubeShader;
+        // ---- the drawing: one cube at a time, a slice a frame ----
+        private struct Job
+        {
+            public Light L; public Cube C; public Vector3 P; public float Reach;
+            public int Phase;        // 0 the bodies in reach, 1 the index's renderers, 2 the faces' draws
+            public int Bodies, BodyAt;   // the overlap's colliders, and the next
+            public int Face, Item;   // the draw's place
+            public bool FaceOpen;    // the face was cleared (its draws go on next frame)
+        }
+        private Job _job;
+        private readonly FieldIndex.Walk _walk = new FieldIndex.Walk();
+        private struct Item { public Renderer R; public int Mask; public Prep P; }
+        private sealed class Prep { public MeshFilter Mf; public Mesh Mesh; public int[] Kind, Sub; }   // per material: -1 none, 0 plain, k cut by _cubeCut[k]
+        private readonly List<Item> _items = new List<Item>();
+        private readonly HashSet<int> _itemIds = new HashSet<int>();
+        private readonly HashSet<Renderer> _movingR = new HashSet<Renderer>();
+        private readonly List<Renderer> _rTmp = new List<Renderer>();
+        private readonly List<Material> _matTmp = new List<Material>();
+        private readonly List<Rect> _addedTmp = new List<Rect>();
+        private readonly Dictionary<int, Prep> _preps = new Dictionary<int, Prep>();
+        private readonly Dictionary<Material, int> _cubeKind = new Dictionary<Material, int>();
+        private readonly List<Material> _cubeCut = new List<Material> { null };
+        private Material _cubeMat;
+        private RenderTexture _spare;   // the cube being drawn, swapped in when whole
+        private CommandBuffer _cubeCb;
+        private readonly Stopwatch _cubeWatch = new Stopwatch();
+        private float _runUs = 2f, _runFixedMs = 0.05f;   // a run of the buffer: a fixed part and a part per draw (ms, us), eased
+        private bool _indexKept, _blendChecked, _blendOk;
+
+        private bool CubesWanted => _quality.Value != LampShadowQuality.Off && Sky != null && Sky.LampCubeShader && Occ != null && _blendOk;
 
         /// <summary>From Before, on a camera the linear lighting runs on: where the cubes are wanted, and the shader's terms.</summary>
         private void CubesBefore(Camera cam)
@@ -79,15 +125,24 @@ namespace GraphicsOverhaul
             _cubeMask = cam.cullingMask;
             _cubeAtSet = true;
             Shader.SetGlobalVector(IdLampCube, CubeOn && CubesWanted ? new Vector4(1f, CubeBias, CubeNormalTexels, CubeRes(_quality.Value)) : Vector4.zero);
-            Shader.SetGlobalFloat(IdLampCubeMap, CubeMap);
         }
 
         private static float Cheb(Vector3 a, Vector3 b) => Mathf.Max(Mathf.Abs(a.x - b.x), Mathf.Abs(a.z - b.z));
+        private float ReachOf(Light l) => l.range * Mathf.Max(1f, GuardReach) * 1.05f;   // the game's range (the reach stretches it per camera)
 
-        /// <summary>Once a frame: drops the cubes no longer wanted and draws one face of the nearest light that needs one.</summary>
+        /// <summary>Once a frame: drops the cubes no longer wanted and goes on drawing the nearest light that needs one.</summary>
         private void UpdateCubes()
         {
-            LastCubeFaces = 0;
+            LastCubeDraws = 0;
+            LastCubeMs = 0;
+            if (!_blendChecked)
+            {
+                _blendChecked = true;
+                _blendOk = SystemInfo.SupportsBlendingOnRenderTextureFormat(RenderTextureFormat.RHalf);
+                if (!_blendOk) _log.LogWarning("Lamp shadows: this card can't blend half floats; the static cubes are off (the guard stands in)");
+            }
+            if (Occ != null && !_indexKept) { _indexKept = true; Occ.KeepIndex.Add(IndexWanted); }
+            _cubeWatch.Restart();
             bool want = CubesWanted && _cubeAtSet;
             int res = CubeRes(_quality.Value);
             List<Light> gone = null;
@@ -100,10 +155,52 @@ namespace GraphicsOverhaul
             }
             if (gone != null) foreach (var l in gone) FreeCube(l);
             CubesReady = ready;
-            if (!want) return;
+            if (!want) { _job = default; return; }
+            var index = Occ.Renderers;
+            if (!index.Ready) return;   // a cube drawn now would miss what isn't listed yet
             _movers.RemoveWhere(l => !l);
-            CheckStale();
+            if (index.TakeAddedCubes(_addedTmp))
+            {
+                foreach (var kv in _cubes)
+                {
+                    var c = kv.Value;
+                    if (c.Stale || !c.Ready && !ReferenceEquals(c, _job.C)) continue;   // the one being drawn may have passed them
+                    float r = ReachOf(kv.Key);
+                    foreach (var a in _addedTmp)
+                        if (c.Pos.x + r >= a.xMin && c.Pos.x - r <= a.xMax && c.Pos.z + r >= a.yMin && c.Pos.z - r <= a.yMax) { c.Stale = true; c.Why = "renderers listed in its reach"; break; }
+                }
+                _addedTmp.Clear();
+            }
 
+            if (_job.L != null && !JobStillGood()) _job = default;
+            if (_job.L != null || StartNext(res)) Work(index);
+            CheckStale();   // with what's left of the budget
+            Account();
+        }
+
+        private bool IndexWanted() => CubesWanted && _cubeAtSet;
+
+        private void Account()
+        {
+            LastCubeMs = _cubeWatch.Elapsed.TotalMilliseconds;
+            if (LastCubeDraws == 0 && _job.L == null) return;
+            CubeFrames++;
+            CubeMsTotal += LastCubeMs;
+            CubeMsMax = Math.Max(CubeMsMax, LastCubeMs);
+            CubeDrawsTotal += LastCubeDraws;
+        }
+
+        // The job's light is still there, where it was, and its cube still wanted.
+        private bool JobStillGood()
+        {
+            var l = _job.L;
+            return l && l.isActiveAndEnabled && _cubes.TryGetValue(l, out var c) && ReferenceEquals(c, _job.C) &&
+                   (l.transform.position - _job.P).sqrMagnitude <= 0.0025f;
+        }
+
+        // The nearest light that needs its cube drawn (again), started.
+        private bool StartNext(int res)
+        {
             Light next = null;
             float best = float.MaxValue;
             foreach (var l in _points)
@@ -115,14 +212,13 @@ namespace GraphicsOverhaul
                 if (_cubes.TryGetValue(l, out var c))
                 {
                     bool moved = (c.Pos - p).sqrMagnitude > 0.0025f;
-                    if (c.Ready && c.Faces == 0 && !moved && !c.Stale) continue;
+                    if (c.Ready && !moved && !c.Stale) continue;
                     if (moved && c.Ready && Time.unscaledTime - c.DrawnAt < 3f) { FreeCube(l); _movers.Add(l); continue; }   // it keeps moving
-                    if (moved) c.Faces = 0;
                 }
                 float d = (p - _cubeAt).sqrMagnitude;
                 if (d < best) { best = d; next = l; }
             }
-            if (next == null) return;
+            if (next == null) return false;
             if (!_cubes.TryGetValue(next, out var cube))
             {
                 if (_cubes.Count >= MaxCubes)
@@ -130,135 +226,281 @@ namespace GraphicsOverhaul
                     Light far = null;
                     float fd = -1f;
                     foreach (var kv in _cubes) { float d = kv.Key ? (kv.Key.transform.position - _cubeAt).sqrMagnitude : float.MaxValue; if (d > fd) { fd = d; far = kv.Key; } }
-                    if ((object)far == null || fd <= best) return;
+                    if ((object)far == null || fd <= best) return false;
                     FreeCube(far);
                 }
                 _cubes[next] = cube = new Cube { Res = res };
             }
-            DrawFace(next, cube);
-        }
-
-        private void DrawFace(Light l, Cube c)
-        {
-            long t0 = Stopwatch.GetTimestamp();
-            if (!c.Rt)
-            {
-                c.Rt = new RenderTexture(c.Res, c.Res, 16, RenderTextureFormat.RHalf)
-                {
-                    dimension = TextureDimension.Cube, name = CubeName, filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp,
-                    useMipMap = false, autoGenerateMips = false, hideFlags = HideFlags.HideAndDontSave
-                };
-                c.Rt.Create();
-            }
-            var p = l.transform.position;
-            float reach = l.range * Mathf.Max(1f, GuardReach) * 1.05f;   // Update: the game's range (the reach stretches it per camera)
-            if (c.Faces == 0)
-            {
-                c.Pos = p;
-                if (c.Ready) c.Redraws++;
-                c.Stale = false;
-                GatherHidden(l, p, reach, c);
-            }
-            if (!_cubeCam)
-            {
-                var go = new GameObject("GraphicsOverhaul lamp cubes") { hideFlags = HideFlags.HideAndDontSave };
-                _cubeCam = go.AddComponent<Camera>();
-                _cubeCam.enabled = false;
-                _cubeCam.renderingPath = RenderingPath.Forward;
-                _cubeCam.allowHDR = false;
-                _cubeCam.allowMSAA = false;
-                _cubeCam.useOcclusionCulling = false;
-                _cubeCam.depthTextureMode = DepthTextureMode.None;
-                _cubeCam.clearFlags = CameraClearFlags.SolidColor;
-                _cubeCam.backgroundColor = Color.clear;   // 0: nothing there
-            }
+            var pos = next.transform.position;
+            _job = new Job { L = next, C = cube, P = pos, Reach = ReachOf(next) };
+            if (cube.Ready) cube.Redraws++;
+            cube.Stale = false;
+            cube.Hide.Clear(); cube.Shells.Clear(); cube.Bodies.Clear();
+            cube.Skinned = 0;
+            _items.Clear(); _itemIds.Clear(); _movingR.Clear(); _bodies.Clear();
             if (_charMask == -1)
             {
                 _charMask = 0;
                 foreach (var ln in new[] { "Player", "Ragdoll", "Character" }) { int n = LayerMask.NameToLayer(ln); if (n >= 0) _charMask |= 1 << n; }
             }
-            var cc = _cubeCam;
-            cc.transform.SetPositionAndRotation(p, Quaternion.identity);
-            cc.nearClipPlane = 0.05f;
-            cc.farClipPlane = Mathf.Max(1f, reach);
-            cc.cullingMask = _cubeMask & ~_charMask;
-            Shader.SetGlobalVector(IdCubeCenter, p);
-            float sd = QualitySettings.shadowDistance;
-            try
-            {
-                QualitySettings.shadowDistance = 0f;   // no shadow maps for this render
-                foreach (var r in c.Hide) if (r && r.enabled && !r.forceRenderingOff) { r.forceRenderingOff = true; _hiddenNow.Add(r); }
-                cc.SetReplacementShader(Sky.LampCubeShader, "RenderType");
-                cc.RenderToCubemap(c.Rt, 1 << c.Faces);
-            }
-            finally
-            {
-                QualitySettings.shadowDistance = sd;
-                foreach (var r in _hiddenNow) if (r) r.forceRenderingOff = false;
-                _hiddenNow.Clear();
-            }
-            c.Faces++;
-            LastCubeFaces++;
-            if (c.Faces >= 6)
-            {
-                c.Faces = 0;
-                c.Ready = true;
-                c.DrawnAt = Time.unscaledTime;
-                l.cookie = c.Rt;
-            }
-            LastCubeMs = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
-            CubeMsTotal += LastCubeMs;
-            CubeMsMax = System.Math.Max(CubeMsMax, LastCubeMs);
-            CubeFacesTotal++;
+            _job.Bodies = Physics.OverlapSphereNonAlloc(pos, _job.Reach, _overlap, ~0, QueryTriggerInteraction.Ignore);
+            var index = Occ.Renderers;
+            float cs = index.CellSize, r = _job.Reach;
+            float x0 = Mathf.Floor((pos.x - r) / cs) * cs, z0 = Mathf.Floor((pos.z - r) / cs) * cs;
+            float side = Mathf.Max(Mathf.Ceil((pos.x + r) / cs) * cs - x0, Mathf.Ceil((pos.z + r) / cs) * cs - z0);
+            index.Begin(_walk, new Rect(x0, z0, side, side), 2);
+            return true;
         }
 
-        /// <summary>What a light's cube leaves out: its own small fixture (as lamp-leak's reference: a mesh under 2 m within
-        /// 0.3 m of it) and the bodies that move within its reach.</summary>
-        private void GatherHidden(Light l, Vector3 p, float reach, Cube c)
+        private bool Spent(double reserveMs) => _cubeWatch.Elapsed.TotalMilliseconds + reserveMs >= CubeBudgetMs;
+        private double RunMs(int draws) => draws > 0 ? _runFixedMs + 0.001 * _runUs * draws : 0;
+
+        // The job's slices for this frame, within the budget (the buffer's run counted ahead), then the run.
+        private void Work(FieldIndex index)
         {
-            var hide = c.Hide;
-            var bodies = c.Bodies;
-            hide.Clear();
-            bodies.Clear();
-            if (Time.unscaledTime - _allRenderersAt > 5f || _allRenderers == null)
+            ref var j = ref _job;
+            var c = j.C;
+            int n = 0;
+            // 0: the bodies in reach. At rest: drawn (the index may not have them: what's made under an old root isn't found);
+            // in motion: left out, and the cube drawn again when they rest.
+            while (j.Phase == 0)
             {
-                _allRenderersAt = Time.unscaledTime;
-                _allRenderers = Object.FindObjectsByType<MeshRenderer>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
-            }
-            foreach (var r in _allRenderers)
-            {
-                if (!r) continue;
-                var b = r.bounds;
-                float d2 = b.SqrDistance(p);
-                if (d2 < 0.09f && Mathf.Max(b.size.x, Mathf.Max(b.size.y, b.size.z)) < 2f) { hide.Add(r); continue; }
-                // As the reference (and Unity's casters, LampLeak.cs LkRefPrep): a renderer whose every material draws at the
-                // transparent queue casts nothing, whatever its RenderType (the jelly lamps' shells, tagged Opaque, enclosed their
-                // own light in the cube).
-                if (d2 > reach * reach) continue;
-                bool solid = false;
-                foreach (var m in r.sharedMaterials) if (m && m.renderQueue < 2500) { solid = true; break; }
-                if (!solid) hide.Add(r);
-            }
-            _bodies.Clear();
-            int n = Physics.OverlapSphereNonAlloc(p, reach, _overlap, ~0, QueryTriggerInteraction.Ignore);
-            for (int i = 0; i < n; i++)
-            {
-                var rb = _overlap[i] ? _overlap[i].attachedRigidbody : null;
+                if (j.BodyAt >= j.Bodies) { j.Phase = 1; break; }
+                if ((++n & 1) == 0 && Spent(0)) break;   // a body may have many renderers
+                var col = _overlap[j.BodyAt++];
+                var rb = col ? col.attachedRigidbody : null;
                 if (!rb || !_bodies.Add(rb)) continue;
                 bool restless = c.Restless.Contains(rb), moving = restless || InMotion(rb);
-                bodies.Add(new Held { B = rb, P = rb.position, R = rb.rotation, Moving = moving, Restless = restless });
-                if (moving) hide.AddRange(rb.GetComponentsInChildren<Renderer>());
+                c.Bodies.Add(new Held { B = rb, P = rb.position, R = rb.rotation, Moving = moving, Restless = restless });
+                rb.GetComponentsInChildren(_rTmp);
+                foreach (var r in _rTmp)
+                {
+                    if (moving) { if (_movingR.Add(r)) c.Hide.Add(r); continue; }
+                    if (r is MeshRenderer && r.enabled && !r.forceRenderingOff && r.gameObject.activeInHierarchy && Drawn(r.gameObject.layer)) Consider(r, r.bounds);
+                }
             }
+            // 1: the index's renderers over the light's square, as the field's tiles meet them (one gone, off or moved is
+            // dropped, put to sleep or listed again as there).
+            while (j.Phase == 1)
+            {
+                if ((++n & 7) == 0 && Spent(0)) break;
+                var e = index.Next(_walk);
+                if (e == null) { j.Phase = 2; break; }
+                var r = e.R;
+                if (!r || !e.Go) { index.Drop(e); continue; }
+                var go = e.Go;
+                if (!go.activeInHierarchy) { index.Sleep(e); continue; }
+                if (!Drawn(go.layer) || !r.enabled || r.forceRenderingOff) continue;
+                if (r is SkinnedMeshRenderer) { if (BoundsIn(e.B)) c.Skinned++; continue; }   // its pose is a camera's; it moves
+                if (!(r is MeshRenderer) || _movingR.Contains(r)) continue;
+                var b = r.bounds;
+                if ((b.center - e.B.center).sqrMagnitude > 1f || (b.extents - e.B.extents).sqrMagnitude > 1f) index.Moved(e, b);
+                Consider(r, b);
+            }
+            // 2: the faces, each cleared then its renderers drawn, into the spare (begun only with room for a run of the buffer).
+            if (j.Phase == 2 && !Spent(RunMs(8)))
+            {
+                if (!_spare || _spare.width != c.Res)
+                {
+                    if (_spare) { _spare.Release(); Object.Destroy(_spare); }
+                    _spare = NewCube(c.Res);
+                }
+                if (_cubeCb == null) _cubeCb = new CommandBuffer { name = "GraphicsOverhaul lamp cubes" };
+                if (!_cubeMat) _cubeMat = new Material(Sky.LampCubeShader) { name = "GraphicsOverhaul lamp cube", hideFlags = HideFlags.HideAndDontSave };
+                var cb = _cubeCb;
+                int draws = 0;
+                bool target = false;
+                while (j.Face < 6)
+                {
+                    if (!j.FaceOpen || !target)
+                    {
+                        cb.SetRenderTarget(new RenderTargetIdentifier(_spare, 0, (CubemapFace)j.Face));
+                        if (!j.FaceOpen) { cb.ClearRenderTarget(false, true, Color.clear); j.FaceOpen = true; j.Item = 0; }   // 0: nothing there
+                        cb.SetGlobalVector(IdCubeCenter, new Vector4(j.P.x, j.P.y, j.P.z, j.Reach));
+                        cb.SetGlobalFloat(IdCubeFace, j.Face);
+                        target = true;
+                    }
+                    int bit = 1 << j.Face;
+                    bool stop = false;
+                    while (j.Item < _items.Count)
+                    {
+                        if ((++n & 7) == 0 && Spent(RunMs(draws + 8))) { stop = true; break; }
+                        var it = _items[j.Item++];
+                        if ((it.Mask & bit) == 0 || !it.R) continue;
+                        var pr = it.P;
+                        for (int s = 0; s < pr.Kind.Length; s++)
+                        {
+                            int k = pr.Kind[s];
+                            if (k < 0) continue;
+                            cb.DrawRenderer(it.R, k == 0 ? _cubeMat : _cubeCut[k], pr.Sub[s], k == 0 ? 0 : 1);
+                            draws++;
+                        }
+                    }
+                    if (stop) break;
+                    j.Face++;
+                    j.FaceOpen = false;
+                }
+                if (draws > 0 || target)
+                {
+                    double t0 = _cubeWatch.Elapsed.TotalMilliseconds;
+                    Graphics.ExecuteCommandBuffer(cb);
+                    cb.Clear();
+                    float run = (float)(_cubeWatch.Elapsed.TotalMilliseconds - t0);
+                    if (draws >= 24) _runUs = Mathf.Clamp(Mathf.Lerp(_runUs, 1000f * (run - _runFixedMs) / draws, 0.1f), 0.2f, 20f);
+                    else _runFixedMs = Mathf.Clamp(Mathf.Lerp(_runFixedMs, run - 0.001f * _runUs * draws, 0.1f), 0.005f, 0.3f);
+                }
+                LastCubeDraws = draws;
+                c.Draws += draws;
+                if (j.Face >= 6) Finish();
+            }
+        }
+
+        private bool Drawn(int layer) => ((_cubeMask & ~_charMask) & (1 << layer)) != 0;
+        private bool BoundsIn(Bounds b) => b.SqrDistance(_job.P) <= _job.Reach * _job.Reach;
+
+        // A renderer in the job's reach: left out if it's the light's own fixture or encloses it, else listed for the faces its
+        // bounds meet.
+        private void Consider(Renderer r, Bounds b)
+        {
+            if (!_itemIds.Add(r.GetInstanceID())) return;
+            var p = _job.P;
+            float d2 = b.SqrDistance(p);
+            if (d2 > _job.Reach * _job.Reach) return;
+            var c = _job.C;
+            // As lamp-leak's reference (LampLeak.cs LkRefPrep): a mesh under 2 m within 0.3 m of the light is its fixture.
+            if (d2 < 0.09f && Mathf.Max(b.size.x, Mathf.Max(b.size.y, b.size.z)) < 2f) { c.Hide.Add(r); return; }
+            // A shell: the light inside its bounds, every side of them within ShellReach (the jelly lamps' bodies, opaque meshes
+            // over 2 m round their lights, made every cube of theirs dark: lamp-leak run l, the cube agreeing with the physics
+            // rays in 0 to 4% of directions). A house or a room round a light has a wall farther off.
+            if (Shell(b, p, ShellReach)) { c.Hide.Add(r); c.Shells.Add(r); return; }
+            int mask = FaceMask(b, p);
+            if (mask == 0) return;
+            var pr = PrepOf(r);
+            bool any = false;
+            foreach (int k in pr.Kind) if (k >= 0) { any = true; break; }
+            if (!any) return;
+            _items.Add(new Item { R = r, Mask = mask, P = pr });
+            c.Items = _items.Count;
+        }
+
+        /// <summary>The bounds hold the light (within 5 cm) and every side of them is within reach of it.</summary>
+        public static bool Shell(Bounds b, Vector3 p, float reach)
+        {
+            Vector3 lo = p - b.min, hi = b.max - p;
+            float least = Mathf.Min(Mathf.Min(lo.x, lo.y), Mathf.Min(lo.z, Mathf.Min(hi.x, Mathf.Min(hi.y, hi.z))));
+            float most = Mathf.Max(Mathf.Max(lo.x, lo.y), Mathf.Max(lo.z, Mathf.Max(hi.x, Mathf.Max(hi.y, hi.z))));
+            return least >= -0.05f && most <= reach;
+        }
+
+        // The cube's faces (+X, -X, +Y, -Y, +Z, -Z) whose 90-degree pyramid from p the bounds may meet: each face's farthest
+        // reach into the box bounds the other two axes (a cheap, safe test).
+        private static int FaceMask(Bounds b, Vector3 p)
+        {
+            Vector3 lo = b.min - p, hi = b.max - p;
+            int m = 0;
+            float f = hi.x; if (f > CubeNear && lo.y <= f && hi.y >= -f && lo.z <= f && hi.z >= -f) m |= 1;
+            f = -lo.x; if (f > CubeNear && lo.y <= f && hi.y >= -f && lo.z <= f && hi.z >= -f) m |= 2;
+            f = hi.y; if (f > CubeNear && lo.x <= f && hi.x >= -f && lo.z <= f && hi.z >= -f) m |= 4;
+            f = -lo.y; if (f > CubeNear && lo.x <= f && hi.x >= -f && lo.z <= f && hi.z >= -f) m |= 8;
+            f = hi.z; if (f > CubeNear && lo.x <= f && hi.x >= -f && lo.y <= f && hi.y >= -f) m |= 16;
+            f = -lo.z; if (f > CubeNear && lo.x <= f && hi.x >= -f && lo.y <= f && hi.y >= -f) m |= 32;
+            return m;
+        }
+
+        // A renderer's materials, once (again if its mesh changes): which pass draws each, and its sub-mesh, as the height
+        // field's (Occlusion.cs Prepare: a material past the mesh's sub-meshes over its last one; a statically batched
+        // renderer's materials one to one with its own sub-meshes, inside the batch's mesh).
+        private Prep PrepOf(Renderer r)
+        {
+            int id = r.GetInstanceID();
+            if (_preps.TryGetValue(id, out var pr) && (!pr.Mf || ReferenceEquals(pr.Mf.sharedMesh, pr.Mesh))) return pr;
+            if (pr == null) _preps[id] = pr = new Prep();
+            if (!pr.Mf) pr.Mf = r.GetComponent<MeshFilter>();
+            var mesh = pr.Mf ? pr.Mf.sharedMesh : null;
+            pr.Mesh = mesh;
+            if (!mesh) { pr.Kind = pr.Sub = Array.Empty<int>(); return pr; }
+            r.GetSharedMaterials(_matTmp);
+            bool batched = r.isPartOfStaticBatch;
+            int subs = batched ? Math.Min(_matTmp.Count, mesh.subMeshCount) : _matTmp.Count, last = Math.Max(0, mesh.subMeshCount - 1);
+            pr.Kind = new int[subs];
+            pr.Sub = new int[subs];
+            for (int s = 0; s < subs; s++)
+            {
+                pr.Kind[s] = CubeKind(_matTmp[s]);
+                pr.Sub[s] = batched ? s : Math.Min(s, last);
+            }
+            return pr;
+        }
+
+        // Opaque surfaces and trees drawn plain, cutouts cut by their own texture (by their RenderType, as a replacement shader
+        // picks); glass and the rest of the transparent queue cast nothing, whatever their RenderType (as Unity's casters and
+        // the reference's).
+        private int CubeKind(Material m)
+        {
+            if (!m) return -1;
+            if (_cubeKind.TryGetValue(m, out int k)) return k;
+            string t = m.GetTag("RenderType", true, "");
+            if (m.renderQueue >= 2500) k = -1;
+            else if (t == "Opaque" || t == "TreeOpaque" || t == "TreeBark") k = 0;
+            else if (t == "TransparentCutout" || t == "TreeLeaf" || t == "TreeTransparentCutout")
+            {
+                // The colour texture by either name the game uses, white when a material has neither; the threshold, 0.5 if none.
+                var c = new Material(Sky.LampCubeShader) { name = "GraphicsOverhaul lamp cube cut-out", hideFlags = HideFlags.HideAndDontSave };
+                CubeTex(m, c, "_MainTex");
+                CubeTex(m, c, "_MainTexture");
+                c.SetFloat(IdCutoff, m.HasProperty(IdCutoff) ? m.GetFloat(IdCutoff) : 0.5f);
+                k = _cubeCut.Count;
+                _cubeCut.Add(c);
+            }
+            else k = -1;
+            _cubeKind[m] = k;
+            return k;
+        }
+
+        private static void CubeTex(Material from, Material to, string name)
+        {
+            bool has = from.HasProperty(name);
+            var t = has ? from.GetTexture(name) : null;
+            to.SetTexture(name, t ? t : Texture2D.whiteTexture);
+            if (has) { var sc = from.GetTextureScale(name); var of = from.GetTextureOffset(name); to.SetVector(name + "_ST", new Vector4(sc.x, sc.y, of.x, of.y)); }
+            else to.SetVector(name + "_ST", new Vector4(1f, 1f, 0f, 0f));
+        }
+
+        private static RenderTexture NewCube(int res)
+        {
+            var rt = new RenderTexture(res, res, 0, RenderTextureFormat.RHalf)
+            {
+                dimension = TextureDimension.Cube, name = CubeName, filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp,
+                useMipMap = false, autoGenerateMips = false, hideFlags = HideFlags.HideAndDontSave
+            };
+            rt.Create();
+            return rt;
+        }
+
+        // The job's six faces are in the spare: it becomes the light's cube, the old one the spare.
+        private void Finish()
+        {
+            var c = _job.C;
+            var was = c.Rt;
+            c.Rt = _spare;
+            _spare = was;
+            c.Pos = _job.P;
+            c.DrawnIds.Clear();
+            foreach (var it in _items) if (it.R) c.DrawnIds.Add(it.R.GetInstanceID());
+            c.Ready = true;
+            c.DrawnAt = Time.unscaledTime;
+            _job.L.cookie = c.Rt;
+            CubesDrawn++;
+            _job = default;
         }
 
         /// <summary>The self-test's: what a light's cube leaves out (the renderers it hid; the light's shadow casters in its reach that
-        /// the replacement shader doesn't draw, for their RenderType, or its camera doesn't, for their layer), biggest first.</summary>
+        /// it doesn't draw, for their RenderType or queue, or for their layer), biggest first.</summary>
         public string CubeCensus(Light l)
         {
             if (!l || !_cubes.TryGetValue(l, out var c)) return "no cube";
             var p = l.transform.position;
-            float reach = l.range * Mathf.Max(1f, GuardReach) * 1.05f;
-            var drawn = new HashSet<string> { "Opaque", "TransparentCutout", "TreeOpaque", "TreeBark", "TreeLeaf", "TreeTransparentCutout" };
+            float reach = ReachOf(l);
             int mask = _cubeMask & ~_charMask;
             var tags = new Dictionary<string, int>();
             var tagMiss = new List<KeyValuePair<float, string>>();
@@ -281,26 +523,62 @@ namespace GraphicsOverhaul
                     if (!m) continue;
                     string t = m.GetTag("RenderType", false, "");
                     tags[t] = tags.TryGetValue(t, out int k) ? k + 1 : 1;
-                    if (!drawn.Contains(t))
+                    if (CubeKind(m) < 0)
                         tagMiss.Add(new KeyValuePair<float, string>(sz, $"'{r.name}' '{(m.shader ? m.shader.name : "?")}' '{t}' queue {m.renderQueue} {sz:0.0} m {(c.Hide.Contains(r) ? "(hidden)" : "")}"));
                 }
             }
             string Top(List<KeyValuePair<float, string>> xs) => string.Join(", ", xs.OrderByDescending(x => x.Key).Take(6).Select(x => x.Value));
+            string Box(Renderer r) { var b = r.bounds; Vector3 lo = p - b.min, hi = b.max - p; return $"'{r.name}' {b.size.x:0.0}x{b.size.y:0.0}x{b.size.z:0.0} m, sides {Mathf.Min(lo.x, hi.x):0.0}/{Mathf.Max(lo.x, hi.x):0.0}, {Mathf.Min(lo.y, hi.y):0.0}/{Mathf.Max(lo.y, hi.y):0.0}, {Mathf.Min(lo.z, hi.z):0.0}/{Mathf.Max(lo.z, hi.z):0.0} m{(r.GetComponentInParent<Rigidbody>() ? " (a body)" : "")}"; }
             var hid = new List<string>();
-            foreach (var r in c.Hide) if (r) hid.Add($"'{r.name}' {r.bounds.size.magnitude:0.0} m{(r.GetComponentInParent<Rigidbody>() ? " (a body)" : "")}");
+            foreach (var r in c.Hide) if (r && !c.Shells.Contains(r)) hid.Add($"'{r.name}' {r.bounds.size.magnitude:0.0} m{(r.GetComponentInParent<Rigidbody>() ? " (a body)" : "")}");
+            var shells = new List<string>();
+            foreach (var r in c.Shells) if (r) shells.Add(Box(r));
+            // What holds the light but was drawn (a room's or a house's mesh): the shell rule's other side.
+            var round = new List<string>();
+            foreach (var r in Object.FindObjectsByType<MeshRenderer>(FindObjectsInactive.Exclude, FindObjectsSortMode.None))
+            {
+                if (!r || c.Shells.Contains(r) || c.Hide.Contains(r)) continue;
+                var b = r.bounds;
+                b.Expand(0.1f);
+                if (b.Contains(p)) round.Add(Box(r));
+            }
             var held = new List<string>();
             foreach (var h in c.Bodies)
                 if (h.B) held.Add($"'{h.B.name}'{(h.B.isKinematic ? " kinematic" : "")}{(h.Restless ? " restless" : h.Moving ? " left out, moving" : "")} moved {(h.B.position - h.P).magnitude:0.00} m {Quaternion.Angle(h.B.rotation, h.R):0} deg");
             var tagList = new List<string>();
             foreach (var kv in tags) tagList.Add($"'{kv.Key}' {kv.Value}");
-            return $"{casters} casters in its reach {reach:0.#} m; drawn {Time.unscaledTime - c.DrawnAt:0} s ago, {c.Redraws} redraws (last: {c.Why ?? "none"}); " +
-                   $"bodies {c.Bodies.Count} ({string.Join(", ", held.GetRange(0, Mathf.Min(10, held.Count)))}); hidden {c.Hide.Count} ({string.Join(", ", hid.GetRange(0, Mathf.Min(8, hid.Count)))}); " +
-                   $"materials by RenderType: {string.Join(", ", tagList)}; not drawn for their RenderType: {tagMiss.Count} ({Top(tagMiss)}); " +
+            return $"{casters} casters in its reach {reach:0.#} m; drawn {Time.unscaledTime - c.DrawnAt:0} s ago, {c.Redraws} redraws (last: {c.Why ?? "none"}), " +
+                   $"{c.Items} renderers in {c.Draws} draws, {c.Skinned} skinned left out; " +
+                   $"bodies {c.Bodies.Count} ({string.Join(", ", held.GetRange(0, Mathf.Min(10, held.Count)))}); hidden {hid.Count} ({string.Join(", ", hid.GetRange(0, Mathf.Min(8, hid.Count)))}); " +
+                   $"shells {shells.Count} ({string.Join("; ", shells)}); holding it but drawn {round.Count} ({string.Join("; ", round.Take(6))}); " +
+                   $"materials by RenderType: {string.Join(", ", tagList)}; not drawn for their RenderType or queue: {tagMiss.Count} ({Top(tagMiss)}); " +
                    $"for their layer: {layerMiss.Count} ({Top(layerMiss)})";
         }
 
-        /// <summary>A few hundred bodies a frame, round the cubes in turn: a cube whose held body moved (2 cm, 2 degrees) or whose
-        /// left-out body came to rest is drawn again.</summary>
+        /// <summary>The self-test's: whether a light's cube drew a renderer, and if not, why.</summary>
+        public string CubeWhy(Light l, Renderer r)
+        {
+            if (!l || !_cubes.TryGetValue(l, out var c) || !c.Ready) return "no cube";
+            if (!r) return "gone";
+            if (c.DrawnIds.Contains(r.GetInstanceID())) return "drawn";
+            if (c.Shells.Contains(r)) return "left out, a shell round the light";
+            if (c.Hide.Contains(r)) return "left out, its fixture or a body in motion";
+            if (r is SkinnedMeshRenderer) return "left out, skinned";
+            if (!(r is MeshRenderer)) return $"left out, a {r.GetType().Name}";
+            if (!Drawn(r.gameObject.layer)) return $"left out, layer {LayerMask.LayerToName(r.gameObject.layer)}";
+            if (!r.enabled || r.forceRenderingOff) return "off";
+            var pr = PrepOf(r);
+            bool any = false;
+            foreach (int k in pr.Kind) if (k >= 0) any = true;
+            if (!any) return "no material drawn (RenderType or queue)";
+            var b = r.bounds;
+            float reach = ReachOf(l);
+            if (b.SqrDistance(c.Pos) > reach * reach || FaceMask(b, c.Pos) == 0) return "out of reach";
+            return "not met (not listed where it is, or an LOD level the cubes don't draw)";
+        }
+
+        /// <summary>Up to a few hundred bodies a frame, within what's left of the budget, round the cubes in turn: a cube whose held
+        /// body moved (2 cm, 2 degrees) or whose left-out body came to rest is drawn again.</summary>
         private void CheckStale()
         {
             if (_cubes.Count == 0) return;
@@ -308,9 +586,10 @@ namespace GraphicsOverhaul
             int budget = StaleChecks, n = _staleList.Count;
             for (int k = 0; k < n && budget > 0; k++)
             {
+                if (budget < StaleChecks - 32 && Spent(0)) break;   // 32 a frame at least, so a long run of draws doesn't stop them
                 _staleAt = (_staleAt + 1) % n;
                 var l = _staleList[_staleAt];
-                if (!l || !_cubes.TryGetValue(l, out var c) || !c.Ready || c.Faces != 0 || c.Stale) continue;
+                if (!l || !_cubes.TryGetValue(l, out var c) || !c.Ready || c.Stale || ReferenceEquals(c, _job.C)) continue;
                 foreach (var h in c.Bodies)
                 {
                     budget--;
@@ -332,15 +611,32 @@ namespace GraphicsOverhaul
         {
             if (!_cubes.TryGetValue(l, out var c)) return;
             _cubes.Remove(l);
+            if (ReferenceEquals(_job.C, c)) _job = default;
             if (l && IsCube(l.cookie)) l.cookie = null;
             if (c.Rt) { c.Rt.Release(); Object.Destroy(c.Rt); }
         }
 
-        private void DisposeCubes()
+        /// <summary>The self-test's: every cube dropped (drawn again from nothing, as on arriving somewhere).</summary>
+        public void FreeAllCubes()
         {
             foreach (var l in new List<Light>(_cubes.Keys)) FreeCube(l);
+            _job = default;
+        }
+
+        private void DisposeCubes()
+        {
+            FreeAllCubes();
             Shader.SetGlobalVector(IdLampCube, Vector4.zero);
-            if (_cubeCam) Object.Destroy(_cubeCam.gameObject);
+            if (_indexKept && Occ != null) Occ.KeepIndex.Remove(IndexWanted);
+            _indexKept = false;
+            if (_spare) { _spare.Release(); Object.Destroy(_spare); _spare = null; }
+            _cubeCb?.Release();
+            _cubeCb = null;
+            if (_cubeMat) Object.Destroy(_cubeMat);
+            foreach (var m in _cubeCut) if (m) Object.Destroy(m);
+            _cubeCut.Clear(); _cubeCut.Add(null);
+            _cubeKind.Clear();
+            _preps.Clear();
         }
     }
 }

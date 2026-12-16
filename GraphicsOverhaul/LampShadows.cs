@@ -64,6 +64,7 @@ namespace GraphicsOverhaul
         public float EmitterRadius = 0.03f, MinTexels = 1.5f;
         public bool SoftOn = true;   // the self-test's switch: off, hard edges (GOCubeShadowExact)
         public int FixedRes = 0;     // the self-test's: over 0, every cube this size (the footprint's choice ignored)
+        public int FixedTaps = 0;    // the self-test's: over 0, the soft read's taps at every setting (lamp-cost weighs fewer)
         public static int Taps(LampShadowQuality q) => q == LampShadowQuality.Low ? 8 : q == LampShadowQuality.Medium ? 12 : 16;
         /// <summary>The light a point light gives at a place, in the shader's terms: intensity / (1 + 25 d^2 / r^2), r the game's
         /// range (the reach stretched it).</summary>
@@ -217,7 +218,7 @@ namespace GraphicsOverhaul
             if (OwnRead && n > 0)
             {
                 Shader.SetGlobalVector(IdLampShadow, new Vector4(1f, ReadBias, ReadNormalTexels, 0f));
-                Shader.SetGlobalVector(IdLampSoft, new Vector4(EmitterRadius, MinTexels, SoftOn ? Taps(_quality.Value) : 0, MinTexels));
+                Shader.SetGlobalVector(IdLampSoft, new Vector4(EmitterRadius, MinTexels, SoftOn ? (FixedTaps > 0 ? FixedTaps : Taps(_quality.Value)) : 0, MinTexels));
             }
             CastBothSides(cam, fades);
         }
