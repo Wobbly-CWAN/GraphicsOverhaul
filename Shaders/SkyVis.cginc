@@ -24,6 +24,13 @@
 // it grows with the distance from the camera, where the drawn terrain's LOD strays from its heightmap.
 // The compose reads visibility x the sky's ambient through GO_SkyLight, with the share that counts as open; under cover the
 // interior and tunnel probes' light comes in by the covered share (Linear.shader, Interior.cginc).
+// More samples at the edges (the owner, 2026-12-16: "I would take more samples along the edges of buildings and houses"): a
+// 2 x 2 read whose tops step by more than FineStep straddles a building's edge, and a 2 m texel can't say which side of the
+// wall a point is on (a house's ceiling and walls by its window wall read the street outside as open: a white ceiling corner
+// and a sky-coloured strip in the window light's house). There, near the camera, the cover test is made again on the
+// occlusion field's fine tiles (0.25 m, kept round the camera for it), and the coarse taps give only the answers for open
+// and for covered. A face turned down is covered by anything above it (a ceiling a few centimetres under a thin roof read
+// partly open with the ramp the other faces use).
 
 #ifndef GO_SKYVIS_INCLUDED
 #define GO_SKYVIS_INCLUDED
@@ -40,6 +47,12 @@ float4 _GOSkyVisRight;   // xyz its right, w tan of half the horizontal field of
 float4 _GOSkyVisUp;      // xyz its up, w tan of half the vertical
 float4 _GOSkyVisFwd;     // xyz its forward, w 1 when row 0 of its targets is the top of the view, -1 the bottom
 float4 _GOSkyVisClip;    // near, far, the target's width and height
+// The occlusion field's fine tiles (Occlusion.cs, kept round the camera by SkyVisibility's near ask), for the cover test where
+// a coarse read straddles a height step.
+Texture2D<float2> _GOSkyFineAtlas;  // the field's atlas: R the top + 20000 (0 nothing drawn)
+Texture2D<float4> _GOSkyFineIndex;  // its index, 128 x 64 wrapped on the tile grid: x < 64 the fine tiles, (slot x, slot y, tile x, tile z), x < 0 none
+float4 _GOSkyFine;       // x 1 when bound, y a fine texel (m), z a tile's side (texels), w the step between a read's tops that sends it to the fine tops (m)
+float4 _GOSkyFineFade;   // xy the camera's x, z; z where the fine read starts fading out, w where it's gone (m from the camera)
 
 struct GOSkyTexel { float T, H, W, D, A; float2 B; };
 
@@ -55,14 +68,17 @@ GOSkyTexel GO_SkyUnpack(uint2 v)
     return s;
 }
 
+// How far a point c metres under a top (negative above it) counts as open, over a ramp of the given width round the slack.
+float GO_SkyOpenAt(float c, float slack, float ramp) { return saturate((slack - c) / ramp + 0.5); }
+
 // One texel's answer for a point at height y (already carried along its own plane) with horizontal normal m; open is set to
-// how far the point counts as open (1) rather than covered (0).
-float GO_SkyTapVis(GOSkyTexel s, float y, float2 m, float slack, out float open)
+// how far the point counts as open (1) rather than covered (0); vOpen and vCov the answers for open and for covered.
+float GO_SkyTapParts(GOSkyTexel s, float y, float2 m, float slack, float ramp, out float open, out float vOpen, out float vCov)
 {
-    open = 1;
+    open = 1; vOpen = 1; vCov = 1;
     if (s.T < -9000) return 1;   // nothing drawn here
     float c = s.T - y;           // metres under this texel's top (negative above it)
-    open = s.D >= _GOSkyVisCover.y ? 1 : saturate((slack - c) / 0.5 + 0.5);
+    open = s.D >= _GOSkyVisCover.y ? 1 : GO_SkyOpenAt(c, slack, ramp);
     // Open: up-facing sees A; a wall sees W plus its lean toward m; between, by how far the face leans.
     float lean = length(m);
     float2 mh = lean > 1e-3 ? m / lean : 0;
@@ -75,7 +91,54 @@ float GO_SkyTapVis(GOSkyTexel s, float y, float2 m, float slack, out float open)
     // Covered: none (D72), unless EdgeSky puts back the sky under the cover's edge.
     float cc = max(c, 0.05);
     float vc = _GOSkyVisCover.z * cc * cc / (cc * cc + s.D * s.D);
+    vOpen = vo; vCov = vc;
     return lerp(vc, vo, open);
+}
+
+float GO_SkyTapVis(GOSkyTexel s, float y, float2 m, float slack, out float open)
+{
+    float vo, vc;
+    return GO_SkyTapParts(s, y, m, slack, 0.5, open, vo, vc);
+}
+
+// One fine texel's top (m; -1e4 where nothing is drawn); false when its tile isn't in the atlas.
+bool GO_SkyFineTop(int2 t, out float top)
+{
+    int n = (int)_GOSkyFine.z;
+    int2 tile = (int2)floor((float2)t / n);
+    int2 loc = t - tile * n;
+    int2 idx = tile - 64 * (int2)floor((float2)tile / 64.0);   // the wrapped place (no signed modulus)
+    float4 e = _GOSkyFineIndex.Load(int3(idx, 0));
+    top = -1e4;
+    if (e.x < 0 || any(abs(e.zw - (float2)tile) > 0.5)) return false;
+    float h = _GOSkyFineAtlas.Load(int3((int2)e.xy * n + loc, 0)).r - 20000;
+    top = h < -9000 ? -1e4 : h;
+    return true;
+}
+
+// The open share of a point (world w, its plane's gradient grad) read at the column xz from the 4 nearest fine texels, each
+// answering for itself as a coarse tap does; ok false when one of their tiles isn't drawn.
+float GO_SkyFineOpen(float2 xz, float3 w, float2 grad, float slack, float ramp, out bool ok)
+{
+    float texel = _GOSkyFine.y;
+    float2 loc = xz / texel - 0.5;
+    int2 i0 = (int2)floor(loc);
+    float2 f = loc - (float2)i0;
+    float4 o;
+    bool every = true;
+    [unroll] for (int k = 0; k < 4; k++)
+    {
+        int2 t = i0 + int2(k & 1, k >> 1);
+        float top;
+        bool got = GO_SkyFineTop(t, top);
+        every = every && got;
+        float2 at = ((float2)t + 0.5) * texel;
+        float y = w.y + dot(grad, at - w.xz);
+        o[k] = top < -9000 ? 1 : GO_SkyOpenAt(top - y, slack, ramp);
+    }
+    ok = every;
+    float4 wgt = float4((1 - f.x) * (1 - f.y), f.x * (1 - f.y), (1 - f.x) * f.y, f.x * f.y);
+    return dot(wgt, o);
 }
 
 // The visibility at a world point with a unit normal: 1 open to 0 none, 1 past the product. slackAdd widens what counts as on
@@ -99,21 +162,59 @@ float GO_SkyVisCore(float3 w, float3 n, float slackAdd, out float open, out floa
     int2 base = (int2)e.xy * (int)_GOSkyVisGrid.z;
     // A ground-like face carries its own plane to each texel's centre; anything steeper compares its own height.
     float2 grad = n.y > 0.35 ? clamp(-m / n.y, -2.5, 2.5) : 0;
-    float slack = n.y < -0.3 ? 0.05 : _GOSkyVisCover.x + slackAdd;   // a face turned down is under whatever is above it
-    float4 v, o;
+    // A face turned down is under whatever is above it: no slack, and a ramp of centimetres, not half a metre.
+    bool down = n.y < -0.3;
+    float slack = down ? 0.02 : _GOSkyVisCover.x + slackAdd;
+    float ramp = down ? 0.04 : 0.5;
+    float4 v, o, vO, vC, top, water;
     [unroll] for (int k = 0; k < 4; k++)
     {
         int2 off = int2(k & 1, k >> 1);
         GOSkyTexel s = GO_SkyUnpack(_GOSkyVisData.Load(int3(base + i0 + off, 0)));
         float2 at = corner + ((float2)(i0 + off) - 0.5) * texel;   // the texel's centre in the world
         float y = w.y + dot(grad, at - w.xz);
-        float ok;
-        v[k] = GO_SkyTapVis(s, y, m, slack, ok);
-        o[k] = ok;
+        float ok, vo, vc;
+        v[k] = GO_SkyTapParts(s, y, m, slack, ramp, ok, vo, vc);
+        o[k] = ok; vO[k] = vo; vC[k] = vc;
+        top[k] = s.T;
+        water[k] = s.T > -9000 && s.D >= _GOSkyVisCover.y ? 1 : 0;   // a flat cover (the sea, a river): open whatever the height
     }
     float4 wgt = float4((1 - f.x) * (1 - f.y), f.x * (1 - f.y), (1 - f.x) * f.y, f.x * f.y);
     open = dot(wgt, o);
-    return dot(wgt, v);
+    float vis = dot(wgt, v);
+    // A step between the read's tops (a building's edge): near the camera, the cover test again on the fine tops. The coarse
+    // taps give the answer for open (from those that read open, the street's horizon rather than the roof's) and for covered.
+    // Walls read the fine column both at the coarse offset and half a metre out, and count as open if either is (a wall under
+    // its own eave, or across a narrow alley from another roof, still faces the sky).
+    if (_GOSkyFine.x > 0.5)
+    {
+        float4 drawn = top > -9000 ? top : 1e4;
+        float4 drawnHi = top > -9000 ? top : -1e4;
+        float rise = max(max(drawnHi.x, drawnHi.y), max(drawnHi.z, drawnHi.w)) - min(min(drawn.x, drawn.y), min(drawn.z, drawn.w));
+        float fw = 1 - saturate((length(w.xz - _GOSkyFineFade.xy) - _GOSkyFineFade.z) / max(_GOSkyFineFade.w - _GOSkyFineFade.z, 1e-3));
+        if (rise > _GOSkyFine.w && fw > 0)
+        {
+            bool ok;
+            float of = GO_SkyFineOpen(xz, w, grad, slack, ramp, ok);
+            float lean = length(m);
+            if (ok && lean > 0.7)
+            {
+                bool ok2;
+                float of2 = GO_SkyFineOpen(w.xz + m / lean * 0.5, w, grad, slack, ramp, ok2);
+                if (ok2) of = max(of, of2);
+            }
+            if (ok)
+            {
+                of = max(of, dot(wgt, water));
+                float wo = dot(wgt, o), wc = 1 - wo;
+                float vOpen = wo > 1e-3 ? dot(wgt * o, vO) / wo : dot(wgt, vO);
+                float vCov = wc > 1e-3 ? dot(wgt * (1 - o), vC) / wc : dot(wgt, vC);
+                vis = lerp(vis, lerp(vCov, vOpen, of), fw);
+                open = lerp(open, of, fw);
+            }
+        }
+    }
+    return vis;
 }
 
 /// The visibility the compose uses: the strength applied, and faded to open toward the edge of what's drawn round the camera.

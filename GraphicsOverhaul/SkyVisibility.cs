@@ -11,6 +11,9 @@
 // coarse tile, SkyVis.compute marches the horizon over it once (16 directions, 16 log steps out to 256 m) into a slot of its
 // own atlas; when the tile is new or a load changed it, the 8 round it are queued again (it may stand on their horizon). A pixel then costs a
 // read of a small index and a 2 x 2 footprint of one 8-byte texture. Nothing marches per frame or per pixel.
+// At a building's edge a 2 x 2 read of 2 m texels straddles the wall and can't tell a room from the street outside it, so
+// there, within FineTo of the camera, the cover test is made again on the field's fine tiles (0.25 m): it asks the field for
+// them round each camera it runs on (KeepNear, no dynamic layer), and the compose reads them only where a read's tops step.
 // Holes (by design for this slice): the field has one layer and can't see windows or tell a canopy from a roof, so whatever is
 // under the top (a room, a deck, a tree's crown if the capture drew it solid) gets no sky until the probes come; past the
 // coarse tiles (about 500 m out) the sky reads open, faded in from FadeFrom.
@@ -42,6 +45,11 @@ namespace GraphicsOverhaul
         public float FadeFrom = 320f, FadeTo = 480f;   // toward the coarse tiles' edge (512 m) the product fades to open
         public float Row0Up = -1f;             // as the wetness's: row 0 of the camera's targets is the bottom of the view
         public int RecomputePerFrame = 1;      // tiles recomputed a frame for a neighbour or a tile found without one
+        /// <summary>More samples at buildings' edges: where a read's 2 x 2 tops step by more than FineStep (m), within FineTo of
+        /// the camera (faded out from FineFrom), the cover test is made again on the field's fine tiles, which it asks the
+        /// field to keep within FineKeep of each camera it runs on.</summary>
+        public bool Fine = true;
+        public float FineStep = 1.5f, FineFrom = 16f, FineTo = 22f, FineKeep = 28f;
         /// <summary>The self-test's: the compose writes, in place of the surfaces' light, 1 the visibility, 2 the field's own
         /// open share, 3 the open share it used (the interior probes may have closed it).</summary>
         public int DebugView = 0;
@@ -62,6 +70,7 @@ namespace GraphicsOverhaul
         private readonly OcclusionFeature _occ;
         private readonly ModCameraHook _bind;
         private readonly Func<Camera, bool> _keep;
+        private readonly Action<Camera, List<Vector3>> _keepNear;
         private readonly Action<WorldKind> _onWorld;
         private readonly CommandBuffer _cb = new CommandBuffer { name = "GraphicsOverhaul sky visibility" };
         private readonly System.Diagnostics.Stopwatch _watch = new System.Diagnostics.Stopwatch();
@@ -86,7 +95,9 @@ namespace GraphicsOverhaul
             IdOccAtlas = Shader.PropertyToID("_GOSkyOccAtlas"), IdNb = Shader.PropertyToID("_GOSkyNb"), IdTile = Shader.PropertyToID("_GOSkyTile"),
             IdMarch = Shader.PropertyToID("_GOSkyMarch"), IdOutBox = Shader.PropertyToID("_GOSkyOut"), IdOut = Shader.PropertyToID("_GOSkyVisOut"),
             IdProbePos = Shader.PropertyToID("_GOSkyProbePos"), IdProbeNrm = Shader.PropertyToID("_GOSkyProbeNrm"),
-            IdProbeOut = Shader.PropertyToID("_GOSkyProbeOut"), IdProbeCount = Shader.PropertyToID("_GOSkyProbeCount");
+            IdProbeOut = Shader.PropertyToID("_GOSkyProbeOut"), IdProbeCount = Shader.PropertyToID("_GOSkyProbeCount"),
+            IdFineAtlas = Shader.PropertyToID("_GOSkyFineAtlas"), IdFineIndex = Shader.PropertyToID("_GOSkyFineIndex"),
+            IdFine = Shader.PropertyToID("_GOSkyFine"), IdFineFade = Shader.PropertyToID("_GOSkyFineFade");
 
         public SkyVisibility(BaseUnityPlugin mod, ManualLogSource log, SkyFeature sky, LightingFeature lighting, OcclusionFeature occ)
         {
@@ -97,6 +108,13 @@ namespace GraphicsOverhaul
             for (int i = 0; i < _slots.Length; i++) _slots[i] = new Slot();
             _keep = Wants;
             _occ.KeepCoarse.Add(_keep);
+            _keepNear = (c, discs) =>
+            {
+                if (!Fine || !Wants(c)) return;
+                var p = c.transform.position;
+                discs.Add(new Vector3(p.x, p.z, FineKeep));
+            };
+            _occ.KeepNear.Add(_keepNear);
             _occ.CoarseTileDrawn += OnDrawn;
             _onWorld = k => Clear();
             ModWorld.Loaded += _onWorld;
@@ -171,8 +189,9 @@ namespace GraphicsOverhaul
 
         /// <summary>The field's read (GO_SkyVisCore) bound for a compute kernel, recorded into cb: the interior probes' relight
         /// asks it whether each probe's hits are out in the open or under cover. Without a field yet the read is off (every
-        /// point open, not found) and stand-ins are bound, so the kernel still runs. True when the field is real.</summary>
-        public bool BindCompute(CommandBuffer cb, ComputeShader cs, int kernel)
+        /// point open, not found) and stand-ins are bound, so the kernel still runs. True when the field is real. fineAt: the
+        /// camera, round which the fine tops are read.</summary>
+        public bool BindCompute(CommandBuffer cb, ComputeShader cs, int kernel, Vector3 fineAt)
         {
             bool ok = Enabled && Ready && _data && _index && _where.Count > 0;
             if (ok && _indexDirty) { _index.SetPixels(_indexPx); _index.Apply(false); _indexDirty = false; }
@@ -187,6 +206,10 @@ namespace GraphicsOverhaul
             cb.SetComputeVectorParam(cs, IdOn, ok ? new Vector4(1f, 1f, 0f, 0f) : Vector4.zero);
             cb.SetComputeVectorParam(cs, IdGrid, Grid());
             cb.SetComputeVectorParam(cs, IdCover, Cover());
+            cb.SetComputeTextureParam(cs, kernel, IdFineAtlas, FineAtlasOr());
+            cb.SetComputeTextureParam(cs, kernel, IdFineIndex, FineIndexOr());
+            cb.SetComputeVectorParam(cs, IdFine, ok ? FineParams() : Vector4.zero);
+            cb.SetComputeVectorParam(cs, IdFineFade, FineFade(fineAt));
             return ok;
         }
 
@@ -392,6 +415,13 @@ namespace GraphicsOverhaul
         private Vector4 Grid() => new Vector4(_occ.CoarseTile, _occ.CoarseTile / OcclusionFeature.TileTexels, SlotSide, WallOffset);
         private Vector4 On() => new Vector4(1f, Mathf.Clamp01(Strength), DebugView, 0f);
         private Vector4 Cover() => new Vector4(Slack, FlatCover, Mathf.Clamp01(EdgeSky), SlackPerMetre);
+        private bool FineReady => Fine && _occ.Atlas && _occ.Index;
+        private Vector4 FineParams() => FineReady
+            ? new Vector4(1f, _occ.FineTile / OcclusionFeature.TileTexels, OcclusionFeature.TileTexels, FineStep) : Vector4.zero;
+        private Vector4 FineFade(Vector3 p) => new Vector4(p.x, p.z, FineFrom, Mathf.Max(FineTo, FineFrom + 0.1f));
+        // A 1 x 1 stand-in where the field's textures aren't there, so a kernel that declares them still runs.
+        private Texture FineAtlasOr() => FineReady ? (Texture)_occ.Atlas : Texture2D.blackTexture;
+        private Texture FineIndexOr() => FineReady ? (Texture)_occ.Index : Texture2D.blackTexture;
 
         // ---------------------------------------------------------------- per camera
 
@@ -418,6 +448,10 @@ namespace GraphicsOverhaul
             Shader.SetGlobalVector(IdUp, new Vector4(u.x, u.y, u.z, 1f / P.m11));
             Shader.SetGlobalVector(IdFwd, new Vector4(f.x, f.y, f.z, Row0Up));
             Shader.SetGlobalVector(IdClip, new Vector4(cam.nearClipPlane, cam.farClipPlane, cam.pixelWidth, cam.pixelHeight));
+            Shader.SetGlobalTexture(IdFineAtlas, FineAtlasOr());
+            Shader.SetGlobalTexture(IdFineIndex, FineIndexOr());
+            Shader.SetGlobalVector(IdFine, FineParams());
+            Shader.SetGlobalVector(IdFineFade, FineFade(pos));
         }
 
         // ---------------------------------------------------------------- the self-test's
@@ -449,6 +483,11 @@ namespace GraphicsOverhaul
                 cs.SetVector(IdOn, On());
                 cs.SetVector(IdGrid, Grid());
                 cs.SetVector(IdCover, Cover());
+                cs.SetTexture(_kProbe, IdFineAtlas, FineAtlasOr());
+                cs.SetTexture(_kProbe, IdFineIndex, FineIndexOr());
+                cs.SetVector(IdFine, FineParams());
+                var c0 = ModCameras.All.Count > 0 && ModCameras.All[0].Camera ? ModCameras.All[0].Camera.transform.position : Vector3.zero;
+                cs.SetVector(IdFineFade, FineFade(c0));
                 cs.SetBuffer(_kProbe, IdProbePos, pos);
                 cs.SetBuffer(_kProbe, IdProbeNrm, nrm);
                 cs.SetBuffer(_kProbe, IdProbeOut, outb);
@@ -458,6 +497,24 @@ namespace GraphicsOverhaul
             }
             finally { pos.Release(); nrm.Release(); outb.Release(); }
             return res;
+        }
+
+        /// <summary>The self-test's: the field's fine tiles within radius of a point are all in its atlas (the fine read has
+        /// them there).</summary>
+        public bool FineReadyAt(Vector3 p, float radius)
+        {
+            if (!FineReady) return false;
+            float side = _occ.FineTile;
+            var have = new HashSet<(int, int)>();
+            int slots = OcclusionFeature.AtlasTiles * OcclusionFeature.AtlasTiles;
+            for (int i = 0; i < slots; i++)
+                if (_occ.SlotOf(i, out int layer, out int x, out int z, out _, out _) && layer == 0) have.Add((x, z));
+            int x0 = Mathf.FloorToInt((p.x - radius) / side), x1 = Mathf.FloorToInt((p.x + radius) / side);
+            int z0 = Mathf.FloorToInt((p.z - radius) / side), z1 = Mathf.FloorToInt((p.z + radius) / side);
+            for (int x = x0; x <= x1; x++)
+                for (int z = z0; z <= z1; z++)
+                    if (!have.Contains((x, z))) return false;
+            return true;
         }
 
         /// <summary>The tile under a point and the 8 round it are computed (those the field has drawn) and none is queued.</summary>
@@ -494,6 +551,7 @@ namespace GraphicsOverhaul
         {
             _bind?.Dispose();
             _occ.KeepCoarse.Remove(_keep);
+            _occ.KeepNear.Remove(_keepNear);
             _occ.CoarseTileDrawn -= OnDrawn;
             ModWorld.Loaded -= _onWorld;
             Shader.SetGlobalVector(IdOn, Vector4.zero);

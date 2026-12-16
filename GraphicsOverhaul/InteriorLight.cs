@@ -114,7 +114,7 @@ namespace GraphicsOverhaul
         private readonly SkyFeature _sky;
         private readonly LightingFeature _lighting;
         private readonly Func<Camera, bool> _skyVisOn;
-        private readonly Func<CommandBuffer, ComputeShader, int, bool> _bindField;
+        private readonly Func<CommandBuffer, ComputeShader, int, Vector3, bool> _bindField;
         private readonly Index _index;
         private readonly Action<WorldKind> _onWorld;
         // The camera's own buffer being recorded into (RecordBind): the captures, the light maps and the relight run inside the
@@ -159,7 +159,7 @@ namespace GraphicsOverhaul
         // open and the lighting's indoor cut is the one to keep). bindField: the field's read bound for a compute kernel
         // (SkyVisibility.BindCompute): the relight asks it where each probe's hits are, out in the open or under cover.
         public InteriorLight(BaseUnityPlugin mod, ManualLogSource log, SkyFeature sky, LightingFeature lighting, Func<Camera, bool> skyVisOn,
-                             Func<CommandBuffer, ComputeShader, int, bool> bindField)
+                             Func<CommandBuffer, ComputeShader, int, Vector3, bool> bindField)
         {
             _log = log;
             _sky = sky;
@@ -995,7 +995,7 @@ namespace GraphicsOverhaul
             _cb.SetComputeVectorParam(cs, IdMix, new Vector4(v.SkyK, v.SunK, carry ? _kxBase / Mathf.Max(1e-12f, v.RelitKx) : 0f, carry ? 1f : 0f));
             _cb.SetComputeVectorParam(cs, IdAlbedoMax, new Vector4(Mathf.Clamp(AlbedoMax, 0f, 0.95f), 0f, 0f, 0f));
             _cb.SetComputeTextureParam(cs, k0, IdSunMap, map ? v.Sun[v.SunFront] : NoMap());
-            _bindField(_cb, cs, k0);   // where each hit is: the field's read (off: every hit under cover)
+            _bindField(_cb, cs, k0, 0.5f * (v.BoxMin + v.BoxMax));   // where each hit is: the field's read (off: every hit under cover)
             _cb.DispatchCompute(cs, k0, v.Slots, 1, 1);
             v.RelitFrame = Time.frameCount;
             v.RelitKx = _kxBase;

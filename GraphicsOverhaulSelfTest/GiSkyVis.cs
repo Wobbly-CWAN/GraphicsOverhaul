@@ -34,6 +34,7 @@ namespace GraphicsOverhaulSelfTest
 
         private void SvSet(string field, object v) => _sv.GetType().GetField(field).SetValue(_sv, v);
         private T SvGet<T>(string prop) => (T)_sv.GetType().GetProperty(prop).GetValue(_sv);
+        private object SvField(string field) => _sv.GetType().GetField(field).GetValue(_sv);
         private bool SvReadyAt(Vector3 p) => (bool)_sv.GetType().GetMethod("ReadyAt").Invoke(_sv, new object[] { p });
 
         /// <summary>The product's read at points with normals: (visibility, open share, tile computed).</summary>
@@ -56,10 +57,13 @@ namespace GraphicsOverhaulSelfTest
         private IEnumerator SvWaitReady(Vector3 p, string where, float timeout = 30f)
         {
             float t0 = Time.unscaledTime;
-            while (!SvReadyAt(p) && Time.unscaledTime - t0 < timeout) yield return null;
-            bool ok = SvReadyAt(p);
+            // The coarse tiles' products, and the field's fine tiles within 12 m (read where a read straddles a step).
+            bool Ready() => SvReadyAt(p) && (!(bool)SvField("Fine") || (bool)_sv.GetType().GetMethod("FineReadyAt").Invoke(_sv, new object[] { p, 12f }));
+            while (!Ready() && Time.unscaledTime - t0 < timeout) yield return null;
+            bool ok = Ready();
             Check($"gi-2a {where}: the tiles round it are computed", ok,
-                  $"{Time.unscaledTime - t0:0.0} s; {SvGet<int>("Tiles")} tiles, {SvGet<int>("Computed")} computes so far");
+                  $"{Time.unscaledTime - t0:0.0} s; {SvGet<int>("Tiles")} tiles, {SvGet<int>("Computed")} computes so far; the fine tiles within 12 m " +
+                  $"{((bool)_sv.GetType().GetMethod("FineReadyAt").Invoke(_sv, new object[] { p, 12f }) ? "drawn" : "not all drawn")}");
             yield return Frames(3);
         }
 
@@ -186,7 +190,7 @@ namespace GraphicsOverhaulSelfTest
             _restore.Add(() =>
             {
                 LightSet("Physical", false); LightSet("Linear", false); lightOn.SetSerializedValue(lightWas); Force(clouds, null);
-                if (_sv != null) { SvSet("Enabled", true); SvSet("Strength", 1f); SvSet("DebugView", 0); }
+                if (_sv != null) { SvSet("Enabled", true); SvSet("Strength", 1f); SvSet("DebugView", 0); SvSet("Fine", true); }
                 var c = ModCameras.All.FirstOrDefault(m => m.LocalPlayerId == 0)?.Camera;
                 if (c && SvMeter() != null) SvHold(c, null);
             });
@@ -216,7 +220,7 @@ namespace GraphicsOverhaulSelfTest
             yield return Guard("gi-2a open ground", SvOpen(village, Cam), 120f);
             yield return Guard("gi-2a city", SvCity(Cam), 150f);
             yield return Guard("gi-2a deck", SvDeck(Cam), 200f);
-            yield return Guard("gi-2a costs", SvCosts(village, Cam), 200f);
+            yield return Guard("gi-2a costs", SvCosts(village, Cam), 320f);
             Unpin();
         }
 
@@ -261,10 +265,27 @@ namespace GraphicsOverhaulSelfTest
             Info($"gi-2a house: the camera {(mc != null && mc.InAmbientTrigger ? "is" : "isn't")} in one of the game's ambient areas (the visibility applies either way)");
             yield return SvWaitReady(house, "house");
 
-            // The floor round the eye and the walls of the room, at eye height and at 0.8 m.
+            // The floor round the eye and the walls of the room, at eye height and at 0.8 m. The floor: the static ground under
+            // the eye and every 1.25 m out to 4 m along 16 directions (it was the centre alone, 14 times over: one point that
+            // read 0.00, 0.17 or 0.58 from run to run while the point 1.6 m above it read 0.00), not a body or a character
+            // standing there (they're left out of the field), the face as the physics sees it (a tilted one reads its column
+            // further out).
             var floorPts = new List<(Vector3, Vector3)>();
             var wallPts = new List<(Vector3, Vector3)>();
+            var floorWhat = new List<string>();
             float floorY = house.y - 1.6f;
+            bool Static(RaycastHit h) => h.collider && !h.collider.attachedRigidbody && !h.collider.GetComponentInParent<CharacterController>();
+            bool FloorAt(Vector3 from, out RaycastHit fh)
+            {
+                fh = default;
+                foreach (var h in Physics.RaycastAll(from, Vector3.down, 3f, ~0, QueryTriggerInteraction.Ignore).OrderBy(h => h.distance))
+                {
+                    if (!Static(h)) continue;
+                    fh = h;
+                    return h.normal.y >= 0.7f;
+                }
+                return false;
+            }
             for (int k = 0; k < 16; k++)
             {
                 var d = Quaternion.Euler(0, k * 22.5f, 0) * Vector3.forward;
@@ -272,20 +293,25 @@ namespace GraphicsOverhaulSelfTest
                 if (room < 15f && Mathf.Abs(wh.normal.y) < 0.3f) wallPts.Add((wh.point, wh.normal));
                 var low = new Vector3(house.x, floorY + 0.8f, house.z);
                 if (Physics.Raycast(low, d, out var wl, 15f, ~0, QueryTriggerInteraction.Ignore) && Mathf.Abs(wl.normal.y) < 0.3f) wallPts.Add((wl.point, wl.normal));
-                for (float r = 0f; r < room - 0.5f && r <= 4f; r += 1.25f)
+                for (float r = k == 0 ? 0f : 1.25f; r < room - 0.5f && r <= 4f; r += 1.25f)
                 {
                     var p = house + d * r;
-                    if (!Physics.Raycast(p, Vector3.down, out var fh, 3f, ~0, QueryTriggerInteraction.Ignore) || fh.normal.y < 0.7f) continue;
+                    if (!FloorAt(p, out var fh)) continue;
                     if (!Physics.Raycast(fh.point + Vector3.up * 0.2f, Vector3.up, 15f, ~0, QueryTriggerInteraction.Ignore)) continue;   // under the roof
                     floorPts.Add((fh.point, fh.normal));
-                    if (r == 0f) break;   // the centre once
+                    floorWhat.Add($"{fh.collider.name} at {fh.point:F1} n {fh.normal:F2}");
                 }
             }
             var fv = SvAt(floorPts); var wv = SvAt(wallPts);
             Info($"gi-2a house: floor {SvSum(fv.Select(v => v.V))} (open share {SvSum(fv.Select(v => v.Open))}); walls {SvSum(wv.Select(v => v.V))}");
+            Info("gi-2a house: the floor points (visibility, open share, what was hit): " +
+                 string.Join("; ", fv.Select((v, i) => $"{v.V:0.00}/{v.Open:0.00} {floorWhat[i]}")));
             float fMean = fv.Length > 0 ? fv.Average(v => v.V) : float.NaN, wMean = wv.Length > 0 ? wv.Average(v => v.V) : float.NaN;
             Check("gi-2a house: the floor sees under half the sky (visibility under 0.5)", fv.Length > 0 && fMean < 0.5f,
                   $"mean {fMean:0.00} over {fv.Length} floor points, {fv.Count(v => v.V < 0.5f)} under 0.5, max {(fv.Length > 0 ? fv.Max(v => v.V) : float.NaN):0.00}");
+            Check("gi-2a house: no floor point under the roof reads open, by the walls too (each under 0.25: the fine tops at a building's edges)",
+                  fv.Length >= 8 && fv.All(v => v.V < 0.25f && v.Open < 0.25f),
+                  $"{fv.Length} floor points, {fv.Count(v => v.V >= 0.25f || v.Open >= 0.25f)} over 0.25, max visibility {(fv.Length > 0 ? fv.Max(v => v.V) : float.NaN):0.00}, max open share {(fv.Length > 0 ? fv.Max(v => v.Open) : float.NaN):0.00}");
             Check("gi-2a house: the walls inside see under half the sky (visibility under 0.5)", wv.Length > 0 && wMean < 0.5f,
                   $"mean {wMean:0.00} over {wv.Length} wall points, {wv.Count(v => v.V < 0.5f)} under 0.5, max {(wv.Length > 0 ? wv.Max(v => v.V) : float.NaN):0.00}");
 
@@ -591,6 +617,25 @@ namespace GraphicsOverhaulSelfTest
             }
             else Info("gi-2a costs: the GPU profile didn't run (no D3D11 timer)");
 
+            // The fine tops at buildings' edges (SkyVisibility.Fine): the compose and the screen-space GI read them where a 2 x 2
+            // read straddles a step. The village's view, with them off then on; the whole frame's GPU time too (the SSGI's pass
+            // reads the visibility as well).
+            GpuResult fOff = null, fOn = null;
+            SvSet("Fine", false);
+            yield return Wait(0.5f);
+            yield return GpuProfile("gi-2a village, fine tops off", r => fOff = r, 120);
+            SvSet("Fine", true);
+            yield return Wait(0.5f);
+            yield return GpuProfile("gi-2a village, fine tops on", r => fOn = r, 120);
+            if (fOn != null && fOff != null && fOn.Frames > 0 && fOff.Frames > 0)
+            {
+                double px = (double)cam.pixelWidth * cam.pixelHeight, scale = 3440.0 * 1440.0 / px;
+                double dPass = fOn.Of(pass) - fOff.Of(pass), dFrame = fOn.GpuMs - fOff.GpuMs;
+                Check("gi-2a costs: the fine tops' extra GPU time in the compose (scaled to 3440x1440, under 0.3 ms)", dPass * scale < 0.3,
+                      $"the AO and compose buffer {fOff.Of(pass):0.000} ms off, {fOn.Of(pass):0.000} ms on at {cam.pixelWidth}x{cam.pixelHeight}: {dPass:+0.000;-0.000} ms, " +
+                      $"about {dPass * scale:+0.00;-0.00} ms at 3440x1440; the whole GPU frame {fOff.GpuMs:0.00} -> {fOn.GpuMs:0.00} ms ({dFrame:+0.00;-0.00}) of a {fOn.FrameMs:0.00} ms frame");
+            }
+
             // One tile's march, stamped on its own (begin, stamp, the march, stamp, end), 40 frames, a different tile each.
             var march = new List<double>();
             if (_gpuReady)
@@ -685,6 +730,43 @@ namespace GraphicsOverhaulSelfTest
                   occStill < 0.3 && occMoveMean < 0.6 && occWorst <= 1.2, $"asking: {keepers}; still: {still}; flying: {moving}; redrawn: {churn}");
             Check("gi-2a costs: the sky visibility's own main-thread time (mean under 0.3 ms, worst under 3 ms)",
                   svMoveMean < 0.3 && Math.Max(svMoveWorst, svStillWorst) < 3.0, $"still worst {svStillWorst:0.00} ms; flying mean {svMoveMean:0.00} ms, worst {svMoveWorst:0.00} ms");
+
+            // 7b. The fine tops' main-thread cost when nothing else keeps the fine tiles (clear weather with no snow lying and
+            // the wet ground dry: the accumulation and the weather ask for nothing). Every full asker taken off for it, the sky
+            // visibility's own ask (near, no dynamic layer) against coarse only, still and flying.
+            var keepMaps = (System.Collections.IList)_svOcc.GetType().GetField("KeepMaps").GetValue(_svOcc);
+            var saved = keepMaps.Cast<object>().ToList();
+            Action putBack = () => { keepMaps.Clear(); foreach (var k in saved) keepMaps.Add(k); };
+            _restore.Add(putBack);
+            keepMaps.Clear();
+            var res = new Dictionary<bool, (double Still, double Fly, double Worst, string Text)>();
+            foreach (bool fine in new[] { false, true })
+            {
+                SvSet("Fine", fine);
+                yield return Pin(village.Eye, village.Look);
+                yield return Wait(4f);   // the field lets go of what it no longer keeps, and draws what it now does
+                string asking = (string)_svOcc.GetType().GetMethod("KeepersOf").Invoke(_svOcc, new object[] { Cam() });
+                _svOcc.GetType().GetMethod("ResetCosts").Invoke(_svOcc, null);
+                yield return Sample(10f, null);
+                double st = occMs.Average(), wst = occMs.Max();
+                string stillTxt = $"field {Stats(occMs)}";
+                yield return Pin(a0, a1);
+                yield return Sample(flySecs, f =>
+                {
+                    if (!_focusGo) return;
+                    var p = Vector3.Lerp(a0, a1, f);
+                    _focusGo.transform.SetPositionAndRotation(p, Quaternion.LookRotation(a1 - a0 + Vector3.down * 20f, Vector3.up));
+                });
+                double fl = occMs.Average(); wst = Math.Max(wst, occMs.Max());
+                res[fine] = (st, fl, wst, $"asking: {asking}; still {stillTxt}; flying field {Stats(occMs)}, {Counts()}");
+                Info($"gi-2a costs: nothing else keeping the field, fine tops {(fine ? "on" : "off")}: {res[fine].Text}");
+            }
+            putBack();
+            SvSet("Fine", true);
+            var on1 = res[true]; var off1 = res[false];
+            Check("gi-2a costs: with nothing else keeping the field, the fine tops' asks stay in the field's budget (mean under 0.3 ms still, under 0.6 ms flying; no frame over 1.2 ms)",
+                  on1.Still < 0.3 && on1.Fly < 0.6 && on1.Worst <= 1.2,
+                  $"fine on: still mean {on1.Still:0.00} ms, flying mean {on1.Fly:0.00} ms, worst {on1.Worst:0.00} ms; coarse only: still mean {off1.Still:0.00} ms, flying mean {off1.Fly:0.00} ms, worst {off1.Worst:0.00} ms");
         }
     }
 }

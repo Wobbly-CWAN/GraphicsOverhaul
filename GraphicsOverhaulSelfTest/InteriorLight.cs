@@ -325,7 +325,7 @@ namespace GraphicsOverhaulSelfTest
                 LightSet("Physical", false); LightSet("Linear", false); LightSet("LinearReflections", true); LightSet("SunScale", sunScaleWas);
                 lightOn.SetSerializedValue(lightWas); Force(clouds, null);
                 if (_il != null) { IlSet("Enabled", true); IlSet("SpecOcclusion", true); IlSet("Strength", 1f); IlSet("DebugView", 0); IlSet("ProbesJudgeOpen", true); }
-                if (_sv != null) SvSet("DebugView", 0);
+                if (_sv != null) { SvSet("DebugView", 0); SvSet("Fine", true); }
                 var c = IlCam();
                 if (c && SvMeter() != null) SvHold(c, null);
             });
@@ -717,15 +717,18 @@ namespace GraphicsOverhaulSelfTest
 
         /// <summary>The house corner (owner, 2026-12-16: "is that spill from outside?": a white triangle on the ceiling and a
         /// sky-coloured strip down the wall where a side wall meets the window wall). The same view taken apart, the exposure
-        /// held at the all-on value: shots with everything on, then the reflections, the lamps and the sun off in turn; the
-        /// compose's raw views of the height field's visibility and open share and of the probes' coverage; then the probes
-        /// judging the open share (the experimental ProbesJudgeOpen) and the open share it used. Counts: pixels the probes
-        /// cover (over 0.8) that the field calls open (over 0.15); the same with the probes judging; and pixels the field calls
-        /// plainly open (over 0.9: the street through the window) that the probes would close (under 0.5).</summary>
+        /// held at the all-on value. First as runs d and e had it (the height field's coarse read alone, the probes not judging
+        /// what's open): shots with everything on, then the reflections, the lamps and the sun off in turn and together, and
+        /// the compose's raw views of the field's visibility and open share and the probes' coverage. Then the field's fix
+        /// (the fine tops where a read straddles a building's edge): a shot and the same raw views. Then the probes judging
+        /// what's open as well (ProbesJudgeOpen): a shot and the open share used. Counts per stage: the pixels the probes cover
+        /// (over 0.8) that read open (over 0.15); and the pixels the coarse field calls plainly open (over 0.9: the street
+        /// through the window) that the last stage closes (under 0.5).</summary>
         private IEnumerator IlHouseParts(Camera cam, Vector3 eye, float stops)
         {
             SvHold(cam, stops);
             bool judgeWas = (bool)IlField("ProbesJudgeOpen");
+            bool fineWas = (bool)_sv.GetType().GetField("Fine").GetValue(_sv);
             float sunWas = (float)_light1d.GetType().GetField("SunScale").GetValue(_light1d);
             var lamps = UnityEngine.Object.FindObjectsOfType<Light>()
                 .Where(l => l && l.enabled && (l.type == LightType.Point || l.type == LightType.Spot) && (l.transform.position - eye).sqrMagnitude < 20f * 20f).ToList();
@@ -737,6 +740,7 @@ namespace GraphicsOverhaulSelfTest
                                                      $"box projection {r.boxProjection}, the eye inside {r.bounds.Contains(eye)})"))) +
                      $"; point and spot lights within 20 m: {lamps.Count}");
                 IlSet("ProbesJudgeOpen", false);
+                SvSet("Fine", false);
                 yield return Wait(0.6f);
                 IEnumerator Take(string name, Action on, Action off)
                 {
@@ -751,36 +755,48 @@ namespace GraphicsOverhaulSelfTest
                 yield return Take("sun-off", () => LightSet("SunScale", 0f), () => LightSet("SunScale", sunWas));
                 yield return Take("reflections-lamps-sun-off", () => { LightSet("LinearReflections", false); LightSet("SunScale", 0f); lamps.ForEach(l => l.enabled = false); },
                                   () => { LightSet("LinearReflections", true); LightSet("SunScale", sunWas); lamps.ForEach(l => { if (l) l.enabled = true; }); });
-                Color[] vis = null, openF = null, cover = null, openJ = null;
+                Color[] vis = null, openF = null, cover = null, visFine = null, openFine = null, openJ = null;
                 yield return IlRawView(cam, "field-visibility", () => SvSet("DebugView", 1), () => SvSet("DebugView", 0), r => vis = r);
                 yield return IlRawView(cam, "field-open", () => SvSet("DebugView", 2), () => SvSet("DebugView", 0), r => openF = r);
                 yield return IlRawView(cam, "probe-coverage", () => IlSet("DebugView", 2), () => IlSet("DebugView", 0), r => cover = r);
+                SvSet("Fine", true);
+                yield return Wait(0.6f);
+                yield return Take("fine-tops", null, null);
+                yield return Take("fine-tops-reflections-off", () => LightSet("LinearReflections", false), () => LightSet("LinearReflections", true));
+                yield return IlRawView(cam, "field-visibility-fine", () => SvSet("DebugView", 1), () => SvSet("DebugView", 0), r => visFine = r);
+                yield return IlRawView(cam, "field-open-fine", () => SvSet("DebugView", 2), () => SvSet("DebugView", 0), r => openFine = r);
                 IlSet("ProbesJudgeOpen", true);
                 yield return Wait(0.6f);
-                yield return Take("probes-judge", null, null);
-                yield return IlRawView(cam, "open-probes-judge", () => SvSet("DebugView", 3), () => SvSet("DebugView", 0), r => openJ = r);
-                Check("interior-light house parts: the compose's views of the field and the probes were read", vis != null && openF != null && cover != null && openJ != null);
-                if (openF == null || cover == null || openJ == null) yield break;
-                int geo = 0, fieldOpenCovered = 0, judgedOpenCovered = 0, streetClosed = 0, fieldPartial = 0;
-                double fieldOpenSum = 0;
+                yield return Take("fine-tops-probes-judge", null, null);
+                yield return IlRawView(cam, "open-used", () => SvSet("DebugView", 3), () => SvSet("DebugView", 0), r => openJ = r);
+                Check("interior-light house parts: the compose's views of the field and the probes were read",
+                      vis != null && openF != null && cover != null && visFine != null && openFine != null && openJ != null);
+                if (openF == null || cover == null || openFine == null || openJ == null) yield break;
+                int geo = 0, coarseOpen = 0, fineOpen = 0, usedOpen = 0, streetClosedFine = 0, streetClosed = 0, partial = 0, partialFine = 0;
                 for (int i = 0; i < openF.Length; i++)
                 {
                     if (openF[i].r < -0.5f) continue;   // the sky
                     geo++;
                     bool covered = cover[i].r > 0.8f;
-                    if (openF[i].r > 0.05f && openF[i].r < 0.95f) fieldPartial++;
-                    if (covered && openF[i].r > 0.15f) { fieldOpenCovered++; fieldOpenSum += openF[i].r; }
-                    if (covered && openJ[i].r > 0.15f) judgedOpenCovered++;
+                    if (openF[i].r > 0.05f && openF[i].r < 0.95f) partial++;
+                    if (openFine[i].r > 0.05f && openFine[i].r < 0.95f) partialFine++;
+                    if (covered && openF[i].r > 0.15f) coarseOpen++;
+                    if (covered && openFine[i].r > 0.15f) fineOpen++;
+                    if (covered && openJ[i].r > 0.15f) usedOpen++;
+                    if (openF[i].r > 0.9f && openFine[i].r < 0.5f) streetClosedFine++;
                     if (openF[i].r > 0.9f && openJ[i].r < 0.5f) streetClosed++;
                 }
-                Info($"interior-light house parts: of {geo} geometry pixels, the field calls {fieldOpenCovered} ({100.0 * fieldOpenCovered / Math.Max(1, geo):0.00}%) open (over 0.15, mean " +
-                     $"{fieldOpenSum / Math.Max(1, fieldOpenCovered):0.00}) where the probes cover them (over 0.8), and {fieldPartial} ({100.0 * fieldPartial / Math.Max(1, geo):0.00}%) part open (0.05 to 0.95: " +
-                     $"a 2 m texel's blend across a wall); with the probes judging, {judgedOpenCovered} covered pixels still read open, and {streetClosed} " +
-                     $"({100.0 * streetClosed / Math.Max(1, geo):0.00}%) pixels the field calls plainly open (over 0.9: outdoors through the window) are closed by the probes (under 0.5)");
+                string Pc(int k) => $"{k} ({100.0 * k / Math.Max(1, geo):0.00}%)";
+                Info($"interior-light house parts: of {geo} geometry pixels, those the probes cover (over 0.8) that read open (over 0.15): the coarse field {Pc(coarseOpen)}, " +
+                     $"with the fine tops {Pc(fineOpen)}, with the probes judging as well {Pc(usedOpen)}; part open (0.05 to 0.95): coarse {Pc(partial)}, fine {Pc(partialFine)}; " +
+                     $"plainly open by the coarse field (over 0.9) and closed (under 0.5): by the fine tops {Pc(streetClosedFine)}, by both {Pc(streetClosed)}");
+                Check("interior-light house parts: the fine tops close most of what the coarse field wrongly calls open in the room (a quarter of it at most stays)",
+                      coarseOpen == 0 || fineOpen <= coarseOpen / 4, $"covered pixels reading open: coarse {Pc(coarseOpen)}, fine {Pc(fineOpen)}, fine and probes {Pc(usedOpen)}");
             }
             finally
             {
                 IlSet("ProbesJudgeOpen", judgeWas);
+                SvSet("Fine", fineWas);
                 SvSet("DebugView", 0); IlSet("DebugView", 0);
                 LightSet("LinearReflections", true); LightSet("SunScale", sunWas);
                 foreach (var l in lamps) if (l) l.enabled = true;
