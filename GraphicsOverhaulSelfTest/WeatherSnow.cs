@@ -54,6 +54,7 @@ namespace GraphicsOverhaulSelfTest
             bool Running() => (bool)S.GetMethod("RunningOn").Invoke(snow, new object[] { Cam() });
             void Cover(float f) => S.GetField("ForceCover").SetValue(snow, f);
             void SetOn(bool b) => on.SetSerializedValue(b ? "true" : "false");
+            SetOn(true);   // off by default since 03a88ce (restored after)
 
             var view = IslandSpots[0];
             yield return MoveTo(view.Stand);
@@ -131,8 +132,9 @@ namespace GraphicsOverhaulSelfTest
             yield return SetTimeAndWait(210f);
             yield return Wait(1f);
             yield return Shot("wxs-buildup-street-night");
-            // (2c) The snow's look after the owner's snow shader workflow: swells, grain, blue hollows and glints, against none
-            // of them; on the street at a low morning sun (glints show best with the light low), looking down at the snow.
+            // (2c) The snow's look: its undulation, blue hollows and glints, against none of them; on the street at a low morning
+            // sun (glints show best with the light low), looking down at the snow. Since W3 (the owner, 2026-12-16: smooth, not
+            // bumpy and noisy; sparkles only at certain angles and used sparingly) it changes little: some glints, few pixels.
             yield return SetTimeAndWait(20f);
             var fxNames = new[] { "DetailStrength", "GlintShare", "HollowBlue" };
             var fxWas = fxNames.Select(f => (float)S.GetField(f).GetValue(snow)).ToArray();
@@ -142,8 +144,8 @@ namespace GraphicsOverhaulSelfTest
             yield return Pin(street.Eye, down);
             yield return Wait(1f);
             yield return FramePair(() => Fx(false), () => Fx(true), r => pc = r);
-            Info($"wx-snow look (swells, grain, hollows, glints): {pc.Changed:P2} of the pixels change");
-            Check("wx-snow: the snow's look changes the close view (over 0.3% of the pixels)", pc.Changed > 0.003f, $"{pc.Changed:P2}");
+            Info($"wx-snow look (undulation, hollows, glints): {pc.Changed:P2} of the pixels change");
+            Check("wx-snow: the snow's look is smooth and its glints sparse (some of the close view changes, under 1%)", pc.Changed > 0.0001f && pc.Changed < 0.01f, $"{pc.Changed:P2}");
             Fx(false); yield return Wait(0.3f); yield return Shot("wxs-look-plain");
             Fx(true); yield return Wait(0.3f); yield return Shot("wxs-look-detail");
             yield return Pin(street.Eye, street.Look);

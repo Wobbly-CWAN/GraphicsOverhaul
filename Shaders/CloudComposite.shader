@@ -33,7 +33,26 @@ Shader "Hidden/GraphicsOverhaul/CloudComposite"
                 return o;
             }
 
-            float4 frag(v2f i) : SV_Target { return tex2D(_GOCloudBuf, i.uv); }
+            // The whiteout (Precip.cs, F12; as the sky's, SkyBody.cginc): the snow lies under the clouds, so they and the sky
+            // behind them take the same transmittance towards the fog's colour. Premultiplied: the clouds' colour fades by it and
+            // their cover takes the fog's colour, so cloud over sky ends as (cloud over sky) x t + fog x (1 - t).
+            // _GOWhiteout: x the depth straight up, y and z tan^2 of the half view across and up; _GOWhiteoutUp: the height
+            // of forward, right x tan and up x tan.
+            float4 _GOWhiteout, _GOWhiteoutUp;
+
+            float4 frag(v2f i) : SV_Target
+            {
+                float4 c = tex2D(_GOCloudBuf, i.uv);
+                [branch] if (_GOWhiteout.x > 0)
+                {
+                    float2 ndc = i.uv * 2 - 1;   // the view's own sense: +y its top
+                    float up = (_GOWhiteoutUp.x + ndc.x * _GOWhiteoutUp.y + ndc.y * _GOWhiteoutUp.z)
+                               * rsqrt(1 + ndc.x * ndc.x * _GOWhiteout.y + ndc.y * ndc.y * _GOWhiteout.z);
+                    float t = exp(-_GOWhiteout.x / max(up, 0.02));
+                    c.rgb = c.rgb * t + unity_FogColor.rgb * (1 - t) * c.a;
+                }
+                return c;
+            }
             ENDCG
         }
     }

@@ -44,7 +44,7 @@ namespace GraphicsOverhaulSelfTest
             if (st == null) return "no stats";
             return $"R {SF<float>(st, "Rate"):0.0} mm/h, share {SF<float>(st, "Share"):0.00}, rain {SF<bool>(st, "RainOn")} ({SF<int>(st, "RainDrops")} drops, k {SF<float>(st, "RainK0"):0.0}/{SF<float>(st, "RainK1"):0.0}, " +
                    $"left over {SF<float>(st, "RainLeft0"):0.00}/{SF<float>(st, "RainLeft1"):0.00}, shutter 1/{1f / Mathf.Max(1e-4f, SF<float>(st, "RainShutter")):0} s, fall {SF<float>(st, "RainFall"):0.0} m/s), " +
-                   $"snow {SF<bool>(st, "SnowOn")} ({SF<int>(st, "SnowDrops")} flakes, k {SF<float>(st, "SnowK0"):0}/{SF<float>(st, "SnowK1"):0}, shutter 1/{1f / Mathf.Max(1e-4f, SF<float>(st, "SnowShutter")):0} s), " +
+                   $"snow {SF<bool>(st, "SnowOn")} ({SF<int>(st, "SnowDrops")} flakes, k {SF<float>(st, "SnowK0"):0}/{SF<float>(st, "SnowK1"):0}{(st != null && st.GetType().GetField("SnowK2") != null && SF<float>(st, "SnowK2") > 0f ? $"/{SF<float>(st, "SnowK2"):0}" : "")}, shutter 1/{1f / Mathf.Max(1e-4f, SF<float>(st, "SnowShutter")):0} s), " +
                    $"veil {SF<int>(st, "Sheets")} sheets at {SF<float>(st, "VeilSigma") * 1000f:0.00}/km, impacts {SF<int>(st, "Splashes")} ({SF<float>(st, "SplashRate"):0.0}/m2/s of a true {SF<float>(st, "Flux"):0}), " +
                    $"air {SF<float>(st, "AirSigma") * 1000f:0.0}/km, snow {SF<float>(st, "SnowSigma") * 1000f:0.0}/km, camera {SF<Vector3>(st, "CamVel").magnitude:0.0} m/s";
         }
@@ -103,6 +103,12 @@ namespace GraphicsOverhaulSelfTest
             float S = ((float[])PGet("LayerBox"))[1];
             var mid = pos + ahead * (S * (float)PGet("BoxAhead"));
             var box = new Vector4(mid.x - S / 2f, pos.y - S * (float)PGet("BoxBelow"), mid.z - S / 2f, S);
+            var boxes = _precip.GetType().GetMethod("BoxesOf")?.Invoke(_precip, new object[] { cam });
+            if (boxes != null)
+            {
+                var b4 = (Vector4)boxes.GetType().GetField("Item2").GetValue(boxes);   // as Precip placed it (from high up it reaches the ground)
+                if (b4.w > 0f) box = new Vector4(b4.x, b4.y, b4.z, b4.w);
+            }
             var edge = new Vector3((float)PGet("EdgeSoft"), (float)PGet("TopSoft"), (float)PGet("BottomSoft"));
             // By the furthest set a pixel is in (its scene's band and the core): sums and counts of each band's light.
             var open = new double[nb, nb];
@@ -678,7 +684,14 @@ namespace GraphicsOverhaulSelfTest
             // formula's 0.35 is gone), well under a storm's.
             Check($"wx-precip: light weather: {kindHere.ToLowerInvariant()} drawn, the amount following the weather state (its target under 0.6)", s1.Kind == kindHere && s1.Drops > 0 && target1 > 0f && target1 < 0.6f && Mathf.Abs(s1.Amount - target1) < 0.05f, $"{PrecipText(Cam())}, heading for {target1:0.###}");
             Check("wx-precip: light weather: the game's rain and snow at rate 0", rates.Count > 0 && rates.All(r => r.Rate < 1e-3f), string.Join(", ", rates.Select(r => $"{r.Name} {r.Rate:0.#}")));
-            Check("wx-precip: light weather: a light wind (1.5 to 5 m/s)", s1.Wind > 1.5f && s1.Wind < 5f, $"{s1.Wind:0.##}");
+            // The weather's own wind at the ground, before the gust layer: the drawn wind is that times the gusts (2 to 5 s), so
+            // one frame's sample of it wandered over the line (4.66, 4.91, 5.19 m/s in three runs of the same weather).
+            var stateL = ModField("_state");
+            var precipKind = _precip.GetType().Assembly.GetType("GraphicsOverhaul.Precip");
+            float calm1 = stateL != null && precipKind != null
+                ? (float)stateL.GetType().GetMethod("SurfaceWind").Invoke(stateL, new object[] { Enum.Parse(precipKind, kindHere) }) : s1.Wind;
+            float gust1 = stateL != null ? (float)stateL.GetType().GetProperty("Gust").GetValue(stateL) : 1f;
+            Check("wx-precip: light weather: a light wind at the ground before the gusts (1.5 to 5 m/s)", calm1 > 1.5f && calm1 < 5f, $"{calm1:0.##} m/s, the gust factor now {gust1:0.##}, drawn {s1.Wind:0.##}");
             {
                 var st1 = PrecipStats(Cam());
                 float r1 = SF<float>(st1, "Rate"), n1 = SF<float>(st1, "RainCount");
@@ -783,6 +796,27 @@ namespace GraphicsOverhaulSelfTest
                               $"{cells} cells past {1.3f * s2.FogEnd:0} m: {seen:0.000} against {wl:0.000}; the snow's light alone {sl:0.000} ({seen / Mathf.Max(1e-4f, sl):0.00}x), its share {wShare:0.00}");
                     }
                     else Skip("wx-precip: blizzard (F12): fully fogged ground shows the whiteout's colour", $"{cells} cells past {1.3f * s2.FogEnd:0} m");
+
+                    // The sky and the clouds behind the same snow (wxprecip-f2-1.2: they stayed dark through the whiteout): where
+                    // a view crosses enough of it (under 5 % let through), the sky shows the fog's colour as the far ground does.
+                    float depthUp = SF<float>(PrecipStats(cam2), "SkyDepth");
+                    double skySum = 0, openSum = 0; int sky = 0, open = 0;
+                    for (int cy = 0; cy < gh; cy += 16)
+                        for (int cx = 0; cx < gw; cx += 16)
+                        {
+                            var ray = cam2.ScreenPointToRay(new Vector3((cx + 8f) * cam2.pixelWidth / gw, (cy + 8f) * cam2.pixelHeight / gh, 0f));
+                            if (Physics.Raycast(ray, 3000f, ~0, QueryTriggerInteraction.Ignore)) continue;
+                            float l = lum[Mathf.Min(gh - 1, cy + 8) * gw + Mathf.Min(gw - 1, cx + 8)];
+                            if (Mathf.Exp(-depthUp / Mathf.Max(ray.direction.y, 0.02f)) < 0.05f) { skySum += l; sky++; }
+                            else { openSum += l; open++; }
+                        }
+                    Info($"wx-precip blizzard sky: depth up {depthUp:0.00}; {sky} sky cells closed by the snow (mean {(sky > 0 ? skySum / sky : -1):0.000}), " +
+                         $"{open} still open (mean {(open > 0 ? openSum / open : -1):0.000}); the fog colour {wl:0.000}");
+                    if (sky >= 10)
+                        Check("wx-precip: blizzard (F12): the sky and the clouds take the whiteout too (the sky the snow closes shows the fog's colour, within 30%)",
+                              depthUp > 0f && wl > 0f && Mathf.Abs((float)(skySum / sky) / wl - 1f) < 0.3f,
+                              $"{sky} cells: {skySum / sky:0.000} against {wl:0.000} (depth up {depthUp:0.00})");
+                    else Skip("wx-precip: blizzard (F12): the sky and the clouds take the whiteout too", $"{sky} sky cells closed by the snow in view (depth up {depthUp:0.00})");
                 }
             }
 
@@ -792,7 +826,15 @@ namespace GraphicsOverhaulSelfTest
             // lamps and the snow's shells; w2d-1.2: as drawn from 10 m up a quarter of the layers' light past 11 m, with 1 % of
             // the air under the static map). The weather's clock stands still over each case's frames (its gusts move a
             // blizzard's light), and each case averages moments (a band's few near flakes are noisy): six for the check.
+            // Snow's flakes past 3 m are drawn wider on purpose (Precip.SnowFarGrow, the owner's "going further forward"): a
+            // smooth rise of their light with depth, the same in every box, so it can't make a seam. F2 judges the boxes'
+            // hand-over, so it runs without it (as physical light per metre).
+            IEnumerator F2()
             {
+                var growWas = PGet("SnowFarGrow");
+                Action growBack = () => PSet("SnowFarGrow", growWas);
+                _restore.Add(growBack);
+                PSet("SnowFarGrow", 1f);
                 var street = IslandSpots[1];
                 var bands = new[] { (2f, 5f), (5f, 8f), (8f, 11f), (11f, 14f), (14f, 18f), (18f, 24f), (24f, 32f), (32f, 44f) };
                 foreach (var up in new[] { 0f, 10f })
@@ -837,7 +879,10 @@ namespace GraphicsOverhaulSelfTest
                     back();
                     _restore.Remove(back);
                 }
+                growBack();
+                _restore.Remove(growBack);
             }
+            yield return Guard("wx-precip F2", F2(), 300f);
 
             // F1: from a camera moving at 25 m/s the drops keep their light. A shutter spreads a streak's light along its path
             // (camera-relative: slanted toward it and longer), it doesn't lose any, and a longer path leaves less of it over the

@@ -85,9 +85,10 @@ namespace GraphicsOverhaulSelfTest
             _preset = Config.Bind("SelfTest", "Preset", "Ultra", "the mod's quality preset for the run (the owner plays on Ultra); empty keeps the copy's");
             _only = Config.Bind("SelfTest", "Only", "", "run only the sections whose names hold one of these ('|'-separated); empty runs the whole mode");
             _traceScale = Config.Bind("SelfTest", "TraceScale", 0f, "judge: force the sphere trace's scale (0.5 runs the edge re-trace on a small window); 0 keeps the mod's");
-            if (_mode.Value.StartsWith("light", StringComparison.Ordinal) || _mode.Value.StartsWith("gi-", StringComparison.Ordinal) || _mode.Value == "lamp-leak" || _mode.Value == "interior-light" || _mode.Value == "sky-edges" || _mode.Value == "live" || _mode.Value == "sun-shadows")
+            if (_mode.Value.StartsWith("light", StringComparison.Ordinal) || _mode.Value.StartsWith("gi-", StringComparison.Ordinal) || _mode.Value == "lamp-leak" || _mode.Value == "interior-light" || _mode.Value == "sky-edges" || _mode.Value == "live" || _mode.Value == "sun-shadows"
+                || _mode.Value == "snow-fall")
             {
-                // Lighting runs (light-*, gi-*, interior-light, lamp-leak: its pixel counts are at this size) stay at 1280x720 (the GPU is the owner's desktop's): after the game applies its saved resolution,
+                // Lighting runs (light-*, gi-*, interior-light, lamp-leak: its pixel counts are at this size) and snow-fall stay at 1280x720 (the GPU is the owner's desktop's): after the game applies its saved resolution,
                 // and once now in case it already has. The copy's Graphics.sav isn't touched.
                 new HarmonyLib.Harmony(Guid).Patch(HarmonyLib.AccessTools.Method(typeof(SaveGraphicsData), nameof(SaveGraphicsData.PostLoad)),
                     postfix: new HarmonyLib.HarmonyMethod(typeof(SelfTest), nameof(ResolutionPostfix)));
@@ -215,6 +216,9 @@ namespace GraphicsOverhaulSelfTest
                 case "refl-p0r": yield return Guard("refl-p0r", ReflP0r(), 1200f); break;
                 case "halo": yield return Guard("halo", Halo(), 600f); break;
                 case "wx-snow": yield return Guard("wx-snow", WxSnow(), 1100f); break;
+                case "snow-pop": yield return Guard("snow-pop", SnowPop(), 900f); break;
+                case "snow-look": yield return Guard("snow-look", SnowLook(), 300f); break;
+                case "snow-fall": yield return Guard("snow-fall", SnowFall(), 600f); break;
                 case "wx-acc": yield return Guard("wx-acc", WxAcc(), 1200f); break;
                 case "wx-state": yield return Guard("wx-state", WxStateMode(), 300f); break;
                 case "light-g6": yield return Guard("light-g6", LightG6(), 2400f); break;

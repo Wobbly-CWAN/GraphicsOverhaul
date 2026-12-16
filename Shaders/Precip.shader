@@ -99,6 +99,15 @@ Shader "Hidden/GraphicsOverhaul/Precip"
     // Snow's flakes: x the size spread (0 all alike), y the share that are clumps, z how much bigger a clump is, w the outline's
     // irregularity (0 round).
     float4 _GOPrecipFlake;
+    // Snow near the camera and on the ground (the owner, 2026-12-16: "snow feels like it blows a lot in your face... more
+    // connected to the environment"): x the share of flakes kept at the camera, y the view depth by which all are (m), z how
+    // long a flake that has landed rests where it landed (s, fading), w 1: the sun's light on a flake through the field (shade).
+    float4 _GOPrecipNear;
+    // Snow further out (the owner: "like 3m in front it's not snowing anymore... going further forward"): a flake is drawn x
+    // times its width from y m out to z (beyond the depth of field): a near-box flake's light is held back by the cap (each
+    // stands for tens of real ones), so a wider flake carries more of it and reads as a flake, not a faint pixel. w: the far
+    // box's widest flake (pixels; 0 the other boxes).
+    float4 _GOPrecipFar;
     UNITY_DECLARE_DEPTH_TEXTURE(_CameraDepthTexture);
 
     float3 Hash3(uint n)
@@ -153,13 +162,28 @@ Shader "Hidden/GraphicsOverhaul/Precip"
              * smoothstep(0, max(1e-3, _GOPrecipEdge.z), y01);
     }
 
-    /// The light on a drop or splash at p: the ambient, the sun or moon, the nearest lamps; snow scatters all round, rain
-    /// forward (it glitters between the eye and a lamp, and toward the sun).
+    /// How much of the sun reaches a flake at p: the field's top along the way to the sun, 1, 3 and 8 m out (a building's
+    /// shadow side, under the trees), soft over half a metre; 1 with the shade off or the sun down.
+    float SunShade(float3 p)
+    {
+        if (_GOPrecipNear.w < 0.5 || _GOPrecipSunDir.y < 0.03) return 1;
+        float lit = 1;
+        const float T[3] = { 1.0, 3.0, 8.0 };
+        [unroll] for (int i = 0; i < 3; i++)
+        {
+            float3 q = p + _GOPrecipSunDir.xyz * T[i];
+            lit *= saturate((q.y - GO_TopPoint(q.xz)) / 0.5 + 0.5);
+        }
+        return lit;
+    }
+
+    /// The light on a drop or splash at p: the ambient, the sun or moon (on snow, its shade), the nearest lamps; snow scatters
+    /// all round, rain forward (it glitters between the eye and a lamp, and toward the sun).
     float3 Lit(float3 p, bool snow)
     {
         float3 v = normalize(p - _WorldSpaceCameraPos);
         float3 col;
-        if (snow) col = 0.9 * (0.5 * (_GOPrecipAmbUp.rgb + _GOPrecipAmbSide.rgb) + 0.5 * _GOPrecipSun.rgb);
+        if (snow) col = 0.9 * (0.5 * (_GOPrecipAmbUp.rgb + _GOPrecipAmbSide.rgb) + 0.5 * _GOPrecipSun.rgb * SunShade(p));
         else
         {
             float glint = pow(saturate(dot(v, _GOPrecipSunDir.xyz)), 12.0);
@@ -190,6 +214,47 @@ Shader "Hidden/GraphicsOverhaul/Precip"
             col += _GOPrecipLightCol[li].rgb * (att * phase);
         }
         return col;
+    }
+
+    /// How much a drop at p sits behind a spot lamp's beam, 0 to 1. The game draws a street lamp's beam as a glowing cone that
+    /// writes no depth, and the drops are drawn after it, so an unlit flake behind the beam was a dark speck on the glow
+    /// (snowfall-a2, the lamp at night: black dust in the light). The view ray's point nearest the beam's axis, up to 1 m
+    /// short of the drop, inside the cone and its range: hidden, unless the drop is in the beam itself (lit, brighter than
+    /// the glow). snowfall-a3-win: the dark specks in the light went from 3816 to 1310 pixels of the cone's crop, the lit
+    /// flakes in it kept (1095 and 1032).
+    float BehindBeam(float3 p)
+    {
+        float3 c = _WorldSpaceCameraPos;
+        float3 d = p - c;
+        float len = length(d);
+        if (len < 2) return 0;
+        d /= len;
+        float smax = len - 1, hidden = 0;
+        int nl = (int)_GOPrecipLights.x;
+        for (int li = 0; li < nl; li++)
+        {
+            if (_GOPrecipLightCol[li].w < 0.5) continue;
+            float3 lp = _GOPrecipLightPos[li].xyz, ax = _GOPrecipLightDir[li].xyz;
+            float inv = _GOPrecipLightPos[li].w, cosO = _GOPrecipLightDir[li].w;
+            float3 Lp = p - lp;
+            float lp2 = dot(Lp, Lp);
+            if (lp2 * inv < 1 && dot(Lp, ax) > cosO * sqrt(lp2)) continue;   // in the beam: lit
+            float R = rsqrt(max(1e-6, inv));
+            float3 w0 = c - lp;
+            float b = dot(d, ax), dd = dot(d, w0), e = dot(ax, w0), den = 1 - b * b;
+            float s = den > 1e-4 ? clamp((b * e - dd) / den, 0, smax) : 0.5 * smax;
+            float u = clamp(dot(c + d * s - lp, ax), 0, R);
+            s = clamp(dot(lp + ax * u - c, d), 0, smax);
+            float3 L = c + d * s - lp;
+            float x2 = dot(L, L) * inv;
+            if (x2 >= 1) continue;
+            // The cone's mesh reaches a little past the light's own angle (snowfall-a3-win: specks left along its edge): full
+            // inside the angle, fading out to 1.2 times it.
+            float cq = dot(L, ax) * rsqrt(max(1e-6, dot(L, L)));
+            float cosW = cos(min(1.2 * acos(cosO), 1.5));
+            hidden = max(hidden, smoothstep(cosW, cosO, cq) * saturate(4 * (1 - x2)));
+        }
+        return hidden;
     }
 
     float3 Fogged(float3 col, float depth)
@@ -294,9 +359,30 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 // one density with no step (F2).
                 float edge = BoxFade(p, _GOPrecipBox) * (1 - BoxFade(p, _GOPrecipInner));
                 if (edge <= 0.001) return Nothing();
-                // Under a roof, a bridge or a tree: nothing.
+                // Behind the camera or well off the screen (past its edges by 0.6 of the view plus 0.6 of a clip unit, room for
+                // a near flake's blur, its rest spot and its streak over the shutter): nothing, before the costly part (the
+                // field, the kinds, the path, the light). About three quarters of each box is out of the view.
+                float4 cv = UnityWorldToClipPos(p);
+                if (cv.w < 0 || abs(cv.x) > 1.6 * cv.w + 0.6 || abs(cv.y) > 1.6 * cv.w + 0.6) return Nothing();
+                // Under a roof, a bridge or a tree: nothing. A snowflake lands and stops: past the surface it rests where it
+                // crossed it (the field's top there: the ground, a roof, a tree) for _GOPrecipNear.z seconds, fading, so flakes
+                // end on what they fall on rather than in the air.
                 float surface = _GOPrecipTest.w > 1.5 ? GO_TopPoint(p.xz) : _GOPrecipTest.w > 0.5 ? -1e4 : SurfaceAt(p.xz);
-                if (p.y < surface) return Nothing();
+                float rest = 1;
+                bool landed = false;
+                if (p.y < surface)
+                {
+                    if (!snow || _GOPrecipNear.z <= 0) return Nothing();
+                    float since = (surface - p.y) / max(0.2, -vel.y);
+                    if (since >= _GOPrecipNear.z) return Nothing();
+                    float3 xl = Place(q, vel, since, S, fl, snow) + wrap;
+                    float sl = SurfaceAt(xl.xz);
+                    if (abs(sl - surface) > 0.5) return Nothing();   // it crossed an edge on the way: nowhere to rest
+                    p = float3(xl.x, sl + 0.03, xl.z);
+                    surface = sl;
+                    rest = 1 - since / _GOPrecipNear.z;
+                    landed = true;
+                }
                 // Only where this kind falls: across a rain zone's edge the drops and flakes cross over the sleet band, each
                 // by its own place (and nothing falls in a no-weather volume, an interior's or the mountain base's).
                 if (_GOPrecipMode.y < 0.5)
@@ -310,12 +396,12 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 // by the camera as it was then (its motion and its turning: a near drop sweeps across the screen faster than a
                 // far one, and a turning camera streaks and curves them all). A ribbon runs through the three on the screen
                 // (two segments: the points themselves; three: the curve through them), a plain streak from now to a shutter ago.
-                float3 xT = Place(q, vel, T, S, fl, snow) + wrap;
+                float3 xT = landed ? p : Place(q, vel, T, S, fl, snow) + wrap;
                 xT.y = max(xT.y, surface);
                 float4 c0 = ClipThen(float3(p.x, max(p.y, surface), p.z), 0u), cT = ClipThen(xT, 2u), cM = c0;
                 if (ribbon)
                 {
-                    float3 xM = Place(q, vel, 0.5 * T, S, fl, snow) + wrap;
+                    float3 xM = landed ? p : Place(q, vel, 0.5 * T, S, fl, snow) + wrap;
                     xM.y = max(xM.y, surface);
                     cM = ClipThen(xM, 1u);
                 }
@@ -350,6 +436,7 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 // Its opacity: what it stands for over the area it's drawn on (its width x its path, or a dot when the path is
                 // shorter than it is wide), at most the cap (the rest is the veil's).
                 float wW = _GOPrecipSize.x * size;
+                if (snow && _GOPrecipFar.x > 1) wW *= lerp(1, _GOPrecipFar.x, smoothstep(_GOPrecipFar.y, _GOPrecipFar.z, zMid));
                 float want = _GOPrecipGroup[g].w * size * size;
                 // Snow's middle box (no veil for what the cap holds back): its flake is k_mid / k_near near flakes. Where the
                 // cap would show less of it than the near box shows of a flake this size on this path, it's drawn wider (its
@@ -360,6 +447,9 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                     float At = min(want / _GOPrecipLook.y, _GOPrecipVel.x * A);
                     if (At > A) wW = min(At <= L * L ? At / max(L, 1e-6) : sqrt(At), wW * _GOPrecipVel.y);
                 }
+                // The far box: at most _GOPrecipFar.w pixels wide (it stands for hundreds of flakes; wider they'd read as
+                // blobs): fainter towards its near side, where the middle box still draws.
+                if (_GOPrecipFar.w > 0) wW = min(wW, max(_GOPrecipSize.x * size, _GOPrecipFar.w * zMid * _GOPrecipScreen.z));
                 float opacity = min(_GOPrecipLook.y, want / (wW * max(L, wW)));
                 float pix = zMid * _GOPrecipScreen.z;
                 float wPix = wW / pix;
@@ -401,7 +491,15 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 o.screen = ComputeScreenPos(o.pos);
                 o.depth = c.w;
                 float nearFade = saturate((c.w - _GOPrecipSize.z) / max(1e-3, _GOPrecipSize.z));
-                o.shade = float4(Fogged(Lit(p, snow), c.w), alpha * nearFade * edge);
+                // Fewer flakes near the camera (the owner: "blows a lot in your face"): of those nearer than _GOPrecipNear.y
+                // only a share stays, from _GOPrecipNear.x at the camera to all there; each fades in over a short span of
+                // its own threshold (no pop), its blur kept.
+                if (snow && _GOPrecipNear.y > 0)
+                {
+                    float keep = lerp(_GOPrecipNear.x, 1, smoothstep(0, _GOPrecipNear.y, c0.w));
+                    nearFade *= saturate((keep - frac(h.z * 53.7 + h2.y * 7.31)) / 0.08);
+                }
+                o.shade = float4(Fogged(Lit(p, snow), c.w), alpha * nearFade * edge * rest * (1 - 0.85 * BehindBeam(p)));
                 return o;
             }
 
