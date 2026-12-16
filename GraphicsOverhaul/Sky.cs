@@ -105,6 +105,7 @@ namespace GraphicsOverhaul
         public Shader PrecipShader { get; private set; }
         public Shader PrecipHeightShader { get; private set; }
         public Shader OcclusionToolsShader { get; private set; }
+        public Shader LampCubeShader { get; private set; }
         public Shader WetShader { get; private set; }
         public Shader SnowShader { get; private set; }
         public Shader SnowShellShader { get; private set; }
@@ -208,6 +209,7 @@ namespace GraphicsOverhaul
                 else if (s.name == "Hidden/GraphicsOverhaul/Precip") PrecipShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/PrecipHeight") PrecipHeightShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/OcclusionTools") OcclusionToolsShader = s;
+                else if (s.name == "Hidden/GraphicsOverhaul/LampCube") LampCubeShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/Wet") WetShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/Snow") SnowShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/SnowShell") SnowShellShader = s;

@@ -68,9 +68,10 @@ float4 _GOLinLights;          // x the other lights' falloff (0, 1, 2 above), y 
                               // w the unshadowed point lights' scale (the game's indoor and decor lights: Lighting.PointScaleNow;
                               // the ones LampShadows shadows blend to x's physical scale by their shadow's strength)
 // The point lights' guard (LampShadows.cs; the owner: "i don't like lights popping in as i drive around the town"): every
-// point light at its physical scale, shadowed or not, so joining the shadowed set adds only the shadow. An unshadowed light
-// can't be stopped by walls, so the guard stands in: from the precipitation's top-down height map, a light under a roof lights
-// only pixels under the same roof (its top within a metre or so). w 0: no map here; then the game's scale as before.
+// point light at its physical scale, shadowed or not, so joining the shadowed set adds only the shadow. An unshadowed light is
+// stopped by its static cube (GOCubeStatic); one without a cube yet (just come into range, moving, or with a cookie of its
+// own) has the guard: from the precipitation's top-down height map, a light under a roof lights only pixels under the same
+// roof (its top within a metre or so). w 0: no map here; then the game's scale as before.
 float4 _GOLampMap;            // w 1 when the guard runs for this camera (the field is Occlusion.cginc's)
 float GOLampTop(float2 xz) { return GO_MeshTop(xz); }   // the meshes' top alone: a tunnel's terrain isn't a lamp's roof
 // -1: no answer (no map, or the light past it); else 0 to 1, how much of the light's physical scale reaches this pixel.
@@ -221,7 +222,8 @@ float GOCubeShadowSoft(float3 vec, float3 n, float bias, float texels, float emi
 }
 #endif
 
-#if (defined (POINT) || defined (POINT_COOKIE)) && defined (SHADOWS_CUBE) && defined (SHADOWS_CUBE_IN_DEPTH_TEX)
+#if defined (POINT_COOKIE) || ((defined (POINT) || defined (POINT_COOKIE)) && defined (SHADOWS_CUBE) && defined (SHADOWS_CUBE_IN_DEPTH_TEX))
+#define GO_SHADOW_NORMAL 1
 // The receiver's normal for the cube reads: the surface's own, rebuilt from the depth buffer, not the G-buffer's, which carries
 // the fresh snow's and the wetness's bumps. A bump tilts the read's offset and its plane into the ground and the read shadows
 // the surface itself (lamp-leak: stipple on lit snow, in the reference most). Of each pair of neighbours, the one nearer in
@@ -247,6 +249,34 @@ float3 GOShadowNormal(float3 rayF, float2 uv, float lin01, float3 wpos)
 }
 #endif
 
+// The static occlusion cubes (LampShadows.cs, LampCube.shader): a light the live shadows leave out carries, as its cookie, a
+// cube of the distances from it to the opaque scene, drawn once, stored as -1 / (1 + d) (below zero: no game cookie is; 0:
+// nothing there). x 1 they're read, y the bias (m), z the receiver's offset along its normal (cube texels), w the cubes' size.
+float4 _GOLampCube;
+#if defined (POINT_COOKIE)
+static const float2 GOQuad[4] = { float2(-0.5, -0.5), float2(0.5, -0.5), float2(-0.5, 0.5), float2(0.5, 0.5) };
+// How much of the light reaches the pixel past what its static cube recorded: four taps half a texel round its direction
+// (a fixed pattern), each lit where the receiver, moved off its surface, is no farther than the nearest surface there.
+float GOCubeStatic(float3 vec, float3 n)
+{
+    float3 a = abs(vec);
+    float texel = 2.0 * max(a.x, max(a.y, a.z)) / max(16.0, _GOLampCube.w);
+    float3 v = vec + n * (_GOLampCube.z * texel);
+    float len = length(v);
+    float3 dir = v / max(1e-5, len);
+    float3 up = abs(dir.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0);
+    float3 t1 = normalize(cross(up, dir)), t2 = cross(dir, t1);
+    float lit = 0;
+    [unroll] for (int k = 0; k < 4; k++)
+    {
+        float r = texCUBElod(_LightTexture0, float4(v + (t1 * GOQuad[k].x + t2 * GOQuad[k].y) * texel, 0)).r;
+        float occ = r < 0 ? -1.0 / min(-1e-6, r) - 1.0 : 1e6;
+        lit += len - _GOLampCube.y <= occ ? 1 : 0;
+    }
+    return lit * 0.25;
+}
+#endif
+
 // The ratio for a point: its ray toward the light meets y = 0 where the map was marched from, so the same clouds.
 float CloudShadowRatio(float3 wpos)
 {
@@ -269,7 +299,7 @@ float Max3(float3 c) { return max(c.r, max(c.g, c.b)); }
 // UnityDeferredCalculateLightParams (UnityDeferredLibrary.cginc, 2022.3.62f2) with its attenuation kept in parts: the
 // falloff (Unity's _LightTextureB0 curve), the cookie (a spot's cone, a point's cube) and the shadow; d2r2 is d^2 / range^2.
 void GOLightParams (unity_v2f_deferred i, out float3 outWorldPos, out float2 outUV, out half3 outLightDir,
-                    out float outFalloff, out float outCookie, out float outShadow, out float outD2R2)
+                    out float outFalloff, out float outCookie, out float outShadow, out float outD2R2, out float outStatic)
 {
     i.ray = i.ray * (_ProjectionParams.z / i.ray.z);
     float2 uv = i.uv.xy / i.uv.w;
@@ -278,7 +308,7 @@ void GOLightParams (unity_v2f_deferred i, out float3 outWorldPos, out float2 out
     float4 vpos = float4(i.ray * depth,1);
     float3 wpos = mul (unity_CameraToWorld, vpos).xyz;
     float fadeDist = UnityComputeShadowFadeDistance(wpos, vpos.z);
-    float falloff = 1, cookie = 1, shadow = 1, d2r2 = 0;
+    float falloff = 1, cookie = 1, shadow = 1, d2r2 = 0, stat = -1;
     #if defined (SPOT)
         float3 tolight = _LightPos.xyz - wpos;
         half3 lightDir = normalize (tolight);
@@ -300,8 +330,10 @@ void GOLightParams (unity_v2f_deferred i, out float3 outWorldPos, out float2 out
         d2r2 = dot(tolight, tolight) * _LightPos.w;
         falloff = tex2D (_LightTextureB0, d2r2.rr).r;
         shadow = UnityDeferredComputeShadow (tolight, fadeDist, uv);
-        #if defined (SHADOWS_CUBE) && defined (SHADOWS_CUBE_IN_DEPTH_TEX)
+        #if defined (GO_SHADOW_NORMAL)
         float3 sn = GOShadowNormal(i.ray, uv, depth, wpos);   // here, before any branch: it takes screen derivatives
+        #endif
+        #if defined (SHADOWS_CUBE) && defined (SHADOWS_CUBE_IN_DEPTH_TEX)
         if (_GOLampRef.x > 0.5 && _GOLampRef.x < 1.5) shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowExact(tolight, sn, _GOLampRef.y, _GOLampRef.z));
         else if (_GOLampRef.x > 2.5)
             shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowSoft(tolight, sn, _GOLampRef.y, _GOLampRef.z, _GOLampSoft.x, _GOLampSoft.y, _GOLampSoft.z,
@@ -315,7 +347,11 @@ void GOLightParams (unity_v2f_deferred i, out float3 outWorldPos, out float2 out
         }
         #endif
         #if defined (POINT_COOKIE)
-        cookie = texCUBEbias(_LightTexture0, float4(mul(unity_WorldToLight, half4(wpos,1)).xyz, -8)).w;
+        // The mod's static cube (below zero), or the game's own cookie.
+        float ck = texCUBElod(_LightTexture0, float4(tolight, 0)).r;
+        float gameCookie = texCUBEbias(_LightTexture0, float4(mul(unity_WorldToLight, half4(wpos,1)).xyz, -8)).w;
+        [branch] if (ck < 0 && _GOLampCube.x > 0.5) stat = GOCubeStatic(tolight, sn);
+        cookie = ck < 0 ? 1 : gameCookie;
         #endif
     #else
         half3 lightDir = 0;
@@ -328,6 +364,7 @@ void GOLightParams (unity_v2f_deferred i, out float3 outWorldPos, out float2 out
     outCookie = cookie;
     outShadow = shadow;
     outD2R2 = d2r2;
+    outStatic = stat;
 }
 
 // lamp-leak's probe (_GOLampRef.w): Unity's terms for a shadowed point light, positive and scaled so an R11G11B10 target keeps
@@ -390,9 +427,9 @@ float4 CalculateLinear (unity_v2f_deferred i)
 {
     float3 wpos;
     float2 uv;
-    float falloff, cookie, shadow, d2r2;
+    float falloff, cookie, shadow, d2r2, stat;
     half3 l;
-    GOLightParams (i, wpos, uv, l, falloff, cookie, shadow, d2r2);
+    GOLightParams (i, wpos, uv, l, falloff, cookie, shadow, d2r2, stat);
 
     float3 lc;
     bool probe = _GOLinLights.y > 0.5;
@@ -431,13 +468,13 @@ float4 CalculateLinear (unity_v2f_deferred i)
     // A point light the mod shadows (LampShadows.cs): as it joins or leaves the set (its shadow's strength s ramps; Unity
     // hands the shader 1 - s + s x the cube's answer), the picture cross-fades from the unshadowed light (the guard's, or the
     // game's scale) to the physical light under its shadow, so no pixel is ever brighter than one of the two.
-    float guard = GOLampGuard(wpos);
+    float guard = stat >= 0 ? stat : GOLampGuard(wpos);   // the light's static cube where it has one, else the guard
     float unshadowed = guard < 0 ? _GOLinLights.w : _GOLinParams.x * guard;
     float s = saturate(1 - _LightShadowData.x);
     float vis = s > 1e-3 ? saturate((shadow - (1 - s)) / s) : 1;
     lc *= lerp(unshadowed, _GOLinParams.x * vis, s);
     #elif defined (POINT) || defined (POINT_COOKIE)
-    float guard = GOLampGuard(wpos);
+    float guard = stat >= 0 ? stat : GOLampGuard(wpos);
     lc *= (guard < 0 ? _GOLinLights.w : _GOLinParams.x * guard) * shadow;
     #else
     lc *= _GOLinParams.x * shadow;

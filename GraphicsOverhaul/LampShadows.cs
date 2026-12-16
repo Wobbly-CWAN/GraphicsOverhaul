@@ -1,10 +1,13 @@
 // Shadows for the game's point lights on the physical model (lighting step 5 (3) f, strategy.md). The game's indoor and decor
 // lights are point lights with no shadows; it keeps them dim enough that their light through walls and roofs doesn't show. At
 // their physical brightness it does (the owner, on light-g9's sheets: a garage's roof edge and the grass by a house lit from
-// inside), and the owner's fix is shadows, not dimmer lights. So per camera, the nearest point lights in view (the setting's
-// count) get cube-map shadows and their physical brightness; the rest keep the game's brightness, which doesn't leak. A light
-// joining or leaving the set fades: its shadow strength ramps, and the linear shader blends its scale by that strength
-// (DeferredShading.shader), so a light is never bright without its shadow. Put back after each camera.
+// inside), and the owner's fix is shadows, not dimmer lights. So every point light is physical and stopped by walls: per
+// camera, the point lights in view that give the most light where the camera stands (the setting's count) get live cube-map
+// shadows, soft, with the characters and the bodies that move; every point light near the camera also carries a static
+// occlusion cube drawn once (LampCubes.cs), which stops its light at the walls, floors and roofs when it has no live shadow;
+// a light with neither yet stands under the guard (the height map). A light joining or leaving the live set fades: its shadow
+// strength ramps, and the linear shader blends from its static cube's light to its live shadow's by that strength
+// (DeferredShading.shader). Put back after each camera.
 using System;
 using System.Collections.Generic;
 using System.Linq;
@@ -20,7 +23,7 @@ namespace GraphicsOverhaul
     /// <summary>How many of the nearest point lights in view get shadows (and their physical brightness).</summary>
     public enum LampShadowQuality { Off, Low, Medium, High, Ultra }
 
-    internal sealed class LampShadows : IDisposable
+    internal sealed partial class LampShadows : IDisposable
     {
         private readonly ManualLogSource _log;
         private readonly LightingFeature _lighting;
@@ -110,9 +113,9 @@ namespace GraphicsOverhaul
         /// <summary>The self-test's: the lights shadowed for the last camera, and their strengths.</summary>
         public int LastCount { get; private set; }
 
-        // How many: every light whose light reaches the view casts through walls at its physical brightness, and the guard that
-        // stands in for the rest can't tell a room from the wall's far side under the same roof. Cube sizes by footprint keep the
-        // far ones small (128 a face is 98k texels), so the budget can cover most lights in a view.
+        // How many live shadows: each costs its casters drawn into a cube every frame on the CPU (lamp-leak's cost at walk03:
+        // 8 lights about 2 ms of frame time), so a few; the rest are stopped by their static cubes (LampCubes.cs). Cube sizes by
+        // footprint keep the far ones small (128 a face is 98k texels).
         public static int Budget(LampShadowQuality q) => q == LampShadowQuality.Low ? 4 : q == LampShadowQuality.Medium ? 8 : q == LampShadowQuality.High ? 12 : q == LampShadowQuality.Ultra ? 16 : 0;
 
         public LampShadows(BaseUnityPlugin mod, ManualLogSource log, LightingFeature lighting, ConfigEntry<LampShadowQuality> quality)
@@ -129,6 +132,7 @@ namespace GraphicsOverhaul
             var cam = c.Camera;
             int budget = Budget(_quality.Value);
             Shader.SetGlobalVector(IdLampShadow, Vector4.zero);
+            Shader.SetGlobalVector(IdLampCube, Vector4.zero);
             if (Precip != null && !_keepAdded)
             {
                 _keepAdded = true;
@@ -152,6 +156,7 @@ namespace GraphicsOverhaul
                 LastCount = 0;
                 return;
             }
+            CubesBefore(cam);
             if (Time.unscaledTime - _listedAt > 1f)   // the game turns its lights on and off by distance: list them now and then
             {
                 _listedAt = Time.unscaledTime;
@@ -325,16 +330,19 @@ namespace GraphicsOverhaul
             for (int i = _castSaved.Count - 1; i >= 0; i--) if (_castSaved[i].R) _castSaved[i].R.shadowCastingMode = _castSaved[i].Was;
             _castSaved.Clear();
             Shader.SetGlobalVector(IdLampShadow, Vector4.zero);
+            Shader.SetGlobalVector(IdLampCube, Vector4.zero);
         }
 
         public void Update()
         {
             if (_fades.Count > 0) foreach (var c in _fades.Keys.ToList()) if (!c) { _fades.Remove(c); _stepped.Remove(c); }
+            UpdateCubes();
         }
 
         public void Dispose()
         {
             After(null);
+            DisposeCubes();
             _before?.Dispose();
             _after?.Dispose();
         }
