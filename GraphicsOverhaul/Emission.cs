@@ -293,6 +293,7 @@ namespace GraphicsOverhaul
                 if (_byName.TryGetValue(n, out var rules)) Track(m, rules);
             }
             TrackLampPosts();
+            TrackEmergency();
             if (swapFlames) SwapFlames();
             LastScanMs = (Time.realtimeSinceStartup - t0) * 1000f;
         }
@@ -328,6 +329,34 @@ namespace GraphicsOverhaul
                 }
                 string prop = m.HasProperty("_EmissionColor") ? "_EmissionColor" : m.HasProperty("_EmissiveColour") ? "_EmissiveColour" : null;
                 if (prop != null) Track(m, new List<Rule> { new Rule(m.name, "lamphead", Kind.Colour, prop) });
+            }
+        }
+
+        // PlayerVehicleEmergencyLight.redLightMaterial / blueLightMaterial: the light bars' lit materials (G/PlayerVehicleEmergencyLight.cs:150).
+        // The island reuses the same material names for decorations (the Christmas tree's red baubles, emit-f): a material an
+        // emergency rule names that no light bar swaps in is a decoration, at the Christmas strings' light.
+        private static readonly FieldInfo EmRed = typeof(PlayerVehicleEmergencyLight).GetField("redLightMaterial", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public),
+            EmBlue = typeof(PlayerVehicleEmergencyLight).GetField("blueLightMaterial", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        public string DecorClass = "string";
+        public int EmergencyOnBars { get; private set; }
+        public int EmergencyAsDecor { get; private set; }
+        private readonly HashSet<Material> _barMats = new HashSet<Material>();
+        private void TrackEmergency()
+        {
+            if (EmRed == null || EmBlue == null || !Classes.TryGetValue(DecorClass, out var decor)) return;
+            _barMats.Clear();
+            foreach (var o in Resources.FindObjectsOfTypeAll<PlayerVehicleEmergencyLight>())
+            {
+                if (EmRed.GetValue(o) is Material r && r) _barMats.Add(r);
+                if (EmBlue.GetValue(o) is Material b && b) _barMats.Add(b);
+            }
+            EmergencyOnBars = EmergencyAsDecor = 0;
+            foreach (var t in _tracked)
+            {
+                if (!t.M || t.Applied || (t.R.Class != "emergency" && t.R.Class != "emergencyblue")) continue;
+                bool bar = _barMats.Contains(t.M);
+                t.C = bar ? Classes[t.R.Class] : decor;
+                if (bar) EmergencyOnBars++; else EmergencyAsDecor++;
             }
         }
 
@@ -556,7 +585,8 @@ namespace GraphicsOverhaul
                 var parts = new List<string>();
                 foreach (var kv in Classes) parts.Add($"{kv.Key} {(kv.Value.Scatter ? $"{kv.Value.Cd:G3} x beta" : kv.Value.Cd.ToString("G3"))} ({(counts.TryGetValue(kv.Key, out int k) ? k : 0)})");
                 call.Reply($"Emission classes {(Enabled ? "on" : "off")} (physical model only; last camera {LastApplied} materials, {Flames} flames, " +
-                           $"beta {LastBeta:G3}/m, scan {LastScanMs:0.#} ms), cd/m2 (materials): {string.Join(", ", parts)}.");
+                           $"beta {LastBeta:G3}/m, scan {LastScanMs:0.#} ms; emergency materials {EmergencyOnBars} on light bars, {EmergencyAsDecor} as decorations), " +
+                           $"cd/m2 (materials): {string.Join(", ", parts)}.");
                 return;
             }
             if (a[0] == "on" || a[0] == "off") { Enabled = a[0] == "on"; call.Reply($"Emission classes {a[0]}."); return; }

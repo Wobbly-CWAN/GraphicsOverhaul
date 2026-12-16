@@ -250,6 +250,10 @@ namespace GraphicsOverhaulSelfTest
                 yield return EmitClasses("village-night", f2, new[] { "window", "lamphead", "cone", "bulb", "fairground", "string", "headlight", "tail", "brake", "lamp", "lampdim", "strip", "panel", "sign", "neon", "signal", "indicator", "emergency", "screen", "marker" }, r2);
                 float ground2 = EmitGround(f2, new HashSet<int>());
                 Info($"emit village-night: the ground (lower quarter, median) x {ground2:G4} = {f2.Cd(ground2):G4} cd/m2; Kx {f2.Kx:G4}, beta {EmBeta():G3}/m");
+                int onBars = (int)_emit.GetType().GetProperty("EmergencyOnBars").GetValue(_emit), asDecor = (int)_emit.GetType().GetProperty("EmergencyAsDecor").GetValue(_emit);
+                Info($"emit village-night: emergency-named materials {onBars} on light bars, {asDecor} as decorations");
+                Check("light-emit: village-night the Christmas tree's red baubles aren't lit as a light bar (no emergency-class pixels in view)",
+                    !r2.Any(r => r.Class == "emergency"), string.Join(", ", r2.Where(r => r.Class == "emergency").Select(r => $"{r.Px} px, ring +{r.Delta * 255f:0.0}/255")));
                 var lamp = r2.FirstOrDefault(r => r.Class == "lamphead");
                 if (lamp != null)
                 {

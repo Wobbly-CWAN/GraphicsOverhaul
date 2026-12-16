@@ -27,8 +27,9 @@ namespace GraphicsOverhaul
     internal sealed class LensBloom : IDisposable
     {
         // ---- physical defaults (physical-values.md section 12) ----
-        public float LensScatter = 0.02f;     // the lens's share of all light in the halo: a good lens's veiling glare, 1.5 to 3%
-                                              // (physical-values.md 12; 4% veiled the shadows by sunlit snow, light-emit b)
+        public float LensScatter = 0.015f;    // the lens's share of all light in the halo: a good lens's veiling glare, 1.5 to 3%
+                                              // (physical-values.md 12; 4% veiled the shadows by sunlit snow, light-emit b; 2% washed
+                                              // the fairground's strings purple and changed 1.1% of a noon frame, emit-f)
         public float LensMinDeg = 0.1f, LensMaxDeg = 10f;
         public float AirMinDeg = 0.5f, AirMaxDeg = 25f;
         public float CapCd = 1e6f;            // the per-pixel ceiling (cd/m2) the frame is read at: above every emitter class
