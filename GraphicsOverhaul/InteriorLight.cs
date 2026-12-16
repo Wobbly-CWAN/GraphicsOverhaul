@@ -109,6 +109,7 @@ namespace GraphicsOverhaul
         private Material _mat;
         private ComputeBuffer _binDir;
         private RenderTexture _dummySun, _noMap;
+        private readonly Dictionary<int, Bounds> _newScenes = new Dictionary<int, Bounds>();
         private bool _failed, _warned;
         private int _kReduce = -1, _kRelight = -1, _kAt = -1;
         private int _mask = -1;
@@ -556,16 +557,19 @@ namespace GraphicsOverhaul
 
         // Every probe captured again: the ready ones in place (their light stays until each new reduce replaces it, so nothing
         // pops), the ones inside walls tried again; the light's map drawn again.
-        private void Requeue(Volume v)
+        private void Requeue(Volume v, Bounds? near = null)
         {
+            float r2 = Reach * Reach;
+            bool Hit(int i) => near == null || near.Value.SqrDistance(v.ProbePos(v.Coord[i])) <= r2;
             // The probe being captured starts again (its list of meshes is from before): a ready one stays as it is meanwhile.
-            if (v.Job >= 0)
+            if (v.Job >= 0 && Hit(v.Job))
             {
                 if (v.State[v.Job] == SlotState.Ready) v.Stale[v.Job] = true;
                 v.Job = -1;
             }
             for (int i = 0; i < v.Slots; i++)
             {
+                if (v.State[i] == SlotState.Empty || !Hit(i)) continue;
                 if (v.State[i] == SlotState.Ready) v.Stale[i] = true;
                 else if (v.State[i] == SlotState.Solid) v.State[i] = SlotState.Queued;
             }
@@ -709,18 +713,25 @@ namespace GraphicsOverhaul
             int n = Physics.OverlapBoxNonAlloc(0.5f * (lo + hi), 0.5f * (hi - lo), _overlap, Quaternion.identity, SolidMask, QueryTriggerInteraction.Ignore);
             if (n >= _overlap.Length && !_warned) { _warned = true; _log.LogInfo($"Interior probes: over {_overlap.Length} colliders round the grid; the scenes are those of the first {n}"); }
             v.Scenes.Clear();
-            bool added = false;
+            _newScenes.Clear();
             for (int i = 0; i < n; i++)
             {
                 var col = _overlap[i];
                 if (!col) continue;
                 var s = col.gameObject.scene;
-                if (v.Scenes.Contains(s)) continue;
-                v.Scenes.Add(s);
-                added |= v.Seen.Add(s.handle);   // new to this grid: not one that left the box and came back
+                if (!v.Scenes.Contains(s)) v.Scenes.Add(s);
+                if (v.Seen.Contains(s.handle)) continue;   // one that left the box and came back isn't new
+                var b = col.bounds;
+                if (_newScenes.TryGetValue(s.handle, out var had)) { had.Encapsulate(b); b = had; }
+                _newScenes[s.handle] = b;
             }
-            // A scene that loaded round probes already captured (a chunk streaming in): they're captured again once it's indexed.
-            if (added && v.ReadyCount > 0) Requeue(v);
+            // A scene new to the grid (a chunk streaming in, or one the grid reaches now): the probes within reach of its
+            // colliders are captured again once it's indexed (the one being captured too, its list being from before).
+            foreach (var kv in _newScenes)
+            {
+                v.Seen.Add(kv.Key);
+                Requeue(v, kv.Value);
+            }
         }
 
         // ---- the capture
@@ -1192,7 +1203,7 @@ namespace GraphicsOverhaul
                 float r = d.magnitude;
                 var m = r > 1e-3f ? Moments(mom, slot, d / r) : Vector2.zero;
                 float w = 1f;
-                if (r > 1e-3f && r > m.x)
+                if (LeakTest && r > 1e-3f && r > m.x)
                 {
                     float var = Mathf.Max(Mathf.Abs(m.y - m.x * m.x), 0.01f), dd = r - m.x;
                     w = Mathf.Pow(var / (var + dd * dd), Mathf.Max(LeakPower, 0.5f));

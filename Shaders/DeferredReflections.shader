@@ -55,7 +55,8 @@ sampler2D _CameraGBufferTexture0;
 sampler2D _CameraGBufferTexture1;
 sampler2D _CameraGBufferTexture2;
 float _GOLinOn;
-float4 _GOReflSky;      // x the sky cube's radiance to x, y the ambient's saturation, z 1: the sky cube is bound and fresh
+float4 _GOReflSky;      // x the sky cube's radiance to x, y the ambient's saturation, z 1: the sky cube is bound and fresh,
+                         // w (1 or more) what undoes the game cube's indoor cut where the occlusion is per pixel
 float4 _GOReflGround;   // rgb the ground's radiance in x (the ambient's bounce), seen below the horizon
 float4 _GOReflMode;     // x 1: the linear reflections on, y a game cube's scale, z debug (the header)
 samplerCUBE _GOReflCube; // the sky capture's linear cube: rgb the lookup's radiance above the horizon (0 below), a 2 + the share above
@@ -116,6 +117,7 @@ float4 GOLinearFrag (unity_v2f_deferred i)
     if (_LightAsQuad > 0.5 && _GOISpecOn > 0.5)
     {
         float4 so = tex2D(_GOISpecTex, uv);
+        if (_GOReflSky.z < 0.5) env *= max(_GOReflSky.w, 1);   // the game cube came cut for indoors: the open share replaces that
         env = env * saturate(so.a) + max(0, so.rgb);
     }
 

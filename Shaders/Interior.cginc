@@ -252,8 +252,8 @@ float GO_InteriorPixel(int2 p, float raw, float3 n, float open, out float3 rad[9
 
 /// For a pass after the compose that needs the ambient the compose gave a pixel (the SSGI, to take it out where it puts its
 /// own): that ambient, before albedo, material occlusion and AO, is
-///     vis x the sky's SH at n (the camera's _GOLinSH*)  +  the returned weight x GO_AmbientEval(sh, n)
-/// in the compose's units. Same inputs and the same gates as the compose's read; valid from the compose (BeforeReflections)
+///     vis x max(0, the sky's SH at n (the camera's _GOLinSH*))  +  the returned weight x max(0, GO_AmbientEval(sh, n))
+/// in the compose's units (both clamped at 0 as the compose clamps them, where L2 rings below 0). Same inputs and the same gates as the compose's read; valid from the compose (BeforeReflections)
 /// until the linear encode (AfterLighting, rank 20) unbinds the probes. Returns 0 (and vis as the height field's alone)
 /// where the probes aren't bound.
 float GO_AmbientPixel(int2 p, float raw, float3 n, out float vis, out GO_AmbientSH sh)

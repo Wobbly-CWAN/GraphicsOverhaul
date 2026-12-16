@@ -162,7 +162,7 @@ namespace GraphicsOverhaul
         /// hang on it.</summary>
         public bool Covers(Camera c)
         {
-            if (!Wants(c) || !_data || !_index || _where.Count == 0) return false;
+            if (!Wants(c) || Strength <= 0.001f || !_data || !_index || _where.Count == 0) return false;   // at 0 every point reads open
             var p = c.transform.position;
             float side = _occ.CoarseTile;
             return _where.ContainsKey((Mathf.FloorToInt(p.x / side), Mathf.FloorToInt(p.z / side)));

@@ -921,10 +921,14 @@ namespace GraphicsOverhaul
         /// radiance in the cube is x = pi x SkyUpX / Up x L: a mirror then shows the sky as a white card under it would.</summary>
         private void LinearReflectionsFor(View v, bool perPixel)
         {
-            float share = SkyReflection * (perPixel ? 1f : Mathf.Lerp(1f, InsideReflection, v.Inside));
+            float cut = Mathf.Lerp(1f, InsideReflection, v.Inside);
+            float share = SkyReflection * (perPixel ? 1f : cut);
             float up = Capture != null ? Lum(Capture.Up) : 0f;
             bool cube = UseCaptureReflection && CaptureFresh && Capture.CubeLinear && up > 1e-8f && SkyUpX > 0f;
-            ReflSkyNow = new Vector4(cube ? Mathf.PI * SkyUpX / up * share : 0f, AmbientSatNow, cube ? 1f : 0f, 0f);
+            // w: with the per pixel occlusion, what undoes the indoor cut the capture's game cube got (reflectionIntensity, above)
+            // where the reflections fall back to that cube; 1 otherwise.
+            float undo = perPixel && v.ReflSaved ? 1f / Mathf.Max(1e-3f, cut) : 1f;
+            ReflSkyNow = new Vector4(cube ? Mathf.PI * SkyUpX / up * share : 0f, AmbientSatNow, cube ? 1f : 0f, undo);
             ReflGroundNow = GroundX * share;
         }
 
