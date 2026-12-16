@@ -130,8 +130,9 @@ namespace GraphicsOverhaulSelfTest
         }
 
         /// <summary>The probes' weight in GO_AmbientPixel (the SSGI's read) over the frame, from the compose's debug view 5 (k x 4
-        /// in red): the share of pixels with k over about 0.02, and the largest seen.</summary>
-        private IEnumerator IlWeight(Action<float, float> done)
+        /// in red): the share of pixels with k over about 0.001, the largest red seen, and the count. Things drawn after the
+        /// compose (the sky, glass, the UI) keep their colours, so a red one counts too.</summary>
+        private IEnumerator IlWeight(Action<float, float, int> done)
         {
             int was = (int)IlField("DebugView");
             IlSet("DebugView", 5);
@@ -139,13 +140,13 @@ namespace GraphicsOverhaulSelfTest
             yield return G13Grab();
             IlSet("DebugView", was);
             var px = _g13Grab ? _g13Grab.GetPixels() : null;
-            if (px == null || px.Length == 0) { done(-1f, -1f); yield break; }
+            if (px == null || px.Length == 0) { done(-1f, -1f, -1); yield break; }
             int on = 0; float most = 0f;
             foreach (var c in px)
             {
                 if (c.r > 0.08f && c.r > 3f * Mathf.Max(c.g, c.b)) { on++; most = Mathf.Max(most, c.r); }
             }
-            done(on / (float)px.Length, most);
+            done(on / (float)px.Length, most, on);
         }
 
         private Camera IlCam() => ModCameras.All.FirstOrDefault(c => c.LocalPlayerId == 0)?.Camera;
@@ -198,11 +199,14 @@ namespace GraphicsOverhaulSelfTest
                 if (!r || !r.enabled || !r.gameObject.activeInHierarchy) continue;
                 var b = r.bounds;
                 if ((b.center - c).sqrMagnitude > reach * reach || b.center.y < floorY + 0.3f || b.center.y > floorY + 10f || b.size.magnitude < 0.5f) continue;
+                // A window or a glass door: upright and thin across (a glass roof or a display case isn't one; run interior-light-a's
+                // museum had floor points inside such a renderer's bounds, every one 0 m from an opening).
+                if (b.size.y < 0.5f || Mathf.Min(b.size.x, b.size.z) > 0.6f || Mathf.Max(b.size.x, b.size.z) > 8f) continue;
                 var mats = r.sharedMaterials;
                 if (mats.Length == 0 || !mats.Any(m => m && (m.renderQueue > 2500 || m.GetTag("RenderType", false, "") == "Transparent"))) continue;
                 list.Add(b);
             }
-            how = $"{list.Count} see-through renderers within {reach:0} m";
+            how = $"{list.Count} see-through window-shaped renderers within {reach:0} m";
             if (list.Count > 0) return list;
             var args = new object[] { cam, c, null, null, null, null };
             if (!(bool)_il.GetType().GetMethod("Probe").Invoke(_il, args)) { how += ", and no probe"; return list; }
@@ -212,6 +216,7 @@ namespace GraphicsOverhaulSelfTest
             {
                 if (bins[2 * b].w < 0.6f) continue;
                 var d = (Vector3)dirs[b];
+                if (Mathf.Abs(d.y) > 0.6f) continue;   // the openings in the walls, not over the roof
                 var p = Physics.Raycast(at, d, out var h, 24f, ~((1 << 2) | (1 << 5)), QueryTriggerInteraction.Ignore) ? h.point : at + d * 8f;
                 list.Add(new Bounds(p, Vector3.one * 0.5f));
             }
@@ -281,10 +286,12 @@ namespace GraphicsOverhaulSelfTest
             yield return IlGrab(l => outdoors = l);
             Info("interior-light " + outdoors.Say("outdoors (the village)"));
             // Outdoors the probes add nothing: GO_AmbientPixel's weight is 0 at every pixel (the SSGI stays as it was there).
-            float kShare = 0f, kMost = 0f;
-            yield return IlWeight((a, b) => { kShare = a; kMost = b; });
-            Check("interior-light outdoors: GO_AmbientPixel's probe weight is 0 at every pixel (the village)", kShare == 0f,
-                  kShare < 0f ? "the frame wasn't read" : $"{kShare:P3} of pixels over about 0.02 (red up to {kMost:0.00}); {IlCall<string>("StateOf", cam)}");
+            float kShare = 0f, kMost = 0f; int kCount = 0;
+            yield return IlWeight((a, b, c) => { kShare = a; kMost = b; kCount = c; });
+            bool noGrid = !IlCall<string>("StateOf", cam).StartsWith("grid");
+            Check("interior-light outdoors: GO_AmbientPixel's probe weight is 0 at every pixel (the village: no grid, and no red pixel in the weight view " +
+                  "past 20 drawn after the compose)", kCount >= 0 && kCount <= 20 && noGrid,
+                  kShare < 0f ? "the frame wasn't read" : $"{kCount} red pixels ({kShare:P4}, up to {kMost:0.00}); {IlCall<string>("StateOf", cam)}");
 
             var nearPts = new List<Vector3>();
             yield return Guard("interior-light museum", IlMuseum(outdoors, nearPts), 420f);
@@ -354,31 +361,42 @@ namespace GraphicsOverhaulSelfTest
             IlSet("DebugView", 2); yield return Wait(0.3f); yield return Shot("il-museum-probe-cover");
             // The ambient a later pass (the SSGI) reads through GO_AmbientPixel must be the compose's own: the two debug views,
             // the same frame otherwise, compared pixel by pixel.
+            // Frames differ a little anyway (the character's idle, anti-aliasing): the ambient view grabbed again is the floor.
             IlSet("DebugView", 3); yield return Wait(0.3f); yield return Shot("il-museum-ambient");
             yield return G13Grab();
             var amb = _g13Grab ? _g13Grab.GetPixels() : null;
             IlSet("DebugView", 4); yield return Wait(0.3f);
             yield return G13Grab();
             var ssgi = _g13Grab ? _g13Grab.GetPixels() : null;
+            IlSet("DebugView", 3); yield return Wait(0.3f);
+            yield return G13Grab();
+            var amb2 = _g13Grab ? _g13Grab.GetPixels() : null;
             IlSet("DebugView", 0);
-            if (amb != null && ssgi != null && amb.Length == ssgi.Length)
+            if (amb != null && ssgi != null && amb2 != null && amb.Length == ssgi.Length && amb.Length == amb2.Length)
             {
-                int off = 0; float worst = 0f; double sum = 0, lit = 0;
-                for (int i = 0; i < amb.Length; i++)
+                (int Off, float Worst, double Mean) Diff(Color[] x, Color[] y)
                 {
-                    float d = Mathf.Max(Mathf.Abs(amb[i].r - ssgi[i].r), Mathf.Max(Mathf.Abs(amb[i].g - ssgi[i].g), Mathf.Abs(amb[i].b - ssgi[i].b)));
-                    sum += d; lit += amb[i].maxColorComponent;
-                    if (d > 2.5f / 255f) off++;
-                    worst = Mathf.Max(worst, d);
+                    int off = 0; float worst = 0f; double sum = 0;
+                    for (int i = 0; i < x.Length; i++)
+                    {
+                        float d = Mathf.Max(Mathf.Abs(x[i].r - y[i].r), Mathf.Max(Mathf.Abs(x[i].g - y[i].g), Mathf.Abs(x[i].b - y[i].b)));
+                        sum += d;
+                        if (d > 2.5f / 255f) off++;
+                        worst = Mathf.Max(worst, d);
+                    }
+                    return (off, worst, sum / x.Length);
                 }
-                Check("interior-light museum: the ambient through GO_AmbientPixel (the SSGI's read) is the compose's own",
-                      off <= amb.Length / 1000 && lit / amb.Length > 0.02,
-                      $"{off} of {amb.Length} pixels differ by over 2.5/255, the worst by {worst * 255f:0.0}/255, mean {sum / amb.Length * 255.0:0.00}/255; the ambient view's mean {lit / amb.Length:0.000}");
+                var api = Diff(amb, ssgi); var noise = Diff(amb, amb2);
+                double lit = amb.Average(c => (double)c.maxColorComponent);
+                Check("interior-light museum: the ambient through GO_AmbientPixel (the SSGI's read) is the compose's own (no more differing pixels than the same view grabbed twice)",
+                      api.Off <= 2 * noise.Off + amb.Length / 5000 && api.Mean <= 2 * noise.Mean + 0.2 / 255 && lit > 0.02,
+                      $"against GO_AmbientPixel: {api.Off} of {amb.Length} pixels differ by over 2.5/255, the worst by {api.Worst * 255f:0.0}/255, mean {api.Mean * 255.0:0.00}/255; " +
+                      $"the same view twice: {noise.Off}, worst {noise.Worst * 255f:0.0}/255, mean {noise.Mean * 255.0:0.00}/255; the ambient view's mean {lit:0.000}");
             }
             else Check("interior-light museum: the ambient through GO_AmbientPixel (the SSGI's read) is the compose's own", false, "the frames weren't read");
             // The weight view's positive control: in the hall the probes carry most of the ambient.
             float kHall = 0f, kHallMost = 0f;
-            yield return IlWeight((a, b) => { kHall = a; kHallMost = b; });
+            yield return IlWeight((a, b, c) => { kHall = a; kHallMost = b; });
             Check("interior-light museum: GO_AmbientPixel's probe weight is above 0 over most of the hall (the weight view works)", kHall > 0.3f,
                   kHall < 0f ? "the frame wasn't read" : $"{kHall:P1} of pixels (red up to {kHallMost:0.00})");
 
@@ -458,17 +476,30 @@ namespace GraphicsOverhaulSelfTest
 
         private IEnumerator IlLeaks(Camera cam, Vector3 eye, string where)
         {
-            int pairs = 0, leaks = 0, lost = 0, walls = 0;
+            int pairs = 0, leaks = 0, lost = 0, walls = 0, openWalls = 0;
             var said = new List<string>();
-            for (int k = 0; k < 16 && walls < 4; k++)
+            // The walls round the eye (at its height and 1 m lower), those with open sky outside first (a leak there would show
+            // most); with none of those, any outer wall (eaves or a neighbour over the outside: run interior-light-a found none).
+            var found = new List<(RaycastHit H, RaycastHit Back, Vector3 D, bool Open)>();
+            foreach (float dy in new[] { 0f, -1f })
+                for (int k = 0; k < 24; k++)
+                {
+                    var d = Quaternion.Euler(0, k * 15f, 0) * Vector3.forward;
+                    if (!IlRay(eye + Vector3.up * dy, d, 30f, out var h) || Mathf.Abs(h.normal.y) > 0.3f) continue;
+                    if (h.rigidbody && !h.rigidbody.isKinematic) continue;   // a character or a prop, not a wall
+                    if (!Physics.Raycast(h.point + d * 4f, -d, out var back, 4f, ~((1 << 2) | (1 << 5)), QueryTriggerInteraction.Ignore)) continue;
+                    if (found.Any(f => (f.H.point - h.point).sqrMagnitude < 4f)) continue;
+                    bool open = new[] { 0.3f, 2f, 5f }.Any(o => !Physics.Raycast(back.point + back.normal * o, Vector3.up, 200f, ~0, QueryTriggerInteraction.Ignore));
+                    found.Add((h, back, d, open));
+                }
+            var use = found.Where(f => f.Open).Take(4).ToList();
+            if (use.Count == 0) use = found.Take(4).ToList();
+            foreach (var (h, back, d, open) in use)
             {
-                var d = Quaternion.Euler(0, k * 22.5f, 0) * Vector3.forward;
-                if (!IlRay(eye, d, 15f, out var h) || Mathf.Abs(h.normal.y) > 0.3f) continue;
-                if (!Physics.Raycast(h.point + d * 4f, -d, out var back, 4f, ~((1 << 2) | (1 << 5)), QueryTriggerInteraction.Ignore)) continue;
                 var pin = h.point + h.normal * 0.3f;
                 var pout = back.point + back.normal * 0.3f;
-                if (Physics.Raycast(pout, Vector3.up, 200f, ~0, QueryTriggerInteraction.Ignore)) continue;   // the outside must be open
                 walls++;
+                if (open) openWalls++;
                 // Each side seen from its own side (the read moves the point toward the eye: an eye across the wall would move
                 // it into the wall, which no camera does).
                 var eyeOut = pout + back.normal * 2f + Vector3.up;
@@ -489,9 +520,9 @@ namespace GraphicsOverhaulSelfTest
                 Info($"interior-light {where} leaks: wall at {h.point:F1} ({(back.point - h.point).magnitude:0.00} m thick): inside {IlLum(e[0].E):0.000}/{e[0].Cover:0.00} " +
                      $"(no distance test {IlLum(eOff[0].E):0.000}/{eOff[0].Cover:0.00}), outside {IlLum(eo[0].E):0.000}/{eo[0].Cover:0.00} (no test {IlLum(eoOff[0].E):0.000}/{eoOff[0].Cover:0.00})");
             }
-            Check($"interior-light {where} leaks: no probe on one side of a wall (open sky outside) gives the other side weight over 0.2",
+            Check($"interior-light {where} leaks: no probe on one side of a wall (open sky outside where there is one) gives the other side weight over 0.2",
                   walls > 0 && pairs > 0 && leaks == 0,
-                  $"{walls} walls, {pairs} probe-point pairs a wall blocks, {leaks} leaking{(said.Count > 0 ? ": " + string.Join("; ", said.Take(6)) : "")}; {lost} unblocked pairs under weight 0.5 (light lost, not leaked)");
+                  $"{walls} walls ({openWalls} with open sky outside, of {found.Count} found), {pairs} probe-point pairs a wall blocks, {leaks} leaking{(said.Count > 0 ? ": " + string.Join("; ", said.Take(6)) : "")}; {lost} unblocked pairs under weight 0.5 (light lost, not leaked)");
             yield break;
         }
 
@@ -669,12 +700,22 @@ namespace GraphicsOverhaulSelfTest
             Info($"interior-light tunnel: exposure {stopsBefore:+0.00;-0.00} -> {stopsAfter:+0.00;-0.00} stops; " + before.Say("before") + "; " + after.Say("after"));
 
             // From the end toward the middle: the probes' light on the road, a card facing up and one facing the end.
-            var samples = new List<(float D, float Up, float Side, Vector3 E)>();
-            foreach (float dist in new[] { 3f, 10f, 20f, 35f, 55f, 80f, 110f })
+            // The road followed in from the end 1 m at a time (it climbs or falls: the city tunnel's does, run interior-light-a).
+            var marks = new[] { 3f, 10f, 20f, 35f, 55f, 80f, 110f };
+            var roadAt = new List<(float D, Vector3 P)>();
+            var rp = end.Last;
+            for (int st = 1, mi = 0; st <= half + 5f && mi < marks.Length; st++)
             {
-                if (dist > half + 5f) break;
-                var q = end.Last - outward * dist;
-                if (!Physics.Raycast(new Vector3(q.x, end.Last.y + 4f, q.z), Vector3.down, out var road, 12f, roadMask, QueryTriggerInteraction.Ignore)) continue;
+                var q = rp - outward;
+                if (!Physics.Raycast(new Vector3(q.x, rp.y + 3f, q.z), Vector3.down, out var rr, 8f, roadMask, QueryTriggerInteraction.Ignore)) break;
+                rp = rr.point;
+                if (st >= marks[mi]) { roadAt.Add((marks[mi], rp)); mi++; }
+            }
+            Info($"interior-light tunnel: the road in from the end at {string.Join(", ", roadAt.Select(x => $"{x.D:0} m {x.P:F0}"))}");
+            var samples = new List<(float D, float Up, float Side, Vector3 E)>();
+            foreach (var (dist, roadP) in roadAt)
+            {
+                var road = new RaycastHit { point = roadP };
                 var ey = road.point + Vector3.up * 1.6f;
                 yield return MoveTo(ey - Vector3.up * 1.4f, ground: false);
                 yield return Pin(ey, ey + outward * 15f);
@@ -747,18 +788,20 @@ namespace GraphicsOverhaulSelfTest
             // A sweep through sunset, frame by frame: the window light steps no more than the sky does, and no probe is captured.
             int cap0 = IlGet<int>("ProbesCaptured");
             FreezeClock();
+            // In the light's own units (x / the exposure each was made at): the exposure's own moves aren't steps of the light.
             var series = new List<(float E, float Sky)>();
             for (int i = 0; i <= 240; i++)
             {
                 SetTime(168f + 18f * i / 240f);
                 yield return null;
-                series.Add((IlLum(Mean()), SkyUp()));
+                float kb = IlGet<float>("KxBase");
+                series.Add((IlLum(Mean()) / Mathf.Max(kb, 1e-30f), SkyUp() / Mathf.Max(Kx(), 1e-30f)));
             }
             float worstE = 0f, worstSky = 0f, worstExcess = 0f;
             for (int i = 1; i < series.Count; i++)
             {
-                float se = Mathf.Abs(series[i].E - series[i - 1].E) / Mathf.Max(series[i - 1].E, 1e-9f);
-                float ss = Mathf.Abs(series[i].Sky - series[i - 1].Sky) / Mathf.Max(series[i - 1].Sky, 1e-9f);
+                float se = Mathf.Abs(series[i].E - series[i - 1].E) / Mathf.Max(Mathf.Max(series[i].E, series[i - 1].E), 1e-30f);
+                float ss = Mathf.Abs(series[i].Sky - series[i - 1].Sky) / Mathf.Max(Mathf.Max(series[i].Sky, series[i - 1].Sky), 1e-30f);
                 worstE = Mathf.Max(worstE, se); worstSky = Mathf.Max(worstSky, ss); worstExcess = Mathf.Max(worstExcess, se - ss);
             }
             Check("interior-light day: through sunset the window light steps no more than the sky between frames (by 5% at most), with no capture",

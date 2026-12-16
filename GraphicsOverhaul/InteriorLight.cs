@@ -62,9 +62,12 @@ namespace GraphicsOverhaul
         public float IndexBudgetMs = 0.12f;    // the scenes' walk a frame
         public float FadeSeconds = 0.6f;       // a probe fades in over this once captured
         public float NormalBias = 0.045f, ViewBias = 0.18f;   // x the spacing: the read's point pushed off the surface (DDGI's)
-        public float BoxFade = 12f;            // past the outermost probes the read (theirs) fades out over this (m)
+        public float BoxFade = 24f;            // past the outermost probes the read (theirs) fades out over this (m; the reach: the
+                                               // distance test, not the box, is what stops them past a wall)
         public float CoverFull = 0.15f;        // the probes' summed weight at a point that counts as whole coverage
         public bool LeakTest = true;
+        public float LeakPower = 1f;           // the distance test's power (DDGI's 3 is too sharp for 8 x 8 bins a face: it failed floors
+                                               // and walls seen at a grazing angle, run interior-light-a)
         public float SkyBounce = 1f, SunBounce = 1f;
         public int SunMapSize = 256;
         public float SunMapDepth = 60f;        // the light's map reaches this far either side of the grid's centre along it (m)
@@ -1027,7 +1030,7 @@ namespace GraphicsOverhaul
                 var lo = v.BoxMin; var hi = v.BoxMax;
                 cb.SetGlobalVector(IdBoxMin, new Vector4(lo.x, lo.y, lo.z, BoxFade));
                 cb.SetGlobalVector(IdBoxMax, new Vector4(hi.x, hi.y, hi.z, 0f));
-                cb.SetGlobalVector(IdRefl, new Vector4(_lighting.SkyReflection, LeakTest ? 1f : 0f, CoverFull, 0f));
+                cb.SetGlobalVector(IdRefl, new Vector4(_lighting.SkyReflection, LeakTest ? 1f : 0f, CoverFull, LeakPower));
             }
             cb.SetGlobalVector(IdOn, new Vector4(probes ? 1f : 0f, Mathf.Clamp01(Strength), DebugView, spec ? 1f : 0f));
             if (spec)
@@ -1066,6 +1069,9 @@ namespace GraphicsOverhaul
             return v.ReadyCount > 0 && (v.SunFront >= 0 && v.SunBase == v.Base || !LightNow(out _, out _, out _));
         }
 
+        /// <summary>The exposure (Kx) the probes were last relit at: their light / this is the light itself.</summary>
+        public float KxBase => _kxBase;
+
         public int ReadyOf(Camera cam) => cam && _vols.TryGetValue(cam, out var v) ? v.ReadyCount : 0;
 
         /// <summary>Every probe of the camera's grid captured again, in place (the capture's whole cost, with no pop).</summary>
@@ -1102,7 +1108,7 @@ namespace GraphicsOverhaul
                 var lo = v.BoxMin; var hi = v.BoxMax;
                 cs.SetVector(IdBoxMin, new Vector4(lo.x, lo.y, lo.z, BoxFade));
                 cs.SetVector(IdBoxMax, new Vector4(hi.x, hi.y, hi.z, 0f));
-                cs.SetVector(IdRefl, new Vector4(1f, leak ? 1f : 0f, CoverFull, 0f));
+                cs.SetVector(IdRefl, new Vector4(1f, leak ? 1f : 0f, CoverFull, LeakPower));
                 cs.SetBuffer(_kAt, IdAtPos, pos);
                 cs.SetBuffer(_kAt, IdAtNrm, nrm);
                 cs.SetBuffer(_kAt, IdAtEye, eyes);
@@ -1159,7 +1165,7 @@ namespace GraphicsOverhaul
         /// <summary>For the self-test's leak check: the 8 probes the compose's read takes for a point p with unit normal n seen
         /// from eye, as Interior.cginc's GO_InteriorRad picks them (the point moved along the normal and toward the eye by the
         /// biases, the lookup clamped to the grid), whether each is ready (captured and not inside a wall), its mean distance
-        /// toward the moved point, and the weight its distance test gives that point (Chebyshev cubed; 1 within the mean). At:
+        /// toward the moved point, and the weight its distance test gives that point (Chebyshev to LeakPower; 1 within the mean). At:
         /// the moved point, from which the test measures. Empty where the read gives the point nothing (past the box's fade).
         /// Waits for the GPU.</summary>
         public List<(Vector3 Probe, bool Ready, float Mean, float Weight, Vector3 At)> Corners(Camera cam, Vector3 p, Vector3 n, Vector3 eye)
@@ -1184,17 +1190,32 @@ namespace GraphicsOverhaul
                 var pp = v.ProbePos(c);
                 var d = q - pp;
                 float r = d.magnitude;
-                var m = r > 1e-3f ? mom[slot * BinCount + Bin(d / r)] : Vector2.zero;
+                var m = r > 1e-3f ? Moments(mom, slot, d / r) : Vector2.zero;
                 float w = 1f;
                 if (r > 1e-3f && r > m.x)
                 {
                     float var = Mathf.Max(Mathf.Abs(m.y - m.x * m.x), 0.01f), dd = r - m.x;
-                    float ch = var / (var + dd * dd);
-                    w = ch * ch * ch;
+                    w = Mathf.Pow(var / (var + dd * dd), Mathf.Max(LeakPower, 0.5f));
                 }
                 res.Add((pp, ready, m.x, w, q));
             }
             return res;
+        }
+
+        // As Interior.cginc's GO_IMoments: bilinear between the bins' centres on the direction's face.
+        private static Vector2 Moments(Vector2[] mom, int slot, Vector3 d)
+        {
+            float ax = Mathf.Abs(d.x), ay = Mathf.Abs(d.y), az = Mathf.Abs(d.z);
+            int f = ax >= ay && ax >= az ? (d.x > 0f ? 0 : 1) : ay >= az ? (d.y > 0f ? 2 : 3) : (d.z > 0f ? 4 : 5);
+            float fz = Mathf.Max(Vector3.Dot(d, FF[f]), 1e-6f);
+            float x = Vector3.Dot(d, FR[f]) / fz, y = Vector3.Dot(d, FU[f]) / fz;
+            float u = Mathf.Clamp((x + 1f) * 4f - 0.5f, 0f, 7f), v = Mathf.Clamp((1f - y) * 4f - 0.5f, 0f, 7f);
+            int i0 = (int)u, j0 = (int)v, i1 = Mathf.Min(i0 + 1, 7), j1 = Mathf.Min(j0 + 1, 7);
+            float fu = u - i0, fv = v - j0;
+            int b = slot * BinCount + f * 64;
+            var a = Vector2.Lerp(mom[b + j0 * 8 + i0], mom[b + j0 * 8 + i1], fu);
+            var c = Vector2.Lerp(mom[b + j1 * 8 + i0], mom[b + j1 * 8 + i1], fu);
+            return Vector2.Lerp(a, c, fv);
         }
 
         /// <summary>The bake's sky-visibility layer V at the ready probe nearest a point (r7-bake.md 1.3: the orthonormal L2

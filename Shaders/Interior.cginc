@@ -15,7 +15,7 @@
 //
 // This file: the faces' layout (the capture, the reduce and the read agree on it), the SH basis, and the compose's read: the
 // 8 probes round a point, trilinear, each weighted as DDGI does (toward the normal; Chebyshev on the probe's distance
-// moments in the bin toward the point, so a probe on the far side of a wall adds nothing), giving the radiance arriving at
+// moments toward the point, bilinear between bins, so a probe on the far side of a wall adds nothing), giving the radiance arriving at
 // the point as L2 SH (GO_InteriorRad): from it the irradiance on a card facing n and what a mirror along the reflected ray
 // shows (the reflections' room light where the roof hides the sky). GO_InteriorPixel is the compose's whole read at a pixel,
 // with its gates and weight; GO_AmbientPixel gives a later pass (the SSGI) the same ambient, the probes' part as a packed SH
@@ -70,7 +70,26 @@ float4 _GOIDims;     // xyz the grid's size in probes (slots wrap on it), w the 
 float4 _GOIScale;    // x the sky set's scale (the camera's exposure ratio and sky share), y the sun set's, z the normal bias, w the view bias (m)
 float4 _GOIBoxMin;   // xyz the outermost probes' low corner, w how far past them the read reaches, fading out (m)
 float4 _GOIBoxMax;   // xyz their high corner
-float4 _GOIRefl;     // x the reflections' strength, y 1: the leak test on, z the coverage that counts as whole
+float4 _GOIRefl;     // x the reflections' strength, y 1: the leak test on, z the coverage that counts as whole, w the leak test's power
+
+/// A probe's distance moments toward a direction (mean, mean square): bilinear between the centres of the bins of the face the
+/// direction falls on (clamped at the face's edges), so the mean grows smoothly along a floor or wall seen at a grazing angle
+/// as DDGI's filtered maps do; a bin's flat value fails the far part of every grazing bin.
+float2 GO_IMoments(int slot, float3 d)
+{
+    float3 a = abs(d);
+    int f = a.x >= a.y && a.x >= a.z ? (d.x > 0 ? 0 : 1) : a.y >= a.z ? (d.y > 0 ? 2 : 3) : (d.z > 0 ? 4 : 5);
+    float fz = max(dot(d, GO_IF[f]), 1e-6);
+    float x = dot(d, GO_IR[f]) / fz, y = dot(d, GO_IU[f]) / fz;
+    float u = clamp((x + 1) * 4 - 0.5, 0, 7), v = clamp((1 - y) * 4 - 0.5, 0, 7);
+    int i0 = (int)u, j0 = (int)v;
+    int i1 = min(i0 + 1, 7), j1 = min(j0 + 1, 7);
+    float fu = u - i0, fv = v - j0;
+    int b = slot * GO_I_BINS + f * 64;
+    float2 m00 = _GOIMoments[b + j0 * 8 + i0], m10 = _GOIMoments[b + j0 * 8 + i1];
+    float2 m01 = _GOIMoments[b + j1 * 8 + i0], m11 = _GOIMoments[b + j1 * 8 + i1];
+    return lerp(lerp(m00, m10, fu), lerp(m01, m11, fu), fv);
+}
 
 /// The probes' light at a world point w with unit normal n (toEye: the unit vector to the camera), blended from the 8 round
 /// it: rad, the radiance arriving there as L2 SH (rgb, the orthonormal basis in Unity's order as GO_ISHBasis; the sky set and
@@ -112,18 +131,19 @@ float GO_InteriorRad(float3 w, float3 n, float3 toEye, out float3 rad[9])
         float dl = length(toP);
         float wd = dl > 1e-4 ? (dot(toP / dl, n) + 1) * 0.5 : 1;
         float wt = wd * wd + 0.2;
-        // Chebyshev: how likely the probe sees the point, from its distance moments toward it.
+        // Chebyshev: how likely the probe sees the point, from its distance moments toward it (to a power: DDGI's 3 is too
+        // sharp for 384 bins; 1 still drops a wall's far side, whose variance is tiny).
         float3 fromP = p - pp;
         float r = length(fromP);
         if (_GOIRefl.y > 0.5 && r > 1e-3)
         {
-            float2 mo = _GOIMoments[slot * GO_I_BINS + GO_IBin(fromP / r)];
+            float2 mo = GO_IMoments(slot, fromP / r);
             if (r > mo.x)
             {
                 float var = max(abs(mo.y - mo.x * mo.x), 0.01);
                 float dd = r - mo.x;
                 float ch = var / (var + dd * dd);
-                wt *= ch * ch * ch;
+                wt *= pow(ch, max(_GOIRefl.w, 0.5));
             }
         }
         cover += trilinear * min(wt, 1) * sl.w;   // before the crush: what the point's coverage is judged by
