@@ -12,10 +12,12 @@
 //    every point and spot light by its distance across the outer EdgeFade share of that square, to nothing at its edge. In
 //    the shader, so a light the game has just switched on is faded from its first frame, listed here or not.
 //  - Lights are found every ListSeconds (and on the render after a world chunk loads), inactive ones too, so a light the
-//    game blinks by switching its object (an emergency light's flash) stays listed. Until found a light renders at its
-//    game range under the stretched falloff, about 1/k^2 of itself; once found its range is stretched and its intensity
-//    eases from that up to its own over RampSeconds. A light the game switches back on after an OffSeconds pause or more
-//    (a street lamp at dusk, a car's) eases in from nothing the same way; quicker blinks stay crisp.
+//    game blinks by switching its object (an emergency light's flash) stays listed. Every frame the active lights are also
+//    checked for new ones (a car spawned with its lights on): one found there hasn't been drawn yet, and eases in from
+//    nothing over RampSeconds with its range stretched. (Unfound, a light renders at its game range under the stretched
+//    falloff, about 1/k^2 of itself: light-reach saw a police car's headlights jump from 0 to 0.16 at 54 m.) A light the
+//    game switches back on after an OffSeconds pause or more (a street lamp at dusk, a car's) eases in from nothing the
+//    same way; quicker blinks stay crisp.
 using System;
 using System.Collections.Generic;
 using BepInEx;
@@ -38,6 +40,7 @@ namespace GraphicsOverhaul
         private readonly List<Light> _lights = new List<Light>();
         private readonly HashSet<Light> _known = new HashSet<Light>();
         private float _listedAt = -100f;
+        private int _scannedFrame = -1;
         private readonly UnityEngine.Events.UnityAction<Scene, LoadSceneMode> _onLoaded;
         private sealed class State { public float Since, From, OffAt = -1f; public bool On; }
         private readonly Dictionary<Light, State> _state = new Dictionary<Light, State>();
@@ -68,8 +71,7 @@ namespace GraphicsOverhaul
             return gd != null ? 2f * Mathf.Clamp(gd.renderDistance, 0.2f, 1f) * 50f : 100f;
         }
 
-        /// <summary>Lists the scene's point and spot lights now and then; a light found for the first time eases in from what
-        /// it showed unlisted.</summary>
+        /// <summary>Lists the scene's point and spot lights now and then, inactive ones too.</summary>
         public void List()
         {
             if (Time.unscaledTime - _listedAt <= ListSeconds) return;
@@ -82,10 +84,9 @@ namespace GraphicsOverhaul
             {
                 if (_known.Contains(l)) continue;
                 _known.Add(l);
-                float k = l.type == LightType.Spot ? SpotReach : PointReach;
-                // On, it showed about 1/k^2 of itself unlisted (its game range under the stretched falloff): ease up from
-                // there. Off, it hasn't shown: its switching on is the game's (crisp, or eased after a long pause).
-                _state[l] = l.isActiveAndEnabled ? new State { Since = now, From = k > 1.001f ? 1f / (k * k) : 1f, On = true }
+                // On: new this frame (Scan finds the active ones every frame), not drawn yet, so it eases in from nothing.
+                // Off: its switching on is the game's (crisp, or eased after a long pause).
+                _state[l] = l.isActiveAndEnabled ? new State { Since = now, From = 0f, On = true }
                                                  : new State { Since = now - RampSeconds, From = 1f, On = false, OffAt = now };
             }
             if (_known.Count > 2 * _lights.Count + 500)
@@ -94,6 +95,21 @@ namespace GraphicsOverhaul
                 var gone = new List<Light>();
                 foreach (var kv in _state) if (!kv.Key) gone.Add(kv.Key);
                 foreach (var l in gone) _state.Remove(l);
+            }
+        }
+
+        /// <summary>Once a frame: active point and spot lights not yet known, found before they are drawn, ease in from nothing.</summary>
+        private void Scan()
+        {
+            if (_scannedFrame == Time.frameCount) return;
+            _scannedFrame = Time.frameCount;
+            float now = Time.unscaledTime;
+            foreach (var l in UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Exclude, FindObjectsSortMode.None))
+            {
+                if ((l.type != LightType.Spot && l.type != LightType.Point) || _known.Contains(l)) continue;
+                _known.Add(l);
+                _lights.Add(l);
+                _state[l] = new State { Since = now, From = 0f, On = true };
             }
         }
 
@@ -106,6 +122,7 @@ namespace GraphicsOverhaul
             Shader.SetGlobalVector(IdReach, on ? new Vector4(SpotReach, PointReach, EdgeFade > 0f ? edge : 0f, edge * (1f - EdgeFade)) : new Vector4(1, 1, 0, 0));
             if (!on) return;
             List();
+            Scan();
             float now = Time.unscaledTime;
             foreach (var l in _lights)
             {

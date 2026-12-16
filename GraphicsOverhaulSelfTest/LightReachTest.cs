@@ -426,8 +426,8 @@ namespace GraphicsOverhaulSelfTest
 
             // The judgement. The allowance: the fastest designed eases are the game's chunk fade (intensity 1/s, 2.2/s at
             // most raised to the 2.2) with the shader's edge fade (a smoothstep over 30 m at 15 m/s, 0.75/s on the light) at
-            // the edge of the lit square, 3/s together; nearer in, LightReach's ease of a newly listed light (from 1/k^2 to
-            // full over 0.4 s, 2.1/s) and the lamp shadows' blend as a shadow fades in over 0.4 s (2.5/s at most). 3.5/s, plus
+            // the edge of the lit square, 3/s together; nearer in, LightReach's ease of a newly found light (from nothing to
+            // full over 0.4 s, 2.5/s) and the lamp shadows' blend as a shadow fades in over 0.4 s (2.5/s at most). 3.5/s, plus
             // 0.05 a frame for the model's rounding. A light from nothing to full in a frame is a step of 1.
             var pops = new List<LrPop>(); var hard = new List<LrPop>(); var outs = new List<LrPop>();
             var on = new int[framesL.Count]; var lit = new int[framesL.Count]; var unlisted = new int[framesL.Count];
