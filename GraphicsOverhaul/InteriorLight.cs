@@ -15,8 +15,9 @@
 // scrolls with the camera, a probe keeping its slot while it stays in the box). Each probe, once:
 //   - a cube of 32 x 32 faces (InteriorCapture.shader) of the opaque meshes within the reach (24 m), glass and every other
 //     see-through thing left out, drawn with CommandBuffer.DrawRenderer and this feature's own cull, not a camera render (the
-//     occlusion field measured a camera render's fixed cost at 0.6 to 0.9 ms of main thread: run fieldcost-a), so the main
-//     thread pays only for the draws it records, a budget a frame (BudgetMs), a face split over frames if need be;
+//     occlusion field measured a camera render's fixed cost at 0.6 to 0.9 ms of main thread: run fieldcost-a), recorded into
+//     the camera's own buffer ahead of the compose (no submission of its own), so the main thread pays only for the draws it
+//     records, a budget a frame (BudgetMs), a face split over frames if need be;
 //   - reduced to 384 bins (InteriorProbes.compute): the open share (the sky through the windows, doors or the tunnel's ends),
 //     what's hit (albedo, normal, distance) and the distance's moments for the read's leak test; and the bake's V (the SH of
 //     the escaping directions above the horizon).
@@ -63,7 +64,7 @@ namespace GraphicsOverhaul
         public float Spacing = 2f, SpacingY = 2f, LatticeY = 0f;
         public float Reach = 24f;              // the capture's reach (m): the meshes whose bounds meet it are drawn, whole
         public float Near = 0.05f;
-        public float BudgetMs = 0.35f;         // main-thread capture time a frame (the draws recorded and their submission)
+        public float BudgetMs = 0.3f;          // main-thread capture time a frame (the draws recorded into the camera's buffer)
         public float IndexBudgetMs = 0.12f;    // the scenes' walk a frame
         public float FadeSeconds = 0.6f;       // a probe fades in over this once captured
         public float NormalBias = 0.045f, ViewBias = 0.18f;   // x the spacing: the read's point pushed off the surface (DDGI's)
@@ -86,11 +87,10 @@ namespace GraphicsOverhaul
                                                // 5 GO_AmbientPixel's probe weight x 4 in red
 
         // ---- the self-test's
-        public double LastUpdateMs { get; private set; }
-        public double LastCaptureMs { get; private set; }
-        public double LastIndexMs { get; private set; }
-        public double LastExecMs { get; private set; }      // the submission (Graphics.ExecuteCommandBuffer) alone
-        public double LastRelightMs { get; private set; }   // the relight's recording (every grid)
+        public double LastUpdateMs { get; private set; }    // the frame's update: the grids placed, the scenes found and walked
+        public double LastIndexMs { get; private set; }     // the scenes' walk alone
+        public double LastCaptureMs { get; private set; }   // the camera's recording (RecordBind): the captures, the light map, the relight
+        public double LastRelightMs { get; private set; }   // the relight's recording alone
         public int LastDraws { get; private set; }
         public int ProbesCaptured { get; private set; }
         public int FacesDrawn { get; private set; }
@@ -110,8 +110,11 @@ namespace GraphicsOverhaul
         private readonly Func<CommandBuffer, ComputeShader, int, bool> _bindField;
         private readonly Index _index;
         private readonly Action<WorldKind> _onWorld;
-        private readonly CommandBuffer _cb = new CommandBuffer { name = "GraphicsOverhaul interior probes" };
-        private readonly Stopwatch _watch = new Stopwatch();
+        // The camera's own buffer being recorded into (RecordBind): the captures, the light maps and the relight run inside the
+        // camera's render, not through Graphics.ExecuteCommandBuffer (run interior-light-d: the submission alone stalled the main
+        // thread 0.6 to 1.2 ms on some frames, with nothing or 29 draws in it).
+        private CommandBuffer _cb;
+        private readonly Stopwatch _watch = new Stopwatch(), _camWatch = new Stopwatch();
         private readonly Dictionary<Camera, Volume> _vols = new Dictionary<Camera, Volume>();
         private readonly Dictionary<Camera, RenderTexture> _spec = new Dictionary<Camera, RenderTexture>();
         private readonly List<Camera> _gone = new List<Camera>();
@@ -123,10 +126,7 @@ namespace GraphicsOverhaul
         private bool _failed, _warned;
         private int _kReduce = -1, _kRelight = -1, _kAt = -1;
         private int _mask = -1;
-        // The submission's main-thread cost (Graphics.ExecuteCommandBuffer), measured: per draw in it and fixed (the relight's
-        // dispatches), so a frame's recording stops while the whole still fits the budget. Pessimistic until measured.
-        private double _execPerDraw = 0.01, _execFixed = 0.05;
-        private int _frameDraws;
+        private int _frameDraws;   // the draws recorded this frame (a camera's)
         private float _kxBase = 1f;
 
         private static readonly int IdOrigin = Shader.PropertyToID("_GOICapOrigin"), IdF = Shader.PropertyToID("_GOICapF"),
@@ -622,8 +622,7 @@ namespace GraphicsOverhaul
         public void Update()
         {
             _watch.Restart();
-            LastDraws = 0;
-            LastCaptureMs = LastIndexMs = LastExecMs = LastRelightMs = 0;
+            LastIndexMs = 0;
             try { Step(); }
             catch (Exception e)
             {
@@ -678,34 +677,6 @@ namespace GraphicsOverhaul
             }
             _index.Step(_watch, t0 + IndexBudgetMs);
             LastIndexMs = _watch.Elapsed.TotalMilliseconds - t0;
-
-            // The captures, within the budget (counted from the scenes' query and the index above); then every grid relit.
-            _cb.Clear();
-            double c0 = t0;
-            _frameDraws = 0;
-            foreach (var v in _vols.Values)
-            {
-                if (!v.Cleared)
-                {
-                    _cb.SetRenderTarget(v.Mrt, v.Depth);
-                    _cb.ClearRenderTarget(true, true, Color.clear);
-                    v.Cleared = true;
-                }
-                if (v.Wanted && v.ScenesReady) Capture(v, c0, now);
-            }
-            int draws = LastDraws = _frameDraws;
-            _cb.SetRenderTarget(Dummy());   // the light maps unbound before the relight reads them
-            double l0 = _watch.Elapsed.TotalMilliseconds;
-            foreach (var v in _vols.Values) Relight(v, now);
-            double r0 = _watch.Elapsed.TotalMilliseconds;
-            LastRelightMs = r0 - l0;
-            Graphics.ExecuteCommandBuffer(_cb);
-            double exec = _watch.Elapsed.TotalMilliseconds - r0;
-            LastExecMs = exec;
-            LastCaptureMs = _watch.Elapsed.TotalMilliseconds - c0;
-            // What the submission costs, measured, for the next frames' budgets.
-            if (draws > 16) _execPerDraw = Math.Max(0.0005, 0.8 * _execPerDraw + 0.2 * Math.Max(0.0, exec - _execFixed) / draws);
-            else if (draws == 0) _execFixed = Math.Min(0.3, 0.9 * _execFixed + 0.1 * exec);
         }
 
         // The lattice round the camera: a probe keeps its slot while it stays in the grid; new ones are queued.
@@ -766,12 +737,28 @@ namespace GraphicsOverhaul
 
         // ---- the capture
 
-        // Whether the frame's capture time, with the submission of what's recorded so far and a few more draws, would pass the budget.
-        // Never before 8 draws: a frame always gets somewhere, whatever the estimates say.
-        private bool Over(double c0)
+        // Whether the camera's recording has used the frame's budget (the draws are recorded into its own buffer: nothing is
+        // submitted on the main thread).
+        private bool Over(double c0) => _camWatch.Elapsed.TotalMilliseconds - c0 > BudgetMs;
+
+        // A camera's work, into its own buffer before the compose: the atlas cleared once, the captures and the light map within
+        // the budget, then its grid relit from the sky as it is now.
+        private void RecordWork(Volume v)
         {
-            double t = _watch.Elapsed.TotalMilliseconds - c0;
-            return t > BudgetMs || _frameDraws >= 8 && t + (_frameDraws + 8) * _execPerDraw + _execFixed > BudgetMs;
+            float now = Time.unscaledTime;
+            _frameDraws = 0;
+            if (!v.Cleared)
+            {
+                _cb.SetRenderTarget(v.Mrt, v.Depth);
+                _cb.ClearRenderTarget(true, true, Color.clear);
+                v.Cleared = true;
+            }
+            if (v.Wanted && v.ScenesReady) Capture(v, 0.0, now);
+            LastDraws = _frameDraws;
+            _cb.SetRenderTarget(Dummy());   // the atlases and light maps unbound before the computes read them
+            double l0 = _camWatch.Elapsed.TotalMilliseconds;
+            Relight(v, now);
+            LastRelightMs = _camWatch.Elapsed.TotalMilliseconds - l0;
         }
 
         private void Capture(Volume v, double c0, float now)
@@ -1052,6 +1039,20 @@ namespace GraphicsOverhaul
         /// reflections' texture. Returns the texture to bind as UAV 1 for the compose's draw, or null.</summary>
         public RenderTexture RecordBind(CommandBuffer cb, Camera cam)
         {
+            // This camera's captures, light map and relight first (the compose that follows sets its own targets).
+            if (Enabled && Ready && cam && _mat && _binDir != null && _vols.TryGetValue(cam, out var work))
+            {
+                _camWatch.Restart();
+                _cb = cb;
+                try { RecordWork(work); }
+                catch (Exception e)
+                {
+                    _log.LogWarning($"Interior probes: failed ({e.GetType().Name}: {e.Message}); off");
+                    _failed = true;
+                }
+                finally { _cb = null; }
+                LastCaptureMs = _camWatch.Elapsed.TotalMilliseconds;
+            }
             bool probes = Enabled && Ready && cam && _vols.TryGetValue(cam, out var v) && v.ReadyCount > 0 && _skyVisOn(cam) && _lighting.SealedOf(cam) < 1f;
             RenderTexture spec = null;
             if (OccludesReflections(cam))
@@ -1319,7 +1320,6 @@ namespace GraphicsOverhaul
             if (_dummySun) { _dummySun.Release(); UnityEngine.Object.Destroy(_dummySun); }
             if (_noMap) { _noMap.Release(); UnityEngine.Object.Destroy(_noMap); }
             if (_mat) UnityEngine.Object.Destroy(_mat);
-            _cb.Release();
             Shader.SetGlobalFloat(IdSpecOn, 0f);
             Shader.SetGlobalVector(IdOn, Vector4.zero);
         }
