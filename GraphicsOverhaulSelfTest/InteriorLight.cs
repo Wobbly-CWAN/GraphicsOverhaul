@@ -226,7 +226,10 @@ namespace GraphicsOverhaulSelfTest
                 var o = new Vector3(c.x + x, floorY + 1.2f, c.z + z);
                 if (!Physics.Raycast(o, Vector3.down, out var h, 3f, ~((1 << 2) | (1 << 5)), QueryTriggerInteraction.Ignore)) continue;
                 if (h.normal.y < 0.7f || Mathf.Abs(h.point.y - floorY) > 0.6f) continue;
-                if (!Physics.Raycast(h.point + Vector3.up * 0.2f, Vector3.up, 25f, ~0, QueryTriggerInteraction.Ignore)) continue;
+                // Under a roof: a fixed thing above, not a loose body (run interior-light-i: a point outside the house, under the
+                // player, counted as under a roof, and its view of the outdoors, 0.44, made the house's near/far split alone).
+                if (!Physics.RaycastAll(h.point + Vector3.up * 0.2f, Vector3.up, 25f, ~((1 << 2) | (1 << 5)), QueryTriggerInteraction.Ignore)
+                           .Any(u => !(u.rigidbody && !u.rigidbody.isKinematic))) continue;
                 pts.Add(h.point);
             }
             return pts;
@@ -255,6 +258,56 @@ namespace GraphicsOverhaulSelfTest
                 if (!Physics.Raycast(q, Vector3.up, 200f, ~((1 << 2) | (1 << 5)), QueryTriggerInteraction.Ignore)) open++;
             }
             return open / (float)IlHemi.Length;
+        }
+
+        /// <summary>As IlSkyView, over the hemisphere round a normal n (a card standing up, facing an opening): rays down to the
+        /// floor inside are covered, rays out through the opening to a sunlit street or the sky are open.</summary>
+        private static float IlSkyView(Vector3 p, Vector3 n)
+        {
+            n = n.normalized;
+            var t = Vector3.Cross(Mathf.Abs(n.y) < 0.9f ? Vector3.up : Vector3.right, n).normalized;
+            var b = Vector3.Cross(n, t);
+            int open = 0;
+            foreach (var h in IlHemi)
+            {
+                var d = t * h.x + n * h.y + b * h.z;
+                if (!IlRay(p + n * 0.1f, d, 100f, out var hit)) { open++; continue; }
+                var q = hit.point + hit.normal * 0.3f;
+                if (!Physics.Raycast(q, Vector3.up, 200f, ~((1 << 2) | (1 << 5)), QueryTriggerInteraction.Ignore)) open++;
+            }
+            return open / (float)IlHemi.Length;
+        }
+
+        /// <summary>Near the openings against far from them, on cards standing 1.2 m over the floor points, each facing the
+        /// horizontal direction (of 8) in which it sees the most of the outdoors: the probes' light on the third that sees the
+        /// most against the third that sees the least. The floor alone can't tell: under the eaves a floor point sees neither
+        /// the sky nor the street (runs interior-light-i and -j: every floor point of the museum and the house at 0.00).</summary>
+        private IEnumerator IlCardsNearFar(Camera cam, string where, List<Vector3> floor, Action<(float Near, float Far, int N, float Spread)> done)
+        {
+            var pts = new List<Vector3>(); var nrm = new List<Vector3>(); var view = new List<float>();
+            int k0 = 0;
+            foreach (var f in floor)
+            {
+                var p = f + Vector3.up * 1.2f;
+                if (Physics.CheckSphere(p, 0.15f, ~((1 << 2) | (1 << 5)), QueryTriggerInteraction.Ignore)) continue;   // in furniture, or the player
+                float best = -1f; var bn = Vector3.forward;
+                for (int k = 0; k < 8; k++)
+                {
+                    var d = Quaternion.Euler(0f, k * 45f, 0f) * Vector3.forward;
+                    float sv = IlSkyView(p, d);
+                    if (sv > best) { best = sv; bn = d; }
+                }
+                pts.Add(p); nrm.Add(bn); view.Add(best);
+                if (++k0 % 8 == 0) yield return null;
+            }
+            if (pts.Count < 6) { Info($"interior-light {where}: {pts.Count} cards: no split"); done((float.NaN, float.NaN, 0, 0f)); yield break; }
+            var e = IlAt(cam, pts, nrm, cam.transform.position);
+            var rows = pts.Select((p, i) => (S: view[i], L: IlLum(e[i].E * e[i].Cover), Cov: e[i].Cover)).OrderByDescending(x => x.S).ToList();
+            int third = rows.Count / 3;
+            float near = rows.Take(third).Average(x => x.L), far = rows.Skip(rows.Count - third).Average(x => x.L);
+            Info($"interior-light {where}: the probes' light on cards 1.2 m up, each facing where it sees the most of the outdoors (physics, cosine-weighted: " +
+                 "the sky or a hit under it), most first: " + string.Join(" ", rows.Select(x => $"{x.S:0.00}:{x.L:0.000}/{x.Cov:0.00}")));
+            done((near, far, rows.Count, rows[0].S - rows[rows.Count - 1].S));
         }
 
         /// <summary>The probes' light on the floor where it sees the most of the outdoors through the openings against the least
@@ -296,11 +349,11 @@ namespace GraphicsOverhaulSelfTest
         {
             if (nf.N > 0 && nf.Spread < 0.02f)
             {
-                Info($"interior-light {where}: the floor's view of the outdoors is the same everywhere ({nf.Spread:0.000}): no near/far to compare");
+                Info($"interior-light {where}: the cards' view of the outdoors is the same everywhere ({nf.Spread:0.000}): no near/far to compare");
                 return;
             }
-            Check($"interior-light {where}: the floor that sees the most of the outdoors through the openings gets more of the probes' light than the floor that sees the least",
-                  nf.N > 0 && nf.Near > nf.Far, $"most-outdoors third {nf.Near:0.000}, least third {nf.Far:0.000} over {nf.N} points (view range {nf.Spread:0.00})");
+            Check($"interior-light {where}: the cards that see the most of the outdoors through the openings get more of the probes' light than those that see the least",
+                  nf.N > 0 && nf.Near > nf.Far, $"most-outdoors third {nf.Near:0.000}, least third {nf.Far:0.000} over {nf.N} cards (view range {nf.Spread:0.00})");
         }
 
         private IEnumerator InteriorLightTest()
@@ -521,7 +574,9 @@ namespace GraphicsOverhaulSelfTest
             // Near the openings against far from them: by the floor's own view of the sky through them (the museum's light comes
             // mostly from above, not its four windows: run interior-light-b).
             var floor = IlFloor(view.Stand, floorY, 14f, 1.5f);
-            var nf = IlNearFar(cam, "museum", floor, out var bySky);
+            IlNearFar(cam, "museum", floor, out var bySky);
+            (float Near, float Far, int N, float Spread) nf = default;
+            yield return IlCardsNearFar(cam, "museum", floor, r => nf = r);
             IlNearFarCheck("museum", nf);
             IlExposureNote(cam, "museum", floor, stopsBefore, stopsAfter);
             nearOut.AddRange(bySky.Take(Math.Max(3, floor.Count / 3)));
@@ -698,7 +753,9 @@ namespace GraphicsOverhaulSelfTest
                   $"{before.Sat:0.000} -> {after.Sat:0.000}; outdoors {outdoors.Sat:0.000}, halo-b's hall {IlHaloBSat:0.000}");
             float floorY = house.y - 1.6f;
             var floorPts = IlFloor(house, floorY, 8f, 1f);
-            var nf = IlNearFar(cam, "house", floorPts, out _);
+            IlNearFar(cam, "house", floorPts, out _);
+            (float Near, float Far, int N, float Spread) nf = default;
+            yield return IlCardsNearFar(cam, "house", floorPts, r => nf = r);
             IlNearFarCheck("house", nf);
             IlExposureNote(cam, "house", floorPts, stopsBefore, stopsAfter);
             yield return Guard("interior-light house parts", IlHouseParts(cam, house, stopsAfter), 90f);
