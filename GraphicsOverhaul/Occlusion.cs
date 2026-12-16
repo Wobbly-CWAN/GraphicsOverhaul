@@ -66,6 +66,8 @@ namespace GraphicsOverhaul
         public int StarveFrames = 20;
         /// <summary>What a bucket must hold before its work starts in a frame with nothing drawn yet (ms).</summary>
         public float MinBatchMs = 0.4f;
+        /// <summary>Tiles finished in a frame, at most.</summary>
+        public int MaxTilesPerFrame = 2;
         /// <summary>The average time a frame (ms) the tiles other than a camera's own may take: missing and load-marked tiles from
         /// a bucket filled by RateMs a frame (up to BurstMs), the age refresh from one filled by RefreshRateMs (up to RefreshBurstMs).</summary>
         public float RateMs = 0.3f, BurstMs = 4f, RefreshRateMs = 0.08f, RefreshBurstMs = 1f;
@@ -83,8 +85,9 @@ namespace GraphicsOverhaul
         public float BodyMaxSize = 30f, BodyMinSize = 0.3f, MoverSpeed = 0.5f, MovingHold = 1f, MoverListEvery = 3f;
         public float DynSide = 64f;
         /// <summary>Bodies farther than NearMargin past every dynamic layer are looked at one frame in FarEvery (a body would need
-        /// over 150 m/s to cross it unseen at 30 frames a second).</summary>
-        public float NearMargin = 45f;
+        /// over 90 m/s to cross it unseen at 30 frames a second). At 45 m the village's near set was 379 bodies, 0.33 ms a frame
+        /// (fieldcost-d).</summary>
+        public float NearMargin = 25f;
         public int FarEvery = 8;
         /// <summary>The body listing's share of a frame (ms): it walks the scene's rigidbodies a slice at a time.</summary>
         public float ListBudgetMs = 0.2f;
@@ -249,6 +252,7 @@ namespace GraphicsOverhaul
             public float MovingUntil = -100f;
             public Matrix4x4 World;        // its box in the world when last looked at
             public bool InNear;            // in the near set (looked at every frame)
+            public bool HasWorld;          // World read since it came near (asleep, it stays as it is)
             public int Serial;             // the listing it's in
         }
         private readonly List<Body> _nearSet = new List<Body>();
@@ -1121,6 +1125,9 @@ namespace GraphicsOverhaul
                 double spent = Slice(j, now, stop);
                 if (j.Class == 3) _tokRefresh -= (float)spent; else if (j.Class != 0 && !j.Urgent) _tokNew -= (float)spent;
                 coarseFirst = j.Key.Layer == 0;
+                // At most MaxTilesPerFrame tiles finished in a frame: each switches render targets three times, and five in a
+                // frame made a 1.2 ms run (fieldcost-d).
+                if (LastTiles >= MaxTilesPerFrame) break;
                 if (_job[j.Key.Layer] == null) Review(j.Key.Layer, now, mask);   // done: the next tile for that layer
                 else if (_job[j.Key.Layer] == j && _watch.Elapsed.TotalMilliseconds + 0.02 >= stop) break;   // the budget's spent
             }
@@ -1593,7 +1600,7 @@ namespace GraphicsOverhaul
             _near.Clear();
             if (_dynBoxes.Count == 0 || _bodies.Count == 0)
             {
-                foreach (var b in _nearSet) b.InNear = false;
+                foreach (var b in _nearSet) { b.InNear = false; b.HasWorld = false; }
                 _nearSet.Clear();
                 return;
             }
@@ -1607,15 +1614,21 @@ namespace GraphicsOverhaul
             for (int i = _nearSet.Count - 1; i >= 0; i--)
             {
                 var b = _nearSet[i];
-                if (!b.Rb || b.Serial != _listSerial || !NearDyn(b.LastPos, NearMargin))
+                var rb = b.Rb;
+                if (!rb || b.Serial != _listSerial || !NearDyn(b.LastPos, NearMargin))
                 {
                     b.InNear = false;
+                    b.HasWorld = false;
                     _nearSet[i] = _nearSet[_nearSet.Count - 1];
                     _nearSet.RemoveAt(_nearSet.Count - 1);
                     continue;
                 }
+                // Asleep, it hasn't moved since it was read (a body moved by hand is woken by the physics): as it was. Most
+                // bodies by a road are parked. Not a kinematic one: the game moves those itself (a remote player's car).
+                if (b.HasWorld && rb.IsSleeping() && !rb.isKinematic) { if (NearDyn(b.LastPos, 0f)) _near.Add(b); continue; }
                 See(b, now);
-                if (NearDyn(b.LastPos, 0f)) { b.World = b.Tr.localToWorldMatrix * b.Box; _near.Add(b); }
+                if (NearDyn(b.LastPos, 0f)) { b.World = b.Tr.localToWorldMatrix * b.Box; b.HasWorld = true; _near.Add(b); }
+                else b.HasWorld = false;
             }
         }
 
