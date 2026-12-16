@@ -1588,6 +1588,7 @@ namespace GraphicsOverhaulSelfTest
                         var dm = LkCompare(fm.C, rf.C, w, h);
                         row = $"{dm.Leak} px brighter ({dm.Strict} with no edge allowance, {dm.Rel} over 1.5 times), {dm.Missing} darker";
                         LkOverview($"{tag}-cubes-only", fm, rf);
+                        LkCrops($"{tag}-cubes-only-darker", fm, rf, LkCompare(rf.C, fm.C, w, h), 3);
                     }
                     // The read's normal offset (CubeNormalTexels): the receiver moved off its surface that many texels, which
                     // moves a window's light on the ground at a grazing angle by some three times as much (run m's bands).
@@ -1603,6 +1604,9 @@ namespace GraphicsOverhaulSelfTest
                             if (fo == null) continue;
                             var dn = LkCompare(fo.C, rf.C, w, h);
                             row += $"; with the offset {nt} texels: {dn.Leak} px brighter ({dn.Strict} strict), {dn.Missing} darker";
+                            // By eye: acne (the surface shadowing itself) is in the darker patches.
+                            LkOverview($"{tag}-cubes-offset{nt:0.##}", fo, rf);
+                            LkCrops($"{tag}-cubes-offset{nt:0.##}-darker", fo, rf, LkCompare(rf.C, fo.C, w, h), 3);
                         }
                     }
                     finally { T.GetField("CubeNormalTexels").SetValue(_lkLamp, nt0); }
