@@ -26,6 +26,7 @@
 // so Kx is this camera's) and put back after it, so the gamma path, Physical off, the water's reflection cameras and every
 // other camera see the game's own values. A value the game changed during the camera (a light switched) is left as it set it.
 using System;
+using System.Linq;
 using System.Collections.Generic;
 using System.Reflection;
 using BepInEx;
@@ -90,12 +91,12 @@ namespace GraphicsOverhaul
             Add(new Class("string", 50f, "a 0.5 W LED C9 x 80 = 40 lm, drawn ~0.3 m across: both faces 0.12 m2, coloured glass x0.7"));
             Add(new Class("bulb", 80f, "a 3 W LED festoon bulb x 80 = 240 lm... drawn ~0.3 m across, frosted: about 80"));
             Add(new Class("fairground", 1500f, "a 25 W fairground bulb x 12 = 300 lm out of a clear 6 cm globe, drawn larger: about 1,500"));
-            Add(new Class("lamphead", 28000f, "street lamp 13,000 lm (a 100 W LED main-road head, LampLux 40) out of a 0.15 m2 diffuser"));
+            Add(new Class("lamphead", 18000f, "street lamp 8,500 lm (a 70 W LED head, LampLux 30) out of a 0.15 m2 diffuser (28,000 was a bit too bright, owner)"));
             Add(new Class("lamp", 3500f, "15 W LED x 90 = 1,350 lm from a 20 cm frosted globe, 0.126 m2"));
             Add(new Class("lampdim", 1000f, "5 W LED x 90 = 450 lm from a 20 cm globe"));
             Add(new Class("strip", 3000f, "36 W fluorescent x 80 = 2,900 lm behind a 6 cm x 1.2 m opal cover, 0.3 m2"));
             Add(new Class("panel", 250f, "backlit glow panel, as a lit sign's 100 to 300 (1,000 put the city's two roof globes above the near street lamps, emit-e)"));
-            Add(new Class("headlight", 50000f, "55 W halogen x 25 = 1,400 lm, ~1,000 lm out of a 0.02 m2 lens, x3 reflector"));
+            Add(new Class("headlight", 10000f, "55 W halogen, ~1,000 lm out of a 0.02 m2 lens, seen off its beam: a fifth of the 50,000 on axis (a moped's at 50,000 was \"too much\", owner, emit-f)"));
             Add(new Class("tail", 1000f, "5 W x 12 = 60 lm, a red lens passing a fifth, over 0.01 m2, x3 reflector"));
             Add(new Class("brake", 5000f, "21 W x 12 = 250 lm, a red lens passing a fifth, over 0.01 m2, x3 reflector"));
             Add(new Class("reverse", 20000f, "21 W x 12 = 250 lm through a clear lens (0.8) over 0.01 m2, x3 reflector"));
@@ -340,6 +341,7 @@ namespace GraphicsOverhaul
         public string DecorClass = "string";
         public int EmergencyOnBars { get; private set; }
         public int EmergencyAsDecor { get; private set; }
+        public string BarMaterials => string.Join(", ", _barMats.Where(m => m).Select(m => m.name).Distinct());
         private readonly HashSet<Material> _barMats = new HashSet<Material>();
         private void TrackEmergency()
         {
