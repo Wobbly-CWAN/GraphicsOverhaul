@@ -133,7 +133,6 @@ namespace GraphicsOverhaulSelfTest
             for (float h = 40f; ; h += 40f)
             {
                 _ssO = new Vector3(stand.x, ground + h, stand.z);
-                var low = Quaternion.AngleAxis(-15f, _ssAX) * _ssHS;   // a 10-degree sun and lower
                 int blocked = 0;
                 foreach (var cx in new[] { -40f, 0f, 40f }) foreach (var cz in new[] { -40f, 0f, 40f })
                     if (Physics.Raycast(_ssO + _ssAX * cx + _ssHS * cz + Vector3.up * 0.5f, (_ssHS * Mathf.Cos(8f * Mathf.Deg2Rad) + Vector3.up * Mathf.Sin(8f * Mathf.Deg2Rad)).normalized, 3000f, SsRayMask, QueryTriggerInteraction.Ignore)) blocked++;
@@ -493,7 +492,7 @@ namespace GraphicsOverhaulSelfTest
             var blk = new float[xs.Length];
             foreach (var (pose, eye, look) in new[]
             {
-                ("foot", foot - _ssHS * 1.6f + _ssAX * 2.4f + Vector3.up * 1.4f, foot - _ssHS * 1.2f + _ssAX * 0.3f),
+                ("foot", foot - _ssHS * 4f + _ssAX * 2.5f + Vector3.up * 2f, foot - _ssHS * 1.3f + _ssAX * 0.3f),
                 ("whole", foot - _ssHS * (tipX * 0.5f) + _ssAX * 9f + Vector3.up * 7f, foot - _ssHS * (tipX * 0.5f)),
             })
             {
@@ -529,7 +528,7 @@ namespace GraphicsOverhaulSelfTest
             var rows = new List<string>();
             for (int i = 0; i < xs.Length; i++)
             {
-                float d = xs[i] / Mathf.Cos(e * Mathf.Deg2Rad), phys = 0.72f * d * 2f * tanH;
+                float d = (xs[i] + half) / Mathf.Cos(e * Mathf.Deg2Rad), phys = 0.72f * d * 2f * tanH;
                 rows.Add($"{xs[i]:0.0} m out (blocker {d:0.0} m; the search found {blk[i]:0.0}): physical 10-90 {phys * 100f:0.0} cm, " +
                          string.Join(", ", widths.Select(kv => $"{kv.Key} {kv.Value[i] * 100f:0.0} cm")));
             }
@@ -545,7 +544,7 @@ namespace GraphicsOverhaulSelfTest
                 for (int i = 0; i < xs.Length; i++)
                 {
                     if (xs[i] < 8f) continue;
-                    float d = xs[i] / Mathf.Cos(e * Mathf.Deg2Rad), want = 0.72f * d * 2f * tanH, r = ws[i] / want;
+                    float d = (xs[i] + half) / Mathf.Cos(e * Mathf.Deg2Rad), want = 0.72f * d * 2f * tanH, r = ws[i] / want;
                     det.Add($"{xs[i]:0} m x{r:0.00}");
                     if (float.IsNaN(r) || r < 0.4f || r > 2.5f) phys = false;
                 }
@@ -555,7 +554,7 @@ namespace GraphicsOverhaulSelfTest
             for (int i = 0; i < xs.Length; i++)
             {
                 if (xs[i] < 2f) continue;
-                float d = xs[i] / Mathf.Cos(e * Mathf.Deg2Rad);
+                float d = (xs[i] + half) / Mathf.Cos(e * Mathf.Deg2Rad);
                 bd.Add($"{d:0.0} m: {blk[i]:0.0}");
                 if (float.IsNaN(blk[i]) || Mathf.Abs(blk[i] - d) > 0.3f * d + 0.3f) found = false;
             }
@@ -702,10 +701,9 @@ namespace GraphicsOverhaulSelfTest
                         var v = l.Where(x => x.s >= a && x.s < b).Select(f).Where(x => !float.IsNaN(x)).OrderBy(x => x).ToList();
                         return v.Count > 0 ? v[v.Count / 2] : float.NaN;
                     }
-                    // Across the boundary over 1.5 m each side, against the line's trend 3 to 8 m each side.
+                    // Across the boundary, 1.5 m each side.
                     float before = Med(x => x.off, bs - 1.5f, bs), after = Med(x => x.off, bs, bs + 1.5f);
-                    float trend = (Med(x => x.off, bs - 8f, bs - 3f) + Med(x => x.off, bs + 3f, bs + 8f)) / 2f - (Med(x => x.off, bs - 8f, bs - 3f) + Med(x => x.off, bs + 3f, bs + 8f)) / 2f;
-                    float jump = Mathf.Abs(after - before) - trend;
+                    float jump = Mathf.Abs(after - before);
                     float wb = Med(x => x.wid, bs - 1.5f, bs), wa = Med(x => x.wid, bs, bs + 1.5f);
                     float ratio = Mathf.Max(wa / wb, wb / wa);
                     parts.Add($"{from} to {from + 1} at {bs:0.0} m: the edge moves {jump * 100f:0.0} cm, width {wb * 100f:0.0} to {wa * 100f:0.0} cm");
@@ -747,20 +745,22 @@ namespace GraphicsOverhaulSelfTest
                 var rot = Quaternion.LookRotation(_ssHS, Vector3.up);
                 var at = _ssO + _ssHS * 3f - _ssAX * 6f;
                 var plank = SsBox("plank", at + Vector3.up * 0.0125f, new Vector3(1.2f, 0.025f, 0.4f), rot);
-                var pebble = SsBox("pebble", at + _ssAX * 1.2f + Vector3.up * 0.03f, Vector3.one * 0.06f, rot);
-                var rod = SsBox("rod", at - _ssAX * 1.2f + Vector3.up * 0.01f, new Vector3(0.6f, 0.02f, 0.02f), Quaternion.LookRotation(_ssAX, Vector3.up));
+                var pebble = SsBox("pebble", at + _ssAX * 0.9f + Vector3.up * 0.03f, Vector3.one * 0.06f, rot);
+                var rod = SsBox("rod", at - _ssAX * 0.9f + Vector3.up * 0.01f, new Vector3(0.6f, 0.02f, 0.02f), Quaternion.LookRotation(_ssAX, Vector3.up));
                 Physics.SyncTransforms();
                 var pts = new (string name, Vector3 p)[]
                 {
                     ("plank 2 cm behind", at - _ssHS * 0.22f),
                     ("plank 5 cm behind", at - _ssHS * 0.25f),
-                    ("pebble 3 cm behind", at + _ssAX * 1.2f - _ssHS * 0.06f),
-                    ("pebble 10 cm behind", at + _ssAX * 1.2f - _ssHS * 0.13f),
-                    ("rod 2 cm behind", at - _ssAX * 1.2f - _ssHS * 0.03f),
+                    ("pebble 3 cm behind", at + _ssAX * 0.9f - _ssHS * 0.06f),
+                    ("pebble 10 cm behind", at + _ssAX * 0.9f - _ssHS * 0.13f),
+                    ("rod 2 cm behind", at - _ssAX * 0.9f - _ssHS * 0.03f),
+                    ("plank 30 cm behind", at - _ssHS * 0.5f),
+                    ("pebble 15 cm aside", at + _ssAX * 1.05f - _ssHS * 0.06f),
                 };
                 var toL = SsToLight;
                 var truth = pts.Select(x => Physics.Raycast(x.p + Vector3.up * 0.001f, toL, 50f, SsRayMask, QueryTriggerInteraction.Ignore)).ToArray();
-                yield return SsPose(at - _ssHS * 1.3f + _ssAX * 0.7f + Vector3.up * 0.8f, at - _ssHS * 0.15f);
+                yield return SsPose(at - _ssHS * 2.4f + _ssAX * 0.3f + Vector3.up * 1.3f, at - _ssHS * 0.1f);
                 Time.timeScale = 0f;
                 var rows = new Dictionary<string, float[]>();
                 foreach (var (q, c) in new[] { ("Off", "Off"), ("Medium", "Off"), ("Medium", "Medium"), ("Ultra", "Ultra") })
@@ -774,10 +774,14 @@ namespace GraphicsOverhaulSelfTest
                 for (int i = 0; i < pts.Length; i++)
                     Info($"sun contact, the sun {e:0.0} up: {pts[i].name} (in shadow by a ray: {truth[i]}): " + string.Join(", ", rows.Select(kv => $"{kv.Key} {kv.Value[i]:0.00}")));
                 var on = rows["Medium/Medium"]; var off = rows["Medium/Off"];
-                int darker = 0, n = 0;
-                for (int i = 0; i < pts.Length; i++) if (truth[i]) { n++; if (on[i] < 0.5f) darker++; }
-                Check($"sun contact: with the sun {e:0} degrees up, contact shadows at Medium shadow the floor right behind small things (under 0.5 at 4 of 5 points a ray shows shadowed)",
-                      n >= 4 && darker >= Math.Min(4, n), $"{darker} of {n}; without contact: {string.Join(" ", off.Select(x => x.ToString("0.00")))}");
+                int darker = 0, n = 0, falseDark = 0, nLit = 0;
+                for (int i = 0; i < pts.Length; i++)
+                    if (truth[i]) { n++; if (on[i] < 0.5f) darker++; }
+                    else { nLit++; if (on[i] < 0.7f) falseDark++; }
+                Check($"sun contact: with the sun {e:0} degrees up, contact shadows at Medium shadow the floor right behind small things (under 0.5 at all but one of the points a ray shows shadowed)",
+                      n >= 2 && darker >= n - 1, $"{darker} of {n}; without contact: {string.Join(" ", off.Select(x => x.ToString("0.00")))}");
+                Check($"sun contact: with the sun {e:0} degrees up, no contact shadow where a ray shows the floor lit (over 0.7 at every such point)",
+                      nLit >= 1 && falseDark == 0, $"{falseDark} of {nLit} dark");
                 Time.timeScale = 1f;
                 SsDrop(new[] { plank, pebble, rod });
             }
@@ -789,7 +793,16 @@ namespace GraphicsOverhaulSelfTest
 
         private IEnumerator SsMoon()
         {
-            yield return SetTimeAndWait(250f);
+            float bestT = 250f, bestE = -90f;
+            foreach (var tm in new[] { 215f, 250f, 285f, 320f })
+            {
+                yield return SetTimeAndWait(tm);
+                var mn = ModTime.Moon;
+                float em = mn ? Mathf.Asin(-mn.transform.forward.y) * Mathf.Rad2Deg : -90f;
+                Info($"sun moon: at {tm} the moon is {em:0.0} degrees up ({LightInfo(mn)})");
+                if (em > bestE) { bestE = em; bestT = tm; }
+            }
+            yield return SetTimeAndWait(bestT);
             var moon = ModTime.Moon;
             if (!moon || !moon.isActiveAndEnabled || moon.shadows == LightShadows.None) { Check("sun moon: the moon shines and casts shadows at night", false, LightInfo(moon)); yield break; }
             SsUse(moon);
@@ -850,7 +863,8 @@ namespace GraphicsOverhaulSelfTest
                 foreach (var (q, c) in new[] { ("Off", "Off"), ("Medium", "Medium"), ("Ultra", "Ultra") })
                 {
                     yield return SsLevel(q, c);
-                    yield return Frames(4);
+                    yield return Wait(3f);   // the exposure adapts on the real clock
+                    NeutralLuts();
                     yield return Shot($"sun-view-{name}-{q}");
                 }
                 Time.timeScale = 1f;
