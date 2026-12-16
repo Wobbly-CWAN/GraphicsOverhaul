@@ -23,6 +23,14 @@ namespace GraphicsOverhaulSelfTest
 {
     public partial class SelfTest
     {
+        private static float DarkerShare(float[] on, float[] off)
+        {
+            if (on == null || off == null || on.Length != off.Length || off.Length == 0) return 0f;
+            int n = 0;
+            for (int i = 0; i < off.Length; i++) if (on[i] - off[i] < -2f / 255f) n++;
+            return n / (float)off.Length;
+        }
+
         private static readonly string[] SsgiLevels = { "Off", "Low", "Medium", "High", "Ultra" };
 
         private IEnumerator GiSsgi()
@@ -151,6 +159,19 @@ namespace GraphicsOverhaulSelfTest
                     }
                     yield return G13Grab();
                     lums[lv.Name] = G13Lum(_g13Grab);
+                    // The added light alone can't darken anything: if it did, the scene changed between its Off and it (ssgi-g: a
+                    // garage's lamp went out, 16.7% of the picture darker). Its Off and it taken again, twice at most.
+                    for (int again = 0; lv.Debug == 1 && again < 2 && DarkerShare(lums[lv.Name], offs[lv.Name]) > 0.01f; again++)
+                    {
+                        Info($"gi-ssgi {v.Name} {lv.Name}: {DarkerShare(lums[lv.Name], offs[lv.Name]):P1} of the picture darker than its Off; both taken again");
+                        yield return GrabOff(lv.Name);
+                        fRadius.SetValue(gi, lv.Short ? -1f : radiusWas);
+                        fDebug.SetValue(gi, lv.Debug);
+                        giQ.SetSerializedValue(lv.Quality);
+                        yield return Frames(48);
+                        yield return G13Grab();
+                        lums[lv.Name] = G13Lum(_g13Grab);
+                    }
                     yield return Shot($"ssgi-{v.Name}-{lv.Name.ToLowerInvariant()}");
                     fRadius.SetValue(gi, radiusWas); fDebug.SetValue(gi, 0);
                 }
