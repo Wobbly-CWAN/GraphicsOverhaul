@@ -120,7 +120,7 @@ namespace GraphicsOverhaulSelfTest
             }
 
             yield return Case("clear, standing", 4f, 0f, 0f, 1.7f, Vector4.zero);
-            PopLook("the village");
+            yield return PopLook("the village");
             PopMaterials();
             yield return Case("clear, standing, kinds 1", 2f, 0f, 0f, 1.7f, new Vector4(0f, 0f, 1f, 0f));
             yield return Case("clear, standing, openness 1", 2f, 0f, 0f, 1.7f, new Vector4(0f, 1f, 0f, 0f));
@@ -152,7 +152,7 @@ namespace GraphicsOverhaulSelfTest
                 Info(PopSummary(r));
                 if (r.Lines.Length > 0) Info($"snow-pop {r.Name} frames with a pop or a change:\n{r.Lines}");
             }
-            PopLook("the snow mountain");
+            yield return PopLook("the snow mountain");
             yield return Shot("snowpop-mountain");
             S.GetField("DebugCam").SetValue(_popSnow, null);
 
@@ -165,15 +165,20 @@ namespace GraphicsOverhaulSelfTest
                       $"worst {r.WorstShare:P3}{r.WorstAt}; {r.PopFrames} of {r.Frames} frames pop");
         }
 
-        /// <summary>The game's own snow as the G-buffer has it (where the pass finds snow in the textures and adds none: the
-        /// textured term 0.9 or more, the level under 0.05), against the fresh snow's albedo: the quartiles of each channel
-        /// and of the luminance (gamma).</summary>
-        private void PopLook(string where)
+        /// <summary>The game's own snow as the G-buffer has it before the snow pass (the shells off for it: they'd be ours;
+        /// where the pass finds snow in the textures, the textured term 0.9 or more), against the fresh snow's albedo: the
+        /// quartiles of each channel and of the luminance (gamma).</summary>
+        private IEnumerator PopLook(string where)
         {
             var S = _popSnow.GetType();
+            var reachF = S.GetField("ShellReach");
+            var reachWas = (float[])((float[])reachF.GetValue(_popSnow)).Clone();
+            reachF.SetValue(_popSnow, new float[reachWas.Length]);
+            yield return Frames(3);
+            reachF.SetValue(_popSnow, reachWas);
             var da = S.GetField("DebugA").GetValue(_popSnow) as RenderTexture;
             var dc = S.GetField("DebugC").GetValue(_popSnow) as RenderTexture;
-            if (!da || !dc) { Info($"snow-pop look at {where}: no debug targets"); return; }
+            if (!da || !dc) { Info($"snow-pop look at {where}: no debug targets"); yield break; }
             int w = da.width, h = da.height, n = w * h;
             var ta = new Texture2D(w, h, TextureFormat.RGBAHalf, false, true);
             var tc = new Texture2D(w, h, TextureFormat.RGBAHalf, false, true);
@@ -188,7 +193,7 @@ namespace GraphicsOverhaulSelfTest
             for (int i = 0; i < n; i++)
             {
                 if (a[i].g >= 0.05f && a[i].r > 0.5f) fresh++;
-                if (a[i].a < 0.9f || a[i].g >= 0.05f) continue;
+                if (a[i].a < 0.9f) continue;
                 R.Add(c[i].r); G.Add(c[i].g); B.Add(c[i].b); O.Add(c[i].a);
                 L.Add(0.2126f * c[i].r + 0.7152f * c[i].g + 0.0722f * c[i].b);
             }
@@ -218,14 +223,32 @@ namespace GraphicsOverhaulSelfTest
                 return m / px.Length;
             }
             var lines = new List<string>();
+            var seen = new HashSet<string>();
             foreach (var m in Resources.FindObjectsOfTypeAll<Material>())
             {
-                if (!m || m.name.IndexOf("snow", StringComparison.OrdinalIgnoreCase) < 0 || lines.Count >= 24) continue;
-                var col = m.HasProperty("_Color") ? m.GetColor("_Color") : Color.white;
-                var main = m.HasProperty("_MainTex") ? m.GetTexture("_MainTex") : null;
-                var mean = Mean(main);
-                lines.Add($"material '{m.name}' ({m.shader?.name}): colour {col.r:0.00},{col.g:0.00},{col.b:0.00}; texture '{main?.name}' mean {mean.r:0.000},{mean.g:0.000},{mean.b:0.000}; " +
-                          $"x colour {mean.r * col.r:0.000},{mean.g * col.g:0.000},{mean.b * col.b:0.000}");
+                if (!m || !m.shader || m.name.IndexOf("snow", StringComparison.OrdinalIgnoreCase) < 0 || m.shader.name.StartsWith("Hidden/GraphicsOverhaul") || lines.Count >= 24) continue;
+                if (!seen.Add(m.name + "|" + m.shader.name)) continue;
+                var props = new List<string>();
+                var sh = m.shader;
+                for (int i = 0; i < sh.GetPropertyCount(); i++)
+                {
+                    string pn = sh.GetPropertyName(i);
+                    switch (sh.GetPropertyType(i))
+                    {
+                        case UnityEngine.Rendering.ShaderPropertyType.Color:
+                            var c = m.GetColor(pn); props.Add($"{pn} {c.r:0.000},{c.g:0.000},{c.b:0.000}"); break;
+                        case UnityEngine.Rendering.ShaderPropertyType.Texture:
+                            var t = m.GetTexture(pn);
+                            if (t) { var mean = Mean(t); props.Add($"{pn} '{t.name}' mean {mean.r:0.000},{mean.g:0.000},{mean.b:0.000}"); }
+                            break;
+                        case UnityEngine.Rendering.ShaderPropertyType.Float:
+                        case UnityEngine.Rendering.ShaderPropertyType.Range:
+                            if (pn.IndexOf("smooth", StringComparison.OrdinalIgnoreCase) >= 0 || pn.IndexOf("gloss", StringComparison.OrdinalIgnoreCase) >= 0 || pn.IndexOf("metal", StringComparison.OrdinalIgnoreCase) >= 0)
+                                props.Add($"{pn} {m.GetFloat(pn):0.000}");
+                            break;
+                    }
+                }
+                lines.Add($"material '{m.name}' ({sh.name}): {string.Join("; ", props)}");
             }
             foreach (var l in Resources.FindObjectsOfTypeAll<TerrainLayer>())
             {
