@@ -9,7 +9,8 @@
 //   Pass 2, RT3: += new diffuse x matOcc x G(SH(new n)) - old x matOcc x G(SH(old n)): the ambient the G-buffer pass wrote
 //   becomes the one for the new surface, so the AO and linear composes (which read the new RT0 and RT2) stay exact.
 //   Passes 3 to 5: RT0, RT1's smoothness, RT2 replaced where flagged (others discarded).
-//   The track map (RGFloat, top-down round the camera: r the groove's depth 0 to 1, g the ground's height + 1000):
+//   The track map (ARGBFloat, top-down round the camera: r the groove's depth 0 to 1, g the ground's height + 1000, b the rim
+//   of pushed snow beside it, 0 to 1):
 //   pass 6 stamps (capsules, max blend), pass 7 refills (r x a factor) while it snows, pass 8 copies the old map re-centred;
 //   a finer level round the camera the same way, pass 13 re-centring it from its old map, else from the coarse one.
 //   Passes 9 to 12, the self-test's (snow-pop): per block the cover's terms, the world point, the albedo before the snow, the
@@ -30,6 +31,7 @@ Shader "Hidden/GraphicsOverhaul/Snow"
         sampler2D _GOSnowTracks;          // the track map
         float4 _GOSnowTrackBox;           // the track map's box: xy low corner, z size, w its texel (m)
         sampler2D _GOSnowTracksF;         // its fine level round the camera
+        float4 _GOSnowTrackLook;          // x a track's floor's smoothness (compacted), y the rim's height (a share of the groove's depth)
         float4 _GOSnowTrackBoxF;          // the fine level's box (z 0: none)
         float4 _GOSnowCam;                // xyz the camera, w 1 reversed Z
         float4 _GOSnowRight, _GOSnowUp, _GOSnowFwd;   // the camera's axes; w of right tan(half fov x), of up tan(half fov y)
@@ -69,22 +71,24 @@ Shader "Hidden/GraphicsOverhaul/Snow"
         float Top(float2 xz) { return GO_Top(xz); }
         float Slack(float ny) { return GO_Slack(ny); }
         bool InMap(float2 xz) { return GO_InMap(xz); }
-        float2 TrackIn(sampler2D map, float4 box, float2 xz)   // (depth, ground height)
+        float3 TrackIn(sampler2D map, float4 box, float2 xz)   // (depth, ground height, rim)
         {
             float2 uv = (xz - box.xy) / box.z;
-            if (any(uv <= 0) || any(uv >= 1)) return float2(0, -1e4);
-            float2 t = tex2Dlod(map, float4(uv, 0, 0)).rg;
-            return float2(t.r, t.g - 1000);
+            if (any(uv <= 0) || any(uv >= 1)) return float3(0, -1e4, 0);
+            float3 t = tex2Dlod(map, float4(uv, 0, 0)).rgb;
+            return float3(t.r, t.g - 1000, t.b);
         }
+        // How far down the snow's surface is pressed: the groove's depth, less the rim of pushed snow (raised) outside it.
+        float Pressed(float3 t) { return t.x - _GOSnowTrackLook.y * t.z * (1 - t.x); }
         // A level's groove at a point: its depth there (where its ground is this surface: not an overpass above a track) and
-        // the slope of its walls (central differences a texel apart).
+        // the slope of the pressed surface, rims and all (central differences a texel apart).
         float3 GrooveIn(sampler2D map, float4 box, float3 w, out float depth)
         {
-            float2 t0 = TrackIn(map, box, w.xz);
+            float3 t0 = TrackIn(map, box, w.xz);
             float tw = box.w;
             float match = 1 - saturate((abs(w.y - t0.y) - 0.4) / 0.3);
-            float2 g = float2(TrackIn(map, box, w.xz + float2(tw, 0)).x - TrackIn(map, box, w.xz - float2(tw, 0)).x,
-                              TrackIn(map, box, w.xz + float2(0, tw)).x - TrackIn(map, box, w.xz - float2(0, tw)).x) / (2 * tw);
+            float2 g = float2(Pressed(TrackIn(map, box, w.xz + float2(tw, 0))) - Pressed(TrackIn(map, box, w.xz - float2(tw, 0))),
+                              Pressed(TrackIn(map, box, w.xz + float2(0, tw))) - Pressed(TrackIn(map, box, w.xz - float2(0, tw)))) / (2 * tw);
             depth = t0.x * match;
             return float3(g.x, 0, g.y) * match;
         }
@@ -236,6 +240,7 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             float hollow = 0.5 * saturate(-bu.h / 0.2) * snow * _GOSnowFx.w;   // a faint blue in the undulation's dips
             rgb *= lerp(float3(1, 1, 1), float3(0.86, 0.92, 1.0), hollow);
             sNew = lerp(g1.a, _GOSnowLook.a, fresh * (1 - textured));   // the game's snow's own (F11: its layer's, 0)
+            sNew = lerp(sNew, _GOSnowTrackLook.x, saturate(depth) * snow);   // a track's floor, compacted: a little shinier
             // The faded bumps' slope as roughness (Toksvig: the lobe widens by their variance), on the snow's share.
             float a2 = pow(1 - sNew, 4) + slopeVar * snow;
             sNew = 1 - sqrt(sqrt(a2));
@@ -373,7 +378,7 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             {
                 uint s = vid / 6u, corner = vid % 6u;
                 float4 A = _GOStampA[s], B = _GOStampB[s];
-                float2 lo = min(A.xz, B.xz) - A.w, hi = max(A.xz, B.xz) + A.w;
+                float2 lo = min(A.xz, B.xz) - 1.6 * A.w, hi = max(A.xz, B.xz) + 1.6 * A.w;   // the rim reaches 1.6 radii
                 uint cid = corner < 3u ? corner : corner == 3u ? 0u : corner == 4u ? 2u : 3u;
                 float2 q = float2(cid == 2u || cid == 3u ? hi.x : lo.x, cid == 1u || cid == 2u ? hi.y : lo.y);
                 v2t o;
@@ -390,24 +395,26 @@ Shader "Hidden/GraphicsOverhaul/Snow"
                 float2 ab = i.b.xz - i.a.xz;
                 float h = saturate(dot(i.w - i.a.xz, ab) / max(1e-6, dot(ab, ab)));
                 float d = length(i.w - (i.a.xz + h * ab));
-                float k = 1 - smoothstep(0.55, 1.0, d / i.a.w);   // a flat bottom, soft walls
-                clip(k - 0.01);
+                float x = d / i.a.w;
+                float k = 1 - smoothstep(0.55, 1.0, x);   // a flat floor, soft walls
+                float rim = smoothstep(0.8, 1.1, x) * (1 - smoothstep(1.15, 1.6, x));   // pushed snow just outside, soft
+                clip(max(k, rim) - 0.01);
                 float y = lerp(i.a.y, i.b.y, h);
-                return float4(i.b.w * k, y + 1000, 0, 0);
+                return float4(i.b.w * k, y + 1000, i.b.w * rim, 0);
             }
             ENDCG
         }
 
-        // 7: refill while it snows: r x the factor
+        // 7: refill while it snows: the depth and the rim x the factor
         Pass
         {
             Blend DstColor Zero
-            ColorMask R
+            ColorMask RB
             CGPROGRAM
             #pragma vertex vert
             #pragma fragment frag
             float _GOSnowRefill;
-            float4 frag(v2f i) : SV_Target { return float4(_GOSnowRefill, 1, 1, 1); }
+            float4 frag(v2f i) : SV_Target { return float4(_GOSnowRefill, 1, _GOSnowRefill, 1); }
             ENDCG
         }
 

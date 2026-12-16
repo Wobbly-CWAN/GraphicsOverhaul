@@ -67,7 +67,13 @@ namespace GraphicsOverhaul
         // higher as you get closer to camera"): its side (m, 0 for none), texel (m), snap (m). The surface blends from it to
         // the coarse level over its last 1.5 m.
         public float TrackFineSize = 16f, TrackFineTexel = 0.03125f, TrackFineSnap = 2f;
-        public float FootRadius = 0.13f, FootDepth = 0.6f, WheelDepth = 1f, WheelMinWidth = 0.18f;
+        // A wheel's stamp radius: TyreShare x its tyre's width (the visual wheel's narrowest side: the game's wheel collider holds
+        // it as its first child), else, with no visual, the old rule from the collider's radius.
+        public float FootRadius = 0.13f, FootDepth = 0.6f, WheelDepth = 1f, WheelMinWidth = 0.18f, TyreShare = 0.7f;
+        // Tracks' look (the owner, 2026-12-16: "in this game tires are smooth, so smooth tracks are fine, just they should look
+        // like tracks"): a soft raised rim of pushed snow beside each groove (its height, a share of the groove's depth) and a
+        // compacted floor, darker (PackedFactor) and a little shinier (its smoothness).
+        public float RimShare = 0.35f, PackedSmooth = 0.45f;
         /// <summary>As the wetness's (the self-test checks it).</summary>
         public float Row0Up = -1f;
         /// <summary>The self-test's: the cover forced (0 to 1), or -1.</summary>
@@ -194,6 +200,8 @@ namespace GraphicsOverhaul
         private readonly List<WheelCollider> _wheels = new List<WheelCollider>();
         private readonly Dictionary<Component, Vector3> _last = new Dictionary<Component, Vector3>();
         private readonly HashSet<Component> _touching = new HashSet<Component>();
+        private readonly Dictionary<WheelCollider, float> _tyre = new Dictionary<WheelCollider, float>();
+        private readonly List<WheelCollider> _tyreGone = new List<WheelCollider>();
         private readonly RaycastHit[] _hits = new RaycastHit[8];
         private float _listed = -100f;
         private readonly Vector4[] _arrA = new Vector4[64], _arrB = new Vector4[64];
@@ -217,7 +225,8 @@ namespace GraphicsOverhaul
             IdG0 = Shader.PropertyToID("_GOGBuf0"), IdG1 = Shader.PropertyToID("_GOGBuf1"), IdG2 = Shader.PropertyToID("_GOGBuf2"),
             IdSwitch = Shader.PropertyToID("_GOSnowSwitch"), IdDebug = Shader.PropertyToID("_GOSnowDebug"), IdSun = Shader.PropertyToID("_GOSnowSun"),
             IdTracksF = Shader.PropertyToID("_GOSnowTracksF"), IdTrackBoxF = Shader.PropertyToID("_GOSnowTrackBoxF"),
-            IdCoarse = Shader.PropertyToID("_GOSnowCoarse"), IdCoarseBox = Shader.PropertyToID("_GOSnowCoarseBox");
+            IdCoarse = Shader.PropertyToID("_GOSnowCoarse"), IdCoarseBox = Shader.PropertyToID("_GOSnowCoarseBox"),
+            IdTrackLook = Shader.PropertyToID("_GOSnowTrackLook");
         private static readonly int[] IdSH =
         {
             Shader.PropertyToID("_GOSHAr"), Shader.PropertyToID("_GOSHAg"), Shader.PropertyToID("_GOSHAb"),
@@ -279,13 +288,16 @@ namespace GraphicsOverhaul
                 _listed = Time.unscaledTime;
                 _feet.Clear(); _feet.AddRange(UnityEngine.Object.FindObjectsOfType<RagdollFoot>());
                 _wheels.Clear(); _wheels.AddRange(UnityEngine.Object.FindObjectsOfType<WheelCollider>());
+                _tyreGone.Clear();
+                foreach (var kv in _tyre) if (!kv.Key) _tyreGone.Add(kv.Key);
+                foreach (var k in _tyreGone) _tyre.Remove(k);
             }
             _touching.Clear();
             foreach (var w in _wheels)
             {
                 if (!w || !w.enabled || !w.gameObject.activeInHierarchy || !Near(w.transform.position)) continue;
                 if (!w.GetGroundHit(out var hit)) continue;
-                Stamp(w, hit.point, Mathf.Max(WheelMinWidth, 0.6f * w.radius), WheelDepth, 2f);
+                Stamp(w, hit.point, WheelRadius(w), WheelDepth, 2f);
             }
             foreach (var f in _feet)
             {
@@ -311,6 +323,28 @@ namespace GraphicsOverhaul
             foreach (var mc in ModCameras.All)
                 if (mc.Camera && (mc.Camera.transform.position - p).sqrMagnitude < StampReach * StampReach) return true;
             return false;
+        }
+
+        // A wheel's stamp radius, its tyre's width measured once: the visual wheel's mesh bounds, scaled, at their narrowest (a
+        // tyre is narrower than it is round); 0 when there's no such mesh or it isn't tyre-like.
+        private float WheelRadius(WheelCollider w)
+        {
+            if (!_tyre.TryGetValue(w, out var width))
+            {
+                width = 0f;
+                if (w.transform.childCount > 0)
+                {
+                    var mf = w.transform.GetChild(0).GetComponentInChildren<MeshFilter>();
+                    if (mf && mf.sharedMesh)
+                    {
+                        var sz = Vector3.Scale(mf.sharedMesh.bounds.size, mf.transform.lossyScale);
+                        width = Mathf.Min(Mathf.Abs(sz.x), Mathf.Min(Mathf.Abs(sz.y), Mathf.Abs(sz.z)));
+                        if (width < 0.05f || width > Mathf.Min(1f, 2f * w.radius)) width = 0f;
+                    }
+                }
+                _tyre[w] = width;
+            }
+            return width > 0f ? TyreShare * width : Mathf.Max(WheelMinWidth, 0.6f * w.radius);
         }
 
         private void Stamp(Component src, Vector3 at, float radius, float depth, float join)
@@ -560,8 +594,8 @@ namespace GraphicsOverhaul
             {
                 if (v.Tracks) { v.Tracks.Release(); UnityEngine.Object.Destroy(v.Tracks); }
                 if (v.TracksOld) { v.TracksOld.Release(); UnityEngine.Object.Destroy(v.TracksOld); }
-                v.Tracks = Rt(res, res, RenderTextureFormat.RGFloat, "GraphicsOverhaul snow tracks");
-                v.TracksOld = Rt(res, res, RenderTextureFormat.RGFloat, "GraphicsOverhaul snow tracks (old)");
+                v.Tracks = Rt(res, res, RenderTextureFormat.ARGBFloat, "GraphicsOverhaul snow tracks");
+                v.TracksOld = Rt(res, res, RenderTextureFormat.ARGBFloat, "GraphicsOverhaul snow tracks (old)");
                 v.Tracks.filterMode = FilterMode.Bilinear;
                 v.TracksOld.filterMode = FilterMode.Bilinear;
                 v.TracksReady = false;
@@ -571,8 +605,8 @@ namespace GraphicsOverhaul
             {
                 if (v.Fine) { v.Fine.Release(); UnityEngine.Object.Destroy(v.Fine); }
                 if (v.FineOld) { v.FineOld.Release(); UnityEngine.Object.Destroy(v.FineOld); }
-                v.Fine = Rt(fineRes, fineRes, RenderTextureFormat.RGFloat, "GraphicsOverhaul snow tracks (fine)");
-                v.FineOld = Rt(fineRes, fineRes, RenderTextureFormat.RGFloat, "GraphicsOverhaul snow tracks (fine, old)");
+                v.Fine = Rt(fineRes, fineRes, RenderTextureFormat.ARGBFloat, "GraphicsOverhaul snow tracks (fine)");
+                v.FineOld = Rt(fineRes, fineRes, RenderTextureFormat.ARGBFloat, "GraphicsOverhaul snow tracks (fine, old)");
                 v.Fine.filterMode = FilterMode.Bilinear;
                 v.FineOld.filterMode = FilterMode.Bilinear;
                 v.FineReady = false;
@@ -613,6 +647,7 @@ namespace GraphicsOverhaul
             cb.SetGlobalVector(IdClip, new Vector4(cam.nearClipPlane, cam.farClipPlane, w, h));
             cb.SetGlobalFloat(IdRow0, Row0Up);
             cb.SetGlobalVector(IdLevel, new Vector4(cover, BumpStrength, GrooveStrength, PackedFactor));
+            cb.SetGlobalVector(IdTrackLook, new Vector4(PackedSmooth, RimShare, 0f, 0f));
             cb.SetGlobalVector(IdAcc, new Vector4(_accOn ? 1f : 0f, 0f, 0f, 0f));
             var look = Look;
             cb.SetGlobalVector(IdLook, new Vector4(look.r, look.g, look.b, LookSmooth));
