@@ -34,10 +34,7 @@ using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
 using ModdingToolkit;
-using Unity.Collections;
-using Unity.Jobs;
 using UnityEngine;
-using UnityEngine.Jobs;
 using UnityEngine.Rendering;
 using UnityEngine.SceneManagement;
 
@@ -67,6 +64,8 @@ namespace GraphicsOverhaul
         public float FrameBudgetMs = 0.8f, MinSliceMs = 0.15f;
         /// <summary>Frames a tile may wait with its bucket full but the budget spent before it, before it gets MinSliceMs anyway.</summary>
         public int StarveFrames = 20;
+        /// <summary>What a bucket must hold before its work starts in a frame with nothing drawn yet (ms).</summary>
+        public float MinBatchMs = 0.4f;
         /// <summary>The average time a frame (ms) the tiles other than a camera's own may take: missing and load-marked tiles from
         /// a bucket filled by RateMs a frame (up to BurstMs), the age refresh from one filled by RefreshRateMs (up to RefreshBurstMs).</summary>
         public float RateMs = 0.3f, BurstMs = 4f, RefreshRateMs = 0.08f, RefreshBurstMs = 1f;
@@ -231,6 +230,7 @@ namespace GraphicsOverhaul
             public RenderTexture Dyn;
             public Vector4 DynBox;
             public bool DynReady;
+            public float DynSum = float.NaN;   // what the layer was last drawn from (its box, its bodies' boxes), to skip a redraw
         }
         private readonly Dictionary<Camera, View> _views = new Dictionary<Camera, View>();
         private readonly List<Vector3> _discTmp = new List<Vector3>();
@@ -248,31 +248,11 @@ namespace GraphicsOverhaul
             public float LastAt;
             public float MovingUntil = -100f;
             public Matrix4x4 World;        // its box in the world when last looked at
+            public bool InNear;            // in the near set (looked at every frame)
+            public int Serial;             // the listing it's in
         }
-        // Every listed body's transform read off the main thread, one job a frame while a camera has a dynamic layer: its box in
-        // the world and its position (Transform.position was 1.3 us a body on the main thread: run fieldcost-a's track).
-        private struct BodyJob : IJobParallelForTransform
-        {
-            [ReadOnly] public NativeArray<Matrix4x4> Box;
-            public NativeArray<Matrix4x4> World;
-            public NativeArray<Vector3> Pos;
-            public void Execute(int i, TransformAccess t)
-            {
-                if (!t.isValid) { Pos[i] = new Vector3(float.NaN, 0f, 0f); return; }
-                World[i] = t.localToWorldMatrix * Box[i];
-                Pos[i] = t.position;
-            }
-        }
-        private TransformAccessArray _taa;
-        private NativeArray<Matrix4x4> _jobBox, _jobWorld;
-        private NativeArray<Vector3> _jobPos;
-        private bool _taaStale = true, _jobBroken, _jobRunning;
-        private TransformAccessArray _taaNext;
-        private List<Body> _jobList, _nextList;
-        private int _nextAt;
-        /// <summary>Transforms added to the bodies' job's next array a frame.</summary>
-        public int JobAddsPerFrame = 128;
-        private JobHandle _jobHandle;
+        private readonly List<Body> _nearSet = new List<Body>();
+        private int _listSerial;
         private List<Body> _bodies = new List<Body>(), _bodiesNext = new List<Body>();
         private readonly Dictionary<Rigidbody, Body> _bodyOf = new Dictionary<Rigidbody, Body>();
         private readonly List<Body> _near = new List<Body>();
@@ -814,13 +794,10 @@ namespace GraphicsOverhaul
                 ListStep(now);
                 Add(Part.List, b0);
                 b0 = Stopwatch.GetTimestamp();
-                TrackStart();
-                Add(Part.Track, b0);
-                b0 = Stopwatch.GetTimestamp();
                 Want(now);
                 Add(Part.Want, b0);
                 Schedule(now, mask & ~_charMask);
-                // The bodies after the tiles (their job ran meanwhile): the tiles' budget kept their time back.
+                // The bodies after the tiles: the tiles' budget kept their time back.
                 long bt = Stopwatch.GetTimestamp();
                 b0 = bt;
                 Track(now);
@@ -854,7 +831,6 @@ namespace GraphicsOverhaul
             {
                 _log.LogWarning($"Occlusion: the field failed ({e.GetType().Name}: {e.Message}); rain and snow reach everywhere");
                 _failed = true;
-                JobDone();
             }
             LastUpdateMs = _watch.Elapsed.TotalMilliseconds;
             Add(Part.Total, t0);
@@ -1150,7 +1126,14 @@ namespace GraphicsOverhaul
             }
         }
 
-        private bool Runnable(Job j) => j.Class == 0 || j.Urgent || (j.Class == 3 ? _tokRefresh : _tokNew) > 0f;
+        // A bucket's work waits until it holds MinBatchMs: a frame's draws pay the buffer's run once (about 0.13 ms however few),
+        // so a few bigger slices cost less than a small one every frame. Once going this frame, until the bucket is spent.
+        private bool Runnable(Job j)
+        {
+            if (j.Class == 0 || j.Urgent) return true;
+            float tok = j.Class == 3 ? _tokRefresh : _tokNew;
+            return tok >= (_frameDraws > 0 ? 0f : Mathf.Min(MinBatchMs, j.Class == 3 ? RefreshBurstMs : BurstMs));
+        }
 
         // The layer's job: dropped when its tile isn't wanted any more, dropped for better work (a redraw for a missing tile, a
         // missing tile not half done for a camera's own), and a new one started when there's none.
@@ -1297,6 +1280,7 @@ namespace GraphicsOverhaul
         private double Slice(Job j, float now, double stopMs)
         {
             long p0 = Stopwatch.GetTimestamp();
+            bool first = _frameDraws == 0;   // this slice brings the buffer's run into the frame
             var k = j.Key;
             int layer = k.Layer;
             float side = layer == 0 ? FineTile : CoarseTile;
@@ -1341,7 +1325,7 @@ namespace GraphicsOverhaul
                 _finishMs = Mathf.Clamp(Ease(_finishMs, (float)((Stopwatch.GetTimestamp() - f0) * 1000.0 / Stopwatch.Frequency)), 0.01f, 0.3f);
             }
             long p1 = Stopwatch.GetTimestamp();
-            double ms = (p1 - p0) * 1000.0 / Stopwatch.Frequency + draws * drawMs;   // its share of the run too
+            double ms = (p1 - p0) * 1000.0 / Stopwatch.Frequency + draws * drawMs + (first ? _runFixedMs : 0);   // its share of the run too
             _ticks[(int)Part.Piece] += p1 - p0;
             _pieceN[layer]++;
             _pieceSum[layer] += ms;
@@ -1546,15 +1530,13 @@ namespace GraphicsOverhaul
                     if (b.HasBox) foreach (var r in b.Renderers) if (r) _bodyR.Add(r);   // the tiles leave it out (MapSkipMovers)
                 }
                 else if (_simNow - b.LastAt > 0.5f) { b.LastPos = b.Tr.position; b.LastAt = _simNow; }   // off a while, or far: where it is now
-                if (b.HasBox) _bodiesNext.Add(b);
+                if (b.HasBox) { b.Serial = _listSerial + 1; _bodiesNext.Add(b); }
             }
-            bool same = _bodiesNext.Count == _bodies.Count;
-            for (int i = 0; same && i < _bodies.Count; i++) same = ReferenceEquals(_bodies[i], _bodiesNext[i]);
             (_bodies, _bodiesNext) = (_bodiesNext, _bodies);
             _bodiesNext.Clear();
             _listing = null;
             _bodiesListed = true;
-            if (!same) _taaStale = true;   // the job's arrays follow the list
+            _listSerial++;
             if (_bodyOf.Count > 2 * _bodies.Count + 500)
             {
                 var dead = new List<Rigidbody>();
@@ -1598,120 +1580,55 @@ namespace GraphicsOverhaul
             b.HasBox = true;
         }
 
-        // Where the bodies are, and which move, while a camera has a dynamic layer: every body's transform read by a job, then
-        // every frame those within NearMargin of a layer looked at, one in FarEvery of the rest. The ones near a layer are listed
-        // for it. Without a dynamic layer nothing is tracked (the tiles leave bodies out by their renderers, wherever they are).
+        // Where the bodies are, and which move, while a camera has a dynamic layer: one in FarEvery of the listed bodies a frame,
+        // and every frame those within NearMargin of a layer (the near set). The ones in a layer's reach are listed for it.
+        // Without a dynamic layer nothing is tracked (the tiles leave bodies out by their renderers, wherever they are). A loop
+        // over every body a frame cost 0.15 ms on 1.2 with 670 bodies and none near (gi2a-field: Mono's per-iteration cost), a
+        // transform job over all of them 0.07 ms of waiting, up to 3.6 ms; a transform read is 0.2 us (fieldprof-a).
         private void Track(float now)
         {
             _simNow += Time.deltaTime;
-            _trackPhase = (_trackPhase + 1) % Mathf.Max(1, FarEvery);
+            int every = Mathf.Max(1, FarEvery);
+            _trackPhase = (_trackPhase + 1) % every;
             _near.Clear();
-            bool job = _jobRunning;
-            if (job)
+            if (_dynBoxes.Count == 0 || _bodies.Count == 0)
             {
-                long j0 = Stopwatch.GetTimestamp();
-                _jobHandle.Complete();
-                _jobRunning = false;
-                Add(Part.Job, j0);
+                foreach (var b in _nearSet) b.InNear = false;
+                _nearSet.Clear();
+                return;
             }
-            if (_dynBoxes.Count == 0 || _bodies.Count == 0) return;
-            var list = job ? _jobList : _bodies;
-            for (int i = 0; i < list.Count; i++)
+            for (int i = _trackPhase; i < _bodies.Count; i += every)
             {
-                var b = list[i];
-                bool near = NearDyn(b.LastPos, NearMargin);
-                if (!near && i % Mathf.Max(1, FarEvery) != _trackPhase) continue;
-                Vector3 pos;
-                if (!b.Rb) continue;   // destroyed (or its rigidbody taken off) since it was listed
-                if (job) { pos = _jobPos[i]; if (float.IsNaN(pos.x)) continue; }
-                else pos = b.Tr.position;
-                // Speed from the transform: on a network client a remote body's velocity reads 0.
-                float dt = Mathf.Max(1e-3f, _simNow - b.LastAt);
-                float speed = (pos - b.LastPos).magnitude / dt;
-                if (speed > MoverSpeed && speed < 200f) b.MovingUntil = now + MovingHold;
-                b.LastPos = pos;
-                b.LastAt = _simNow;
-                if (NearDyn(pos, 0f)) { b.World = job ? _jobWorld[i] : b.Tr.localToWorldMatrix * b.Box; _near.Add(b); }
+                var b = _bodies[i];
+                if (b.InNear || !b.Rb) continue;
+                See(b, now);
+                if (NearDyn(b.LastPos, NearMargin)) { b.InNear = true; _nearSet.Add(b); }
             }
-        }
-
-        // The bodies' job, started early in the update (after the list may change) so the workers read the transforms while the
-        // tiles are drawn; Track waits for it.
-        private void TrackStart()
-        {
-            if (_jobBroken || _dynBoxes.Count == 0 || _bodies.Count == 0) return;
-            try
+            for (int i = _nearSet.Count - 1; i >= 0; i--)
             {
-                BodiesForJob();
-                if (_jobList == null || _jobList.Count == 0 || !_taa.isCreated) return;
-                _jobHandle = new BodyJob { Box = _jobBox, World = _jobWorld, Pos = _jobPos }.ScheduleReadOnly(_taa, 32);
-                _jobRunning = true;
-                JobHandle.ScheduleBatchedJobs();
-            }
-            catch (Exception e)
-            {
-                _log.LogWarning($"Occlusion: the bodies' job failed ({e.GetType().Name}: {e.Message}); they're read one by one");
-                _jobBroken = true;
-                JobDone();
-                try { FreeJob(); FreeNext(); } catch { }
+                var b = _nearSet[i];
+                if (!b.Rb || b.Serial != _listSerial || !NearDyn(b.LastPos, NearMargin))
+                {
+                    b.InNear = false;
+                    _nearSet[i] = _nearSet[_nearSet.Count - 1];
+                    _nearSet.RemoveAt(_nearSet.Count - 1);
+                    continue;
+                }
+                See(b, now);
+                if (NearDyn(b.LastPos, 0f)) { b.World = b.Tr.localToWorldMatrix * b.Box; _near.Add(b); }
             }
         }
 
-        private void JobDone()
+        // A body looked at: where it is, and whether it moves (speed from the transform: on a network client a remote body's
+        // velocity reads 0).
+        private void See(Body b, float now)
         {
-            if (!_jobRunning) return;
-            _jobRunning = false;
-            try { _jobHandle.Complete(); } catch { }
-        }
-
-        // The job's transforms for the bodies as listed now (every MoverListEvery s, when the list changed): a new array filled
-        // JobAddsPerFrame transforms a frame (all at once was a 1.2 ms frame for 670 bodies, fieldcost-c), the old one used
-        // meanwhile, then the arrays swapped. Track goes through the bodies in the job's order (_jobList).
-        private void BodiesForJob()
-        {
-            if (_taaStale && _nextList == null)
-            {
-                _taaStale = false;
-                _nextList = new List<Body>(_bodies.Count);
-                foreach (var b in _bodies) if (b.Rb && b.Tr) _nextList.Add(b);
-                _taaNext = new TransformAccessArray(_nextList.Count);
-                _nextAt = 0;
-            }
-            if (_nextList == null) return;
-            int stop = Math.Min(_nextList.Count, _nextAt + JobAddsPerFrame);
-            for (; _nextAt < stop; _nextAt++)
-            {
-                var tr = _nextList[_nextAt].Tr;
-                if (!tr) { _nextList.RemoveAt(_nextAt--); stop--; continue; }   // gone meanwhile
-                _taaNext.Add(tr);
-            }
-            if (_nextAt < _nextList.Count) return;
-            FreeJob();
-            int n = _nextList.Count;
-            _taa = _taaNext;
-            _taaNext = default;
-            _jobBox = new NativeArray<Matrix4x4>(n, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
-            for (int i = 0; i < n; i++) _jobBox[i] = _nextList[i].Box;
-            _jobWorld = new NativeArray<Matrix4x4>(n, Allocator.Persistent);
-            _jobPos = new NativeArray<Vector3>(n, Allocator.Persistent);
-            _jobList = _nextList;
-            _nextList = null;
-        }
-
-        private void FreeNext()
-        {
-            if (_taaNext.isCreated) _taaNext.Dispose();
-            _nextList = null;
-        }
-
-        private void FreeJob()
-        {
-            JobDone();
-            _jobList = null;
-            if (_taa.isCreated) _taa.Dispose();
-            if (_jobBox.IsCreated) _jobBox.Dispose();
-            if (_jobWorld.IsCreated) _jobWorld.Dispose();
-            if (_jobPos.IsCreated) _jobPos.Dispose();
+            var pos = b.Tr.position;
+            float dt = Mathf.Max(1e-3f, _simNow - b.LastAt);
+            float speed = (pos - b.LastPos).magnitude / dt;
+            if (speed > MoverSpeed && speed < 200f) b.MovingUntil = now + MovingHold;
+            b.LastPos = pos;
+            b.LastAt = _simNow;
         }
 
         // Within a dynamic layer's reach (its half side and 15 m) and margin more, of any camera that has one.
@@ -1731,6 +1648,7 @@ namespace GraphicsOverhaul
                 v.Dyn = new RenderTexture(res, res, 0, RenderTextureFormat.ARGBFloat)
                 { name = "GraphicsOverhaul occlusion bodies", filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.HideAndDontSave };
                 v.Dyn.Create();
+                v.DynSum = float.NaN;
             }
             float half = 0.5f * DynSide;
             float cx = v.DynC.x, cz = v.DynC.y;
@@ -1745,6 +1663,15 @@ namespace GraphicsOverhaul
             }
             DynBodies = np + nm;
             var box = new Vector4(cx - half, cz - half, DynSide, 1f);
+            // Nothing moved since the last draw (the same box, the same bodies where they were): the layer as it is. A buffer's
+            // run costs about 0.13 ms however little it draws (gi2a-field), so a still scene draws nothing.
+            float sum = box.x * 1.7f + box.y * 2.3f + np * 101f + nm * 1009f;
+            for (int i = 0; i < np; i++) sum += Sig(_parked[i]);
+            for (int i = 0; i < nm; i++) sum += 3.1f * Sig(_moving[i]);
+            v.DynBox = box;
+            v.DynReady = true;
+            if (sum == v.DynSum && v.Dyn.IsCreated()) return;
+            v.DynSum = sum;
             _cb.SetRenderTarget(v.Dyn);
             _cb.ClearRenderTarget(false, true, new Color(-1e4f, -1e4f, -1e4f, -1e4f));
             _cb.SetGlobalVector(IdDynDraw, box);   // the shader places each box from it (no camera matrices)
@@ -1752,9 +1679,9 @@ namespace GraphicsOverhaul
             if (np > 0) { _cb.SetBufferData(_parkedBuf, _parked, 0, 0, np); _cb.DrawProcedural(Matrix4x4.identity, _tools, PassParked, MeshTopology.Triangles, 36, np, _parkedMpb); }
             if (nm > 0) { _cb.SetBufferData(_movingBuf, _moving, 0, 0, nm); _cb.DrawProcedural(Matrix4x4.identity, _tools, PassMoving, MeshTopology.Triangles, 36, nm, _movingMpb); }
             _frameDraws += 3;   // run with the frame's buffer, at the end of the update
-            v.DynBox = box;
-            v.DynReady = true;
         }
+
+        private static float Sig(in Matrix4x4 m) => m.m03 + 1.3f * m.m13 + 1.7f * m.m23 + 5f * (m.m00 + 2f * m.m02 + 3f * m.m11 + 4f * m.m20 + 6f * m.m22);
 
         private static void Free(View v)
         {
@@ -1763,7 +1690,7 @@ namespace GraphicsOverhaul
 
         // ---------------------------------------------------------------- the cost report (the self-test's)
 
-        private enum Part { Total, Weather, Census, List, Track, Job, Dynamic, Want, Piece, Record, Run, Finish, Index, Count }
+        private enum Part { Total, Weather, Census, List, Track, Dynamic, Want, Piece, Record, Run, Finish, Index, Count }
         private readonly long[] _ticks = new long[(int)Part.Count];
         private readonly double[] _partWorst = new double[(int)Part.Count];
         private readonly int[] _pieceN = new int[2], _tileN = new int[2];
@@ -1802,10 +1729,10 @@ namespace GraphicsOverhaul
                                (_tileN[l] == 0 ? "" : $"; {_tileN[l]} tiles, {(double)_tileDraws[l] / _tileN[l]:0} draws and {(double)_tileSlices[l] / _tileN[l]:0.0} slices a tile");
             return $"{_costFrames} frames, worst {_costWorst:0.00} ms, most slices in a frame {_costPiecesMax}, most tiles {_costTilesMax}; " +
                    $"mean/worst ms: total {P(Part.Total)}, weather {P(Part.Weather)}, renderers listed {P(Part.Census)}, bodies list {P(Part.List)}, " +
-                   $"track {P(Part.Track)} (the job's wait {P(Part.Job)}), dynamic {P(Part.Dynamic)} ({_dynViews} layers), want {P(Part.Want)}, slices {P(Part.Piece)} (record {P(Part.Record)}, run " +
+                   $"track {P(Part.Track)}, dynamic {P(Part.Dynamic)} ({_dynViews} layers), want {P(Part.Want)}, slices {P(Part.Piece)} (record {P(Part.Record)}, run " +
                    $"{P(Part.Run)}, finish {P(Part.Finish)}), index {P(Part.Index)}; the frame's run {_runFixedMs * 1000f:0} us and {_runUs:0.00} us a draw; fine: {L(0)}; coarse: {L(1)}; " +
                    $"renderers {_rends.Entries} listed in {_rends.Cells} cells (first find {_rends.FindMs:0.0} ms, {_rends.Found} found{(_rends.Ready ? "" : ", still listing")}), " +
-                   $"{_matKind.Count} materials ({_cut.Count - 1} cut out); bodies {_bodies.Count}, {_near.Count} near a dynamic layer";
+                   $"{_matKind.Count} materials ({_cut.Count - 1} cut out); bodies {_bodies.Count}, {_nearSet.Count} looked at every frame, {_near.Count} in a dynamic layer's reach";
         }
 
         public void Dispose()
@@ -1825,8 +1752,6 @@ namespace GraphicsOverhaul
             if (_index) UnityEngine.Object.Destroy(_index);
             if (_tools) UnityEngine.Object.Destroy(_tools);
             _parkedBuf?.Release(); _movingBuf?.Release();
-            FreeJob();
-            FreeNext();
             foreach (var st in _stage) if (st) { st.Release(); UnityEngine.Object.Destroy(st); }
             foreach (var c in _cut) if (c) UnityEngine.Object.Destroy(c);
             _cb.Release();
