@@ -99,6 +99,10 @@ Shader "Hidden/GraphicsOverhaul/Precip"
     // Snow's flakes: x the size spread (0 all alike), y the share that are clumps, z how much bigger a clump is, w the outline's
     // irregularity (0 round).
     float4 _GOPrecipFlake;
+    // Snow near the camera and on the ground (the owner, 2026-12-16: "snow feels like it blows a lot in your face... more
+    // connected to the environment"): x the share of flakes kept at the camera, y the view depth by which all are (m), z how
+    // long a flake that has landed rests where it landed (s, fading), w 1: the sun's light on a flake through the field (shade).
+    float4 _GOPrecipNear;
     UNITY_DECLARE_DEPTH_TEXTURE(_CameraDepthTexture);
 
     float3 Hash3(uint n)
@@ -153,13 +157,28 @@ Shader "Hidden/GraphicsOverhaul/Precip"
              * smoothstep(0, max(1e-3, _GOPrecipEdge.z), y01);
     }
 
-    /// The light on a drop or splash at p: the ambient, the sun or moon, the nearest lamps; snow scatters all round, rain
-    /// forward (it glitters between the eye and a lamp, and toward the sun).
+    /// How much of the sun reaches a flake at p: the field's top along the way to the sun, 1, 3 and 8 m out (a building's
+    /// shadow side, under the trees), soft over half a metre; 1 with the shade off or the sun down.
+    float SunShade(float3 p)
+    {
+        if (_GOPrecipNear.w < 0.5 || _GOPrecipSunDir.y < 0.03) return 1;
+        float lit = 1;
+        const float T[3] = { 1.0, 3.0, 8.0 };
+        [unroll] for (int i = 0; i < 3; i++)
+        {
+            float3 q = p + _GOPrecipSunDir.xyz * T[i];
+            lit *= saturate((q.y - GO_TopPoint(q.xz)) / 0.5 + 0.5);
+        }
+        return lit;
+    }
+
+    /// The light on a drop or splash at p: the ambient, the sun or moon (on snow, its shade), the nearest lamps; snow scatters
+    /// all round, rain forward (it glitters between the eye and a lamp, and toward the sun).
     float3 Lit(float3 p, bool snow)
     {
         float3 v = normalize(p - _WorldSpaceCameraPos);
         float3 col;
-        if (snow) col = 0.9 * (0.5 * (_GOPrecipAmbUp.rgb + _GOPrecipAmbSide.rgb) + 0.5 * _GOPrecipSun.rgb);
+        if (snow) col = 0.9 * (0.5 * (_GOPrecipAmbUp.rgb + _GOPrecipAmbSide.rgb) + 0.5 * _GOPrecipSun.rgb * SunShade(p));
         else
         {
             float glint = pow(saturate(dot(v, _GOPrecipSunDir.xyz)), 12.0);
@@ -294,9 +313,25 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 // one density with no step (F2).
                 float edge = BoxFade(p, _GOPrecipBox) * (1 - BoxFade(p, _GOPrecipInner));
                 if (edge <= 0.001) return Nothing();
-                // Under a roof, a bridge or a tree: nothing.
+                // Under a roof, a bridge or a tree: nothing. A snowflake lands and stops: past the surface it rests where it
+                // crossed it (the field's top there: the ground, a roof, a tree) for _GOPrecipNear.z seconds, fading, so flakes
+                // end on what they fall on rather than in the air.
                 float surface = _GOPrecipTest.w > 1.5 ? GO_TopPoint(p.xz) : _GOPrecipTest.w > 0.5 ? -1e4 : SurfaceAt(p.xz);
-                if (p.y < surface) return Nothing();
+                float rest = 1;
+                bool landed = false;
+                if (p.y < surface)
+                {
+                    if (!snow || _GOPrecipNear.z <= 0) return Nothing();
+                    float since = (surface - p.y) / max(0.2, -vel.y);
+                    if (since >= _GOPrecipNear.z) return Nothing();
+                    float3 xl = Place(q, vel, since, S, fl, snow) + wrap;
+                    float sl = SurfaceAt(xl.xz);
+                    if (abs(sl - surface) > 0.5) return Nothing();   // it crossed an edge on the way: nowhere to rest
+                    p = float3(xl.x, sl + 0.03, xl.z);
+                    surface = sl;
+                    rest = 1 - since / _GOPrecipNear.z;
+                    landed = true;
+                }
                 // Only where this kind falls: across a rain zone's edge the drops and flakes cross over the sleet band, each
                 // by its own place (and nothing falls in a no-weather volume, an interior's or the mountain base's).
                 if (_GOPrecipMode.y < 0.5)
@@ -310,12 +345,12 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 // by the camera as it was then (its motion and its turning: a near drop sweeps across the screen faster than a
                 // far one, and a turning camera streaks and curves them all). A ribbon runs through the three on the screen
                 // (two segments: the points themselves; three: the curve through them), a plain streak from now to a shutter ago.
-                float3 xT = Place(q, vel, T, S, fl, snow) + wrap;
+                float3 xT = landed ? p : Place(q, vel, T, S, fl, snow) + wrap;
                 xT.y = max(xT.y, surface);
                 float4 c0 = ClipThen(float3(p.x, max(p.y, surface), p.z), 0u), cT = ClipThen(xT, 2u), cM = c0;
                 if (ribbon)
                 {
-                    float3 xM = Place(q, vel, 0.5 * T, S, fl, snow) + wrap;
+                    float3 xM = landed ? p : Place(q, vel, 0.5 * T, S, fl, snow) + wrap;
                     xM.y = max(xM.y, surface);
                     cM = ClipThen(xM, 1u);
                 }
@@ -401,7 +436,15 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 o.screen = ComputeScreenPos(o.pos);
                 o.depth = c.w;
                 float nearFade = saturate((c.w - _GOPrecipSize.z) / max(1e-3, _GOPrecipSize.z));
-                o.shade = float4(Fogged(Lit(p, snow), c.w), alpha * nearFade * edge);
+                // Fewer flakes near the camera (the owner: "blows a lot in your face"): of those nearer than _GOPrecipNear.y
+                // only a share stays, from _GOPrecipNear.x at the camera to all there; each fades in over a short span of
+                // its own threshold (no pop), its blur kept.
+                if (snow && _GOPrecipNear.y > 0)
+                {
+                    float keep = lerp(_GOPrecipNear.x, 1, smoothstep(0, _GOPrecipNear.y, c0.w));
+                    nearFade *= saturate((keep - frac(h.z * 53.7 + h2.y * 7.31)) / 0.08);
+                }
+                o.shade = float4(Fogged(Lit(p, snow), c.w), alpha * nearFade * edge * rest);
                 return o;
             }
 

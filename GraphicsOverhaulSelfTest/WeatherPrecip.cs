@@ -103,6 +103,12 @@ namespace GraphicsOverhaulSelfTest
             float S = ((float[])PGet("LayerBox"))[1];
             var mid = pos + ahead * (S * (float)PGet("BoxAhead"));
             var box = new Vector4(mid.x - S / 2f, pos.y - S * (float)PGet("BoxBelow"), mid.z - S / 2f, S);
+            var boxes = _precip.GetType().GetMethod("BoxesOf")?.Invoke(_precip, new object[] { cam });
+            if (boxes != null)
+            {
+                var b4 = (Vector4)boxes.GetType().GetField("Item2").GetValue(boxes);   // as Precip placed it (from high up it reaches the ground)
+                if (b4.w > 0f) box = new Vector4(b4.x, b4.y, b4.z, b4.w);
+            }
             var edge = new Vector3((float)PGet("EdgeSoft"), (float)PGet("TopSoft"), (float)PGet("BottomSoft"));
             // By the furthest set a pixel is in (its scene's band and the core): sums and counts of each band's light.
             var open = new double[nb, nb];

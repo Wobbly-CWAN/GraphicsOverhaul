@@ -110,7 +110,7 @@ namespace GraphicsOverhaul
         public int[] RainLayerDrops = { 32000, 90000 }, SnowLayerDrops = { 16000, 70000 };
         /// <summary>How much of each box lies below the camera (the rest above): drops under the ground are culled, so a box
         /// centred on the camera wasted half of them.</summary>
-        public float BoxBelow = 0.3f;
+        public float BoxBelow = 0.3f, BoxBelowMax = 0.75f, BoxGround = 2f;
         // Each box sits ahead of the camera by this share of its size, along the view flattened to the ground (the owner: "it
         // should go further in front of the camera. Right now, i'm in a car, and there are no rain effects in front of the
         // car"). Its sides, top and bottom fade over EdgeSoft, TopSoft and BottomSoft, and the box inside it takes over.
@@ -166,6 +166,12 @@ namespace GraphicsOverhaul
         // Snowflakes (the owner: "a bit of randomness instead of perfect rectangles or squares"): the size spread (a factor of
         // 2^spread either way), the share of clumps and how much bigger, the outline's irregularity.
         public float FlakeSpread = 0.8f, FlakeClumps = 0.06f, FlakeClumpSize = 2.5f, FlakeIrregular = 1f;
+        // Snow near the camera and on the ground (the owner, 2026-12-16: "snow feels like it blows a lot in your face, but like
+        // 3m in front it's not snowing anymore... more connected to the environment"): the share of flakes kept at the camera,
+        // rising to all by SnowNearFull m; a landed flake rests where it landed for SnowRest s, fading; the sun's light on a
+        // flake goes through the field (in a building's shadow a flake is lit by the sky alone).
+        public float SnowNearKeep = 0.3f, SnowNearFull = 3f, SnowRest = 0.6f;
+        public bool SnowShade = true;
         // Rain's impacts: slots in a box round the camera (at Medium; x the level), each showing for SplashLife, as many as the
         // true impact rate's budgeted share. An impact is a crown of sheets (CrownRadius, CrownHeight m, CrownLife s: real ones
         // are 1 to 3 cm and 10 to 20 ms, drawn a little bigger and slower to read), droplets thrown out at DropSpeedMin to
@@ -256,6 +262,7 @@ namespace GraphicsOverhaul
             public float Burst;
             public int Splashes;
             public Vector3 LastPos, CamVel;
+            public Vector4 BoxNear, BoxMid;
             public bool HasPos;
             // The camera's poses (newest at HHead), for the streaks.
             public const int Hist = 16;
@@ -371,6 +378,7 @@ namespace GraphicsOverhaul
             IdEdge = Shader.PropertyToID("_GOPrecipEdge"), IdDisp = Shader.PropertyToID("_GOPrecipDisp"), IdGroup = Shader.PropertyToID("_GOPrecipGroup"),
             IdVel = Shader.PropertyToID("_GOPrecipVel"), IdSize = Shader.PropertyToID("_GOPrecipSize"), IdLook = Shader.PropertyToID("_GOPrecipLook"),
             IdMode = Shader.PropertyToID("_GOPrecipMode"), IdDof = Shader.PropertyToID("_GOPrecipDof"), IdFlake = Shader.PropertyToID("_GOPrecipFlake"),
+            IdNear = Shader.PropertyToID("_GOPrecipNear"),
             IdAmbUp = Shader.PropertyToID("_GOPrecipAmbUp"), IdAmbSide = Shader.PropertyToID("_GOPrecipAmbSide"), IdSun = Shader.PropertyToID("_GOPrecipSun"),
             IdSunDir = Shader.PropertyToID("_GOPrecipSunDir"), IdFog = Shader.PropertyToID("_GOPrecipFog"), IdFogColor = Shader.PropertyToID("_GOPrecipFogColor"),
             IdScreen = Shader.PropertyToID("_GOPrecipScreen"), IdLightPos = Shader.PropertyToID("_GOPrecipLightPos"), IdLightCol = Shader.PropertyToID("_GOPrecipLightCol"),
@@ -530,8 +538,12 @@ namespace GraphicsOverhaul
             var dof = new Vector4(DofFocus, DofAperture * rows, DofKeep, DofMax * rows);
             var ahead = cam.transform.forward; ahead.y = 0f;
             ahead = ahead.magnitude > 0.2f ? ahead.normalized : Vector3.zero;   // looking straight down: centred
-            var boxNear = BoxAt(pos, ahead, LayerBox[0]);
-            var boxMid = BoxAt(pos, ahead, LayerBox[1]);
+            // The ground under the camera (one ray a frame): from high up a box reaches down to it, so flakes end on the
+            // ground rather than at the box's bottom in mid-air.
+            float gap = Physics.Raycast(pos, Vector3.down, out var gHit, 300f, ~0, QueryTriggerInteraction.Ignore) ? pos.y - gHit.point.y : 0f;
+            var boxNear = BoxAt(pos, ahead, LayerBox[0], gap);
+            var boxMid = BoxAt(pos, ahead, LayerBox[1], gap);
+            v.BoxNear = boxNear; v.BoxMid = boxMid;
             var edge = new Vector4(EdgeSoft, TopSoft, BottomSoft, 0f);
             float rainFall = 6f;
             Vector2 rainWind = Vector2.zero;
@@ -648,6 +660,7 @@ namespace GraphicsOverhaul
                     p.SetVector(IdMode, new Vector4(segs, forced ? 1f : 0f, TestBand.x, TestBand.y));
                     p.SetVector(IdDof, dof);
                     p.SetVector(IdFlake, new Vector4(FlakeSpread, FlakeClumps, FlakeClumpSize, FlakeIrregular));
+                    p.SetVector(IdNear, snow ? new Vector4(SnowNearKeep, SnowNearFull, TestStill ? 0f : SnowRest, SnowShade ? 1f : 0f) : Vector4.zero);
                     SetLight(p, ambUp, ambSide, sunCol, sunDir, fog, fogColor, screen, lamps);
                     p.SetVector(IdTurb, turb);
                     v.Count[k * 2 + l] = n * segs;
@@ -794,12 +807,18 @@ namespace GraphicsOverhaul
             return Mathf.Sqrt(dx * dx + dy * dy + dz * dz);
         }
 
-        /// <summary>A layer's box: S across, ahead of the camera by BoxAhead of it, BoxBelow of it under the camera.</summary>
-        private Vector4 BoxAt(Vector3 pos, Vector3 ahead, float S)
+        /// <summary>A layer's box: S across, ahead of the camera by BoxAhead of it, BoxBelow of it under the camera, more (to
+        /// BoxBelowMax) when the ground is further down than that (gap: the camera over the ground, m), reaching BoxGround m
+        /// under it.</summary>
+        private Vector4 BoxAt(Vector3 pos, Vector3 ahead, float S, float gap)
         {
             var mid = pos + ahead * (S * BoxAhead);
-            return new Vector4(mid.x - S / 2f, pos.y - S * BoxBelow, mid.z - S / 2f, S);
+            float below = Mathf.Clamp((gap + BoxGround) / S, BoxBelow, Mathf.Max(BoxBelow, BoxBelowMax));
+            return new Vector4(mid.x - S / 2f, pos.y - S * below, mid.z - S / 2f, S);
         }
+
+        /// <summary>A camera's boxes on its last frame (the self-test's: corner, size), near and middle.</summary>
+        public (Vector4 Near, Vector4 Mid) BoxesOf(Camera c) => c && _views.TryGetValue(c, out var v) ? (v.BoxNear, v.BoxMid) : (Vector4.zero, Vector4.zero);
 
         private void SetLight(MaterialPropertyBlock p, Color ambUp, Color ambSide, Color sunCol, Vector4 sunDir, Vector4 fog, Color fogColor, Vector4 screen, int lamps)
         {
