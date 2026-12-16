@@ -79,6 +79,15 @@ namespace GraphicsOverhaul
         // thread's sync landing there, not the field's work).
         public bool ProbeSync = false;
         private CommandBuffer _syncCb;
+        // The self-test's: a frame whose run passes SpikeMs logs what it drew (each renderer's mesh, its vertex layout and whether
+        // the field had met that mesh or layout before), to find what the run's worst frames have in common (fieldcost-cap: up to
+        // 2.95 ms with 2 slices, so not their number).
+        public bool SpikeLog = false;
+        public float SpikeMs = 1f;
+        private readonly List<(Renderer R, Mesh M, int D, bool NewMesh, bool NewLayout)> _frameDrawn = new List<(Renderer, Mesh, int, bool, bool)>();
+        private readonly HashSet<int> _metMeshes = new HashSet<int>();
+        private readonly HashSet<string> _metLayouts = new HashSet<string>();
+        private int _spikesLogged;
         /// <summary>The average time a frame (ms) the tiles other than a camera's own may take: missing and load-marked tiles from
         /// a bucket filled by RateMs a frame (up to BurstMs), the age refresh from one filled by RefreshRateMs (up to RefreshBurstMs).</summary>
         public float RateMs = 0.3f, BurstMs = 4f, RefreshRateMs = 0.08f, RefreshBurstMs = 1f;
@@ -760,6 +769,7 @@ namespace GraphicsOverhaul
             _watch.Restart();
             long t0 = Stopwatch.GetTimestamp();
             LastPieces = LastTiles = 0;
+            _frameDrawn.Clear();
             List<Camera> gone = null;
             foreach (var kv in _views) if (!kv.Key) (gone ??= new List<Camera>()).Add(kv.Key);
             if (gone != null) foreach (var c in gone) { Free(_views[c]); _views.Remove(c); }
@@ -844,6 +854,7 @@ namespace GraphicsOverhaul
                     Add(Part.Run, b0);
                     // What a run costs: a fixed part and a part per draw, each eased from the runs with few draws and many.
                     float run = (float)((Stopwatch.GetTimestamp() - b0) * 1000.0 / Stopwatch.Frequency);
+                    if (SpikeLog && run > SpikeMs && _spikesLogged < 40) LogSpike(run);
                     if (_frameDraws >= 24) _runUs = Mathf.Clamp(Ease(_runUs, 1000f * (run - _runFixedMs) / _frameDraws), 0.2f, 20f);
                     else _runFixedMs = Mathf.Clamp(Ease(_runFixedMs, run - 0.001f * _runUs * _frameDraws), 0.005f, 0.3f);
                 }
@@ -1367,6 +1378,35 @@ namespace GraphicsOverhaul
 
         // One renderer over a job's tile into the buffer, each of its sub-meshes the field draws: left out when it's gone, off,
         // out of the cameras' layers or a body's; listed again where it is when it moved. Returns the draws.
+        private static string LayoutOf(Mesh m)
+        {
+            var sb = new System.Text.StringBuilder();
+            foreach (var a in m.GetVertexAttributes()) sb.Append(a.attribute).Append(':').Append(a.format).Append('x').Append(a.dimension).Append('@').Append(a.stream).Append(' ');
+            sb.Append(m.indexFormat);
+            return sb.ToString();
+        }
+
+        private void LogSpike(float run)
+        {
+            _spikesLogged++;
+            int newMeshes = 0, newLayouts = 0, skinned = 0, cut = 0, unreadable = 0;
+            long verts = 0;
+            foreach (var x in _frameDrawn)
+            {
+                if (x.NewMesh) newMeshes++;
+                if (x.NewLayout) newLayouts++;
+                if (x.R is SkinnedMeshRenderer) skinned++;
+                if (x.D != 0) cut++;
+                if (x.M) { verts += x.M.vertexCount; if (!x.M.isReadable) unreadable++; }
+            }
+            var sb = new System.Text.StringBuilder();
+            sb.Append($"field spike: run {run:0.00} ms, {_frameDrawn.Count} renderer draws ({_frameDraws} in the buffer), {LastPieces} slices, {LastTiles} tiles; ");
+            sb.Append($"meshes new to the field {newMeshes}, vertex layouts new {newLayouts}, skinned {skinned}, cut out {cut}, not readable {unreadable}, vertices {verts}; ");
+            foreach (var x in System.Linq.Enumerable.Take(System.Linq.Enumerable.Where(_frameDrawn, x => x.NewLayout || x.NewMesh), 12))
+                sb.Append($"[{(x.R ? x.R.name : "-")} {(x.R ? x.R.GetType().Name : "")} mesh '{(x.M ? x.M.name : "-")}' {(x.M ? x.M.vertexCount : 0)} v{(x.NewLayout ? " NEW LAYOUT " + (x.M ? LayoutOf(x.M) : "") : "")}{(x.D != 0 ? " cut " + x.D : "")}] ");
+            _log.LogInfo(sb.ToString());
+        }
+
         private int DrawEntry(Job j, FieldIndex.Entry e)
         {
             var r = e.R;
@@ -1393,6 +1433,13 @@ namespace GraphicsOverhaul
                 if (d < 0) continue;
                 _cb.DrawRenderer(r, d == 0 ? _tools : _cut[d], e.Sub[s], d == 0 ? PassMesh : PassMeshCut);
                 n++;
+                if (SpikeLog)
+                {
+                    var m = e.Mesh;
+                    bool newMesh = m && _metMeshes.Add(m.GetInstanceID());
+                    string lay = m ? LayoutOf(m) : "-";
+                    _frameDrawn.Add((r, m, d, newMesh, _metLayouts.Add(lay)));
+                }
             }
             return n;
         }

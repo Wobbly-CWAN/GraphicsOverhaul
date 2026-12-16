@@ -136,6 +136,7 @@ namespace GraphicsOverhaulSelfTest
             {
                 OccSet("ForceKeep", false);
                 OccSet("ProbeSync", false);
+                OccSet("SpikeLog", false);
                 if (fineF != null) fineF.SetValue(skyVis, fineWas);
                 guardF.SetValue(lampSh, guardWas);
                 snowOn.SetSerializedValue(snowWas); wetOn.SetSerializedValue(wetWas);
@@ -148,6 +149,7 @@ namespace GraphicsOverhaulSelfTest
             LightSet("Linear", true); LightSet("Physical", true);
             guardF.SetValue(lampSh, true);
             OccSet("ProbeSync", true);   // an empty run before the frame's, timed apart: are the run's spikes the render thread's sync?
+            OccSet("SpikeLog", true);    // a frame whose run passes 1 ms logs what it drew ("field spike:" lines)
             Camera Cam() => ModCameras.All.FirstOrDefault(c => c.LocalPlayerId == 0)?.Camera;
             Info($"field-cost: game {Application.version}, {Screen.width}x{Screen.height}, {QualitySettings.names[QualitySettings.GetQualityLevel()]}");
             yield return SetTimeAndWait(90f);   // noon
