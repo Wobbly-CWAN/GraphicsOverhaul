@@ -288,6 +288,7 @@ namespace GraphicsOverhaulSelfTest
             Info("lamp-leak: the leak by view: " + string.Join("; ", views.Select(v => $"{v.Name} ({v.Kind}) {v.LeakBefore} px at {Ship} as the mod was, {v.Leak} now, {v.LeakU} at Ultra (with no edge allowance {v.StrictBefore}, {v.Strict}, {v.StrictU}){v.Note}")));
             Info("lamp-leak cause, summed over the views (leaked pixels against the reference with that one thing as the mod has it): " +
                  string.Join("; ", causeRows.Select(kv => $"{kv.Key} {kv.Value.Sum()} ({string.Join("/", kv.Value)})")));
+            LkShellLog();
             var byLight = lightRows.Where(x => x.R.L && x.R.D.Leak > 0).OrderByDescending(x => x.R.D.Leak).ToList();
             Info("lamp-leak cause, the leaking lights (most first): " + string.Join("; ", byLight.Take(16).Select(x => $"{x.V.Name}: '{WxPath(x.R.L.transform)}' {x.R.D.Leak} px ({x.R.State})")));
 
@@ -1076,6 +1077,47 @@ namespace GraphicsOverhaulSelfTest
 
         private bool _lkRaysJelly;
 
+        // The shell rule's evidence (LampCubes.cs Shell, ShellReach): every mesh whose bounds hold a light with a static cube, over
+        // the views, with its bounds' farthest side from the light and whether the cube drew it.
+        private readonly Dictionary<(int R, int L), (string Name, string Light, float Most, float Least, Vector3 Size, string Why)> _lkShells =
+            new Dictionary<(int, int), (string, string, float, float, Vector3, string)>();
+
+        private void LkShellSurvey(List<Light> lights)
+        {
+            var why = _lkLamp.GetType().GetMethod("CubeWhy");
+            var cubeLights = lights.Where(x => x && LkIsCube(x)).ToList();
+            if (cubeLights.Count == 0) return;
+            foreach (var r in UnityEngine.Object.FindObjectsByType<MeshRenderer>(FindObjectsInactive.Exclude, FindObjectsSortMode.None))
+            {
+                if (!r || !r.enabled) continue;
+                var b = r.bounds;
+                foreach (var l in cubeLights)
+                {
+                    var p = l.transform.position;
+                    Vector3 lo = p - b.min, hi = b.max - p;
+                    float least = Mathf.Min(Mathf.Min(lo.x, lo.y), Mathf.Min(lo.z, Mathf.Min(hi.x, Mathf.Min(hi.y, hi.z))));
+                    if (least < -0.05f) continue;
+                    float most = Mathf.Max(Mathf.Max(lo.x, lo.y), Mathf.Max(lo.z, Mathf.Max(hi.x, Mathf.Max(hi.y, hi.z))));
+                    _lkShells[(r.GetInstanceID(), l.GetInstanceID())] = (r.name, WxPath(l.transform), most, least, b.size, (string)why.Invoke(_lkLamp, new object[] { l, r }));
+                }
+            }
+        }
+
+        private void LkShellLog()
+        {
+            var all = _lkShells.Values.OrderBy(x => x.Most).ToList();
+            string Row((string Name, string Light, float Most, float Least, Vector3 Size, string Why) x) =>
+                $"'{x.Name}' round '{x.Light}': {x.Size.x:0.0}x{x.Size.y:0.0}x{x.Size.z:0.0} m, sides {x.Least:0.00} to {x.Most:0.00} m, {x.Why}";
+            var shells = all.Where(x => x.Why.Contains("shell")).ToList();
+            var drawn = all.Where(x => !x.Why.Contains("shell")).ToList();
+            Info($"lamp-leak shells: {all.Count} meshes hold a light with a static cube; left out as shells (every side within the reach) {shells.Count}: " +
+                 string.Join("; ", shells.Take(30).Select(Row)));
+            Info($"lamp-leak shells: the others, nearest sides first ({drawn.Count}): " + string.Join("; ", drawn.Take(40).Select(Row)));
+            var buckets = new[] { 1f, 1.5f, 2f, 2.5f, 3f, 4f, 6f, 1e9f };
+            Info("lamp-leak shells: the meshes holding a light by their farthest side: " + string.Join(", ", buckets.Select((b, i) =>
+                $"{(i == 0 ? 0f : buckets[i - 1]):0.#} to {(b > 1e8f ? "more" : b.ToString("0.#"))} m: {all.Count(x => x.Most > (i == 0 ? -1f : buckets[i - 1]) && x.Most <= b)}")));
+        }
+
         /// <summary>Each light with a static cube: its own light in the mod's frame against the reference's, the pixels it lights
         /// noticeably less (a wedge: something in its cube that the reference's casters don't have) and more (a leak). For a
         /// sample of each, the physics ray from the pixel to the light, and the cube's own distance that way (read back): the
@@ -1400,6 +1442,7 @@ namespace GraphicsOverhaulSelfTest
             var lights = LkViewLights(cam, v.Eye);
             if (v.Light && v.Light.isActiveAndEnabled && !lights.Contains(v.Light)) { lights.Add(v.Light); LwAdd(v.Light); }
             yield return LkCubesWait(cam, lights, v.Name);
+            LkShellSurvey(lights);
             string tag = $"lk{index:00}-{v.Name}";
             if (first)
             {
