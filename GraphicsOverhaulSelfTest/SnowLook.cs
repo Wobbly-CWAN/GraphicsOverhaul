@@ -75,6 +75,32 @@ namespace GraphicsOverhaulSelfTest
             // (1) The village street.
             yield return View("street", street.Eye, street.Look);
 
+            // The fresh snow's GPU time at the street (the D3D11 timer; per pass, summed over its command buffers): as it is,
+            // with the fillet map redrawn every frame (its cost, not every 2 s), without fillets, without the fine track level.
+            yield return Pin(street.Eye, street.Look);
+            yield return Wait(1f);
+            double SnowMs(GpuResult r) => r.Pass.Where(kv => kv.Key.Contains("GraphicsOverhaul fresh snow")).Sum(kv => kv.Value);
+            string Passes(GpuResult r) => string.Join(", ", r.Pass.Where(kv => kv.Key.Contains("snow")).Select(kv => $"{kv.Key} {kv.Value:0.000}"));
+            var every = S.GetField("FilletEvery"); var fh = S.GetField("FilletHeight"); var tf = S.GetField("TrackFineSize");
+            float everyWas = (float)every.GetValue(snow), fhWas = (float)fh.GetValue(snow), tfWas = (float)tf.GetValue(snow);
+            _restore.Add(() => { every.SetValue(snow, everyWas); fh.SetValue(snow, fhWas); tf.SetValue(snow, tfWas); });
+            GpuResult g0 = null, g1 = null, g2 = null, g3 = null;
+            yield return GpuProfile("snow-look street, fresh snow", r => g0 = r);
+            every.SetValue(snow, 0f);
+            yield return GpuProfile("snow-look street, the fillet map every frame", r => g1 = r);
+            every.SetValue(snow, everyWas); fh.SetValue(snow, 0f);
+            yield return GpuProfile("snow-look street, no fillets", r => g2 = r);
+            fh.SetValue(snow, fhWas); tf.SetValue(snow, 0f);
+            yield return GpuProfile("snow-look street, no fine tracks", r => g3 = r);
+            tf.SetValue(snow, tfWas);
+            if (_gpuReady && g0 != null)
+            {
+                Info($"snow-look GPU at {Screen.width}x{Screen.height}, the fresh snow: {SnowMs(g0):0.000} ms; the fillet map every frame "
+                     + $"{SnowMs(g1):0.000}; no fillets {SnowMs(g2):0.000}; no fine tracks {SnowMs(g3):0.000}");
+                Info($"snow-look GPU passes: {Passes(g0)}");
+            }
+            else Info("snow-look GPU: the D3D11 timer isn't running");
+
             // (2) A roof edge: the nearest flat roof round the street (2.5 m or more over the stand), seen from 3.5 m outside its
             // edge and a little above it.
             if (SnowLookRoof(street.Stand, 45f, out var edge, out var outward))
