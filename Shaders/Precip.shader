@@ -216,6 +216,43 @@ Shader "Hidden/GraphicsOverhaul/Precip"
         return col;
     }
 
+    /// How much a drop at p sits behind a spot lamp's beam, 0 to 1. The game draws a street lamp's beam as a glowing cone that
+    /// writes no depth, and the drops are drawn after it, so an unlit flake behind the beam was a dark speck on the glow
+    /// (snowfall-a2, the lamp at night: black dust in the light). The view ray's point nearest the beam's axis, up to 1 m
+    /// short of the drop, inside the cone and its range: hidden, unless the drop is in the beam itself (lit, brighter than
+    /// the glow).
+    float BehindBeam(float3 p)
+    {
+        float3 c = _WorldSpaceCameraPos;
+        float3 d = p - c;
+        float len = length(d);
+        if (len < 2) return 0;
+        d /= len;
+        float smax = len - 1, hidden = 0;
+        int nl = (int)_GOPrecipLights.x;
+        for (int li = 0; li < nl; li++)
+        {
+            if (_GOPrecipLightCol[li].w < 0.5) continue;
+            float3 lp = _GOPrecipLightPos[li].xyz, ax = _GOPrecipLightDir[li].xyz;
+            float inv = _GOPrecipLightPos[li].w, cosO = _GOPrecipLightDir[li].w;
+            float3 Lp = p - lp;
+            float lp2 = dot(Lp, Lp);
+            if (lp2 * inv < 1 && dot(Lp, ax) > cosO * sqrt(lp2)) continue;   // in the beam: lit
+            float R = rsqrt(max(1e-6, inv));
+            float3 w0 = c - lp;
+            float b = dot(d, ax), dd = dot(d, w0), e = dot(ax, w0), den = 1 - b * b;
+            float s = den > 1e-4 ? clamp((b * e - dd) / den, 0, smax) : 0.5 * smax;
+            float u = clamp(dot(c + d * s - lp, ax), 0, R);
+            s = clamp(dot(lp + ax * u - c, d), 0, smax);
+            float3 L = c + d * s - lp;
+            float x2 = dot(L, L) * inv;
+            if (x2 >= 1) continue;
+            float cq = dot(L, ax) * rsqrt(max(1e-6, dot(L, L)));
+            hidden = max(hidden, smoothstep(cosO, lerp(cosO, 1, 0.3), cq) * saturate(4 * (1 - x2)));
+        }
+        return hidden;
+    }
+
     float3 Fogged(float3 col, float depth)
     {
         float fog = 1;
@@ -458,7 +495,7 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                     float keep = lerp(_GOPrecipNear.x, 1, smoothstep(0, _GOPrecipNear.y, c0.w));
                     nearFade *= saturate((keep - frac(h.z * 53.7 + h2.y * 7.31)) / 0.08);
                 }
-                o.shade = float4(Fogged(Lit(p, snow), c.w), alpha * nearFade * edge * rest);
+                o.shade = float4(Fogged(Lit(p, snow), c.w), alpha * nearFade * edge * rest * (1 - 0.85 * BehindBeam(p)));
                 return o;
             }
 
