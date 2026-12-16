@@ -68,8 +68,8 @@ namespace GraphicsOverhaul
             _wetReflQuality = Config.Bind("Weather", "WetReflections", WetReflectionQuality.Medium,
                 "Standing water and smooth wet surfaces reflect the lit world (lamps, headlights, lit windows, cars) as long, streaky reflections, traced on screen. Needs \"Wet ground in rain\" on. " +
                 "Off: the sky's reflection only. Low (older cards, like a GTX 1050 Ti) and Medium at half size, High and Ultra at full size, each further and finer.");
-            _snowOn = Config.Bind("Weather", "FreshSnow", true,
-                "Snow settles where it falls: fresh snow covers open ground, snowy ground gets soft drifts, and cars and footsteps leave tracks that falling snow fills in. Needs \"Lit by the sky\" on.");
+            _snowOn = Config.Bind("Weather", "FreshSnow", false,   // off until the weather effects are reworked (owner, 2026-12-16)
+                "Early and off by default: it still pops and needs work. Snow settles where it falls: fresh snow covers open ground, snowy ground gets soft drifts, and cars and footsteps leave tracks that falling snow fills in. Needs \"Lit by the sky\" on.");
             _lightingOn = Config.Bind("Lighting", "Enabled", true,
                 "The world lit by the new sky: the sun, the moon and the sky's light take the sky's colours (warm at dusk, dark at night), and packed clouds soften the light.");
             _aoQuality = Config.Bind("Lighting", "AmbientOcclusion", AoQuality.Medium,
