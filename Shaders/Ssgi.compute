@@ -205,6 +205,12 @@ void CSGI( uint2 q : SV_DispatchThreadID )
         [unroll] for (int side = 0; side < 2; side++)
         {
             float sgn = side == 0 ? 1 : -1;
+            // The last hit on this side, to bridge the sectors between two samples of one surface: the far samples are sparse
+            // (the steps bunch near the texel), and a floor seen from a wall would otherwise light it only in stripes
+            // (gi-cards: x1.0 of the physical bounce at 0.25 m up the wall, x0.25 at 1.5 m).
+            bool havePrev = false;
+            float prevLo = 0, prevHi = 0;
+            float3 prevPos = 0, prevN = 0;
             [loop] for (int st = 0; st < steps; st++)
             {
                 float s = ( st + frac( noise.y + ( sl + st * steps ) * 0.6180339887498948 ) ) / steps;
@@ -212,11 +218,12 @@ void CSGI( uint2 q : SV_DispatchThreadID )
                 int2 qs = int2( q ) + int2( round( s * omega ) ) * (int)sgn;
                 if (any( qs < 0 ) || any( qs >= _SsgiSize )) break;   // off screen: so is the rest of this side
                 float4 sp = g_srcPrep.Load( int3( qs, 0 ) );
-                if (sp.w >= SKY_TEST) continue;
-                float3 d = ViewPos( qs, sp.w ) - P;
+                if (sp.w >= SKY_TEST) { havePrev = false; continue; }
+                float3 S = ViewPos( qs, sp.w );
+                float3 d = S - P;
                 float dist = length( d );
                 float fall = saturate( dist * _SsgiFalloffMul + _SsgiFalloffAdd );
-                if (fall <= 0 || dist < 1e-4) continue;   // out of reach
+                if (fall <= 0 || dist < 1e-4) { havePrev = false; continue; }   // out of reach
                 float3 h = d / dist;
                 float3 hb = normalize( d - V * _SsgiThickness );   // the surface's back, a thickness further from the camera
                 // Signed angles about the view vector, held to the normal's half circle, mapped 0..1 by the arc integral.
@@ -224,7 +231,15 @@ void CSGI( uint2 q : SV_DispatchThreadID )
                 float tB = clamp( sgn * FastAcos( dot( hb, V ) ), n - HALF_PI, n + HALF_PI );
                 float uF = ( Arc( tF, n, cosN, sinN ) - arcLo ) / arcAll;
                 float uB = ( Arc( tB, n, cosN, sinN ) - arcLo ) / arcAll;
-                uint mask = Sectors( min( uF, uB ), max( uF, uB ) );
+                float lo = min( uF, uB ), hi = max( uF, uB );
+                // The same surface as the last hit (facing alike, near each other): the sectors between them are that surface too.
+                bool bridged = havePrev && dot( sp.xyz, prevN ) > 0.9 && distance( S, prevPos ) < 0.25 * _SsgiRadius;
+                havePrev = true;
+                prevN = sp.xyz; prevPos = S;
+                float lo0 = lo, hi0 = hi;
+                if (bridged) { lo = min( lo, prevLo ); hi = max( hi, prevHi ); }
+                prevLo = lo0; prevHi = hi0;
+                uint mask = Sectors( lo, hi );
                 uint fresh = mask & ~bits;
                 [branch] if (fresh != 0)
                 {
@@ -234,7 +249,7 @@ void CSGI( uint2 q : SV_DispatchThreadID )
                     // A surface lights this texel only from its front: back faces seen through it give nothing.
                     float facing = saturate( dot( sp.xyz, -h ) * 4 );
                     [branch] if (facing > 0)
-                        sliceL += Radiance( ViewPos( qs, sp.w ) ) * ( countbits( fresh ) * ( 1.0 / 32.0 ) * facing * fall );
+                        sliceL += Radiance( S ) * ( countbits( fresh ) * ( 1.0 / 32.0 ) * facing * fall );
                 }
                 bits |= mask;
             }
