@@ -60,24 +60,29 @@ namespace GraphicsOverhaulSelfTest
         }
 
         /// <summary>Each depth band's drops' light per metre: the light measure's coverage (PrecipStreaks.cs LightGrab: linear,
-        /// free of what's behind the drops and of the post stack), its mean over one set of pixels for every band, those whose
-        /// scene lies past the furthest band that keeps 2 % of the view (half a metre: by the frame's own depth, per pixel,
-        /// which the measure takes too; bands past it read -1), over the band's depth. A screenshot's
-        /// change measured the background instead (wxprecip-f2-1.2). The open pixels came from colliders hit along 16-pixel
-        /// cells' rays before: a cell's lower pixels at a grazing ground, the snow's shells and what has no collider hid a
-        /// band's drops in pixels still counted. Snow has no veil past the middle box (the whiteout carries it), so with
-        /// snowCore only rays in the middle box's unfaded core at both the band's ends count: the near box and its handover lie
-        /// inside it, the middle box's own fade into the whiteout doesn't. Steps: moments averaged, time running stepSeconds
-        /// between them so the drops move on (few drops a band, as in light snow, are noisy). Cover: 0 as drawn, 1 drops and
-        /// veil drawn under cover too (the height map not read: the layers alone), 2 under the static top only (no bodies'
-        /// roofs). The weather state's clock is the caller's to stop (FreezeWeather): its gusts on the shared clock change a
-        /// blizzard's paths, so its near flakes' capped light, while time stands still for the drops (wxprecip-w2d-1.2: the
-        /// same frame's 2-5 m band 2.2 times as bright a second later).</summary>
-        private IEnumerator BandShares((float A, float B)[] bands, Action<float[]> done, bool snowCore = false, int steps = 1, float stepSeconds = 2f, int cover = 0)
+        /// free of what's behind the drops and of the post stack), its mean over a set of pixels, over the band's depth. Set t
+        /// holds the pixels whose scene lies past band t (half a metre: by the frame's own depth, per pixel, which the measure
+        /// takes too) and, with snowCore, in the middle box's unfaded core at both ends of every band to t; done gets
+        /// [t][i], band i's light over set t for i up to t (-1 past it, and for a set under 2 % of the view). Bands compared
+        /// on one set see one mix of ray directions: where the cap holds light back (snow has no veil for it) a band's light
+        /// depends on its rays too, a streak's path being its velocity across the ray, and bands each taking the rays open
+        /// past them drew a step that was the rays' (wxprecip-w2d3-1.2: the far bands at 0.82 of the near at eye height). A
+        /// near band's check uses the larger set past its neighbours rather than past every band (wxprecip-w2d4-1.2: on
+        /// 10 % of the view light snow's 2-5 m read 1.75 and 3.17 in two moments' sets with nothing over it). A screenshot's
+        /// change measured the background instead (wxprecip-f2-1.2), and colliders hit along 16-pixel cells' rays hid a
+        /// band's drops in pixels still counted. Snow has no veil past the middle box (the whiteout carries it), so its core:
+        /// the near box and its handover lie inside it, the middle box's own fade into the whiteout doesn't. Steps: moments
+        /// averaged, time running stepSeconds between them so the drops move on. Cover: 0 as drawn, 1 drops and veil drawn
+        /// under cover too (the height map not read: the layers alone), 2 under the static top only (no bodies' roofs). The
+        /// weather state's clock is the caller's to stop (FreezeWeather): its gusts on the shared clock change a blizzard's
+        /// paths, so its near flakes' capped light, while time stands still for the drops (wxprecip-w2d-1.2: the same
+        /// frame's 2-5 m band 2.2 times as bright a second later).</summary>
+        private IEnumerator BandShares((float A, float B)[] bands, Action<float[][]> done, bool snowCore = false, int steps = 1, float stepSeconds = 2f, int cover = 0)
         {
             var cam = Player0();
-            var outv = new float[bands.Length];
-            for (int i = 0; i < outv.Length; i++) outv[i] = -1f;
+            int nb = bands.Length;
+            var outv = new float[nb][];
+            for (int t = 0; t < nb; t++) { outv[t] = new float[nb]; for (int i = 0; i < nb; i++) outv[t][i] = -1f; }
             if (!cam) { done(outv); yield break; }
             float ts = Time.timeScale;
             Time.timeScale = 0f;
@@ -99,8 +104,9 @@ namespace GraphicsOverhaulSelfTest
             var mid = pos + ahead * (S * (float)PGet("BoxAhead"));
             var box = new Vector4(mid.x - S / 2f, pos.y - S * (float)PGet("BoxBelow"), mid.z - S / 2f, S);
             var edge = new Vector3((float)PGet("EdgeSoft"), (float)PGet("TopSoft"), (float)PGet("BottomSoft"));
-            var open = new double[bands.Length];
-            var n = new long[bands.Length];
+            // By the furthest set a pixel is in (its scene's band and the core): sums and counts of each band's light.
+            var open = new double[nb, nb];
+            var n = new long[nb, nb];
             // Each band's rays in the middle box's unfaded core at both its ends (snow), per 16-pixel cell.
             var core = new bool[bands.Length][];
             for (int i = 0; i < bands.Length; i++)
@@ -114,9 +120,9 @@ namespace GraphicsOverhaulSelfTest
             }
             int flip = -1, last = -1;
             float[] z = null;
-            bool[] use = null;
+            sbyte[] set = null;
             for (int step = 0; step < steps; step++)
-            for (int i = 0; i < bands.Length; i++)
+            for (int i = 0; i < nb; i++)
             {
                 if (step > 0 && i == 0)
                 {
@@ -131,44 +137,37 @@ namespace GraphicsOverhaulSelfTest
                 if (z == null) yield return LightGrab(cam, (x, ww, hh) => v = x, d => z = d);   // the scene's depth once: it holds still
                 else yield return LightGrab(cam, (x, ww, hh) => v = x);
                 if (v == null || z == null || v.Length != w * h || z.Length != w * h) continue;
-                if (use == null)
+                if (set == null)
                 {
                     flip = DepthFlipped(z, w, h, cam) ? 1 : 0;
                     if (flip == 1) Info("wx-precip F2: the light measure reads top-down (its depth against the colliders): flipped");
-                    // One set of rays for every band: those whose scene lies past the furthest band that keeps enough of
-                    // them (and in each band's core). A band's light per metre depends on its rays' directions too where the
-                    // cap holds light back (snow has no veil for it): a streak's path is its velocity across the ray, so in a
-                    // blizzard rays down into the wind kept more than rays along it to the horizon, and bands each taking
-                    // the rays open past them (the far ones only the upper screen) drew a step that was the rays'
-                    // (wxprecip-w2d3-1.2: the far bands at 0.82 of the near at eye height, light snow flat).
-                    for (int k = bands.Length - 1; k >= 0 && use == null; k--)
+                    set = new sbyte[w * h];
+                    var cnt = new int[nb];
+                    for (int y = 0; y < h; y++)
                     {
-                        var u = new bool[w * h];
-                        int cnt = 0;
-                        for (int y = 0; y < h; y++)
+                        int row = (flip == 1 ? h - 1 - y : y) * w, crow = (y / 16) * cw;
+                        for (int x = 0; x < w; x++)
                         {
-                            int row = (flip == 1 ? h - 1 - y : y) * w, crow = (y / 16) * cw;
-                            for (int x = 0; x < w; x++)
-                            {
-                                if (z[row + x] < bands[k].B + 0.5f) continue;
-                                bool inCore = true;
-                                for (int j = 0; j <= k && inCore; j++) inCore = core[j][crow + x / 16];
-                                if (!inCore) continue;
-                                u[row + x] = true;
-                                cnt++;
-                            }
+                            int t = -1;
+                            while (t + 1 < nb && z[row + x] >= bands[t + 1].B + 0.5f && core[t + 1][crow + x / 16]) t++;
+                            set[row + x] = (sbyte)t;
+                            for (int k = 0; k <= t; k++) cnt[k]++;
                         }
-                        if (cnt >= Mathf.Max(1000, w * h / 50)) { use = u; last = k; }
                     }
-                    if (use == null) { use = new bool[w * h]; last = -1; }
-                    if (cover == 1) Info($"wx-precip F2: every band on the same rays, the scene past {(last >= 0 ? bands[last].B + 0.5f : 0f):0.#} m{(snowCore ? " and in the middle box's core" : "")}: {use.Count(b => b) * 100f / (w * h):0.0} % of the view");
+                    for (int t = 0; t < nb && cnt[t] >= Mathf.Max(1000, w * h / 50); t++) last = t;
+                    if (cover == 1)
+                        Info($"wx-precip F2: the rays past each band{(snowCore ? " and in the middle box's core" : "")}, of the view: " +
+                             string.Join(", ", bands.Select((bd, t) => $"{bd.B + 0.5f:0.#} m {cnt[t] * 100f / (w * h):0.0} %")) +
+                             $" (sets under {Mathf.Max(1000, w * h / 50) * 100f / (w * h):0.#} % not used)");
                 }
                 if (i > last) continue;
                 for (int q = 0; q < v.Length; q++)
                 {
-                    if (!use[q]) continue;
-                    open[i] += v[q];
-                    n[i]++;
+                    int t = set[q];
+                    if (t < i) continue;
+                    if (t > last) t = last;
+                    open[t, i] += v[q];
+                    n[t, i]++;
                 }
             }
             PSet("TestBand", Vector2.zero);
@@ -176,8 +175,13 @@ namespace GraphicsOverhaulSelfTest
             PSet("TestNoCover", false);
             PSet("TestNoBodies", false);
             Time.timeScale = ts;
-            for (int i = 0; i < bands.Length; i++)
-                outv[i] = n[i] > 1000 ? (float)(open[i] / n[i]) / (bands[i].B - bands[i].A) : -1f;
+            for (int t = 0; t <= last; t++)
+                for (int i = 0; i <= t; i++)
+                {
+                    double sum = 0; long cnt = 0;
+                    for (int s2 = t; s2 <= last; s2++) { sum += open[s2, i]; cnt += n[s2, i]; }
+                    outv[t][i] = cnt > 1000 ? (float)(sum / cnt) / (bands[i].B - bands[i].A) : -1f;
+                }
             done(outv);
         }
 
@@ -259,39 +263,56 @@ namespace GraphicsOverhaulSelfTest
         }
 
         /// <summary>F2's verdict: no step where the layers meet. Real rain's coverage per metre isn't flat (it falls with the fog
-        /// and the cap), so each band is held against a smooth curve through its neighbours: the line in log(coverage) against
-        /// distance fitted through up to two bands each side, within tol of it; an end band, with neighbours on one side only,
-        /// through three (a line through two extrapolated their noise two and a half times: wxprecip-w2d-1.2's light snow, 1.23x
-        /// at 2-5 m from bands 0.91x and 1.0x of their mean). A curve falling 30% a band, linear fog or an exponential fall pass;
-        /// a 1.5x spike or a 0.6x step fail.</summary>
-        private void BandCheck(string label, (float A, float B)[] bands, float[] v, float tol)
+        /// and the cap), so each band is held against a smooth curve through its neighbours, all on one set of rays (s[t][i],
+        /// BandShares: the rays past the furthest of them): the line in log(coverage) against distance fitted through up to
+        /// two bands each side, within tol of it. An end band has neighbours on one side only, and a line extrapolated from a
+        /// few carries their noise twice over: the near end fits through three (on the rays past the third, a larger set
+        /// than every band's), the far end through up to five, as its rays are every band's anyway (wxprecip-w2d4-1.2: from
+        /// 10 m up the 24-32 m band 1.31x of a line through three bands that alternated 10 %, on 5.5 % of the view). A curve
+        /// falling 30 % a band, linear fog or an exponential fall pass; a 1.5x spike or a 0.6x step fail.</summary>
+        private void BandCheck(string label, (float A, float B)[] bands, float[][] s, float tol)
         {
+            int nb = bands.Length, last = -1;
+            for (int t = 0; t < nb; t++) if (s[t][t] > 0f) last = t;
             var bad = new List<string>();
-            for (int i = 0; i < v.Length; i++)
+            var shown = new string[nb];
+            for (int i = 0; i < nb; i++)
             {
-                if (v[i] <= 0f) continue;
-                bool below = false, above = false;
-                for (int j = i - 2; j <= i + 2; j++)
-                    if (j != i && j >= 0 && j < v.Length && v[j] > 0f) { if (j < i) below = true; else above = true; }
-                int reach = below && above ? 2 : 3;
+                shown[i] = $"{bands[i].A:0}-{bands[i].B:0} m -";
+                if (i > last || s[i][i] <= 0f) continue;
+                int lo = i == last ? Math.Max(0, i - 5) : Math.Max(0, i - (i == 0 ? 0 : 2));
+                int hi = i == 0 ? Math.Min(last, 3) : Math.Min(last, i + 2);
+                if (i == last) hi = i;
+                var row = s[hi];
                 double n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
-                for (int j = i - reach; j <= i + reach; j++)
+                for (int j = lo; j <= hi; j++)
                 {
-                    if (j == i || j < 0 || j >= v.Length || v[j] <= 0f) continue;
-                    double x = 0.5 * (bands[j].A + bands[j].B), y = Math.Log(v[j]);
+                    if (j == i || row[j] <= 0f) continue;
+                    double x = 0.5 * (bands[j].A + bands[j].B), y = Math.Log(row[j]);
                     n++; sx += x; sy += y; sxx += x * x; sxy += x * y;
                 }
-                if (n < 2) continue;
+                if (n < 2 || row[i] <= 0f) continue;
                 double den = n * sxx - sx * sx;
                 double slope = Math.Abs(den) > 1e-9 ? (n * sxy - sx * sy) / den : 0, icpt = (sy - slope * sx) / n;
                 float pred = (float)Math.Exp(icpt + slope * 0.5 * (bands[i].A + bands[i].B));
-                if (pred > 0f && Mathf.Abs(v[i] / pred - 1f) > tol) bad.Add($"{bands[i].A:0}-{bands[i].B:0} m {v[i] / pred:0.00}x");
+                float r = pred > 0f ? row[i] / pred : 1f;
+                shown[i] = $"{bands[i].A:0}-{bands[i].B:0} m {row[i] * 1e4f:0.00} ({r:0.00}x, past {bands[hi].B + 0.5f:0.#} m)";
+                if (Mathf.Abs(r - 1f) > tol) bad.Add($"{bands[i].A:0}-{bands[i].B:0} m {r:0.00}x");
             }
-            int counted = v.Count(x => x >= 0f);
-            string all = string.Join(", ", bands.Select((b, i) => $"{b.A:0}-{b.B:0} m {(v[i] < 0f ? "-" : (v[i] * 1e4f).ToString("0.00"))}"));
-            if (counted < 4) { Skip($"wx-precip: F2 {label}: no step by distance", $"too few bands past the scene: {all}"); return; }
-            Check($"wx-precip: F2 {label}: no step by distance in the drops' light (each depth band within {tol:P0} of a smooth fit through its neighbours, per metre)", bad.Count == 0,
-                  (bad.Count > 0 ? "off: " + string.Join(", ", bad) + "; " : "") + "x1e-4 per m: " + all);
+            string all = string.Join(", ", shown);
+            string common = last >= 0 ? "; on the rays past every band: " + string.Join(", ", Enumerable.Range(0, last + 1).Select(i => $"{s[last][i] * 1e4f:0.00}")) : "";
+            if (last < 3) { Skip($"wx-precip: F2 {label}: no step by distance", $"too few bands past the scene: {all}"); return; }
+            Check($"wx-precip: F2 {label}: no step by distance in the drops' light (each depth band within {tol:P0} of a smooth fit through its neighbours on their rays, per metre)", bad.Count == 0,
+                  (bad.Count > 0 ? "off: " + string.Join(", ", bad) + "; " : "") + "x1e-4 per m, against the fit: " + all + common);
+        }
+
+        /// <summary>Band i on the largest set it's in (the rays past it), for the cover's shares.</summary>
+        private static float[] Own(float[][] s)
+        {
+            if (s == null) return null;
+            var d = new float[s.Length];
+            for (int i = 0; i < s.Length; i++) d[i] = s[i][i];
+            return d;
         }
 
         /// <summary>F2's light as drawn and under the static top alone, each beside the layers' own (drawn under cover too):
@@ -770,7 +791,7 @@ namespace GraphicsOverhaulSelfTest
             // cover takes per band (wxprecip-w2c-1.2: every case dipped at 18-24 m on 1.2, where the island's street has trees,
             // lamps and the snow's shells; w2d-1.2: as drawn from 10 m up a quarter of the layers' light past 11 m, with 1 % of
             // the air under the static map). The weather's clock stands still over each case's frames (its gusts move a
-            // blizzard's light), and each case averages moments (a band's few near flakes are noisy).
+            // blizzard's light), and each case averages moments (a band's few near flakes are noisy): six for the check.
             {
                 var street = IslandSpots[1];
                 var bands = new[] { (2f, 5f), (5f, 8f), (8f, 11f), (11f, 14f), (14f, 18f), (18f, 24f), (24f, 32f), (32f, 44f) };
@@ -780,21 +801,21 @@ namespace GraphicsOverhaulSelfTest
                     var (dir, run) = OpenHeading(eye, up > 0f ? 25f : 3f, 300f);
                     yield return Pin(eye, eye + dir * 30f);
                     yield return Wait(1.5f);
-                    float[] v = null, drawn = null, stat = null;
+                    float[][] v = null, drawn = null, stat = null;
                     var stF2 = PrecipStats(Cam());
                     bool snowOnly = SF<int>(stF2, "SnowDrops") > 0 && SF<int>(stF2, "RainDrops") == 0;
                     var thaw = FreezeWeather();
-                    yield return BandShares(bands, x => v = x, snowOnly, 3, cover: 1);
-                    yield return BandShares(bands, x => stat = x, snowOnly, 3, cover: 2);
+                    yield return BandShares(bands, x => v = x, snowOnly, 6, cover: 1);
+                    yield return BandShares(bands, x => stat = x, snowOnly, 2, cover: 2);
                     yield return BandShares(bands, x => drawn = x, snowOnly, 3);
                     Info($"wx-precip F2 {(up > 0f ? "10 m up" : "eye height")}: open {run:0} m; {StatsText(Cam())}");
                     thaw();
-                    CoverInfo(up > 0f ? "10 m up" : "eye height", bands, v, drawn, stat);
+                    CoverInfo(up > 0f ? "10 m up" : "eye height", bands, Own(v), Own(drawn), Own(stat));
                     BandCheck(up > 0f ? "from 10 m up" : "at eye height", bands, v, 0.2f);
                     yield return Shot($"wxp-f2-{(up > 0f ? "up" : "eye")}");
                 }
                 // Light snow in calm air too, at eye height: its flakes are dots (1/180 s), so the middle box's widen by about
-                // the root of k_mid / k_near (2.6) where a blizzard's streaks widen up to 5x; fewer flakes, so six moments.
+                // the root of k_mid / k_near (2.6) where a blizzard's streaks widen up to 8x; fewer flakes, so ten moments.
                 {
                     var forcedWas = (A: PGet("ForceAmount"), K: PGet("ForceKind"), S: PGet("ForceStorm"), W: PGet("ForceWind"));
                     Action back = () => { PSet("ForceAmount", forcedWas.A); PSet("ForceKind", forcedWas.K); PSet("ForceStorm", forcedWas.S); PSet("ForceWind", forcedWas.W); };
@@ -804,14 +825,14 @@ namespace GraphicsOverhaulSelfTest
                     var (dir, run) = OpenHeading(eye, 3f, 300f);
                     yield return Pin(eye, eye + dir * 30f);
                     yield return Wait(2f);
-                    float[] v = null, drawn = null, stat = null;
+                    float[][] v = null, drawn = null, stat = null;
                     var thaw = FreezeWeather();
-                    yield return BandShares(bands, x => v = x, true, 6, cover: 1);
-                    yield return BandShares(bands, x => stat = x, true, 6, cover: 2);
-                    yield return BandShares(bands, x => drawn = x, true, 6);
+                    yield return BandShares(bands, x => v = x, true, 10, cover: 1);
+                    yield return BandShares(bands, x => stat = x, true, 3, cover: 2);
+                    yield return BandShares(bands, x => drawn = x, true, 4);
                     Info($"wx-precip F2 light snow: open {run:0} m; {StatsText(Cam())}");
                     thaw();
-                    CoverInfo("light snow", bands, v, drawn, stat);
+                    CoverInfo("light snow", bands, Own(v), Own(drawn), Own(stat));
                     BandCheck("in light snow in calm air", bands, v, 0.2f);
                     back();
                     _restore.Remove(back);
