@@ -3,12 +3,14 @@
 // particle box 20 m over the player (rain 300 or 700 drops a second, snow 400 flakes, GameplayCameraFX.cs); the mod turns its
 // rate to 0 (through the weather feature, which already owns it) and draws its own per camera: layers of drops in boxes that
 // wrap round the camera (Precip.shader), near and dense to far and sparse, so the view fills to the fog.
-// Per camera, the game's own rule decides rain or snow (the weather areas, Weather.At), and nothing falls indoors. How hard it
-// falls, the storm, the wind with its gusts and the snow's swirl bursts are the weather state's (WeatherState.cs: one set of
-// numbers with inertia on the shared clock, so every player gets the same); per camera only the fades stay, under cover and
-// when the kind changes. In snow the storm is a blizzard (D71): the strongest wind, and the fog closing in (a whiteout) on that
-// camera.
-// Mechanics with physical defaults (D70); the look is tuned later.
+// What falls where is the occlusion field's, per drop (W1: rain and snow per texel, crossing over a sleet band at a rain
+// zone's edge), so a view across the edge draws both kinds' layers. How hard it falls, the storm, the wind with its gusts
+// and the snow's swirl bursts are the weather state's (WeatherState.cs: one set of numbers with inertia on the shared clock,
+// so every player gets the same); per camera only the fade under cover stays.
+// Everything else follows from the rain rate R (weather-design.md 3.2; PrecipPhysics.cs): the drops' sizes and count per m^3
+// (Marshall-Palmer for rain, Gunn-Marshall for snow), their fall speeds, each drawn drop's opacity (it stands for k real ones,
+// capped; what's over goes to the veil past the boxes), the impacts' rate, the snow's whiteout. One exaggeration knob for the
+// streaks (RainBoost) and one for the impacts (ImpactBoost); the look is tuned on those (W6).
 using System;
 using System.Collections.Generic;
 using BepInEx;
@@ -34,29 +36,49 @@ namespace GraphicsOverhaul
         private Material _mat;
         private bool _failed;
 
-        // ---- the physical defaults (D70) ----
-        public float RainFallLight = 6f, RainFallHeavy = 9f;   // m/s: small drops about 4 to 6, big ones 9 (terminal speeds)
-        public float SnowFall = 1.2f;                          // m/s: a snowflake's terminal speed, about 1
-        // m: a snowflake aggregate 0.5 to 2 cm; a raindrop is 1 to 4 mm, drawn 6 mm (the eye's blur: at 3 mm nearly every streak
-        // was one pixel and read as hair, run wxprecip-c).
-        public float RainWidth = 0.006f, SnowWidth = 0.012f;
+        // ---- what follows from R (PrecipPhysics.cs); the two knobs for the tuning ----
+        /// <summary>The streaks' exaggeration over physical (weather-design.md: one knob, starting at about 3).</summary>
+        public float RainBoost = 3f, SnowBoost = 1f;
+        /// <summary>The impacts' share: 1 draws the level's whole budget at ImpactFullRate mm/h and the true rate's share
+        /// below it.</summary>
+        public float ImpactBoost = 1f, ImpactFullRate = 30f;
+        /// <summary>Snow's water equivalent for the state's rate (the state's storm is 20 to 30 mm/h of rain; a blizzard 4 to 6
+        /// of water as snow).</summary>
+        public float SnowWater = 0.2f;
+        /// <summary>mm/h water equivalent at which the snow layers have their whole budget (fewer, not fainter, below it: a
+        /// flake should read as a flake).</summary>
+        public float SnowFull = 2f;
+        /// <summary>s: rain's shutter (the eye's and a camera's 1/45 s); snow's from 1/180 s in calm air to rain's in a gale
+        /// (SnowShutterCalm to SnowShutterWind m/s), so gentle flakes stay flakes and a blizzard's become streaks.</summary>
+        public float RainShutter = 1f / 45f, SnowShutterCalm = 2f, SnowShutterWind = 14f, SnowShutterMin = 1f / 180f;
+        /// <summary>The most a drawn drop's opacity can be (the rest goes to the veil); a flake's.</summary>
+        public float RainCap = 0.5f, SnowCap = 0.9f;
+        /// <summary>Flakes fall at their size's speed x these, by group (rimed and unrimed ones differ).</summary>
+        private static readonly float[] SnowSpread = { 0.9f, 0.97f, 1.03f, 1.1f };
+        // m: drawn widths. A raindrop is 1 to 4 mm, drawn 6 mm (the eye's blur: at 3 mm nearly every streak was one pixel and
+        // read as hair, run wxprecip-c); its opacity is scaled for the width it's drawn at. A flake is drawn at SnowWidth for a
+        // flake of SnowWidthAt mm, bigger or smaller with the rate's mean flake.
+        public float RainWidth = 0.006f, SnowWidth = 0.012f, SnowWidthAt = 3.9f;
         public float MinPixels = 1f, RainMinPixels = 1.5f;     // the least width drawn (thinner: less alpha, so no flicker)
         // Rain's near fade (m): drops closer than this fade out (within a metre a streak crosses the screen).
         public float RainNear = 0.8f;
-        // Rain's brightness floor: a drop shows the sky round it, never darker than the haze behind it (at dusk the ambient
-        // alone drew dark scratches).
+        // Rain's brightness floor: a drop shows the sky round it, never darker than the haze behind it.
         public float RainOverHaze = 1.15f, SnowOverHaze = 1.3f;
         // The soft fade against what's behind (m): small for snow, so flakes near the ground don't fade before they land.
         public float RainSoft = 0.3f, SnowSoft = 0.05f;
-        // s: rain's shutter. Until 2026-12-16 the shader drew every streak at twice its shutter (an extra vel x T), so the look
-        // the owner approved as "little streaks" was 2/45 s; these keep it until W2b sets the shutter from physics.
-        public float StreakTime = 2f / 45f;
-        public float RainAlpha = 0.6f, SnowAlpha = 0.9f;
         public float SnowFlutter = 0.12f;                      // m: the circle a flake flutters round its path
-        // The wind at the surface and its gusts are the weather state's (WeatherState.SurfaceWind, Gust).
-        public float BlizzardFogEnd = 100f;                    // m: a blizzard's visibility (blizzard: 400 m or less; heavy 100 to 200)
-        /// <summary>s: the fade when the camera goes under cover or the kind changes (the amount itself has the state's inertia).</summary>
+        /// <summary>Near snowflakes as ribbons along their curved path (Medium and up).</summary>
+        public bool Ribbons = true;
+        // The whiteout (F12): falling snow's extinction (PrecipPhysics.SnowExtinction x WhiteoutBoost) and blowing snow's in a
+        // gale (BlowMax per m from BlowFrom to BlowTo m/s at the ground), with the in-scattered colour: the light at the flakes
+        // x the snow's albedo (white by day, dark at night). Under cover the near air clears (the camera's cover).
+        public float WhiteoutBoost = 1f, BlowMax = 0.008f, BlowFrom = 10f, BlowTo = 20f, SnowAlbedo = 0.9f;
+        /// <summary>s: the fade when the camera goes under cover (the amount itself has the state's inertia).</summary>
         public float EaseSeconds = 2f;
+        /// <summary>m: a kind is drawn when it falls within this of the camera (the field decides each drop).</summary>
+        public float KindReach = 200f;
+        /// <summary>The camera's velocity for the streaks: smoothed over this (s); faster than MaxCamSpeed m/s is a jump.</summary>
+        public float CamVelSmooth = 0.1f, MaxCamSpeed = 90f;
         // The lamps on the drops: the nearest spot lights (street lamps, car lights) whose reach comes within LampReach of the
         // camera, at most the level's count. Point lights are the game's indoor and decor lights (light-g11), whose light would
         // reach the rain outside through their walls: off unless PointLamps.
@@ -64,18 +86,22 @@ namespace GraphicsOverhaul
         public float LampReach = 60f;
         public bool PointLamps = false;
         public static int LampCount(PrecipQuality q) => q == PrecipQuality.Low ? 4 : q == PrecipQuality.Medium ? 8 : q == PrecipQuality.High ? 12 : q == PrecipQuality.Ultra ? 16 : 0;
-        // Layers: the box's size (m) and its drops at Medium in heavy rain; the amount and the quality scale the count.
-        // Wider and denser after the owner's "still not enough particles, generator needs to be wider" (was 14, 40, 110 m with
-        // 6000, 9000, 9000): about five times the drops, the mid layer three times as dense.
-        public float[] LayerBox = { 16f, 50f, 160f };
-        public int[] LayerDrops = { 16000, 50000, 60000 };
+        // Layers: the box's size (m) and its drops at Medium (the quality scales them); the count is the budget and k absorbs
+        // the rest. Two boxes: past them rain is the veil and snow the whiteout (the far layer drew 60,000 sub-pixel quads).
+        public float[] LayerBox = { 16f, 50f };
+        public int[] RainLayerDrops = { 32000, 90000 }, SnowLayerDrops = { 16000, 70000 };
         /// <summary>How much of each box lies below the camera (the rest above): drops under the ground are culled, so a box
         /// centred on the camera wasted half of them.</summary>
         public float BoxBelow = 0.3f;
         // Each box sits ahead of the camera by this share of its size, along the view flattened to the ground (the owner: "it
         // should go further in front of the camera. Right now, i'm in a car, and there are no rain effects in front of the
-        // car"): a centred box spends half its drops behind the camera. Its sides and top fade over EdgeSoft and TopSoft.
-        public float BoxAhead = 0.3f, EdgeSoft = 0.35f, TopSoft = 0.2f;
+        // car"). Its sides, top and bottom fade over EdgeSoft, TopSoft and BottomSoft, and the box inside it takes over.
+        public float BoxAhead = 0.3f, EdgeSoft = 0.35f, TopSoft = 0.2f, BottomSoft = 0.1f;
+        // The veil: sheets at these radii (m; each stands for the band from r / 1.41 to r x 1.41), segments round and rows from
+        // VeilLow to VeilHigh degrees of elevation, the streaks' contrast (0 a plain haze). Low leaves out the two nearest.
+        public float[] VeilRadii = { 12f, 24f, 48f, 96f, 192f, 384f };
+        public int VeilSegments = 48, VeilRows = 8;
+        public float VeilLow = -35f, VeilHigh = 65f, VeilContrast = 0.6f;
         // The wind's eddies (Precip.shader's Eddies): their reach (m) in calm air, a rain storm and a blizzard, and their rate.
         // A blizzard's wind is gusty and swirls (the owner: "wind strength and direction isn't constant, they change a lot, and
         // you often get the effect of swirls"): the eddies move drops several metres off their line, and the wind's direction
@@ -85,13 +111,8 @@ namespace GraphicsOverhaul
         public float EddyCalm = 0.15f, EddyBlizzard = 4f, EddyRate = 1.1f, EddyVertical = 0.35f;
         public float EddyRainCalm = 0.05f, EddyRainStorm = 0.3f;
         // Snow swirls in bursts (the owner: "swirling shouldn't be on all the time, but only some times when it gets more
-        // intense"): a slow irregular envelope (periods of about 25 to 130 s) passes a threshold now and then (in a blizzard
-        // more often), and then the wind picks up and the eddies swell; between bursts snow just drifts (EddyCalm). The bursts
-        // are the weather state's (on the shared clock); their gust and eddies are applied here.
+        // intense"); the bursts are the weather state's (on the shared clock); their gust and eddies are applied here.
         public float EddySnowBurst = 1.2f, BurstGust = 0.4f;
-        /// <summary>Rain's near layer has this many times the drops (the near streaks are what reads as rain).</summary>
-        public float RainNearDrops = 2f;
-        /// <summary>The snow's burst now (0 to 1) on the last camera drawn (the self-test's).</summary>
         /// <summary>The swirl burst of the camera drawn last (the self-test's); each view keeps its own.</summary>
         public float BurstNow { get; private set; }
         /// <summary>The swirl burst on this camera's last frame, 0 before it has drawn.</summary>
@@ -105,45 +126,70 @@ namespace GraphicsOverhaul
         // the largest blur (pixels at 1080 rows).
         public float DofFocus = 6f, DofAperture = 12f, DofKeep = 0.15f, DofMax = 60f;
         // Snowflakes (the owner: "a bit of randomness instead of perfect rectangles or squares"): the size spread (a factor of
-        // 2^spread either way), the share of clumps and how much bigger, the outline's irregularity; and snow's own shutter,
-        // shorter than rain's so flakes read as flakes, not streaks.
-        public float FlakeSpread = 0.8f, FlakeClumps = 0.06f, FlakeClumpSize = 2.5f, FlakeIrregular = 1f, SnowStreakTime = 2f / 200f;
-        // Rain's splashes: slots in a box round the camera (at Medium; x amount x the level), each showing for SplashLife.
-        // An impact shows for SplashLife: a crown of sheets (CrownRadius, CrownHeight m, CrownLife s: real ones are 1 to 3 cm and
-        // 10 to 20 ms, drawn bigger and slower to read), droplets thrown out at DropSpeedMin to DropSpeedMax m/s (30 to 70 degrees
-        // up, so they fly 0.08 to 0.3 s), and a soft ripple (RippleRadius m, RippleLife s). Width of a droplet in m.
-        public float SplashBox = 24f, SplashLife = 0.35f, SplashFade = 25f;
-        public float CrownRadius = 0.045f, CrownHeight = 0.06f, CrownLife = 0.12f, RippleRadius = 0.14f, RippleLife = 0.22f;
+        // 2^spread either way), the share of clumps and how much bigger, the outline's irregularity.
+        public float FlakeSpread = 0.8f, FlakeClumps = 0.06f, FlakeClumpSize = 2.5f, FlakeIrregular = 1f;
+        // Rain's impacts: slots in a box round the camera (at Medium; x the level), each showing for SplashLife, as many as the
+        // true impact rate's budgeted share. An impact is a crown of sheets (CrownRadius, CrownHeight m, CrownLife s: real ones
+        // are 1 to 3 cm and 10 to 20 ms, drawn a little bigger and slower to read), droplets thrown out at DropSpeedMin to
+        // DropSpeedMax m/s (30 to 70 degrees up, so they fly 0.08 to 0.3 s), and a soft ripple (RippleRadius m, RippleLife s).
+        // Smaller, fainter and nearer than before W2b (F3, F4: "too few, too big, too bright").
+        public float SplashBox = 16f, SplashLife = 0.35f, SplashFade = 14f, SplashAlpha = 0.4f;
+        public float CrownRadius = 0.03f, CrownHeight = 0.04f, CrownLife = 0.12f, RippleRadius = 0.1f, RippleLife = 0.22f;
         public float DropSpeedMin = 0.8f, DropSpeedMax = 1.6f, DropWidth = 0.004f;
-        public int SplashSlots = 3000;
+        public int SplashSlots = 4000;
         // Quads per impact by level (Low to Ultra): the crown's sheets and the most droplets (each impact throws 3 to that many),
         // and one for the ripple: 11, 15, 18 and 21 quads. Fewer slots at Low (QualityScale) too.
         public static int CrownSheets(PrecipQuality q) => q == PrecipQuality.Low ? 6 : q == PrecipQuality.Medium ? 8 : q == PrecipQuality.High ? 10 : 12;
         public static int MaxDroplets(PrecipQuality q) => q == PrecipQuality.Low ? 4 : q == PrecipQuality.Medium ? 6 : q == PrecipQuality.High ? 7 : 8;
-        /// <summary>The self-test's: the amount forced (0 to 1) and the kind ("rain", "snow"), or -1 / null for the weather's.</summary>
+        /// <summary>The self-test's: the amount forced (0 to 1, today's scale: R from it) and the kind ("rain", "snow"), or -1 /
+        /// null for the weather's.</summary>
         public float ForceAmount = -1f, ForceStorm = -1f;
         public string ForceKind = null;
-        /// <summary>The self-test's: everything as now (amount, wind, fog, maps) but no drops or splashes drawn.</summary>
+        /// <summary>The self-test's: everything as now (amount, wind, fog, maps) but no drops, veil or splashes drawn.</summary>
         public bool HideDrops = false;
         /// <summary>The self-test's: the splashes alone not drawn.</summary>
         public bool HideSplashes = false;
+        /// <summary>The self-test's: the veil alone not drawn.</summary>
+        public bool HideVeil = false;
+        /// <summary>The self-test's: only drops (and veil sheets) at a view depth in this band (m) drawn; y 0 for all.</summary>
+        public Vector2 TestBand = Vector2.zero;
 
-        private static readonly float[] GroupSpeed = { 0.82f, 0.94f, 1.06f, 1.18f };
+        /// <summary>A camera's numbers on its last frame (the self-test's; one object per camera, filled in place).</summary>
+        public sealed class Stats
+        {
+            public float Rate, Share, RainCount, SnowCount, Flux, SplashRate, VeilSigma, SnowSigma, AirSigma, RainShutter, SnowShutter;
+            public float RainK0, RainK1, RainLeft0, RainLeft1, SnowK0, SnowK1, RainFall, SnowFall;
+            public int RainDrops, SnowDrops, Sheets, Splashes;
+            public bool RainOn, SnowOn;
+            public Vector3 CamVel;
+            /// <summary>The fog colour drawn with, the snow's (the light at the flakes x the albedo), the snow's share of
+            /// the extinction.</summary>
+            public Color Whiteout, SnowLight;
+            public Color FlakeLight;
+            public float SnowShare;
+        }
+        /// <summary>A camera's numbers (null before it has drawn).</summary>
+        public Stats StatsOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.Stats : null;
 
         private sealed class View
         {
             public CommandBuffer Cb;
-            public MaterialPropertyBlock[] Props;
-            public Vector3[,] Disp = new Vector3[3, 4];
+            public MaterialPropertyBlock[] Props;   // [kind x 2 + layer]: rain near, rain middle, snow near, snow middle; 4 the splashes, 5 the veil
+            public Vector3[,,] Disp = new Vector3[2, 2, 4];   // kind, layer, size group
             public Precip Kind = Precip.None;
-            public float Amount, Storm, Heavy, Wind = -1f, LastTime = -1f, Share;
+            public float Amount, Storm, Heavy, Wind = -1f, LastTime = -1f, Share, SnowAir;
             public int Drops;
             public float FogEnd = -1f;
             public bool FogSaved;
             public float FogStartWas, FogEndWas;
+            public Color FogColorWas;
             public float Target;
             public float Burst;
             public int Splashes;
+            public Vector3 LastPos, CamVel;
+            public bool HasPos;
+            public readonly int[] Count = new int[4];   // what each layer draws this frame
+            public readonly Stats Stats = new Stats();
         }
         private readonly Dictionary<Camera, View> _views = new Dictionary<Camera, View>();
         private readonly Vector3[] _dirs = { Vector3.up, new Vector3(1, 0, 0), new Vector3(-1, 0, 0), new Vector3(0, 0, 1), new Vector3(0, 0, -1) };
@@ -236,6 +282,25 @@ namespace GraphicsOverhaul
             }
         }
 
+        // Scratch, so a frame allocates nothing.
+        private readonly float[] _d = new float[4];
+        private readonly Vector3[] _gVel = new Vector3[4];
+        private readonly float[] _gArea = new float[4];
+        private readonly Vector4[] _grp = new Vector4[4], _disp = new Vector4[4], _sheets = new Vector4[6];
+        private static readonly int IdBox = Shader.PropertyToID("_GOPrecipBox"), IdInner = Shader.PropertyToID("_GOPrecipInner"),
+            IdEdge = Shader.PropertyToID("_GOPrecipEdge"), IdDisp = Shader.PropertyToID("_GOPrecipDisp"), IdGroup = Shader.PropertyToID("_GOPrecipGroup"),
+            IdVel = Shader.PropertyToID("_GOPrecipVel"), IdSize = Shader.PropertyToID("_GOPrecipSize"), IdLook = Shader.PropertyToID("_GOPrecipLook"),
+            IdMode = Shader.PropertyToID("_GOPrecipMode"), IdDof = Shader.PropertyToID("_GOPrecipDof"), IdFlake = Shader.PropertyToID("_GOPrecipFlake"),
+            IdAmbUp = Shader.PropertyToID("_GOPrecipAmbUp"), IdAmbSide = Shader.PropertyToID("_GOPrecipAmbSide"), IdSun = Shader.PropertyToID("_GOPrecipSun"),
+            IdSunDir = Shader.PropertyToID("_GOPrecipSunDir"), IdFog = Shader.PropertyToID("_GOPrecipFog"), IdFogColor = Shader.PropertyToID("_GOPrecipFogColor"),
+            IdScreen = Shader.PropertyToID("_GOPrecipScreen"), IdLightPos = Shader.PropertyToID("_GOPrecipLightPos"), IdLightCol = Shader.PropertyToID("_GOPrecipLightCol"),
+            IdLightDir = Shader.PropertyToID("_GOPrecipLightDir"), IdLightCone = Shader.PropertyToID("_GOPrecipLightCone"), IdLights = Shader.PropertyToID("_GOPrecipLights"),
+            IdTurb = Shader.PropertyToID("_GOPrecipTurb"), IdSplashBox = Shader.PropertyToID("_GOPrecipSplashBox"), IdSplash = Shader.PropertyToID("_GOPrecipSplash"),
+            IdSplashCrown = Shader.PropertyToID("_GOPrecipSplashCrown"), IdSplashDrop = Shader.PropertyToID("_GOPrecipSplashDrop"),
+            IdSplashLook = Shader.PropertyToID("_GOPrecipSplashLook"), IdVeilSheet = Shader.PropertyToID("_GOVeilSheet"), IdVeil = Shader.PropertyToID("_GOVeil"),
+            IdVeilFall = Shader.PropertyToID("_GOVeilFall"), IdVeilWind = Shader.PropertyToID("_GOVeilWind"), IdVeilNear = Shader.PropertyToID("_GOVeilNear"),
+            IdVeilMid = Shader.PropertyToID("_GOVeilMid");
+
         private void Draw(ModCamera c, Camera cam)
         {
             if (!_mat) _mat = new Material(_sky.PrecipShader) { hideFlags = HideFlags.HideAndDontSave };
@@ -243,150 +308,305 @@ namespace GraphicsOverhaul
             if (v.Cb == null)
             {
                 v.Cb = new CommandBuffer { name = "GraphicsOverhaul precipitation" };
-                v.Props = new MaterialPropertyBlock[3];
-                for (int i = 0; i < 3; i++) v.Props[i] = new MaterialPropertyBlock();
+                v.Props = new MaterialPropertyBlock[6];
+                for (int i = 0; i < v.Props.Length; i++) v.Props[i] = new MaterialPropertyBlock();
                 PassOrder.Place(cam, CameraEvent.AfterForwardAlpha, v.Cb, PassOrder.Rank.Precip);
             }
             float now = Time.time;
             float dt = v.LastTime < 0f ? 0f : Mathf.Clamp(now - v.LastTime, 0f, 0.25f);
             v.LastTime = now;
+            var stats = v.Stats;
 
-            // What falls here and how much: the game's rule per place, the weather state's amount (it has its own inertia).
+            // The camera's own motion, for the streaks (taken out of each drop's path: rain slants toward a moving car, F1).
             var pos = cam.transform.position;
+            if (dt > 0f)
+            {
+                var raw = v.HasPos ? (pos - v.LastPos) / dt : Vector3.zero;
+                if (raw.magnitude > MaxCamSpeed) raw = Vector3.zero;   // a jump (a teleport, a respawn)
+                v.CamVel = Vector3.Lerp(v.CamVel, raw, 1f - Mathf.Exp(-dt / Mathf.Max(1e-3f, CamVelSmooth)));
+            }
+            v.LastPos = pos;
+            v.HasPos = true;
+
+            // How hard it falls: the weather state's rate R (mm/h); what falls where: the field, per drop. A kind is drawn when it
+            // falls anywhere near (both across a rain zone's edge).
             var st = State;
             bool live = st != null && st.Live;
-            Precip kind = ForceKind == "rain" ? Precip.Rain : ForceKind == "snow" ? Precip.Snow : live ? st.KindAt(pos) : Precip.None;
+            bool forced = ForceKind == "rain" || ForceKind == "snow";
+            float rate = ForceAmount >= 0f ? PrecipPhysics.RateForAmount(ForceAmount) : live ? st.Rate : 0f;
             float amount = ForceAmount >= 0f ? ForceAmount : live ? st.Amount : 0f;
             float heavy = ForceAmount >= 0f ? Mathf.Clamp01((ForceAmount - 0.35f) / 0.65f) : live ? st.Heavy : 0f;
             float storm = ForceStorm >= 0f ? ForceStorm : live ? st.Storm : 0f;
-            // Indoors: the game's ambient areas (it does the same with its own rain). Elsewhere the height map keeps drops out of
-            // buildings and from under roofs; the lighting's indoor flag (rays up hitting buildings, which a street between tall
-            // buildings also passes) only stands in while there's no map.
+            Precip here = ForceKind == "rain" ? Precip.Rain : ForceKind == "snow" ? Precip.Snow : live ? st.KindAt(pos) : Precip.None;
+            bool rainOn = forced ? ForceKind == "rain" : live && _occ.Near(pos, Precip.Rain, KindReach);
+            bool snowOn = forced ? ForceKind == "snow" : live && _occ.Near(pos, Precip.Snow, KindReach);
+            // Indoors: the game's ambient areas (it does the same with its own rain). Elsewhere the field keeps drops out of
+            // buildings and from under roofs; the lighting's indoor flag only stands in while there's no field.
             bool haveMap = _occ.MapOf(cam, out var mapTex, out var mapBoxNow);
-            bool noMap = !haveMap;
-            bool covered = c.InAmbientTrigger || (noMap && _lighting != null && _lighting.InsideOf(cam) > 0.5f) || kind == Precip.None;
+            bool covered = c.InAmbientTrigger || (!haveMap && _lighting != null && _lighting.InsideOf(cam) > 0.5f) || (!rainOn && !snowOn);
             v.Target = covered ? 0f : amount;
-            // Kept per camera (weather-design.md 3.2b): the fade under cover, and a change of kind (into a snow area) fades out,
-            // then in.
-            float share = covered ? 0f : 1f;
-            if (kind != v.Kind && kind != Precip.None)
-            {
-                if (v.Share > 0.01f) share = 0f;
-                else v.Kind = kind;
-            }
-            v.Share = Mathf.MoveTowards(v.Share, share, EaseSeconds > 0f ? dt / EaseSeconds : 1f);
+            v.Share = Mathf.MoveTowards(v.Share, covered ? 0f : 1f, EaseSeconds > 0f ? dt / EaseSeconds : 1f);
+            v.Kind = here != Precip.None ? here : rainOn ? Precip.Rain : snowOn ? Precip.Snow : Precip.None;
             v.Amount = amount * v.Share;
             v.Storm = storm;
             v.Heavy = heavy;
-            bool snow = v.Kind == Precip.Snow;
+            bool snowHere = v.Kind == Precip.Snow;
+            float cover = _occ.CoverOf(cam);
 
-            // The wind: the state's one wind (its direction aloft, its surface speed for what falls here), its gusts and the
-            // snow's bursts from the shared clock; a storm veers it quickly, a burst more.
-            var wd = live ? st.WindAloft : Vector2.zero;
-            wd = wd.sqrMagnitude > 1e-6f ? wd.normalized : new Vector2(1f, 0f);
-            float burst = snow && live ? st.Burst : 0f;
-            float veer = StormVeer * v.Storm * (snow ? 0.3f + 0.7f * burst : 1f) * (live ? st.Veer : 0f);
-            wd = new Vector2(wd.x * Mathf.Cos(veer) - wd.y * Mathf.Sin(veer), wd.x * Mathf.Sin(veer) + wd.y * Mathf.Cos(veer));
-            v.Burst = burst;
-            BurstNow = burst;
-            float eddy = (snow ? Mathf.Lerp(EddyCalm, Mathf.Lerp(EddySnowBurst, EddyBlizzard, v.Storm), burst) : Mathf.Lerp(EddyRainCalm, EddyRainStorm, v.Storm)) * Mathf.Clamp01(v.Amount / 0.35f);
-            float gust = (live ? st.Gust : 1f) * (1f + BurstGust * burst);
-            v.Wind = (live ? st.SurfaceWind(v.Kind) : 0f) * gust;
-            float fall = snow ? SnowFall : Mathf.Lerp(RainFallLight, RainFallHeavy, v.Heavy);
-            var vel = new Vector3(wd.x * v.Wind, -fall, wd.y * v.Wind);
+            // The wind: the state's one wind (its direction aloft, its surface speed for each kind), its gusts and the snow's
+            // bursts from the shared clock; a storm veers it quickly, a burst more.
+            var wd0 = live ? st.WindAloft : Vector2.zero;
+            wd0 = wd0.sqrMagnitude > 1e-6f ? wd0.normalized : new Vector2(1f, 0f);
+            float burst = live ? st.Burst : 0f;
+            v.Burst = snowHere ? burst : 0f;
+            BurstNow = v.Burst;
+            float gust = live ? st.Gust : 1f;
+            float veer0 = live ? st.Veer : 0f;
 
-            // The camera's light, as the forward objects get it (the lighting set it before this hook).
+            // The camera's light, as the forward objects get it (the lighting set it before this hook). The probe holds linear
+            // light and the forward objects turn it to the frame's gamma (ShadeSH9 in a gamma project): so do the drops.
             var sh = RenderSettings.ambientProbe;
             sh.Evaluate(_dirs, _shOut);
-            var ambUp = _shOut[0];
-            var ambSide = (_shOut[1] + _shOut[2] + _shOut[3] + _shOut[4]) * 0.25f;
+            var ambUp = Gamma(_shOut[0]);
+            var ambSide = Gamma((_shOut[1] + _shOut[2] + _shOut[3] + _shOut[4]) * 0.25f);
             var (sunCol, sunDir) = KeyLight();
             int lamps = PickLamps(pos, LampCount(_quality.Value));
             LampsNow = lamps;
 
-            // The whiteout: in a blizzard the fog closes in on this camera.
+            // The whiteout (F12): where snow falls on this camera its extinction adds to the air's, and the fog takes the light
+            // the flakes scatter (their light x the snow's albedo). Under cover the near air clears.
             v.FogSaved = true;
             v.FogStartWas = RenderSettings.fogStartDistance;
             v.FogEndWas = RenderSettings.fogEndDistance;
-            float blizzard = snow ? v.Storm * Mathf.Clamp01(v.Amount / 0.35f) : 0f;
-            // Under cover (a tunnel, an interior, a roof overhead) the near air is clear: the whiteout eases off, over a second.
-            blizzard *= 1f - 0.8f * _occ.CoverOf(cam);
-            if (blizzard > 0f && RenderSettings.fog && RenderSettings.fogMode == FogMode.Linear && v.FogEndWas > BlizzardFogEnd)
+            v.FogColorWas = RenderSettings.fogColor;
+            v.SnowAir = Mathf.MoveTowards(v.SnowAir, snowHere && snowOn ? 1f : 0f, EaseSeconds > 0f ? dt / EaseSeconds : 1f);
+            float rs = rate * SnowWater;
+            float windSnow = (live ? st.SurfaceWind(Precip.Snow) : 0f) * gust * (1f + BurstGust * burst);
+            var flakeLight = 0.5f * (ambUp + ambSide) + 0.5f * sunCol;
+            float sigmaSnow = (WhiteoutBoost * PrecipPhysics.SnowExtinction(rs) + BlowMax * Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(BlowFrom, BlowTo, windSnow)) * Mathf.Clamp01(rs / 0.5f))
+                              * v.SnowAir * (1f - 0.8f * cover);
+            float sigmaAir = 3f / Mathf.Max(1f, v.FogEndWas);
+            stats.AirSigma = sigmaAir;
+            stats.SnowSigma = 0f;
+            stats.FlakeLight = flakeLight;
+            stats.Whiteout = v.FogColorWas;
+            stats.SnowLight = SnowAlbedo * flakeLight;
+            stats.SnowShare = 0f;
+            if (sigmaSnow > 1e-6f && RenderSettings.fog && RenderSettings.fogMode == FogMode.Linear)
             {
-                RenderSettings.fogEndDistance = Mathf.Lerp(v.FogEndWas, BlizzardFogEnd, blizzard);
-                RenderSettings.fogStartDistance = Mathf.Lerp(v.FogStartWas, 0f, blizzard);
+                float total = sigmaAir + sigmaSnow, w = sigmaSnow / total;
+                var white = SnowAlbedo * flakeLight;
+                white.a = v.FogColorWas.a;
+                RenderSettings.fogEndDistance = 3f / total;
+                RenderSettings.fogStartDistance = Mathf.Lerp(v.FogStartWas, 0f, w);
+                RenderSettings.fogColor = Color.Lerp(v.FogColorWas, white, w);
+                stats.SnowSigma = sigmaSnow;
+                stats.SnowShare = w;
+                stats.Whiteout = RenderSettings.fogColor;
             }
             v.FogEnd = RenderSettings.fogEndDistance;
             var fog = new Vector4(RenderSettings.fog ? 1f : 0f, RenderSettings.fogStartDistance, RenderSettings.fogEndDistance,
                                   RenderSettings.fogMode == FogMode.Linear ? 0f : RenderSettings.fogDensity);
+            var fogColor = RenderSettings.fogColor;
 
             v.Cb.Clear();
             v.Drops = 0;
             v.Splashes = 0;
-            var turb = new Vector4(eddy, EddyRate * (1f + 0.5f * v.Storm), snow ? EddyVertical : 0f, 1.7f);
+            stats.Rate = rate;
+            stats.Share = v.Share;
+            stats.CamVel = v.CamVel;
+            stats.RainOn = rainOn;
+            stats.SnowOn = snowOn;
+            stats.RainDrops = stats.SnowDrops = stats.Sheets = stats.Splashes = 0;
+            stats.RainCount = PrecipPhysics.RainCount(rate);
+            stats.SnowCount = PrecipPhysics.SnowCount(rs);
+            stats.Flux = PrecipPhysics.RainFlux(rate);
+            stats.VeilSigma = 0f;
+            for (int i = 0; i < 4; i++) v.Count[i] = 0;
             float scale = QualityScale(_quality.Value);
             float pixAt1 = 2f * Mathf.Tan(0.5f * cam.fieldOfView * Mathf.Deg2Rad) / Mathf.Max(1, cam.pixelHeight);
-            var screen = new Vector4(cam.pixelWidth, cam.pixelHeight, pixAt1, snow ? SnowOverHaze : RainOverHaze);
             float rows = cam.pixelHeight / 1080f;
             var dof = new Vector4(DofFocus, DofAperture * rows, DofKeep, DofMax * rows);
             var ahead = cam.transform.forward; ahead.y = 0f;
             ahead = ahead.magnitude > 0.2f ? ahead.normalized : Vector3.zero;   // looking straight down: centred
-            for (int l = 0; l < LayerBox.Length && l < 3; l++)
+            var boxNear = BoxAt(pos, ahead, LayerBox[0]);
+            var boxMid = BoxAt(pos, ahead, LayerBox[1]);
+            var edge = new Vector4(EdgeSoft, TopSoft, BottomSoft, 0f);
+            float leftNear = 0f, leftMid = 0f, rainFall = 6f;
+            Vector2 rainWind = Vector2.zero;
+
+            // Each kind's layers: the sizes and count per m^3 from R, each group's fall speed and cross-section, each drawn
+            // drop's share k and its opacity numerator.
+            for (int k = 0; k < 2; k++)
             {
-                float S = LayerBox[l];
+                bool snow = k == 1;
+                if (!(snow ? snowOn : rainOn) || rate <= 0f || v.Share <= 0f) continue;
+                var kind = snow ? Precip.Snow : Precip.Rain;
+                float r = snow ? rs : rate;
+                float lambda = snow ? PrecipPhysics.SnowLambda(r) : PrecipPhysics.RainLambda(r);
+                float rho = snow ? PrecipPhysics.SnowCount(r) : PrecipPhysics.RainCount(r);
+                PrecipPhysics.Groups(lambda, snow ? PrecipPhysics.SnowDmin : PrecipPhysics.RainDmin, _d);
+                float kb = snow ? burst : 0f;
+                float veer = StormVeer * storm * (snow ? 0.3f + 0.7f * kb : 1f) * veer0;
+                var wd = new Vector2(wd0.x * Mathf.Cos(veer) - wd0.y * Mathf.Sin(veer), wd0.x * Mathf.Sin(veer) + wd0.y * Mathf.Cos(veer));
+                float wind = (live ? st.SurfaceWind(kind) : 0f) * gust * (1f + (snow ? BurstGust * kb : 0f));
+                if (kind == v.Kind) v.Wind = wind;
+                float meanFall = 0f, meanArea = 0f, meanSize = 0f;
                 for (int g = 0; g < 4; g++)
                 {
-                    var d = v.Disp[l, g] + vel * (GroupSpeed[g] * dt);
-                    d.x = Mathf.Repeat(d.x, S); d.y = Mathf.Repeat(d.y, S); d.z = Mathf.Repeat(d.z, S);
-                    v.Disp[l, g] = d;
+                    float size = snow ? PrecipPhysics.FlakeRatio * _d[g] : _d[g];
+                    float fall = snow ? PrecipPhysics.FlakeSpeed(size) * SnowSpread[g] : PrecipPhysics.Atlas(_d[g]);
+                    _gVel[g] = new Vector3(wd.x * wind, -fall, wd.y * wind);
+                    _gArea[g] = PrecipPhysics.Area(size);
+                    meanFall += 0.25f * fall; meanArea += 0.25f * _gArea[g]; meanSize += 0.25f * size;
                 }
-                if (_quality.Value == PrecipQuality.Low && l == 2) continue;   // Low: no far layer
-                int n = Mathf.RoundToInt(LayerDrops[l] * (snow || l > 0 ? 1f : RainNearDrops) * scale * v.Amount);
-                if (n <= 0 || v.Kind == Precip.None) continue;
-                var p = v.Props[l];
-                var mid = pos + ahead * (S * BoxAhead);
-                p.SetVector("_GOPrecipBox", new Vector4(mid.x - S / 2f, pos.y - S * BoxBelow, mid.z - S / 2f, S));
-                p.SetVector("_GOPrecipEdge", new Vector4(EdgeSoft, TopSoft, 0f, 0f));
-                var disp = new Vector4[4];
-                for (int g = 0; g < 4; g++) { var d = v.Disp[l, g]; disp[g] = new Vector4(d.x, d.y, d.z, GroupSpeed[g]); }
-                p.SetVectorArray("_GOPrecipDisp", disp);
-                p.SetVector("_GOPrecipVel", new Vector4(vel.x, vel.y, vel.z, snow ? SnowStreakTime : StreakTime));
-                p.SetVector("_GOPrecipDof", dof);
-                p.SetVector("_GOPrecipFlake", new Vector4(FlakeSpread, FlakeClumps, FlakeClumpSize, FlakeIrregular));
-                p.SetVector("_GOPrecipSize", new Vector4(snow ? SnowWidth : RainWidth, snow ? MinPixels : RainMinPixels, l == 0 ? (snow ? 0.3f : RainNear) : 2f, 17 + l * 101));
-                p.SetVector("_GOPrecipLook", new Vector4(snow ? 1f : 0f, snow ? SnowAlpha : RainAlpha, snow ? SnowSoft : RainSoft, snow ? SnowFlutter : 0f));
-                p.SetVector("_GOPrecipAmbUp", ambUp);
-                p.SetVector("_GOPrecipAmbSide", ambSide);
-                p.SetVector("_GOPrecipSun", sunCol);
-                p.SetVector("_GOPrecipSunDir", sunDir);
-                p.SetVector("_GOPrecipFog", fog);
-                p.SetVector("_GOPrecipFogColor", RenderSettings.fogColor);
-                p.SetVector("_GOPrecipScreen", screen);
-                p.SetVectorArray("_GOPrecipLightPos", _lPos);
-                p.SetVectorArray("_GOPrecipLightCol", _lCol);
-                p.SetVectorArray("_GOPrecipLightDir", _lDir);
-                p.SetVectorArray("_GOPrecipLightCone", _lCone);
-                p.SetVector("_GOPrecipLights", new Vector4(lamps, 0f, 0f, 0f));
-                p.SetVector("_GOPrecipTurb", turb);
-                if (!HideDrops) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 0, MeshTopology.Triangles, n * 6, 1, p);
-                v.Drops += n;
+                float shutter = snow ? Mathf.Lerp(SnowShutterMin, RainShutter, Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(SnowShutterCalm, SnowShutterWind, wind))) : RainShutter;
+                float width = snow ? SnowWidth * Mathf.Clamp(meanSize / SnowWidthAt, 0.6f, 1.4f) : RainWidth;
+                float boost = snow ? SnowBoost : RainBoost, cap = snow ? SnowCap : RainCap;
+                var typical = new Vector3(wd.x * wind, -meanFall, wd.y * wind) - v.CamVel;
+                float typL = typical.magnitude * shutter;
+                if (snow) { stats.SnowShutter = shutter; stats.SnowFall = meanFall; }
+                else { stats.RainShutter = shutter; stats.RainFall = meanFall; rainFall = meanFall; rainWind = new Vector2(wd.x * wind, wd.y * wind); }
+                float eddy = snow ? Mathf.Lerp(EddyCalm, Mathf.Lerp(EddySnowBurst, EddyBlizzard, storm), kb) : Mathf.Lerp(EddyRainCalm, EddyRainStorm, storm);
+                eddy *= Mathf.Clamp01(v.Amount / 0.35f);
+                var turb = new Vector4(eddy, EddyRate * (1f + 0.5f * storm), snow ? EddyVertical : 0f, 1.7f);
+                var screen = new Vector4(cam.pixelWidth, cam.pixelHeight, pixAt1, snow ? SnowOverHaze : RainOverHaze);
+                for (int l = 0; l < 2; l++)
+                {
+                    float S = LayerBox[l];
+                    for (int g = 0; g < 4; g++)
+                    {
+                        var dd = v.Disp[k, l, g] + _gVel[g] * dt;
+                        dd.x = Mathf.Repeat(dd.x, S); dd.y = Mathf.Repeat(dd.y, S); dd.z = Mathf.Repeat(dd.z, S);
+                        v.Disp[k, l, g] = dd;
+                        _disp[g] = new Vector4(dd.x, dd.y, dd.z, 0f);
+                    }
+                    float vol = S * S * S;
+                    float budget = (snow ? SnowLayerDrops[l] : RainLayerDrops[l]) * scale;
+                    // Rain: as many as the budget (k absorbs the rest). Snow: fewer below SnowFull, not fainter.
+                    float kMin = snow ? Mathf.Max(1f, PrecipPhysics.SnowCount(SnowFull) * vol / Mathf.Max(1f, budget)) : 1f;
+                    float nFull = Mathf.Min(budget, rho * vol / kMin);
+                    int n = Mathf.RoundToInt(nFull * v.Share);
+                    float kk = nFull >= 1f ? rho * vol / nFull : 0f;
+                    for (int g = 0; g < 4; g++) _grp[g] = new Vector4(_gVel[g].x, _gVel[g].y, _gVel[g].z, kk * boost * _gArea[g]);
+                    // What a typical drop would want over the cap: the veil carries it.
+                    float want = kk * boost * meanArea / (width * Mathf.Max(typL, width));
+                    float left = want > cap ? 1f - cap / want : 0f;
+                    if (!snow) { if (l == 0) { leftNear = left; stats.RainK0 = kk; stats.RainLeft0 = left; } else { leftMid = left; stats.RainK1 = kk; stats.RainLeft1 = left; } }
+                    else if (l == 0) stats.SnowK0 = kk; else stats.SnowK1 = kk;
+                    if (n <= 0) continue;
+                    bool ribbon = snow && l == 0 && Ribbons && _quality.Value != PrecipQuality.Low;
+                    var p = v.Props[k * 2 + l];
+                    p.SetVector(IdBox, l == 0 ? boxNear : boxMid);
+                    p.SetVector(IdInner, l == 0 ? Vector4.zero : boxNear);
+                    p.SetVector(IdEdge, edge);
+                    p.SetVectorArray(IdDisp, _disp);
+                    p.SetVectorArray(IdGroup, _grp);
+                    p.SetVector(IdVel, new Vector4(v.CamVel.x, v.CamVel.y, v.CamVel.z, shutter));
+                    p.SetVector(IdSize, new Vector4(width, snow ? MinPixels : RainMinPixels, l == 0 ? (snow ? 0.3f : RainNear) : 2f, 17 + l * 101 + k * 53));
+                    p.SetVector(IdLook, new Vector4(snow ? 1f : 0f, cap, snow ? SnowSoft : RainSoft, snow ? SnowFlutter : 0f));
+                    p.SetVector(IdMode, new Vector4(ribbon ? 1f : 0f, forced ? 1f : 0f, TestBand.x, TestBand.y));
+                    p.SetVector(IdDof, dof);
+                    p.SetVector(IdFlake, new Vector4(FlakeSpread, FlakeClumps, FlakeClumpSize, FlakeIrregular));
+                    SetLight(p, ambUp, ambSide, sunCol, sunDir, fog, fogColor, screen, lamps);
+                    p.SetVector(IdTurb, turb);
+                    v.Count[k * 2 + l] = n * (ribbon ? 3 : 1);
+                    v.Drops += n;
+                    if (snow) stats.SnowDrops += n; else stats.RainDrops += n;
+                }
             }
-            // Rain's splashes on the height map (snow just settles: it fades on the surface).
-            int splashes = Mathf.RoundToInt(SplashSlots * scale * v.Amount);
-            if (!snow && haveMap && splashes > 0 && v.Kind == Precip.Rain)
+
+            // The veil: rain past the boxes (and what their capped drops leave over), sheets round the camera to the fog.
+            int sheets = 0;
+            if (rainOn && rate > 0f && v.Share > 0f)
             {
-                var p = v.Props[0];   // the near layer's: the same light, lamps, fog and map
-                var smid = pos + ahead * (SplashBox * BoxAhead);
-                p.SetVector("_GOPrecipSplashBox", new Vector4(smid.x - 0.5f * SplashBox, 0f, smid.z - 0.5f * SplashBox, SplashBox));
-                p.SetVector("_GOPrecipSplash", new Vector4(SplashLife, RippleRadius, SplashFade, RippleLife));
-                int sheets = CrownSheets(_quality.Value), flung = MaxDroplets(_quality.Value);
-                p.SetVector("_GOPrecipSplashCrown", new Vector4(sheets, flung, CrownRadius, CrownLife));
-                p.SetVector("_GOPrecipSplashDrop", new Vector4(DropSpeedMin, DropSpeedMax, DropWidth, CrownHeight));
-                if (v.Drops == 0) return;   // the near layer's block wasn't filled
-                if (!HideDrops && !HideSplashes) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 1, MeshTopology.Triangles, splashes * (1 + sheets + flung) * 6, 1, p);
-                v.Splashes = splashes;
+                float sigma = 0f;
+                float rho = PrecipPhysics.RainCount(rate);
+                PrecipPhysics.Groups(PrecipPhysics.RainLambda(rate), PrecipPhysics.RainDmin, _d);
+                for (int g = 0; g < 4; g++) sigma += 0.25f * rho * PrecipPhysics.Area(_d[g]);
+                sigma *= RainBoost * v.Share;
+                stats.VeilSigma = sigma;
+                int first = _quality.Value == PrecipQuality.Low ? 2 : 0;
+                for (int i = 0; i < _sheets.Length; i++)
+                {
+                    bool on = i < VeilRadii.Length && i >= first && VeilRadii[i] / 1.4142f < fog.z;
+                    float rr = i < VeilRadii.Length ? VeilRadii[i] : 1f;
+                    _sheets[i] = new Vector4(rr, rr * (1.4142f - 0.7071f), 31 + i * 17, on ? 1f : 0f);
+                    if (on) sheets = i + 1;
+                }
+                if (sheets > 0)
+                {
+                    var p = v.Props[5];
+                    p.SetVectorArray(IdVeilSheet, _sheets);
+                    p.SetVector(IdVeil, new Vector4(sheets, VeilSegments, VeilRows, VeilContrast));
+                    p.SetVector(IdVeilFall, new Vector4(sigma, leftNear, leftMid, rainFall));
+                    p.SetVector(IdVeilWind, new Vector4(rainWind.x, VeilHigh * Mathf.Deg2Rad, rainWind.y, VeilLow * Mathf.Deg2Rad));
+                    p.SetVector(IdVeilNear, boxNear);
+                    p.SetVector(IdVeilMid, boxMid);
+                    p.SetVector(IdEdge, edge);
+                    p.SetVector(IdMode, new Vector4(0f, forced ? 1f : 0f, TestBand.x, TestBand.y));
+                    SetLight(p, ambUp, ambSide, sunCol, sunDir, fog, fogColor, new Vector4(cam.pixelWidth, cam.pixelHeight, pixAt1, RainOverHaze), 0);
+                }
             }
+            stats.Sheets = sheets;
+
+            // Rain's impacts: the true rate's budgeted share, on the field where rain falls (snow just settles).
+            int splashes = rainOn && haveMap ? Mathf.RoundToInt(SplashSlots * scale * v.Share * Mathf.Min(1f, ImpactBoost * PrecipPhysics.RainFlux(rate) / Mathf.Max(1e-3f, PrecipPhysics.RainFlux(ImpactFullRate)))) : 0;
+            int crown = CrownSheets(_quality.Value), flung = MaxDroplets(_quality.Value);
+            if (splashes > 0)
+            {
+                var p = v.Props[4];
+                var smid = pos + ahead * (SplashBox * BoxAhead);
+                p.SetVector(IdSplashBox, new Vector4(smid.x - 0.5f * SplashBox, 0f, smid.z - 0.5f * SplashBox, SplashBox));
+                p.SetVector(IdSplash, new Vector4(SplashLife, RippleRadius, SplashFade, RippleLife));
+                p.SetVector(IdSplashCrown, new Vector4(crown, flung, CrownRadius, CrownLife));
+                p.SetVector(IdSplashDrop, new Vector4(DropSpeedMin, DropSpeedMax, DropWidth, CrownHeight));
+                p.SetVector(IdSplashLook, new Vector4(SplashAlpha, 0f, 0f, 0f));
+                p.SetVector(IdLook, new Vector4(0f, RainCap, RainSoft, 0f));
+                SetLight(p, ambUp, ambSide, sunCol, sunDir, fog, fogColor, new Vector4(cam.pixelWidth, cam.pixelHeight, pixAt1, RainOverHaze), lamps);
+            }
+            stats.Splashes = splashes;
+            stats.SplashRate = splashes / (SplashBox * SplashBox);   // a slot shows once a second on average (0.6 to 1.4 s)
+
+            // Far to near, as transparent things go: the veil, the middle boxes, the impacts on the ground, the near boxes.
+            if (!HideDrops)
+            {
+                if (sheets > 0 && !HideVeil) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 2, MeshTopology.Triangles, sheets * VeilSegments * VeilRows * 6, 1, v.Props[5]);
+                for (int k = 0; k < 2; k++) if (v.Count[k * 2 + 1] > 0) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 0, MeshTopology.Triangles, v.Count[k * 2 + 1] * 6, 1, v.Props[k * 2 + 1]);
+                if (splashes > 0 && !HideSplashes) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 1, MeshTopology.Triangles, splashes * (1 + crown + flung) * 6, 1, v.Props[4]);
+                for (int k = 0; k < 2; k++) if (v.Count[k * 2] > 0) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 0, MeshTopology.Triangles, v.Count[k * 2] * 6, 1, v.Props[k * 2]);
+            }
+            v.Splashes = splashes;
         }
+
+        /// <summary>A layer's box: S across, ahead of the camera by BoxAhead of it, BoxBelow of it under the camera.</summary>
+        private Vector4 BoxAt(Vector3 pos, Vector3 ahead, float S)
+        {
+            var mid = pos + ahead * (S * BoxAhead);
+            return new Vector4(mid.x - S / 2f, pos.y - S * BoxBelow, mid.z - S / 2f, S);
+        }
+
+        private void SetLight(MaterialPropertyBlock p, Color ambUp, Color ambSide, Color sunCol, Vector4 sunDir, Vector4 fog, Color fogColor, Vector4 screen, int lamps)
+        {
+            p.SetVector(IdAmbUp, ambUp);
+            p.SetVector(IdAmbSide, ambSide);
+            p.SetVector(IdSun, sunCol);
+            p.SetVector(IdSunDir, sunDir);
+            p.SetVector(IdFog, fog);
+            p.SetVector(IdFogColor, fogColor);
+            p.SetVector(IdScreen, screen);
+            p.SetVectorArray(IdLightPos, _lPos);
+            p.SetVectorArray(IdLightCol, _lCol);
+            p.SetVectorArray(IdLightDir, _lDir);
+            p.SetVectorArray(IdLightCone, _lCone);
+            p.SetVector(IdLights, new Vector4(lamps, 0f, 0f, 0f));
+        }
+
+        /// <summary>Linear light to the frame's gamma, as ShadeSH9 does for the forward objects in a gamma project.</summary>
+        private static Color Gamma(Color c) =>
+            QualitySettings.activeColorSpace == ColorSpace.Gamma
+                ? new Color(Mathf.LinearToGammaSpace(Mathf.Max(0f, c.r)), Mathf.LinearToGammaSpace(Mathf.Max(0f, c.g)), Mathf.LinearToGammaSpace(Mathf.Max(0f, c.b)), c.a)
+                : c;
 
         /// <summary>Fills the lamp arrays with the nearest lamps whose reach comes within LampReach of the camera.</summary>
         private int PickLamps(Vector3 cam, int max)
@@ -447,6 +667,7 @@ namespace GraphicsOverhaul
             v.FogSaved = false;
             RenderSettings.fogStartDistance = v.FogStartWas;
             RenderSettings.fogEndDistance = v.FogEndWas;
+            RenderSettings.fogColor = v.FogColorWas;
         }
 
         public void Dispose()

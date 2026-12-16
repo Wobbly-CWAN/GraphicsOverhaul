@@ -1,9 +1,14 @@
 // Rain and snow drawn by the mod (Precip.cs), in place of the game's one particle box over the player. Each layer is a fixed
 // set of drops in a box that wraps round the camera: a drop's place is its hash in the box plus a displacement the CPU
-// integrates from the wind and the fall (one per speed group, kept within the box), taken modulo the box, so the drops stay
-// put in the world as the camera moves and the view fills to the fog. No simulation and no CPU per drop.
-// A drop is a streak from where it was a shutter time ago to where it is, drawn as a screen-space capsule at least MinPixels
-// wide; when the drop is thinner than that, its alpha takes the difference (coverage), so far drops don't alias or flicker.
+// integrates from the wind and the fall (one per size group, kept within the box), taken modulo the box, so the drops stay
+// put in the world as the camera moves. No simulation and no CPU per drop. Past the boxes, rain is a few sheets of falling
+// streaks round the camera (the veil, pass 2) carrying what the drawn drops leave over (weather-design.md 3.2).
+// A drop is a streak from where it was a shutter time ago to where it is, as the camera saw it (the camera's own motion
+// taken out, so rain slants toward a moving car), drawn as a screen-space capsule at least MinPixels wide; when the drop is
+// thinner than that, its alpha takes the difference (coverage), so far drops don't alias or flicker. Its opacity is what it
+// stands for (Precip.cs: k real drops x the exaggeration x a drop's cross-section) over the area it's drawn on, capped.
+// A near snowflake is a ribbon of three segments along its own curved path through the shutter (the owner: "circular motion
+// blur should be a thing"): its place now, half a shutter ago and a shutter ago give the curve.
 // Under a roof, a bridge or a tree there is nothing: the top-down height map round the camera (PrecipHeight.shader) gives
 // the highest surface, and a drop below it isn't drawn; snow fades as it lands on it. Rain splashes where it lands (pass 1):
 // a crown that rises and falls, droplets on arcs and a soft ripple, each slot at a new place every cycle.
@@ -16,12 +21,18 @@ Shader "Hidden/GraphicsOverhaul/Precip"
     #include "Occlusion.cginc"
 
     float4 _GOPrecipBox;       // xyz the box's low corner (world: the camera - size / 2), w its size (m)
-    float4 _GOPrecipDisp[4];   // xyz each speed group's displacement (m, kept within the box), w the group's speed factor
-    float4 _GOPrecipVel;       // xyz the drops' velocity (m/s), w the streak's time (s: the drop's path over it is drawn)
+    float4 _GOPrecipInner;     // the next box in (nearer the camera; its drops come first where both are): corner, size (0 none)
+    float4 _GOPrecipDisp[4];   // xyz each size group's displacement (m, kept within the box)
+    float4 _GOPrecipGroup[4];  // xyz each size group's velocity (m/s), w its opacity numerator: k x the exaggeration x one real
+                               // drop's cross-section (m^2); a drawn drop's opacity is that over the area it's drawn on
+    float4 _GOPrecipVel;       // xyz the camera's velocity (m/s), w the shutter (s: the drop's path over it is drawn)
     float4 _GOPrecipSize;      // x width (m), y the least width (pixels), z near fade (m), w the layer's seed
     float4 _GOPrecipEdge;      // x the share of the box's half-width over which drops fade out at its sides, y the same at its
-                               // top (the owner saw the near box's side as "a visible seam that travels with the player")
-    float4 _GOPrecipLook;      // x kind (0 rain, 1 snow), y alpha, z the soft fade depth (m), w snow's flutter (m) or rain's floor over the haze
+                               // top, z at its bottom (the owner saw the near box's side as "a visible seam that travels with
+                               // the player"; a box's bottom face showed as a line from up high)
+    float4 _GOPrecipLook;      // x kind (0 rain, 1 snow), y the opacity cap, z the soft fade depth (m), w snow's flutter (m)
+    float4 _GOPrecipMode;      // x 1: ribbons (three segments per drop), y 1: the kind forced (the field's kinds not read),
+                               // zw the self-test's depth band (m; only drops and sheets in it drawn), w 0 off
     float4 _GOPrecipAmbUp;     // rgb the ambient from above
     float4 _GOPrecipAmbSide;   // rgb the ambient from the side
     float4 _GOPrecipSun;       // rgb the sun's or moon's colour x intensity (what the forward objects get)
@@ -44,6 +55,15 @@ Shader "Hidden/GraphicsOverhaul/Precip"
     float4 _GOPrecipSplashCrown;
     // x and y the droplets' least and greatest launch speed (m/s), z a droplet's width (m), w the crown's height (m).
     float4 _GOPrecipSplashDrop;
+    float4 _GOPrecipSplashLook;   // x the splashes' alpha
+    // The veil (pass 2): per sheet x its radius (m), y the depth of the band it stands for (m), z a seed, w 1 when drawn.
+    #define GO_VEIL_SHEETS 6
+    float4 _GOVeilSheet[GO_VEIL_SHEETS];
+    float4 _GOVeil;           // x sheets, y segments round, z rows, w the streaks' contrast (0 a plain haze)
+    float4 _GOVeilFall;       // x rain's extinction (per m, the drawn sizes x the exaggeration), y the near box's leftover share,
+                              // z the middle box's, w the fall speed (m/s)
+    float4 _GOVeilWind;       // xz the wind (m/s), y the highest elevation, w the lowest (radians)
+    float4 _GOVeilNear, _GOVeilMid;   // the two boxes (corner, size): the veil fills what they leave
     // The wind's eddies: x their reach (m), y their rate (rad/s), z the share that's up and down, w a seed.
     float4 _GOPrecipTurb;
     // Depth of field, as a lens focused on the player: x the focus (m), y the blur circle's diameter in pixels at 1 m in front
@@ -95,6 +115,18 @@ Shader "Hidden/GraphicsOverhaul/Precip"
         return GO_SurfacePoint(xz);   // where the sky reaches, a body's roof included (Occlusion.cginc)
     }
 
+    /// How much of a box's drops are at p: 1 inside, thinning out over its soft sides, top and bottom; 0 outside or no box.
+    float BoxFade(float3 p, float4 box)
+    {
+        if (box.w <= 0) return 0;
+        float2 mid = box.xz + 0.5 * box.w;
+        float side = max(abs(p.x - mid.x), abs(p.z - mid.y)) / (0.5 * box.w);
+        float y01 = (p.y - box.y) / box.w;
+        if (side >= 1 || y01 <= 0 || y01 >= 1) return 0;
+        return (1 - smoothstep(1 - _GOPrecipEdge.x, 1, side)) * (1 - smoothstep(1 - _GOPrecipEdge.y, 1, y01))
+             * smoothstep(0, max(1e-3, _GOPrecipEdge.z), y01);
+    }
+
     /// The light on a drop or splash at p: the ambient, the sun or moon, the nearest lamps; snow scatters all round, rain
     /// forward (it glitters between the eye and a lamp, and toward the sun).
     float3 Lit(float3 p, bool snow)
@@ -117,6 +149,10 @@ Shader "Hidden/GraphicsOverhaul/Precip"
             float3 L = _GOPrecipLightPos[li].xyz - p;
             float x2 = dot(L, L) * _GOPrecipLightPos[li].w;
             if (x2 >= 1) continue;
+            // A roof between them (the field's top over their midpoint, above the line there): a lamp in a building doesn't
+            // light the rain outside. Not within 2 m sideways, where the lamp's own head is overhead.
+            float3 m = p + 0.5 * L;
+            if (dot(L.xz, L.xz) > 4 && SurfaceAt(m.xz) > m.y + 0.3) continue;
             float3 l = L * rsqrt(max(1e-6, dot(L, L)));
             float att = saturate(4 * (1 - x2)) / (1 + 25 * x2);   // Unity's falloff: an inverse square with a core, out at the range
             if (_GOPrecipLightCol[li].w > 0.5)
@@ -170,9 +206,28 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 return o;
             }
 
+            /// The drop's place (before the box wraps it) back seconds ago: its lattice point moved back along its velocity, the
+            /// wind's eddies then, and a snowflake's flutter (a small circle round its path, its own phase and rate).
+            float3 Place(float3 q, float3 vel, float back, float S, float2 fl, bool snow)
+            {
+                float3 qb = q - vel * back;
+                float t = _Time.y - back;
+                float3 x = qb + Eddies(qb, t, S);
+                if (snow) x.xz += float2(sin(t * fl.y + fl.x), cos(t * fl.y * 0.83 + fl.x)) * _GOPrecipLook.w;
+                return x;
+            }
+
+            /// The quadratic through a (s = 0), m (s = 1/2) and b (s = 1), at s.
+            float3 Curve(float3 a, float3 m, float3 b, float s)
+            {
+                return a * ((1 - s) * (1 - 2 * s)) + m * (4 * s * (1 - s)) + b * (s * (2 * s - 1));
+            }
+
             v2f vert(uint vid : SV_VertexID)
             {
-                uint drop = vid / 6u, corner = vid % 6u;
+                bool ribbon = _GOPrecipMode.x > 0.5;
+                uint per = ribbon ? 18u : 6u;
+                uint drop = vid / per, seg = ribbon ? (vid / 6u) % 3u : 0u, corner = vid % 6u;
                 uint seed = (uint)_GOPrecipSize.w;
                 float3 h = Hash3(drop * 3u + seed * 7919u + 1u);
                 float3 h2 = Hash3(drop * 3u + seed * 7919u + 2u);
@@ -180,44 +235,46 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 float S = _GOPrecipBox.w;
                 bool snow = _GOPrecipLook.x > 0.5;
                 // Its place: the hash in the box, moved by its group's displacement and the wind's eddies, wrapped round the
-                // camera's box. Its streak runs back to where the same reckoning put it a streak's time ago.
-                float3 vel = _GOPrecipVel.xyz * _GOPrecipDisp[g].w;
+                // camera's box. Its streak runs back along its path over the shutter.
+                float3 vel = _GOPrecipGroup[g].xyz;
                 float3 q = h * S + _GOPrecipDisp[g].xyz;
                 float T = _GOPrecipVel.w;
-                float3 moved = q + Eddies(q, _Time.y, S);
-                float3 back = moved - (q - vel * T + Eddies(q - vel * T, _Time.y - T, S));   // where it is, less where it was T ago
-                float3 p = _GOPrecipBox.xyz + frac((moved - _GOPrecipBox.xyz) / S) * S;
-                if (snow)
-                {
-                    // Snow flutters: a small circle round its path, its own phase and rate (the streak follows it back).
-                    float ph = h2.x * 6.2832, w = 1.2 + 1.6 * h2.y, t0 = _Time.y, t1 = _Time.y - T;
-                    float2 f0 = float2(sin(t0 * w + ph), cos(t0 * w * 0.83 + ph)) * _GOPrecipLook.w;
-                    float2 f1 = float2(sin(t1 * w + ph), cos(t1 * w * 0.83 + ph)) * _GOPrecipLook.w;
-                    p.xz += f0;
-                    back.xz += f0 - f1;
-                }
-                // Soft sides and top: each layer thins out toward its box's faces, so the nested boxes add up without a step.
-                float2 boxMid = _GOPrecipBox.xz + 0.5 * S;
-                float side = max(abs(p.x - boxMid.x), abs(p.z - boxMid.y)) / (0.5 * S);
-                float edge = (1 - smoothstep(1 - _GOPrecipEdge.x, 1, side))
-                           * (1 - smoothstep(1 - _GOPrecipEdge.y, 1, (p.y - _GOPrecipBox.y) / S));
-                if (edge <= 0) return Nothing();
-                // Under a roof, a bridge or a tree: nothing. Snow fades as it lands (the last 0.15 m).
+                float2 fl = float2(h2.x * 6.2832, 1.2 + 1.6 * h2.y);
+                float3 x0 = Place(q, vel, 0, S, fl, snow);
+                float3 wrap = _GOPrecipBox.xyz + frac((x0 - _GOPrecipBox.xyz) / S) * S - x0;   // the same for the whole streak
+                float3 p = x0 + wrap;
+                // Soft faces: each box thins out toward its faces and gives way to the box inside it, so the boxes add up to
+                // one density with no step (F2).
+                float edge = BoxFade(p, _GOPrecipBox) * (1 - BoxFade(p, _GOPrecipInner));
+                if (edge <= 0.001) return Nothing();
+                // Under a roof, a bridge or a tree: nothing.
                 float surface = SurfaceAt(p.xz);
                 if (p.y < surface) return Nothing();
-                // Only where this kind falls: across a rain zone's edge the flakes thin out over the sleet band (and drops
-                // stop at a no-weather volume, an interior's or the mountain base's).
-                float3 kd = GO_KindAt(p.xz);
-                float share = GO_SnowShare(kd);
-                edge *= kd.z * (snow ? share : 1 - share);
+                // Only where this kind falls: across a rain zone's edge the drops and flakes cross over the sleet band, each
+                // by its own place (and nothing falls in a no-weather volume, an interior's or the mountain base's).
+                if (_GOPrecipMode.y < 0.5)
+                {
+                    float3 kd = GO_KindAt(p.xz);
+                    float share = GO_SnowShare(kd);
+                    edge *= kd.z * (snow ? share : 1 - share);
+                }
                 if (edge <= 0.01) return Nothing();
-                float landing = 1;   // flakes stay whole until they touch (the owner: they should hit the ground, not fade out)
-                float3 tail = p - back;
+                // The path over the shutter as the camera saw it: where the drop was T ago, moved by the camera's own motion
+                // since (a car driving into rain sees it slant toward it). A ribbon follows the curve through the drop now,
+                // half a shutter ago and a shutter ago; a plain streak the line.
+                float3 cv = _GOPrecipVel.xyz * T;
+                float3 xT = Place(q, vel, T, S, fl, snow) + wrap + cv;
+                float3 xM = ribbon ? Place(q, vel, 0.5 * T, S, fl, snow) + wrap + 0.5 * cv : 0.5 * (p + xT);
+                float L = ribbon ? length(xM - p) + length(xT - xM) : length(xT - p);
+                float s0 = ribbon ? seg / 3.0 : 0, s1 = ribbon ? (seg + 1) / 3.0 : 1;
+                float3 pHead = Curve(p, xM, xT, s0), tail = Curve(p, xM, xT, s1);
+                pHead.y = max(pHead.y, surface);
                 tail.y = max(tail.y, surface);
 
-                float4 cHead = UnityWorldToClipPos(p), cTail = UnityWorldToClipPos(tail);
+                float4 cHead = UnityWorldToClipPos(pHead), cTail = UnityWorldToClipPos(tail);
                 if (cHead.w < 0.05 || cTail.w < 0.05) return Nothing();
                 float zMid = 0.5 * (cHead.w + cTail.w);
+                if (_GOPrecipMode.w > 0 && (zMid < _GOPrecipMode.z || zMid >= _GOPrecipMode.w)) return Nothing();
                 // Width: the drop's own at its depth (a snowflake's own size: most near the mean, some clumps), at least the
                 // least width; its alpha takes the difference. Out of focus it spreads into a soft disc, its light spread with it.
                 float size = 1;
@@ -226,8 +283,12 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                     size = exp2(_GOPrecipFlake.x * (2 * h2.z - 1));
                     if (frac(h2.z * 37.1) < _GOPrecipFlake.y) size *= _GOPrecipFlake.z;
                 }
+                // Its opacity: what it stands for over the area it's drawn on (its width x its path, or a dot when the path is
+                // shorter than it is wide), at most the cap (the rest is the veil's).
+                float wW = _GOPrecipSize.x * size;
+                float opacity = min(_GOPrecipLook.y, _GOPrecipGroup[g].w * size * size / (wW * max(L, wW)));
                 float pix = zMid * _GOPrecipScreen.z;
-                float wPix = _GOPrecipSize.x * size / pix;
+                float wPix = wW / pix;
                 float wDraw = max(wPix, _GOPrecipSize.y);
                 float coverage = saturate(wPix / wDraw);
                 float coc = _GOPrecipDof.y > 0 ? min(_GOPrecipDof.w, _GOPrecipDof.y * abs(1 / zMid - 1 / _GOPrecipDof.x)) : 0;
@@ -244,21 +305,22 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 float2 dir = len > 1e-3 ? d / len : float2(0, 1);
                 float2 perp = float2(-dir.y, dir.x);
                 // Two triangles over the quad's corners 0 tail-left, 1 head-left, 2 head-right, 3 tail-right: (0 1 2), (0 2 3).
-                // Round ends: the quad reaches half a width past each end.
+                // Round ends: the quad reaches half a width past the streak's ends (a ribbon's inner joints meet flat).
                 uint cid = corner < 3u ? corner : corner == 3u ? 0u : corner == 4u ? 2u : 3u;
                 bool head = cid == 1u || cid == 2u;
                 bool left = cid == 0u || cid == 1u;
+                float capHead = seg == 0u ? hw : 0, capTail = (!ribbon || seg == 2u) ? hw : 0;
                 float4 c = head ? cHead : cTail;
-                float2 s = (head ? sHead : sTail) + dir * (head ? hw : -hw) + perp * (left ? -hw : hw);
+                float2 sp = (head ? sHead : sTail) + dir * (head ? capHead : -capTail) + perp * (left ? -hw : hw);
                 v2f o;
-                o.pos = float4(s / halfPx * c.w, c.z, c.w);
-                o.across = float3(left ? -1 : 1, head ? 1 : 0, hw);
-                o.cap = float2(head ? len + hw : -hw, len);
+                o.pos = float4(sp / halfPx * c.w, c.z, c.w);
+                o.across = float3(left ? -1 : 1, ribbon ? 1 - lerp(s0, s1, head ? 0 : 1) : (head ? 1 : 0), hw);
+                o.cap = float2(head ? len + capHead : -capTail, len);
                 o.flake = float4(core, softPx, h.x * 6.2832 + (snow ? _Time.y * (h2.y - 0.5) * 3 : 0), irr);
                 o.screen = ComputeScreenPos(o.pos);
                 o.depth = c.w;
                 float nearFade = saturate((c.w - _GOPrecipSize.z) / max(1e-3, _GOPrecipSize.z));
-                o.shade = float4(Fogged(Lit(p, snow), c.w), _GOPrecipLook.y * coverage * nearFade * landing * edge);
+                o.shade = float4(Fogged(Lit(p, snow), c.w), opacity * coverage * nearFade * edge);
                 return o;
             }
 
@@ -362,21 +424,28 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 float3 hc = Hash3(slot * 7919u + cy * 104729u + 3u);   // this cycle's place
                 float S = _GOPrecipSplashBox.w;
                 float2 xz = _GOPrecipSplashBox.xz + frac((hc.xy * S - _GOPrecipSplashBox.xz) / S) * S;
-                float y = SurfaceAt(xz);
-                if (y < -1000) return NothingS();
+                // The surface from its texel and the two either side in x and z (one fine texel apart): on a plane, slope or
+                // not, the second differences are 0, so a slope keeps its splashes (comparing neighbours' heights cut them
+                // over 13.5 degrees); an edge, a wall's foot or a car's roof edge (they'd send droplets into the air or
+                // through the surface) shows as a kink.
+                float tx = _GOOccLayer.z;
+                float y0 = SurfaceAt(xz);
+                if (y0 < -1000) return NothingS();
+                float hx0 = SurfaceAt(xz - float2(tx, 0)), hx1 = SurfaceAt(xz + float2(tx, 0));
+                float hz0 = SurfaceAt(xz - float2(0, tx)), hz1 = SurfaceAt(xz + float2(0, tx));
+                if (abs(hx0 + hx1 - 2 * y0) > 0.08 || abs(hz0 + hz1 - 2 * y0) > 0.08) return NothingS();
                 float3 kd = GO_KindAt(xz);
                 if (kd.z * (1 - GO_SnowShare(kd)) < 0.5) return NothingS();   // splashes only where rain falls
-                // Only on up-facing open ground: the map's top a few cm from here all round (an edge, a wall's foot, a car's
-                // roof edge would send droplets into the air or through the surface).
-                if (abs(SurfaceAt(xz + float2(0.15, 0)) - y) > 0.06 || abs(SurfaceAt(xz + float2(0, 0.15)) - y) > 0.06
-                    || abs(SurfaceAt(xz - float2(0.15, 0)) - y) > 0.06) return NothingS();
+                // On the plane through the texels, not the texel's step (a point read stair-steps on a slope).
+                float2 off = xz - (floor(xz / tx) + 0.5) * tx;
+                float y = y0 + (hx1 - hx0) / (2 * tx) * off.x + (hz1 - hz0) / (2 * tx) * off.y;
                 float3 base = float3(xz.x, y, xz.y);
                 float4 cc = UnityWorldToClipPos(base + float3(0, 0.05, 0));
                 if (cc.w < 0.1) return NothingS();
                 float fade = saturate((_GOPrecipSplash.z - cc.w) / (0.3 * _GOPrecipSplash.z));
                 if (fade <= 0) return NothingS();
                 uint cid = corner < 3u ? corner : corner == 3u ? 0u : corner == 4u ? 2u : 3u;
-                float alpha = _GOPrecipLook.y * 1.2 * fade;
+                float alpha = _GOPrecipSplashLook.x * fade;
                 // One light per impact (its centre a little up), whichever quad.
                 float3 lit = Lit(base + float3(0, 0.08, 0), false);
 
@@ -394,7 +463,7 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                     o.pos = c;
                     o.uv = float4(q, a01, clamp(2.0 / max(1e-3, rPix), 0.4, 1.0));
                     o.ripple = 1;
-                    o.shade = float4(Fogged(lit, c.w), _GOPrecipLook.y * fade);
+                    o.shade = float4(Fogged(lit, c.w), _GOPrecipSplashLook.x * fade);
                     return o;
                 }
                 if (qi <= nCrown)
@@ -450,6 +519,92 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                     float dist = sqrt(u * u + i.uv.x * i.uv.x);
                     a = i.shade.a * saturate(i.uv.w - dist + 0.5);
                 }
+                if (a < 1.0 / 512) discard;
+                return float4(i.shade.rgb, a);
+            }
+            ENDCG
+        }
+        // Pass 2: the veil. Rain past the drawn drops: a few sheets on spheres round the camera (radius r, each standing for
+        // the band round it), their opacity the rain's extinction over the band where neither box draws its drops (plus what
+        // the boxes' capped drops leave over), where rain falls and the sky reaches. Each sheet is soft falling streaks:
+        // columns a few pixels wide, a streak in each sliding down at the fall speed, slanted by the wind; the pattern keeps
+        // the band's mean opacity, and where the columns get under a pixel it becomes that mean.
+        Pass
+        {
+            ZWrite Off ZTest LEqual Cull Off
+            Blend SrcAlpha OneMinusSrcAlpha
+            CGPROGRAM
+            #pragma vertex vertVeil
+            #pragma fragment fragVeil
+            #pragma target 4.5
+
+            struct v2v
+            {
+                float4 pos : SV_POSITION;
+                float4 shade : COLOR0;      // rgb lit and fogged, a the band's opacity here
+                float4 sheet : TEXCOORD0;   // x the column (along the sheet), y the streaks' coordinate (m, scrolled), z the seed
+                float4 screen : TEXCOORD1;
+                float depth : TEXCOORD2;
+            };
+
+            static const float VeilColumns = 1571;   // round a sheet: a column is r x 0.004 m wide (about 4 pixels at 1080 rows)
+
+            v2v vertVeil(uint vid : SV_VertexID)
+            {
+                v2v o = (v2v)0;
+                o.pos = float4(0, 0, -2, 1);
+                uint nS = (uint)_GOVeil.y, nR = (uint)_GOVeil.z;
+                uint perSheet = nS * nR * 6u;
+                uint sheet = vid / perSheet, rem = vid % perSheet, cell = rem / 6u, corner = rem % 6u;
+                if (sheet >= (uint)_GOVeil.x) return o;
+                float4 sh = _GOVeilSheet[sheet];
+                if (sh.w < 0.5) return o;
+                if (_GOPrecipMode.w > 0 && (sh.x < _GOPrecipMode.z || sh.x >= _GOPrecipMode.w)) return o;
+                uint cid = corner < 3u ? corner : corner == 3u ? 0u : corner == 4u ? 2u : 3u;
+                bool up = cid == 1u || cid == 2u, right = cid == 2u || cid == 3u;
+                float a01 = ((cell % nS) + (right ? 1 : 0)) / (float)nS;
+                float phi = a01 * 6.2832;
+                float el = lerp(_GOVeilWind.w, _GOVeilWind.y, ((cell / nS) + (up ? 1 : 0)) / (float)nR);
+                float3 dir = float3(cos(phi) * cos(el), sin(el), sin(phi) * cos(el));
+                float3 p = _WorldSpaceCameraPos + dir * sh.x;
+                // How much of the band's rain is the veil's here: what the boxes don't draw, plus the leftover of what they do.
+                float en = BoxFade(p, _GOVeilNear), em = BoxFade(p, _GOVeilMid);
+                float w = (1 - en) * (1 - em) + en * _GOVeilFall.y + em * (1 - en) * _GOVeilFall.z;
+                if (_GOPrecipMode.y < 0.5)
+                {
+                    float3 kd = GO_KindAt(p.xz);
+                    w *= kd.z * (1 - GO_SnowShare(kd));
+                }
+                if (p.y < SurfaceAt(p.xz)) w = 0;
+                float opacity = 1 - exp(-_GOVeilFall.x * sh.y * w);
+                float4 c = UnityWorldToClipPos(p);
+                o.pos = c;
+                // The sheet's own coordinates: columns round it (a whole number, so they meet where it closes), slanted by the
+                // wind across it; the streaks scroll down at the fall speed.
+                float2 across = float2(-sin(phi), cos(phi));
+                float slant = dot(_GOVeilWind.xz, across) / max(1, _GOVeilFall.w);
+                float cellW = sh.x * 6.2832 / VeilColumns;
+                o.sheet = float4(a01 * VeilColumns - p.y * slant / cellW, (p.y + _GOVeilFall.w * _Time.y) / (10 * cellW), sh.z, 0);
+                o.screen = ComputeScreenPos(c);
+                o.depth = c.w;
+                o.shade = float4(Fogged(Lit(p, false), sh.x), opacity);
+                return o;
+            }
+
+            float4 fragVeil(v2v i) : SV_Target
+            {
+                float colc = i.sheet.x;
+                float col = floor(colc);
+                float hc = Hash3((uint)(col - VeilColumns * floor(col / VeilColumns)) + (uint)i.sheet.z * 7919u).x;
+                float across = saturate(1 - abs(frac(colc) - 0.5) * 4);      // a line a quarter of the column wide: mean 1/4
+                float t01 = frac(i.sheet.y + hc * 7.3);
+                float along = saturate(1 - t01 * 2.5);                        // its head below, fading up: mean 1/5
+                float P = across * along * 20;                                // mean 1
+                float aa = saturate(fwidth(colc) * 2 - 0.5);                  // columns under about a pixel: their mean
+                float pat = lerp(1, lerp(P, 1, aa), _GOVeil.w);
+                float scene = LinearEyeDepth(SAMPLE_DEPTH_TEXTURE_PROJ(_CameraDepthTexture, UNITY_PROJ_COORD(i.screen)));
+                float soft = saturate((scene - i.depth) / 3);
+                float a = saturate(i.shade.a * pat) * soft;
                 if (a < 1.0 / 512) discard;
                 return float4(i.shade.rgb, a);
             }
