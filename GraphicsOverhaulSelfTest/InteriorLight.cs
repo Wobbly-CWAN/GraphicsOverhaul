@@ -656,7 +656,9 @@ namespace GraphicsOverhaulSelfTest
                 }
             Check("interior-light house: a house interior near the village passes the game's roof test", found, found ? $"{house}" : "none within 90 m");
             if (!found) yield break;
-            yield return MoveTo(house + Vector3.up * 0.2f, ground: false);
+            // On the floor under the eye, not dropped from eye height: run interior-light-h's drop knocked the player out, and the
+            // stars circling its head sat in the house's views (a dynamic thing the field doesn't hold, read open through the wall).
+            yield return MoveTo(house - Vector3.up * 1.6f, ground: false);
             Vector3 bestDir = Vector3.forward; float bestLen = -1f;
             for (int k = 0; k < 16; k++)
             {
@@ -755,10 +757,15 @@ namespace GraphicsOverhaulSelfTest
                 yield return Take("sun-off", () => LightSet("SunScale", 0f), () => LightSet("SunScale", sunWas));
                 yield return Take("reflections-lamps-sun-off", () => { LightSet("LinearReflections", false); LightSet("SunScale", 0f); lamps.ForEach(l => l.enabled = false); },
                                   () => { LightSet("LinearReflections", true); LightSet("SunScale", sunWas); lamps.ForEach(l => { if (l) l.enabled = true; }); });
-                Color[] vis = null, openF = null, cover = null, visFine = null, openFine = null, openJ = null;
+                Color[] vis = null, openF = null, cover = null, visFine = null, openFine = null, openJ = null, openJC = null;
                 yield return IlRawView(cam, "field-visibility", () => SvSet("DebugView", 1), () => SvSet("DebugView", 0), r => vis = r);
                 yield return IlRawView(cam, "field-open", () => SvSet("DebugView", 2), () => SvSet("DebugView", 0), r => openF = r);
                 yield return IlRawView(cam, "probe-coverage", () => IlSet("DebugView", 2), () => IlSet("DebugView", 0), r => cover = r);
+                // The probes' judgement on the coarse field alone (the fine tops off): the reference for what's wrongly open.
+                IlSet("ProbesJudgeOpen", true);
+                yield return Wait(0.6f);
+                yield return IlRawView(cam, "open-judged-coarse", () => SvSet("DebugView", 3), () => SvSet("DebugView", 0), r => openJC = r);
+                IlSet("ProbesJudgeOpen", false);
                 SvSet("Fine", true);
                 yield return Wait(0.6f);
                 yield return Take("fine-tops", null, null);
@@ -770,9 +777,15 @@ namespace GraphicsOverhaulSelfTest
                 yield return Take("fine-tops-probes-judge", null, null);
                 yield return IlRawView(cam, "open-used", () => SvSet("DebugView", 3), () => SvSet("DebugView", 0), r => openJ = r);
                 Check("interior-light house parts: the compose's views of the field and the probes were read",
-                      vis != null && openF != null && cover != null && visFine != null && openFine != null && openJ != null);
-                if (openF == null || cover == null || openFine == null || openJ == null) yield break;
+                      vis != null && openF != null && cover != null && visFine != null && openFine != null && openJ != null && openJC != null);
+                if (openF == null || cover == null || openFine == null || openJ == null || openJC == null) yield break;
+                // "Wrongly open" is what the probes, where they cover a pixel, call closed: inside a room they decide. Judged on the
+                // coarse field alone (the fine tops off), the probes at least halve its open share there. A surface the probes see
+                // the sky from too (one facing the window, or the street through it) is open, not a leak (run interior-light-h-1.1:
+                // once its stars were set aside, most of what the coarse field called open in the cover was the window and the
+                // post facing it, which the probes kept open as well).
                 int geo = 0, coarseOpen = 0, fineOpen = 0, usedOpen = 0, streetClosedFine = 0, streetClosed = 0, partial = 0, partialFine = 0;
+                int wrong = 0, wrongFine = 0, seenOpen = 0;
                 for (int i = 0; i < openF.Length; i++)
                 {
                     if (openF[i].r < -0.5f) continue;   // the sky
@@ -783,6 +796,11 @@ namespace GraphicsOverhaulSelfTest
                     if (covered && openF[i].r > 0.15f) coarseOpen++;
                     if (covered && openFine[i].r > 0.15f) fineOpen++;
                     if (covered && openJ[i].r > 0.15f) usedOpen++;
+                    if (covered && openF[i].r > 0.15f)
+                    {
+                        if (openJC[i].r < 0.5f * openF[i].r) { wrong++; if (openFine[i].r > 0.15f) wrongFine++; }
+                        else seenOpen++;
+                    }
                     if (openF[i].r > 0.9f && openFine[i].r < 0.5f) streetClosedFine++;
                     if (openF[i].r > 0.9f && openJ[i].r < 0.5f) streetClosed++;
                 }
@@ -790,8 +808,12 @@ namespace GraphicsOverhaulSelfTest
                 Info($"interior-light house parts: of {geo} geometry pixels, those the probes cover (over 0.8) that read open (over 0.15): the coarse field {Pc(coarseOpen)}, " +
                      $"with the fine tops {Pc(fineOpen)}, with the probes judging as well {Pc(usedOpen)}; part open (0.05 to 0.95): coarse {Pc(partial)}, fine {Pc(partialFine)}; " +
                      $"plainly open by the coarse field (over 0.9) and closed (under 0.5): by the fine tops {Pc(streetClosedFine)}, by both {Pc(streetClosed)}");
-                Check("interior-light house parts: the fine tops close most of what the coarse field wrongly calls open in the room (a quarter of it at most stays)",
-                      coarseOpen == 0 || fineOpen <= coarseOpen / 4, $"covered pixels reading open: coarse {Pc(coarseOpen)}, fine {Pc(fineOpen)}, fine and probes {Pc(usedOpen)}");
+                Info($"interior-light house parts: of the covered pixels the coarse field reads open, the probes call {Pc(wrong)} closed (the coarse field's mistakes; " +
+                     $"the fine tops leave {Pc(wrongFine)} of them open) and {Pc(seenOpen)} open as well (they see the sky through an opening)");
+                // A handful of pixels (0.02% of the frame) is noise, not a share to judge.
+                Check("interior-light house parts: the fine tops close most of what the coarse field wrongly calls open in the room (what the probes call closed; a quarter of it at most stays)",
+                      wrongFine <= wrong / 4 || wrongFine <= geo / 5000,
+                      $"covered pixels reading open that the probes call closed: coarse {Pc(wrong)}, left open by the fine tops {Pc(wrongFine)}; all covered pixels reading open: coarse {Pc(coarseOpen)}, fine {Pc(fineOpen)}, fine and probes {Pc(usedOpen)}");
             }
             finally
             {
@@ -850,6 +872,15 @@ namespace GraphicsOverhaulSelfTest
             // tunnel curves), until no roof is over it. A road that stops (a wall, a drop) isn't an end (run interior-light-c took
             // such a place for the end, deep inside; run interior-light-d's straight 5 m walk lost the road 135 m along).
             var why = new List<string>();
+            bool Loose(RaycastHit h) => h.rigidbody && !h.rigidbody.isKinematic;
+            // The nearest hit that isn't a loose body (run interior-light-h: the +axis walk stopped at the mouth, likely on a car).
+            bool FirstFixed(Vector3 from, Vector3 d, float len, int lm, out RaycastHit hit)
+            {
+                hit = default;
+                foreach (var h in Physics.RaycastAll(from, d, len, lm, QueryTriggerInteraction.Ignore).OrderBy(h => h.distance))
+                    if (!Loose(h)) { hit = h; return true; }
+                return false;
+            }
             List<Vector3> Walk(Vector3 dir0, string name, out bool ended, out Vector3 outDir)
             {
                 ended = false;
@@ -857,6 +888,8 @@ namespace GraphicsOverhaulSelfTest
                 var dir = dir0;
                 outDir = dir0;
                 var path = new List<Vector3> { p };
+                var roofs = new Dictionary<string, int>();
+                string Roofs() => string.Join(", ", roofs.OrderByDescending(kv => kv.Value).Take(4).Select(kv => $"{kv.Key} x{kv.Value}"));
                 float dist = 0f;
                 for (int st = 0; st < 300; st++)
                 {
@@ -865,20 +898,22 @@ namespace GraphicsOverhaulSelfTest
                     {
                         var d = Quaternion.Euler(0f, ang, 0f) * dir;
                         var q = p + d * 2f;
-                        if (Physics.Raycast(new Vector3(q.x, p.y + 2.5f, q.z), Vector3.down, out r, 5.5f, roadMask, QueryTriggerInteraction.Ignore)
-                            && Mathf.Abs(r.point.y - p.y) < 1.5f && !(r.rigidbody && !r.rigidbody.isKinematic))
+                        if (FirstFixed(new Vector3(q.x, p.y + 2.5f, q.z), Vector3.down, 5.5f, roadMask, out r) && Mathf.Abs(r.point.y - p.y) < 1.5f)
                         { found = true; nd = d; break; }
                     }
-                    if (!found) { why.Add($"the road along {name} stops {dist:0} m along at {p:F0}, under a roof: not an end"); return path; }
+                    if (!found) { why.Add($"the road along {name} stops {dist:0} m along at {p:F0}, under a roof: not an end (roofs met: {Roofs()})"); return path; }
                     var step = r.point - p; step.y = 0f;
                     dir = step.sqrMagnitude > 1e-4f ? step.normalized : nd;
                     outDir = dir;
-                    if (!Physics.Raycast(r.point + Vector3.up * 0.5f, Vector3.up, 30f, ~0, QueryTriggerInteraction.Ignore)) { ended = true; return path; }
+                    if (!FirstFixed(r.point + Vector3.up * 0.5f, Vector3.up, 30f, ~0, out var roof))
+                    { ended = true; why.Add($"along {name} the roofs met: {Roofs()}"); return path; }
+                    string rn = $"'{roof.collider.name}' ({LayerMask.LayerToName(roof.collider.gameObject.layer)}{(roof.collider.GetComponent<Renderer>() ? "" : ", no renderer")})";
+                    roofs[rn] = (roofs.TryGetValue(rn, out int c) ? c : 0) + 1;
                     dist += (r.point - p).magnitude;
                     p = r.point;
                     path.Add(p);
                 }
-                why.Add($"the road along {name} is still under a roof {dist:0} m along");
+                why.Add($"the road along {name} is still under a roof {dist:0} m along (roofs met: {Roofs()})");
                 return path;
             }
             float Len(List<Vector3> l) { float a = 0f; for (int i = 1; i < l.Count; i++) a += (l[i] - l[i - 1]).magnitude; return a; }
@@ -975,9 +1010,15 @@ namespace GraphicsOverhaulSelfTest
             var fieldAt = SvAt(roadAt.Select(x => (x.P + Vector3.up * 0.05f, Vector3.up)).ToList());
             Info("interior-light tunnel: the height field on the road at the marks (visibility / open share / tile computed): " +
                  string.Join(" ", roadAt.Select((x, i) => $"{x.D:0}m:{fieldAt[i].V:0.00}/{fieldAt[i].Open:0.00}/{(fieldAt[i].Found ? "y" : "n")}")));
-            Check("interior-light tunnel: the light falls off from the end toward the middle (a card facing the end, 3 m in over twice the deepest's)",
-                  samples.Count >= 3 && samples[0].Side > 2f * samples[samples.Count - 1].Side,
-                  string.Join(" ", samples.Select(s => $"{s.D:0}m:{s.Side:0.000}")));
+            // Only the marks under the tunnel's roof: from the first the field reads open (visibility over 0.5) on, the road is out
+            // under the sky (run interior-light-h: the end it took was a 40 m underpass, its 55 to 110 m marks in the open).
+            int covered = 0;
+            while (covered < samples.Count && covered < fieldAt.Length && !(fieldAt[covered].Found && fieldAt[covered].V > 0.5f)) covered++;
+            var inside = samples.Take(covered).ToList();
+            string outside = covered < samples.Count ? $"; from {samples[covered].D:0} m on the road is under open sky, left out: {string.Join(" ", samples.Skip(covered).Select(s => $"{s.D:0}m:{s.Side:0.000}"))}" : "";
+            Check("interior-light tunnel: the light falls off from the end toward the middle (a card facing the end, 3 m in over twice the deepest's under the roof)",
+                  inside.Count >= 3 && inside[0].Side > 2f * inside[inside.Count - 1].Side,
+                  string.Join(" ", inside.Select(s => $"{s.D:0}m:{s.Side:0.000}")) + outside);
             if (samples.Count > 0)
             {
                 var sh = (SphericalHarmonicsL2)_light1d.GetType().GetProperty("ShLin").GetValue(_light1d);
