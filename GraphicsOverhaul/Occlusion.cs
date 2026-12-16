@@ -92,6 +92,11 @@ namespace GraphicsOverhaul
         /// (fieldcost-d).</summary>
         public float NearMargin = 25f;
         public int FarEvery = 8;
+        /// <summary>A near body that hasn't moved for StillAfter seconds is looked at one frame in StillEvery, its last answer kept
+        /// between (a parked car that starts off is seen within StillEvery - 1 frames). Most bodies by a road are parked: the near
+        /// set's loop cost 0.21 ms a frame over 269 bodies at the village, every one read every frame (fieldcost-main-1.2).</summary>
+        public float StillAfter = 1f;
+        public int StillEvery = 4;
         /// <summary>The body listing's share of a frame (ms): it walks the scene's rigidbodies a slice at a time.</summary>
         public float ListBudgetMs = 0.2f;
         /// <summary>The self-test's: the body renderers the last tile left out.</summary>
@@ -256,6 +261,8 @@ namespace GraphicsOverhaul
             public Matrix4x4 World;        // its box in the world when last looked at
             public bool InNear;            // in the near set (looked at every frame)
             public bool HasWorld;          // World read since it came near (asleep, it stays as it is)
+            public float MovedAt = -100f;  // when it was last seen to move (the near set's still ones are looked at less often)
+            public bool Inside;            // in a dynamic layer's reach when last looked at
             public int Serial;             // the listing it's in
         }
         private readonly List<Body> _nearSet = new List<Body>();
@@ -1628,9 +1635,15 @@ namespace GraphicsOverhaul
                 if (DynGap(pos) <= NearMargin) { b.InNear = true; _nearSet.Add(b); }
             }
             int frame = Time.frameCount;
+            int still = Mathf.Max(1, StillEvery);
             for (int i = _nearSet.Count - 1; i >= 0; i--)
             {
                 var b = _nearSet[i];
+                if (still > 1 && b.HasWorld && b.Serial >= _listSerial && now - b.MovedAt > StillAfter && (i + frame) % still != 0)
+                {
+                    if (b.Inside) _near.Add(b);
+                    continue;
+                }
                 Vector3 pos = default;
                 float gap = float.MaxValue;
                 bool keep = b.Rb && b.Serial >= _listSerial;   // a listing under way has marked the ones it reached _listSerial + 1
@@ -1644,7 +1657,9 @@ namespace GraphicsOverhaul
                     continue;
                 }
                 bool moved = pos != b.LastPos;
+                if (moved) b.MovedAt = now;
                 See(b, pos, now);
+                b.Inside = gap <= 0f;
                 if (gap > 0f) continue;
                 // Its box read again when it moved, and one frame in eight anyway (a turn on the spot); most bodies by a road
                 // are parked (fieldcost-e: 268 bodies near the village's layer, 0.24 ms a frame reading every box).
