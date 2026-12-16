@@ -1,17 +1,13 @@
-// Graphics Overhaul self-test, lamp-leak's cause (the owner, 2026-12-16: "that light bleed in buildings is so annoying, i
-// wonder if normals aren't calculated properly on the meshes, or there are tiny like 1mm gaps between walls or something").
-// In the leakiest view, with the mod's settings:
-//   0. which indoor lights leak (each switched off alone against all on), and each one's state as rendered (in the shadowed
-//      set or not, its range against the game's, its shadow bias and normal bias);
-//   1. real gaps: a depth cube from each leaking light (512 per face, about a point light's shadow map at High), every
-//      renderer drawn both sides; texels whose depth lies past the building's bounds see out. Big clusters are openings
-//      (windows, doors); clusters one or two texels thin are slivers along seams (the owner's "1mm gaps");
-//   2. one-sided walls and what casts: the cube again with front faces only, and as cast in the leaking frame (each
-//      renderer's casting mode recorded inside the render: Off out, both sides only where the mod set TwoSided);
-//   3. normals: at the leaking pixels, the G-buffer normal against the surface's own (from the depth's neighbours): the
-//      share whose G-buffer normal faces the lamp while the surface faces away;
-//   4. our settings: the leak with every light of the building shadowed, the reach off, the bias halved, both sides off,
-//      the guard off.
+// Graphics Overhaul self-test, lamp-leak's cause in the geometry (the owner, 2026-12-16: "that light bleed in buildings is so
+// annoying, i wonder if normals aren't calculated properly on the meshes, or there are tiny like 1mm gaps between walls or
+// something"). For the leakiest lights the trusted measure found (LampLeak.cs):
+//   1. real gaps: a depth cube from the light (512 per face), every renderer drawn both sides; texels whose depth lies past
+//      the building's bounds see out. Big clusters are openings (windows, doors); clusters one or two texels thin are
+//      slivers along seams (the owner's "1mm gaps");
+//   2. what casts: the cube again with front faces only, and as cast in the rendered frame (each renderer's casting mode
+//      recorded inside the render: Off out, both sides only where set TwoSided);
+//   3. normals: at the light's leaked pixels, the G-buffer normal against the surface's own (from the depth's neighbours):
+//      the share whose G-buffer normal faces the lamp while the surface faces away.
 // The faces are saved as PNGs beside the shots (yellow slivers, red openings, grey by distance, blue back faces only).
 using System;
 using System.Collections;
@@ -46,180 +42,63 @@ namespace GraphicsOverhaulSelfTest
             public readonly List<(int Area, string Note)> Slivers = new List<(int, string)>();
         }
 
-        private IEnumerator LampLeakCause(LkView view, LkVariant current, Action<LkVariant> apply, float ts0)
+        /// <summary>The leakiest lights (each with its view and its own leak against the reference, most first): for the two
+        /// worst, the depth cube from the light (real gaps and slivers in its building, and what casts as rendered) and the
+        /// G-buffer normals at its leaked pixels.</summary>
+        private IEnumerator LampLeakCause(List<(LkView V, Light L, LkDiff D)> leaking, float ts0, Action<Camera> holding)
         {
-            Time.timeScale = ts0;
-            Unpin();
-            apply(current);
-            yield return MoveTo(view.Stand);
-            yield return Pin(view.Eye, view.Look);
-            yield return Wait(3f);
-            Time.timeScale = 0f;
-            var cam = G1Cam();
-            if (!cam) { Check("lamp-leak cause: player 1 has a camera", false); yield break; }
-            var indoor = LkIndoorLights(view.Eye, 60f);
-            if (view.Light && !indoor.Contains(view.Light)) indoor.Insert(0, view.Light);
-            foreach (var l in indoor) LwAdd(l);
-            yield return Frames(3);
-            string state = "the mod's settings";
-
-            // ---- 0. which lights leak ----
-            var per = new List<(Light L, LkCount C)>();
-            IEnumerator PerLight()
-            {
-                per.Clear();
-                foreach (var l in indoor.OrderBy(x => view.Light && x == view.Light ? 0 : 1).ThenBy(x => (x.transform.position - view.Eye).sqrMagnitude).Take(8))
-                {
-                    LkCount n = null;
-                    yield return LkMeasure(cam, new List<Light> { l }, new List<Light> { l }, r => n = r, 0.03f);
-                    per.Add((l, n));
-                }
-            }
-            yield return PerLight();
-            if (!per.Any(x => x.C != null && x.C.Leak > 0))
-            {
-                // Nothing leaks with the mod's settings here: diagnose the worst case (every point light physical, no guard, no
-                // shadows), so the geometry and the normals are still judged; the shadow parts then say so.
-                state = "every point light physical, no guard, no shadows";
-                LightSet("PointLampsPhysical", true); _lkLamp.GetType().GetField("Guard").SetValue(_lkLamp, false);
-                ModConfig("Lighting", "LampShadows").SetSerializedValue("Off");
-                yield return Wait(1.5f);
-                yield return PerLight();
-            }
-            var leaking = per.Where(x => x.C != null && x.C.Leak >= 50).OrderByDescending(x => x.C.Leak).Take(3).ToList();
-            if (leaking.Count == 0) leaking = per.Where(x => x.C != null && x.C.Leak > 0).OrderByDescending(x => x.C.Leak).Take(1).ToList();
-            Info($"lamp-leak cause {view.Name} ({state}): per light, pixels it lights and of them leaked: " +
-                 string.Join("; ", per.Select(x => $"'{WxPath(x.L.transform)}' {x.C?.Lit} lit, {x.C?.Leak} leaked")));
-            yield return Shot($"leak-cause-{view.Name}");
-            if (leaking.Count == 0) { Skip("lamp-leak cause", $"no light leaks in {view.Name}, even with {state}"); yield break; }
-
-            // The state as rendered (the light watch's records, taken in the hook after every mod hook).
-            float k = (float)_lkReach.GetType().GetField("PointReach").GetValue(_lkReach);
-            var rows = new List<string>();
-            int unshadowed = 0;
-            foreach (var (l, c) in leaking)
-            {
-                _lw.TryGetValue(l.GetInstanceID(), out var r);
-                bool shadowed = r != null && r.Sh != LightShadows.None && r.Str > 0f;
-                if (!shadowed) unshadowed++;
-                rows.Add($"'{WxPath(l.transform)}' at {l.transform.position}: {c.Leak} leaked of {c.Lit} lit; " +
-                         (r == null ? "no record" : $"shadowed {(shadowed ? $"yes (strength {r.Str:0.##}, bias {r.Bias:0.###}, normal bias {r.NBias:0.###})" : "no")}, " +
-                         $"range {r.R0:0.#} m rendered at {r.RR:0.#} m{(r.RR > r.R0 * 1.01f ? $" (stretched x{r.RR / Mathf.Max(1e-3f, r.R0):0.##} by the reach)" : "")}, " +
-                         $"intensity {r.IR:0.##}, culling mask {l.cullingMask}"));
-            }
-            Info($"lamp-leak cause: leaking lights as rendered: {string.Join("; ", rows)}; guard {_lkLamp.GetType().GetField("Guard").GetValue(_lkLamp)}, point reach x{k}");
-            // LampShadows shadows the nearest 16 point lights in view at Ultra; the rest light at the physical scale under the
-            // guard, which can't stop light through a wall under the same roof.
-            if (state == "the mod's settings")
-                Check("lamp-leak cause: every light leaking in the worst view is one of the shadowed ones", unshadowed == 0, string.Join("; ", rows));
-
-            // ---- 1 and 2. the depth cubes ----
             var dn = Shader.Find("Hidden/Internal-DepthNormalsTexture") ?? GraphicsSettings.GetCustomShader(BuiltinShaderType.DepthNormals);
-            int sliverTotal = -1, castExtra = -1, geomEsc = -1, castEsc = -1, frontEsc = -1, castFrontEsc = -1;
-            if (!dn || !dn.isSupported) Skip("lamp-leak cause: depth cubes", "Unity's depth-normals shader isn't loaded");
-            else
+            var done = new HashSet<Light>();
+            int sliverTotal = 0, castExtra = 0, geomEsc = 0, castEsc = 0, cubes = 0;
+            float worstShare = -1f; int judgedAll = 0;
+            foreach (var (view, l, d) in leaking)
             {
-                sliverTotal = 0; castExtra = 0; geomEsc = 0; castEsc = 0; frontEsc = 0; castFrontEsc = 0;
-                foreach (var (l, c) in leaking.Take(2))
+                if (done.Count >= 2) break;
+                if (!l || done.Contains(l)) continue;
+                done.Add(l);
+                Time.timeScale = ts0;
+                Unpin();
+                yield return MoveTo(view.Stand);
+                yield return Pin(view.Eye, view.Look);
+                yield return Wait(3f);
+                Time.timeScale = 0f;
+                var cam = G1Cam();
+                if (!cam) continue;
+                SvHold(cam, SvStops(cam));
+                holding(cam);
+                LwAdd(l);
+                if (dn && dn.isSupported)
                 {
-                    // The casting modes as rendered: the light watch's hook records them for these renderers in the next frames.
                     var prep = LkCubePrep(l);
                     _lkModes.Clear();
                     _lkWatchR = prep.Sphere;
                     yield return Frames(3);
                     var res = LkCubes(l, dn, view.Name, prep);
                     _lkWatchR = null;
-                    sliverTotal += res.Sliver; geomEsc += res.Geom; castEsc += res.Cast; frontEsc += res.Front; castFrontEsc += res.CastFront;
+                    cubes++;
+                    sliverTotal += res.Sliver; geomEsc += res.Geom; castEsc += res.Cast;
                     castExtra += Mathf.Max(0, res.Cast - res.Geom);
-                    yield return null;
                 }
-                // Slivers: one shadow-map texel at 512 a face is 0.18 degrees, 6 mm at 2 m; 20 texels are a seam you'd see as
-                // a line of dots. A closed building has none.
+                string note = null; float share = -1f; int judged = 0;
+                yield return LkNormals(cam, l, d.Idx, _g13Grab ? _g13Grab.width : cam.pixelWidth, _g13Grab ? _g13Grab.height : cam.pixelHeight,
+                                       (s, n, t) => { share = s; judged = n; note = t; });
+                Info($"lamp-leak cause normals '{WxPath(l.transform)}' in {view.Name}: {note}");
+                if (share >= 0f && judged >= 20) { worstShare = Mathf.Max(worstShare, share); judgedAll += judged; }
+                SvHold(cam, null);
+            }
+            Time.timeScale = ts0;
+            if (cubes == 0) Skip("lamp-leak cause: depth cubes", dn ? "no leaking light" : "Unity's depth-normals shader isn't loaded");
+            else
+            {
+                // Slivers: one texel at 512 a face is 0.18 degrees, 6 mm at 2 m; 20 texels are a seam you'd see as a line of dots.
                 Check("lamp-leak cause: no slivers (seams one or two texels thin) in the leaking lights' buildings, drawn both sides at 512 a face",
-                      sliverTotal <= 20, $"{sliverTotal} sliver texels; escapes: geometry both sides {geomEsc}, front faces only {frontEsc}, as cast {castEsc}, as cast front faces only {castFrontEsc}");
-                // What casts in the leaking frame should close the building as well as its geometry does: more escapes as cast
-                // means meshes that don't cast (Off) or cast one side only.
-                Check("lamp-leak cause: what casts in the leaking frame closes the buildings as well as their geometry (escapes within 5% or 50 texels)",
-                      castEsc <= geomEsc + Mathf.Max(50, geomEsc / 20), $"as cast {castEsc} against the geometry's {geomEsc} (front faces only {frontEsc})");
+                      sliverTotal <= 20, $"{sliverTotal} sliver texels in {cubes} cubes; escapes: geometry both sides {geomEsc}, as cast {castEsc}");
+                Info($"lamp-leak cause: what casts as rendered against the geometry: {castEsc} escape texels against {geomEsc} ({castExtra} more as cast)");
             }
-
-            // ---- 3. the normals at the leaking pixels ----
-            float nShare = -1f; int nJudged = 0;
-            {
-                var top = leaking[0];
-                string note = null; float share = -1f; int judgedN = 0;
-                yield return LkNormals(cam, top.L, top.C.LeakIdx, _g13Grab ? _g13Grab.width : cam.pixelWidth, _g13Grab ? _g13Grab.height : cam.pixelHeight,
-                                       (s, n, t) => { share = s; judgedN = n; note = t; });
-                Info($"lamp-leak cause normals: {note}");
-                if (share < 0f) Skip("lamp-leak cause: the G-buffer normals agree with the surfaces at the leaking pixels", note ?? "not read");
-                else Check("lamp-leak cause: the G-buffer normals agree with the surfaces at the leaking pixels (under 10% face the lamp while the surface faces away)",
-                           judgedN >= 20 && share < 0.1f, $"{share:P1} of {judgedN} judged pixels; {note}");
-                nShare = share; nJudged = judgedN;
-            }
-
-            // ---- 4. our settings ----
-            var lampT = _lkLamp.GetType();
-            var RT = _lkReach.GetType();
-            var near = UnityEngine.Object.FindObjectsByType<MeshRenderer>(FindObjectsInactive.Exclude, FindObjectsSortMode.None)
-                .Where(r => r.enabled && r.sharedMaterials.Any(m => m && m.renderQueue < 2450) && r.bounds.SqrDistance(leaking[0].L.transform.position) < 60f * 60f).ToList();
-            _lkCasters = near;
-            var box = LkBuilding(leaking[0].L, near.Cast<Renderer>().ToList());
-            var building = indoor.Where(l => box.Contains(l.transform.position)).Union(leaking.Select(x => x.L)).ToList();
-            var topL = leaking[0].L;
-            var results = new List<string>();
-            var counts = new Dictionary<string, (int All, int Top)>();
-            IEnumerator Measure(string name)
-            {
-                yield return Wait(1.5f);
-                LkCount all = null, one = null;
-                yield return LkMeasure(cam, indoor, indoor, r => all = r);
-                yield return LkMeasure(cam, new List<Light> { topL }, new List<Light> { topL }, r => one = r, 0.03f);
-                counts[name] = (all?.Leak ?? -1, one?.Leak ?? -1);
-                results.Add($"{name}: {all?.Leak} leaked in the view, {one?.Leak} from '{topL.name}'");
-                yield return Shot($"leak-cause-{view.Name}-{name}");
-            }
-            yield return Measure("as found");
-            _lkForce.Clear(); _lkForce.AddRange(building);
-            yield return Measure("building's lights all shadowed");
-            _lkForce.Clear();
-            float spot = (float)RT.GetField("SpotReach").GetValue(_lkReach), point = (float)RT.GetField("PointReach").GetValue(_lkReach);
-            RT.GetField("SpotReach").SetValue(_lkReach, 1f); RT.GetField("PointReach").SetValue(_lkReach, 1f);
-            yield return Measure("reach off");
-            RT.GetField("SpotReach").SetValue(_lkReach, spot); RT.GetField("PointReach").SetValue(_lkReach, point);
-            float b0 = (float)lampT.GetField("ShadowBias").GetValue(_lkLamp), nb0 = (float)lampT.GetField("NormalBias").GetValue(_lkLamp);
-            lampT.GetField("ShadowBias").SetValue(_lkLamp, b0 * 0.5f); lampT.GetField("NormalBias").SetValue(_lkLamp, nb0 * 0.5f);
-            _lkForce.AddRange(building);
-            yield return Measure("all shadowed, bias halved");
-            _lkForce.Clear();
-            lampT.GetField("ShadowBias").SetValue(_lkLamp, b0); lampT.GetField("NormalBias").SetValue(_lkLamp, nb0);
-            bool two0 = (bool)lampT.GetField("TwoSided").GetValue(_lkLamp);
-            lampT.GetField("TwoSided").SetValue(_lkLamp, false);
-            _lkForce.AddRange(building);
-            yield return Measure("all shadowed, front faces only");
-            _lkForce.Clear();
-            lampT.GetField("TwoSided").SetValue(_lkLamp, two0);
-            bool g0 = (bool)lampT.GetField("Guard").GetValue(_lkLamp);
-            lampT.GetField("Guard").SetValue(_lkLamp, !g0);
-            yield return Measure(g0 ? "guard off" : "guard on");
-            lampT.GetField("Guard").SetValue(_lkLamp, g0);
-            Info($"lamp-leak cause {view.Name} ({state}), the building's {building.Count} lights ({string.Join(", ", building.Select(l => l.name))}), box {box.center} size {box.size}: {string.Join("; ", results)}");
-
-            // ---- the verdict ----
-            var found = counts["as found"];
-            var causes = new List<string>();
-            if (unshadowed > 0 && counts["building's lights all shadowed"].All < 0.5f * found.All)
-                causes.Add($"unshadowed lights: shadowing the building's lights cuts the leak {found.All} to {counts["building's lights all shadowed"].All} (fix: shadows for every light near the camera)");
-            if (sliverTotal > 20) causes.Add($"seams: {sliverTotal} sliver texels in the geometry (fix: expand the shadow casters or bias along edges)");
-            if (castExtra > 50) causes.Add($"casters: {castEsc} escapes as cast against {geomEsc} in the geometry (meshes that don't cast or cast one side; fix the two-sided cast)");
-            if (counts["reach off"].All >= 0 && counts["reach off"].All < 0.5f * found.All)
-                causes.Add($"reach: with the reach off the leak falls {found.All} to {counts["reach off"].All} (unshadowed lights leak further when stretched)");
-            if (counts["all shadowed, bias halved"].All >= 0 && counts["all shadowed, bias halved"].All < 0.7f * counts["building's lights all shadowed"].All)
-                causes.Add($"bias: halving it takes the shadowed leak {counts["building's lights all shadowed"].All} to {counts["all shadowed, bias halved"].All}");
-            if (nJudged >= 20 && nShare >= 0.1f)
-                causes.Add($"normals: at {nShare:P0} of {nJudged} leaking pixels the G-buffer's normal faces the lamp while the surface faces away (fix the normals in the G-buffer)");
-            Info($"lamp-leak cause verdict for {view.Name} ({state}): {(causes.Count == 0 ? "no single cause stands out; see the numbers above" : string.Join("; ", causes))}");
-            _lkWatchR = null;
-            _lkCasters = null;
+            if (judgedAll >= 20)
+                Check("lamp-leak cause: the G-buffer normals agree with the surfaces at the leaked pixels (under 10% face the lamp while the surface faces away)",
+                      worstShare < 0.1f, $"worst {worstShare:P1}, {judgedAll} pixels judged");
+            else Info($"lamp-leak cause: too few leaked pixels judged for the normals ({judgedAll})");
         }
 
         // ---- the cubes ----

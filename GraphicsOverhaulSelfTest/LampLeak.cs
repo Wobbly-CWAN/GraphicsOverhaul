@@ -1,24 +1,27 @@
-// Graphics Overhaul self-test, mode lamp-leak: light escaping buildings from their indoor lights at night (the owner: "the
-// garage lights should be fixed to cast shadows", "there are tiny gaps at the edges through which light escapes", and on
-// 2026-12-16 "that light bleed in buildings is so annoying, i wonder if normals aren't calculated properly on the meshes, or
-// there are tiny like 1mm gaps between walls or something"). Physical model on, lamp shadows at Ultra.
-//   1. Views: the three fixed ones by the village, and the leakiest ones scouted from the indoor point lights near the village
-//      and the city (the garage whose roof edge leaked in light-g11 first): for each light, an eye outside its nearest wall,
-//      low and high, measured with every point light physical and no guard or shadows (the leak at its worst) and with the
-//      mod's settings.
-//   2. In each view, each variant against the same frame with the view's indoor lights switched off for the render (in a
-//      camera hook after the game's and the mod's, put back after it, so the game can't switch them back on): the pixels
-//      the indoor lights brighten, and of those the leak, the pixels whose surface can't see any of those lights (every
-//      line to them blocked by a wall or roof that isn't glass).
-//   3. The cause (LampLeakCause.cs), in the leakiest view: which lights leak, their state as rendered (shadowed, range
-//      stretched, bias), a depth cube from each (real gaps, slivers along seams, one-sided walls, what casts that frame),
-//      the G-buffer normals at the leaking pixels against the depth's, and the leak with every light of the building
-//      shadowed, the reach off, the bias halved.
+// Graphics Overhaul self-test, mode lamp-leak: light from the lamps inside buildings showing where walls, ceilings and roofs
+// should stop it (the owner: "the garage lights should be fixed to cast shadows, not to be dimmer"; "there are tiny gaps at
+// the edges through which light escapes"; "that light bleed in buildings is so annoying"; and on 2026-12-16 the walls and the
+// ceilings and roofs alike).
+// The measure: each view as the mod renders it against a reference, the same frame where every indoor light in view has an
+// exact shadow: a cube of 1024 a face, cast from both sides by every opaque or cutout mesh in its reach on every layer, glass
+// and the lamp's own small fixture left out, read with no bias but a texel along the surface's normal and 2 cm (the shader's
+// _GOLampRef). The reach and the guard are the mod's in both. Each frame is the indoor lights' share (the frame with them on,
+// less the frame with them off), so what the reference changes for other lights (the moon's shadows of the meshes it makes
+// cast) cancels, and so does the light through windows and doors, which is in both. A leak is a pixel the mod lights more
+// than the reference by over LkThr (display luma), in a patch of LkMinArea pixels or more. The exposure is held per view.
+//   0. Unity's terms for a shadowed point light, through the shader's probe: its cube's projection, bias, scale bias and size.
+//   1. Views: the fixed ones (the village, the street, the village close, the city) and scouted ones round indoor lights near
+//      the village and the city (the light-g11 garage first): outside each wall low and over the roof, the room over the lamp
+//      and the room under it. Scouted at the shipping setting (Medium); the leakiest are kept.
+//   2. In each fixed and kept view: the leak at Medium and at Ultra, with crops of the worst patches (the mod's frame, the
+//      reference, the difference); the noise (the mod's frame against itself) and the reference's convergence (at 2048 and
+//      half the bias); the cause: the reference with one thing put back as the mod has it, and each light's share.
+//   3. For the leakiest lights (LampLeakCause.cs): their depth cubes (gaps, slivers) and the G-buffer normals at their leak.
+//   4. The check: no view leaks at the shipping setting. Every view measured counts; none is skipped.
 using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
-using System.Text;
 using ModdingToolkit;
 using UnityEngine;
 using UnityEngine.Rendering;
@@ -30,23 +33,64 @@ namespace GraphicsOverhaulSelfTest
         private object _lkLamp, _lkReach;
         private readonly HashSet<Light> _lkOff = new HashSet<Light>();
         private readonly List<Light> _lkOffDone = new List<Light>();
-        private readonly List<Light> _lkForce = new List<Light>();
-        private struct LkSaved { public Light L; public LightShadows Sh; public float Str, Bias, NBias, Near; public LightShadowResolution Res; }
+        private readonly Dictionary<Renderer, ShadowCastingMode> _lkModes = new Dictionary<Renderer, ShadowCastingMode>();
+        private List<Renderer> _lkWatchR;             // renderers whose casting mode is recorded as rendered (the cube's)
+        private const int LkMask = ~((1 << 2) | (1 << 5));   // not Ignore Raycast, not UI
+        // A leak: 0.02 of display luma (5 of 255) more than the reference. On a night wall at about 20/255 that is a quarter
+        // brighter, plainly visible as a lit patch; the frames' own noise is far under it (measured each run: the mod's frame
+        // against itself). Lone pixels and slivers under 16 pixels are left out (edges, aliasing).
+        private const float LkThr = 0.02f;
+        private const int LkMinArea = 16;
+        // A view fails at 200 leaked pixels (0.02% of 1280x720): a patch of 14 by 14, or a 1-pixel line 200 long along a roof.
+        private const int LkFail = 200;
+        private int _lkCap = 32;                      // the reference shadows at most this many lights (the ramp may lower it)
+        private static readonly int IdLkRef = Shader.PropertyToID("_GOLampRef");
+
+        /// <summary>The reference's switches for a render (null: the mod's frame as it is).</summary>
+        private sealed class LkRef
+        {
+            public List<Light> Lights = new List<Light>();   // the view's indoor lights
+            public HashSet<Light> Only;                      // only these get the reference's shadow (null: all)
+            public bool Exact = true;                        // the shader's exact cube read (else Unity's)
+            public float Bias = 0.02f, NormalTexels = 1f;    // the exact read's constant bias (m) and normal offset (texels)
+            public float UBias = 0.01f, UNormal = 0f;        // Unity's shadowBias (its own read) and normal bias (the casters' inset)
+            public LightShadowResolution Tier = LightShadowResolution.VeryHigh;
+            public int Res = 1024;                           // shadowCustomResolution (0: the tier's)
+            public float Near = 0.1f;
+            public bool Casters = true;                      // two-sided, Off made to cast, glass and fixtures left out
+            public bool FullMask = true;                     // the lights' culling masks: every layer
+            public float ShadowDistance = 250f;              // QualitySettings.shadowDistance at least this (Unity's read fades)
+            public float Probe;                              // the shader's probe mode (0 off)
+            public LkRef With(Action<LkRef> set) { var r = (LkRef)MemberwiseClone(); set(r); return r; }
+        }
+        private LkRef _lkRef;
+        private readonly List<(Renderer R, bool Fixture)> _lkRefCasters = new List<(Renderer, bool)>();
+        private readonly List<Material> _lkRefGlass = new List<Material>();
+        private struct LkSaved { public Light L; public LightShadows Sh; public float Str, Bias, NBias, Near; public LightShadowResolution Res; public int Custom, Mask; }
         private readonly List<LkSaved> _lkForced = new List<LkSaved>();
         private readonly List<(Renderer R, ShadowCastingMode Was)> _lkCastSaved = new List<(Renderer, ShadowCastingMode)>();
-        private List<MeshRenderer> _lkCasters;       // the opaque meshes near the view (for the forced lights' two-sided cast)
-        private readonly Dictionary<Renderer, ShadowCastingMode> _lkModes = new Dictionary<Renderer, ShadowCastingMode>();
-        private List<Renderer> _lkWatchR;             // renderers whose casting mode is recorded as rendered (the cause's building)
-        private const int LkMask = ~((1 << 2) | (1 << 5));   // not Ignore Raycast, not UI
+        private readonly List<Material> _lkPassOff = new List<Material>();
+        private float _lkSdWas = -1f;
 
-        private sealed class LkVariant
+        private sealed class LkView
         {
-            public string Name; public float Bias, Normal; public bool Two, Force, Guard; public string Q; public bool AllPhys;
+            public string Name, Kind; public Vector3 Stand, Eye, Look; public Light Light;
+            public int Leak = -1, LeakU = -1, Lit = -1;
+            public string Note = "";
         }
+        private sealed class LkFrame { public float[] On, C; public Color32[] Px; public int W, H; }
+        private sealed class LkComp { public int Area, X0, Y0, X1, Y1; public float Sum, Max; public long Sx, Sy; public int Cx => (int)(Sx / Math.Max(1, Area)); public int Cy => (int)(Sy / Math.Max(1, Area)); }
+        private sealed class LkDiff
+        {
+            public int Leak, Over1, Over5, Missing;
+            public readonly List<LkComp> Comps = new List<LkComp>();
+            public readonly List<int> Idx = new List<int>();
+            public override string ToString() => $"{Leak} px in {Comps.Count} patches (pixels over 0.01: {Over1}, over 0.05: {Over5}; darker than the reference: {Missing})";
+        }
+        private sealed class LkLightRow { public Light L; public LkDiff D; public string State; }
 
-        private sealed class LkCount { public int Lit, Leak, Sky; public List<int> LeakIdx = new List<int>(); public float[] On; }
-
-        private sealed class LkView { public string Name; public Vector3 Stand, Eye, Look; public int Unguarded = -1, Current = -1; public Light Light; }
+        private object LkGet(string f) => _lkLamp.GetType().GetField(f).GetValue(_lkLamp);
+        private float LkPointReach() => Mathf.Max(1f, (float)_lkReach.GetType().GetField("PointReach").GetValue(_lkReach));
 
         private IEnumerator LampLeak()
         {
@@ -60,27 +104,21 @@ namespace GraphicsOverhaulSelfTest
             _lkReach = ModField("_reach");
             var lightOn = ModConfig("Lighting", "Enabled");
             var q = ModConfig("Lighting", "LampShadows");
-            bool loaded = clouds != null && _light1d != null && _lkLamp != null && _lkReach != null && lightOn != null && q != null && _lkLamp.GetType().GetField("TwoSided") != null;
-            Check("lamp-leak: the mod is loaded with its lighting, the lamp shadows' leak fixes and the reach", loaded);
+            bool loaded = clouds != null && _light1d != null && _lkLamp != null && _lkReach != null && lightOn != null && q != null && SvMeter() != null;
+            Check("lamp-leak: the mod is loaded with its lighting, the lamp shadows, the reach and the exposure meter", loaded);
             if (!loaded) yield break;
-            var L = _lkLamp.GetType();
-            object Get(string f) => L.GetField(f).GetValue(_lkLamp);
-            void Set(string f, object v) => L.GetField(f).SetValue(_lkLamp, v);
-            var was = new[] { "ShadowBias", "NormalBias", "TwoSided", "ForceCasters", "Guard" }.ToDictionary(f => f, Get);
-            var RT = _lkReach.GetType();
-            float spotWas = (float)RT.GetField("SpotReach").GetValue(_lkReach), pointWas = (float)RT.GetField("PointReach").GetValue(_lkReach);
             string lightWas = lightOn.GetSerializedValue(), qWas = q.GetSerializedValue();
             float ts0 = Time.timeScale;
+            Camera held = null;
             _restore.Add(() =>
             {
                 Time.timeScale = ts0;
-                foreach (var kv in was) Set(kv.Key, kv.Value);
-                RT.GetField("SpotReach").SetValue(_lkReach, spotWas); RT.GetField("PointReach").SetValue(_lkReach, pointWas);
-                LightSet("Physical", false); LightSet("Linear", false); LightSet("PointLampsPhysical", false);
+                _lkRef = null; _lkOff.Clear();
+                if (held) SvHold(held, null);
+                LightSet("Physical", false); LightSet("Linear", false); LightSet("LinearDebug", 0);
                 q.SetSerializedValue(qWas); lightOn.SetSerializedValue(lightWas);
                 Force(clouds, null);
             });
-            // The switches for a render: the off set out, the forced lights shadowed, the casting modes recorded; put back after.
             LwStart(false);
             _lwBeforeExtra = cam => LkBefore();
             _lwAfterExtra = LkAfter;
@@ -88,136 +126,119 @@ namespace GraphicsOverhaulSelfTest
             lightOn.SetSerializedValue("true");
             Force(clouds, G1Clear);
             LightSet("Linear", true); LightSet("Physical", true);
-            q.SetSerializedValue("Ultra");
-            // The mod's settings as they ship (the current state the owner sees): the defaults read at the start.
-            var current = new LkVariant { Name = "current", Bias = (float)was["ShadowBias"], Normal = (float)was["NormalBias"], Two = (bool)was["TwoSided"],
-                                          Force = (bool)was["ForceCasters"], Guard = (bool)was["Guard"], Q = "Ultra", AllPhys = false };
-            Info($"lamp-leak: the mod's settings: bias {current.Bias}, normal bias {current.Normal}, two-sided {current.Two}, force casters {current.Force}, " +
-                 $"guard {current.Guard}, reach spot x{spotWas} point x{pointWas}; LampShadows {qWas} (run at Ultra)");
-            // The shadows' variants with the guard off (as before it), then the guard: with no shadows at all (every point light
-            // physical, the height map keeping indoor light indoors), against every point light physical with no guard (the leak).
-            var variants = new[]
-            {
-                current,
-                new LkVariant { Name = "default", Bias = 0.05f, Normal = 0.4f, Two = false, Force = false, Guard = false, Q = "Ultra" },
-                new LkVariant { Name = "bias", Bias = 0.01f, Normal = 0.1f, Two = false, Force = false, Guard = false, Q = "Ultra" },
-                new LkVariant { Name = "two-sided", Bias = 0.05f, Normal = 0.4f, Two = true, Force = false, Guard = false, Q = "Ultra" },
-                new LkVariant { Name = "both", Bias = 0.01f, Normal = 0.1f, Two = true, Force = false, Guard = false, Q = "Ultra" },
-                new LkVariant { Name = "both+force", Bias = 0.01f, Normal = 0.1f, Two = true, Force = true, Guard = false, Q = "Ultra" },
-                new LkVariant { Name = "both+guard", Bias = 0.01f, Normal = 0.1f, Two = true, Force = false, Guard = true, Q = "Ultra" },
-                new LkVariant { Name = "guard-only", Bias = 0.01f, Normal = 0.1f, Two = true, Force = false, Guard = true, Q = "Off" },
-                new LkVariant { Name = "all-physical-unguarded", Bias = 0.01f, Normal = 0.1f, Two = true, Force = false, Guard = false, Q = "Off", AllPhys = true },
-            };
-            void Apply(LkVariant va)
-            {
-                Set("ShadowBias", va.Bias); Set("NormalBias", va.Normal); Set("TwoSided", va.Two); Set("ForceCasters", va.Force); Set("Guard", va.Guard);
-                q.SetSerializedValue(va.Q); LightSet("PointLampsPhysical", va.AllPhys);
-            }
-            var unguarded = variants.Last();
+            const string Ship = "Medium";
+            q.SetSerializedValue(Ship);
             yield return SetTimeAndWait(210f);
+            var lightsAll = UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Include, FindObjectsSortMode.None);
+            Info($"lamp-leak: lamp shadows at {Ship} (shipping; the copy has {qWas}): bias {LkGet("ShadowBias")}, normal bias {LkGet("NormalBias")}, " +
+                 $"two-sided {LkGet("TwoSided")}, guard {LkGet("Guard")}, near {LkGet("NearPlane")}, max distance {LkGet("MaxDistance")}; reach point x{LkPointReach()}; " +
+                 $"game quality {QualitySettings.GetQualityLevel()}, shadows {QualitySettings.shadows}, shadow distance {QualitySettings.shadowDistance}, " +
+                 $"shadow resolution {QualitySettings.shadowResolution}; screen {Screen.width}x{Screen.height}; point lights {lightsAll.Count(l => l.type == LightType.Point)} " +
+                 $"({lightsAll.Count(l => l.type == LightType.Point && l.cookie)} with a cookie, {lightsAll.Count(l => l.type == LightType.Point && l.shadows != LightShadows.None)} with shadows of their own)");
 
-            // ---- 1. the views: the fixed three, and the scouted ones ----
+            // ---- 0. Unity's terms, on the garage's light (light-g11) from the village ----
+            Time.timeScale = ts0;
+            yield return MoveTo(new Vector3(283.8f, 33f, -12.2f));
+            yield return Pin(new Vector3(283.8f, 36f, -12.2f), new Vector3(273.2f, 39.1f, -22.8f));
+            yield return Wait(3f);
+            var cam0 = G1Cam();
+            var garage = LkIndoorLights(new Vector3(273.2f, 39.1f, -22.8f), 3f).FirstOrDefault();
+            if (!cam0 || !garage) Check("lamp-leak probe: the garage's light (light-g11) is there", false);
+            else yield return Guard("lamp-leak probe", LkProbe(cam0, garage), 240f);
+
+            // ---- 1. the views ----
             var views = new List<LkView>
             {
-                new LkView { Name = IslandSpots[0].Name, Stand = IslandSpots[0].Stand, Eye = IslandSpots[0].Eye, Look = IslandSpots[0].Look },
-                new LkView { Name = IslandSpots[1].Name, Stand = IslandSpots[1].Stand, Eye = IslandSpots[1].Eye, Look = IslandSpots[1].Look },
-                new LkView { Name = "village-close", Stand = new Vector3(293, 31, 10), Eye = new Vector3(293, 40, 10), Look = new Vector3(240, 26, -40) },
+                new LkView { Name = "village", Kind = "fixed", Stand = IslandSpots[0].Stand, Eye = IslandSpots[0].Eye, Look = IslandSpots[0].Look },
+                new LkView { Name = "street", Kind = "fixed", Stand = IslandSpots[1].Stand, Eye = IslandSpots[1].Eye, Look = IslandSpots[1].Look },
+                new LkView { Name = "village-close", Kind = "fixed", Stand = new Vector3(293, 31, 10), Eye = new Vector3(293, 40, 10), Look = new Vector3(240, 26, -40) },
+                new LkView { Name = "city", Kind = "fixed", Stand = IslandSpots[2].Stand, Eye = IslandSpots[2].Eye, Look = IslandSpots[2].Look },
             };
             var scouted = new List<LkView>();
-            yield return Guard("lamp-leak scout", LkScout(new[] { IslandSpots[0].Stand, IslandSpots[2].Stand }, current, unguarded, Apply, ts0, scouted), 420f);
-            var best = scouted.OrderByDescending(v => v.Current).ThenByDescending(v => v.Unguarded).Take(2).ToList();
-            foreach (var v in scouted.OrderByDescending(v => v.Unguarded).Take(2)) if (!best.Contains(v)) best.Add(v);
-            Info($"lamp-leak scout: {scouted.Count} views measured; kept {string.Join("; ", best.Select(v => $"{v.Name} (leak {v.Current} with the mod's settings, {v.Unguarded} unguarded)"))}");
-            views.AddRange(best.Take(3));
-            Check("lamp-leak: a view where the leak shows (500 pixels or more with every point light physical, no guard and no shadows)",
-                  scouted.Any(v => v.Unguarded >= 500), scouted.Count == 0 ? "no view scouted" : $"most {scouted.Max(v => v.Unguarded)}");
+            yield return Guard("lamp-leak scout", LkScout(new[] { IslandSpots[0].Stand, IslandSpots[2].Stand }, ts0, scouted, c => held = c), 1000f);
+            var kept = scouted.Where(v => v.Leak >= LkFail / 2).OrderByDescending(v => v.Leak).Take(5).ToList();
+            foreach (var kind in new[] { "outside-low", "outside-high", "upstairs", "downstairs" })
+            {
+                var best = scouted.Where(v => v.Kind == kind && v.Leak >= LkMinArea && !kept.Contains(v)).OrderByDescending(v => v.Leak).FirstOrDefault();
+                if (best != null && kept.Count(v => v.Kind == kind) == 0) kept.Add(best);
+            }
+            Info($"lamp-leak scout: {scouted.Count} views measured at {Ship}; leak by kind: " +
+                 string.Join("; ", scouted.GroupBy(v => v.Kind).Select(g => $"{g.Key} {g.Count()} views, {g.Count(v => v.Leak >= LkFail)} at {LkFail}+ px, most {g.Max(v => v.Leak)}")) +
+                 $"; kept {string.Join(", ", kept.Select(v => $"{v.Name} ({v.Leak})"))}");
+            views.AddRange(kept);
 
-            // ---- 2. every variant in every view ----
-            int better = 0, judged = 0, guardBetter = 0, guardViews = 0;
-            var leakBy = new Dictionary<string, Dictionary<string, int>>();
-            LkView worst = null; int worstLeak = -1;
+            // ---- 2. every view in full ----
+            var lightRows = new List<(LkView V, LkLightRow R)>();
+            var causeRows = new Dictionary<string, List<int>>();
+            bool first = true;
             for (int vi = 0; vi < views.Count; vi++)
             {
-                var view = views[vi];
-                Time.timeScale = ts0;
-                Unpin();
-                Apply(current);
-                yield return MoveTo(view.Stand);
-                yield return Pin(view.Eye, view.Look);
-                yield return Wait(3f);
-                Time.timeScale = 0f;   // the cars stand still
-                var cam = G1Cam();
-                var indoor = LkIndoorLights(view.Eye, 90f);
-                Info($"lamp-leak {view.Name}: {indoor.Count} indoor point lights within 90 m: {string.Join(", ", indoor.Take(12).Select(l => $"'{WxPath(l.transform)}' at {l.transform.position}"))}");
-                var lit = new Dictionary<string, int>();
-                var leak = new Dictionary<string, int>();
-                foreach (var va in variants)
-                {
-                    Apply(va);
-                    yield return Wait(1.5f);   // the fade (0.4 s) and the lists
-                    LkCount n = null;
-                    yield return LkMeasure(cam, indoor, indoor, r => n = r);
-                    lit[va.Name] = n?.Lit ?? -1; leak[va.Name] = n?.Leak ?? -1;
-                    var modes = (int[])L.GetProperty("LastCasterModes").GetValue(_lkLamp);
-                    Info($"lamp-leak {view.Name} {va.Name}: {n?.Lit} pixels lit by the indoor lights, {n?.Leak} of them leaked (no line to any of them), {n?.Sky} on the sky; " +
-                         $"{L.GetProperty("LastCount").GetValue(_lkLamp)} lights shadowed; meshes in reach: {modes[0]} cast nothing, {modes[1]} front faces, {modes[2]} both sides, " +
-                         $"{modes[3]} shadows only; {L.GetProperty("LastTwoSided").GetValue(_lkLamp)} switched to both sides");
-                    yield return Shot($"leak{vi + 1}-{view.Name}-{va.Name}");
-                }
-                leakBy[view.Name] = leak;
-                // Judge only views with a leak to measure (500 pixels of the 921,600 at 1280x720).
-                const int Floor = 500;
-                bool judge = leak["default"] >= Floor, judgeGuard = leak["all-physical-unguarded"] >= Floor;
-                if (judge) { judged++; if (leak["both"] <= leak["default"] + Mathf.Max(30, leak["default"] / 20)) better++; }
-                if (judgeGuard) { guardViews++; if (leak["guard-only"] < leak["all-physical-unguarded"]) guardBetter++; }
-                if (!judge && !judgeGuard) Info($"lamp-leak {view.Name}: no leak to judge (under {Floor} pixels in every variant that could leak)");
-                Info($"lamp-leak {view.Name}: leaked pixels by variant: {string.Join(", ", leak.Select(kv => $"{kv.Key} {kv.Value}"))}; lit: {string.Join(", ", lit.Select(kv => $"{kv.Key} {kv.Value}"))}");
-                int score = leak["current"] >= Floor ? leak["current"] : leak["all-physical-unguarded"] / 1000;
-                if (score > worstLeak && view.Light) { worstLeak = score; worst = view; }
+                var v = views[vi];
+                yield return Guard($"lamp-leak view {v.Name}", LkFull(v, vi + 1, ts0, first, Ship, q, lightRows, causeRows, c => held = c), 420f);
+                first = false;
+                q.SetSerializedValue(Ship);
             }
             Time.timeScale = ts0;
-            if (judged == 0) Skip("lamp-leak: in every view with a leak, the fixes light no more pixels than Unity's defaults", "no view leaks 500 pixels or more with Unity's defaults");
-            else Check("lamp-leak: in every view with a leak, the fixes leak no more pixels than Unity's defaults (5% or 30 pixels' slack)", better == judged, $"{better}/{judged} views judged");
-            if (guardViews == 0) Skip("lamp-leak: in every view with a leak, the guard alone leaks fewer pixels than every point light physical with no guard", "no view leaks 500 pixels or more unguarded");
-            else Check("lamp-leak: in every view with a leak, the guard alone leaks fewer pixels than every point light physical with no guard", guardBetter == guardViews, $"{guardBetter}/{guardViews} views judged");
-            int curViews = leakBy.Count(kv => kv.Value["current"] >= 500);
-            Check("lamp-leak: with the mod's settings no view leaks 500 pixels or more", curViews == 0,
-                  string.Join(", ", leakBy.Select(kv => $"{kv.Key} {kv.Value["current"]}")));
+            Info("lamp-leak: the leak by view: " + string.Join("; ", views.Select(v => $"{v.Name} ({v.Kind}) {v.Leak} px at {Ship}, {v.LeakU} at Ultra{v.Note}")));
+            Info("lamp-leak cause, summed over the views (leaked pixels against the reference with that one thing as the mod has it): " +
+                 string.Join("; ", causeRows.Select(kv => $"{kv.Key} {kv.Value.Sum()} ({string.Join("/", kv.Value)})")));
+            var byLight = lightRows.Where(x => x.R.D.Leak > 0).OrderByDescending(x => x.R.D.Leak).ToList();
+            Info("lamp-leak cause, the leaking lights (most first): " + string.Join("; ", byLight.Take(16).Select(x => $"{x.V.Name}: '{WxPath(x.R.L.transform)}' {x.R.D.Leak} px ({x.R.State})")));
 
-            // ---- 3. the cause, in the leakiest scouted view ----
-            if (worst == null) worst = best.FirstOrDefault();
-            if (worst == null) Skip("lamp-leak cause", "no scouted view to diagnose");
-            else
-            {
-                Apply(current);
-                yield return Guard("lamp-leak cause", LampLeakCause(worst, current, Apply, ts0), 900f);
-            }
+            // ---- 3. the leakiest lights' geometry and normals ----
+            if (byLight.Count > 0)
+                yield return Guard("lamp-leak cause", LampLeakCause(byLight.Select(x => (x.V, x.R.L, x.R.D)).ToList(), ts0, c => held = c), 600f);
+
+            // ---- 4. the checks ----
+            var measured = views.Where(v => v.Leak >= 0).ToList();
+            Check($"lamp-leak: every view was measured ({views.Count})", measured.Count == views.Count,
+                  string.Join(", ", views.Where(v => v.Leak < 0).Select(v => v.Name)));
+            Check($"lamp-leak: at {Ship} (shipping) no view leaks {LkFail} pixels or more against the reference",
+                  measured.Count > 0 && measured.All(v => v.Leak < LkFail), string.Join(", ", measured.Select(v => $"{v.Name} {v.Leak}")));
+            Check($"lamp-leak: at Ultra no view leaks {LkFail} pixels or more against the reference",
+                  measured.Count > 0 && measured.All(v => v.LeakU >= 0 && v.LeakU < LkFail), string.Join(", ", measured.Select(v => $"{v.Name} {v.LeakU}")));
             Time.timeScale = ts0;
-            foreach (var kv in was) Set(kv.Key, kv.Value);
+            q.SetSerializedValue(qWas);
             Unpin();
         }
 
-        // ---- the switches, inside the camera hook (+100: after the game's and the mod's) ----
+        // ---- the switches, inside the camera hook (+100 before: after the game's and the mod's; +100 after: first) ----
 
         private void LkBefore()
         {
             foreach (var l in _lkOff) if (l && l.enabled) { l.enabled = false; _lkOffDone.Add(l); }
-            if (_lkForce.Count > 0)
+            var rf = _lkRef;
+            Shader.SetGlobalVector(IdLkRef, rf == null ? Vector4.zero : new Vector4(rf.Exact ? 1f : 0f, rf.Bias, rf.NormalTexels, rf.Probe));
+            if (rf != null)
             {
-                float bias = (float)_lkLamp.GetType().GetField("ShadowBias").GetValue(_lkLamp), nb = (float)_lkLamp.GetType().GetField("NormalBias").GetValue(_lkLamp);
-                bool two = (bool)_lkLamp.GetType().GetField("TwoSided").GetValue(_lkLamp);
-                foreach (var l in _lkForce)
+                foreach (var l in rf.Lights)
                 {
-                    if (!l || !l.isActiveAndEnabled || l.shadows != LightShadows.None) continue;
-                    _lkForced.Add(new LkSaved { L = l, Sh = l.shadows, Str = l.shadowStrength, Bias = l.shadowBias, NBias = l.shadowNormalBias, Near = l.shadowNearPlane, Res = l.shadowResolution });
-                    l.shadows = LightShadows.Hard; l.shadowStrength = 1f; l.shadowBias = bias; l.shadowNormalBias = nb; l.shadowNearPlane = 0.2f;
-                    l.shadowResolution = LightShadowResolution.High;
-                    if (!two || _lkCasters == null) continue;
-                    var lp = l.transform.position;
-                    float r2 = l.range * l.range;
-                    foreach (var r in _lkCasters)
-                        if (r && r.shadowCastingMode == ShadowCastingMode.On && r.bounds.SqrDistance(lp) <= r2)
-                        { _lkCastSaved.Add((r, ShadowCastingMode.On)); r.shadowCastingMode = ShadowCastingMode.TwoSided; }
+                    if (!l || !l.isActiveAndEnabled || (rf.Only != null && !rf.Only.Contains(l))) continue;
+                    _lkForced.Add(new LkSaved { L = l, Sh = l.shadows, Str = l.shadowStrength, Bias = l.shadowBias, NBias = l.shadowNormalBias, Near = l.shadowNearPlane,
+                                                Res = l.shadowResolution, Custom = l.shadowCustomResolution, Mask = l.cullingMask });
+                    l.shadows = LightShadows.Hard; l.shadowStrength = 1f; l.shadowBias = rf.UBias; l.shadowNormalBias = rf.UNormal; l.shadowNearPlane = rf.Near;
+                    l.shadowResolution = rf.Tier; l.shadowCustomResolution = rf.Res;
+                    if (rf.FullMask) l.cullingMask = -1;
+                }
+                if (rf.Casters)
+                {
+                    foreach (var (r, fixture) in _lkRefCasters)
+                    {
+                        if (!r) continue;
+                        var m = r.shadowCastingMode;
+                        if (m == ShadowCastingMode.ShadowsOnly) continue;   // drawn only as a caster; TwoSided would show it
+                        var want = fixture ? ShadowCastingMode.Off : ShadowCastingMode.TwoSided;
+                        if (m == want) continue;
+                        _lkCastSaved.Add((r, m));
+                        r.shadowCastingMode = want;
+                    }
+                    foreach (var m in _lkRefGlass)
+                        if (m && m.GetShaderPassEnabled("ShadowCaster")) { m.SetShaderPassEnabled("ShadowCaster", false); _lkPassOff.Add(m); }
+                }
+                if (rf.ShadowDistance > 0f && QualitySettings.shadowDistance < rf.ShadowDistance)
+                {
+                    _lkSdWas = QualitySettings.shadowDistance;
+                    QualitySettings.shadowDistance = rf.ShadowDistance;
                 }
             }
             if (_lkWatchR != null) foreach (var r in _lkWatchR) if (r) _lkModes[r] = r.shadowCastingMode;
@@ -233,10 +254,47 @@ namespace GraphicsOverhaulSelfTest
             {
                 var s = _lkForced[i];
                 if (!s.L) continue;
-                s.L.shadows = s.Sh; s.L.shadowStrength = s.Str; s.L.shadowBias = s.Bias; s.L.shadowNormalBias = s.NBias; s.L.shadowNearPlane = s.Near; s.L.shadowResolution = s.Res;
+                s.L.shadows = s.Sh; s.L.shadowStrength = s.Str; s.L.shadowBias = s.Bias; s.L.shadowNormalBias = s.NBias; s.L.shadowNearPlane = s.Near;
+                s.L.shadowResolution = s.Res; s.L.shadowCustomResolution = s.Custom; s.L.cullingMask = s.Mask;
             }
             _lkForced.Clear();
+            foreach (var m in _lkPassOff) if (m) m.SetShaderPassEnabled("ShadowCaster", true);
+            _lkPassOff.Clear();
+            if (_lkSdWas >= 0f) { QualitySettings.shadowDistance = _lkSdWas; _lkSdWas = -1f; }
+            Shader.SetGlobalVector(IdLkRef, Vector4.zero);
         }
+
+        /// <summary>The reference's casters for a view's lights: every MeshRenderer in their reach with an opaque or cutout material
+        /// (both sides), the small ones round a light (its fixture, under 2 m and within 0.3 m) out, and the glass's materials (queue
+        /// 2500 and up) with their shadow pass off.</summary>
+        private void LkRefPrep(List<Light> lights)
+        {
+            float k = LkPointReach();
+            var spheres = lights.Where(l => l).Select(l => (P: l.transform.position, R: l.range * k)).ToList();
+            _lkRefCasters.Clear();
+            _lkRefGlass.Clear();
+            var glass = new HashSet<Material>();
+            foreach (var r in UnityEngine.Object.FindObjectsByType<MeshRenderer>(FindObjectsInactive.Exclude, FindObjectsSortMode.None))
+            {
+                if (!r || !r.enabled) continue;
+                var b = r.bounds;
+                float ext = Mathf.Max(b.size.x, Mathf.Max(b.size.y, b.size.z));
+                bool inReach = false, fixture = false;
+                foreach (var s in spheres)
+                {
+                    float d2 = b.SqrDistance(s.P);
+                    if (d2 <= s.R * s.R) inReach = true;
+                    if (d2 < 0.09f && ext < 2f) fixture = true;
+                }
+                if (!inReach) continue;
+                bool opaque = false;
+                foreach (var m in r.sharedMaterials) { if (!m) continue; if (m.renderQueue < 2500) opaque = true; else glass.Add(m); }
+                if (opaque || fixture) _lkRefCasters.Add((r, fixture));
+            }
+            _lkRefGlass.AddRange(glass);
+        }
+
+        private LkRef LkRefFor(List<Light> lights) => new LkRef { Lights = lights, UBias = (float)LkGet("ShadowBias") };
 
         // ---- indoor lights ----
 
@@ -266,81 +324,279 @@ namespace GraphicsOverhaulSelfTest
 
         private static List<Light> LkIndoorLights(Vector3 around, float radius) =>
             UnityEngine.Object.FindObjectsOfType<Light>()
-                .Where(l => l && l.type == LightType.Point && (l.transform.position - around).sqrMagnitude < radius * radius && LkIndoor(l))
+                .Where(l => l && l.type == LightType.Point && l.intensity > 0f && (l.transform.position - around).sqrMagnitude < radius * radius && LkIndoor(l))
                 .OrderBy(l => (l.transform.position - around).sqrMagnitude).ToList();
 
-        // ---- the leak in a frame ----
-
-        private static readonly RaycastHit[] LkHits = new RaycastHit[32];
-
-        /// <summary>Whether a surface point sees a light: nothing on the line but glass (transparent renderers), the light's own
-        /// fixture (colliders round it) or what's within 0.35 m of it.</summary>
-        private static bool LkClear(Vector3 p, Vector3 lp)
+        /// <summary>The view's indoor lights: within 120 m of the eye, their reach in the frustum, the nearest _lkCap.</summary>
+        private List<Light> LkViewLights(Camera cam, Vector3 eye)
         {
-            var d = lp - p;
-            float len = d.magnitude - 0.35f;
-            if (len <= 0f) return true;
-            int n = Physics.RaycastNonAlloc(p, d.normalized, LkHits, len, LkMask, QueryTriggerInteraction.Ignore);
+            float k = LkPointReach();
+            var planes = GeometryUtility.CalculateFrustumPlanes(cam);
+            var list = LkIndoorLights(eye, 120f).Where(l => l.isActiveAndEnabled
+                && GeometryUtility.TestPlanesAABB(planes, new Bounds(l.transform.position, Vector3.one * 2f * l.range * k))).Take(_lkCap).ToList();
+            foreach (var l in list) LwAdd(l);
+            return list;
+        }
+
+        // ---- the frames ----
+
+        private IEnumerator LkGrab(Action<float[], Color32[], int, int> done)
+        {
+            yield return G13Grab();
+            var t = _g13Grab;
+            if (!t) { done(null, null, 0, 0); yield break; }
+            var px = t.GetPixels32();
+            var lum = new float[px.Length];
+            for (int i = 0; i < px.Length; i++) lum[i] = (0.2126f * px[i].r + 0.7152f * px[i].g + 0.0722f * px[i].b) / 255f;
+            done(lum, px, t.width, t.height);
+        }
+
+        /// <summary>The lights' share of a frame under a reference (null: the mod's frame): the frame with them on, less with them off.</summary>
+        private IEnumerator LkContrib(LkRef rf, List<Light> lights, Action<LkFrame> done)
+        {
+            _lkOff.Clear();
+            _lkRef = rf;
+            yield return Frames(3);
+            float[] on = null, off = null; Color32[] px = null; int w = 0, h = 0;
+            yield return LkGrab((l, p, ww, hh) => { on = l; px = p; w = ww; h = hh; });
+            foreach (var l in lights) if (l) _lkOff.Add(l);
+            yield return Frames(3);
+            yield return LkGrab((l, p, ww, hh) => off = l);
+            _lkOff.Clear();
+            _lkRef = null;
+            if (on == null || off == null || on.Length != off.Length) { done(null); yield break; }
+            var c = new float[on.Length];
+            for (int i = 0; i < c.Length; i++) c[i] = on[i] - off[i];
+            done(new LkFrame { On = on, C = c, Px = px, W = w, H = h });
+        }
+
+        /// <summary>A frame with one light off (under a reference or not), as luma.</summary>
+        private IEnumerator LkWithout(LkRef rf, Light l, Action<float[]> done)
+        {
+            _lkOff.Clear();
+            _lkOff.Add(l);
+            _lkRef = rf;
+            yield return Frames(3);
+            float[] got = null;
+            yield return LkGrab((lum, p, ww, hh) => got = lum);
+            _lkOff.Clear();
+            _lkRef = null;
+            done(got);
+        }
+
+        /// <summary>Where a is brighter than b by over LkThr, in 8-connected patches of LkMinArea pixels or more.</summary>
+        private static LkDiff LkCompare(float[] a, float[] b, int w, int h)
+        {
+            var res = new LkDiff();
+            if (a == null || b == null || a.Length != b.Length || a.Length != w * h) { res.Leak = -1; return res; }
+            int n = w * h;
+            var on = new bool[n];
+            var miss = new bool[n];
             for (int i = 0; i < n; i++)
             {
-                var c = LkHits[i].collider;
-                if (!c) continue;
-                var b = c.bounds;
-                if (b.SqrDistance(lp) < 0.04f && b.size.magnitude < 3f) continue;   // the fixture
-                var r = c.GetComponent<Renderer>();
-                if (r && r.sharedMaterials.Length > 0 && r.sharedMaterials.All(m => m && m.renderQueue >= 2450)) continue;   // glass
-                return false;
+                float d = a[i] - b[i];
+                if (d > LkThr) on[i] = true;
+                if (d > 0.01f) res.Over1++;
+                if (d > 0.05f) res.Over5++;
+                if (d < -LkThr) { res.Missing++; miss[i] = true; }
             }
+            var seen = new bool[n];
+            var stack = new Stack<int>();
+            var members = new List<int>();
+            for (int i = 0; i < n; i++)
+            {
+                if (!on[i] || seen[i]) continue;
+                var comp = new LkComp { X0 = w, Y0 = h, X1 = -1, Y1 = -1 };
+                members.Clear();
+                stack.Push(i); seen[i] = true;
+                while (stack.Count > 0)
+                {
+                    int j = stack.Pop();
+                    members.Add(j);
+                    int x = j % w, y = j / w;
+                    float d = a[j] - b[j];
+                    comp.Area++; comp.Sum += d; comp.Max = Mathf.Max(comp.Max, d); comp.Sx += x; comp.Sy += y;
+                    if (x < comp.X0) comp.X0 = x; if (x > comp.X1) comp.X1 = x; if (y < comp.Y0) comp.Y0 = y; if (y > comp.Y1) comp.Y1 = y;
+                    for (int dy = -1; dy <= 1; dy++)
+                        for (int dx = -1; dx <= 1; dx++)
+                        {
+                            int xx = x + dx, yy = y + dy;
+                            if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+                            int k = yy * w + xx;
+                            if (on[k] && !seen[k]) { seen[k] = true; stack.Push(k); }
+                        }
+                }
+                if (comp.Area < LkMinArea) continue;
+                res.Comps.Add(comp);
+                res.Leak += comp.Area;
+                res.Idx.AddRange(members);
+            }
+            res.Comps.Sort((p, q) => q.Sum.CompareTo(p.Sum));
+            return res;
+        }
+
+        // ---- the pictures ----
+
+        private static string LkShotDir()
+        {
+            var dir = System.IO.Path.Combine(BepInEx.Paths.GameRootPath, typeof(SelfTest).Assembly.GetName().Name + "-shots");
+            System.IO.Directory.CreateDirectory(dir);
+            return dir;
+        }
+
+        private static string LkFile(string s) => new string(s.Select(c => char.IsLetterOrDigit(c) || c == '-' || c == '_' || c == '.' ? c : '_').ToArray());
+
+        private static Color32 LkHeat(float d, byte g)
+        {
+            if (d > LkThr) { float t = Mathf.Clamp01(d / 0.1f); return new Color32(255, (byte)(200 * (1f - t)), 0, 255); }
+            if (d < -LkThr) { float t = Mathf.Clamp01(-d / 0.1f); return new Color32(0, (byte)(120 * (1f - t)), 255, 255); }
+            return new Color32(g, g, g, 255);
+        }
+
+        /// <summary>The view at half size: the mod's frame, the reference, and the difference (leaks red to yellow, the reference
+        /// brighter blue, the rest the mod's frame dimmed).</summary>
+        private static void LkOverview(string name, LkFrame real, LkFrame rf)
+        {
+            int w = real.W, h = real.H, hw = w / 2, hh = h / 2, gap = 6;
+            var t = new Texture2D(3 * hw + 2 * gap, hh, TextureFormat.RGBA32, false);
+            var px = new Color32[t.width * t.height];
+            for (int y = 0; y < hh; y++)
+                for (int x = 0; x < hw; x++)
+                {
+                    int i = (2 * y) * w + 2 * x;
+                    px[y * t.width + x] = real.Px[i];
+                    px[y * t.width + hw + gap + x] = rf.Px[i];
+                    float d = real.C[i] - rf.C[i];
+                    byte g = (byte)Mathf.Clamp(real.On[i] * 120f, 0f, 255f);
+                    px[y * t.width + 2 * (hw + gap) + x] = LkHeat(d, g);
+                }
+            LkSave(t, px, name);
+        }
+
+        /// <summary>The worst patches, each as the mod's frame, the reference and the difference side by side (small ones x2).</summary>
+        private static void LkCrops(string name, LkFrame real, LkFrame rf, LkDiff diff, int max)
+        {
+            int w = real.W, h = real.H, k = 0;
+            foreach (var c in diff.Comps.Take(max))
+            {
+                int cw = Mathf.Clamp(c.X1 - c.X0 + 1 + 64, 128, 480), ch = Mathf.Clamp(c.Y1 - c.Y0 + 1 + 64, 96, 360);
+                int x0 = Mathf.Clamp((c.X0 + c.X1) / 2 - cw / 2, 0, w - cw), y0 = Mathf.Clamp((c.Y0 + c.Y1) / 2 - ch / 2, 0, h - ch);
+                int s = cw <= 240 && ch <= 180 ? 2 : 1, gap = 6;
+                var t = new Texture2D(3 * cw * s + 2 * gap, ch * s, TextureFormat.RGBA32, false);
+                var px = new Color32[t.width * t.height];
+                for (int y = 0; y < ch * s; y++)
+                    for (int x = 0; x < cw * s; x++)
+                    {
+                        int i = (y0 + y / s) * w + x0 + x / s;
+                        px[y * t.width + x] = real.Px[i];
+                        px[y * t.width + cw * s + gap + x] = rf.Px[i];
+                        byte g = (byte)Mathf.Clamp(real.On[i] * 120f, 0f, 255f);
+                        px[y * t.width + 2 * (cw * s + gap) + x] = LkHeat(real.C[i] - rf.C[i], g);
+                    }
+                LkSave(t, px, $"{name}-p{++k}");
+                Info($"lamp-leak crop {name}-p{k}: patch {c.Area} px, centre ({c.Cx}, {c.Cy}) (from the bottom left), box ({c.X0}-{c.X1}, {c.Y0}-{c.Y1}), " +
+                     $"mean {c.Sum / Mathf.Max(1, c.Area):0.000}, max {c.Max:0.000}");
+            }
+        }
+
+        private static void LkSave(Texture2D t, Color32[] px, string name)
+        {
+            t.SetPixels32(px);
+            t.Apply();
+            System.IO.File.WriteAllBytes(System.IO.Path.Combine(LkShotDir(), LkFile(name) + ".png"), t.EncodeToPNG());
+            UnityEngine.Object.Destroy(t);
+        }
+
+        // ---- 0. the probe ----
+
+        /// <summary>Unity's terms for a shadowed point light, read from the shader's probe (only that light on): the cube's near
+        /// and far, the bias Unity subtracts (z), its scale bias (w), the cube's side and the fade, under several settings.</summary>
+        private IEnumerator LkProbe(Camera cam, Light l)
+        {
+            var others = UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Exclude, FindObjectsSortMode.None)
+                .Where(x => x != l && (x.type == LightType.Point || x.type == LightType.Spot)).ToList();
+            float k = LkPointReach();
+            float modBias = (float)LkGet("ShadowBias"), modNormal = (float)LkGet("NormalBias"), modNear = (float)LkGet("NearPlane");
+            LightSet("LinearDebug", G3Raw | G3NoSpec);
+            var lights = new List<Light> { l };
+            Color[] basePx = null;
+            _lkOff.Clear();
+            foreach (var x in others) _lkOff.Add(x);
+            _lkOff.Add(l);
+            _lkRef = new LkRef { Lights = lights, Probe = 1f };
+            yield return G3Grab(cam, CameraEvent.AfterLighting, r => basePx = r);
+            _lkOff.Remove(l);
+            var configs = new (string Name, Action<LkRef> Set, float Reach)[]
+            {
+                ("as the mod at Medium (Low)", r => { r.Tier = LightShadowResolution.Low; r.Res = 0; r.UBias = modBias; r.UNormal = modNormal; r.Near = modNear; }, k),
+                ("as the mod at Ultra (High)", r => { r.Tier = LightShadowResolution.High; r.Res = 0; r.UBias = modBias; r.UNormal = modNormal; r.Near = modNear; }, k),
+                ("VeryHigh", r => { r.Res = 0; }, k),
+                ("custom 1024 (the reference)", r => { }, k),
+                ("custom 2048", r => r.Res = 2048, k),
+                ("bias 0.05 (Unity's default)", r => r.UBias = 0.05f, k),
+                ("bias 0.2", r => r.UBias = 0.2f, k),
+                ("near 0.2", r => r.Near = 0.2f, k),
+                ("the game's range (no reach)", r => { }, 1f),
+            };
+            var RT = _lkReach.GetType();
+            float pointWas = (float)RT.GetField("PointReach").GetValue(_lkReach);
+            var rows = new List<string>();
+            try
+            {
+                foreach (var c in configs)
+                {
+                    RT.GetField("PointReach").SetValue(_lkReach, c.Reach);
+                    var rf = new LkRef { Lights = lights };
+                    c.Set(rf);
+                    var vals = new Vector3[3];
+                    int got = 0;
+                    for (int m = 1; m <= 3; m++)
+                    {
+                        _lkRef = rf.With(r => r.Probe = m);
+                        Color[] px = null;
+                        yield return G3Grab(cam, CameraEvent.AfterLighting, r => px = r);
+                        if (LkProbeRead(px, basePx, out vals[m - 1], out int count)) got = Math.Max(got, count);
+                    }
+                    float X = vals[0].x, Y = vals[0].y / 10f, n = X > 1e-4f ? Y / X : float.NaN, f = X > 1.0001f ? X * n / (X - 1f) : float.NaN;
+                    rows.Add($"{c.Name}: {got} px; near {n:0.###} m, far {f:0.##} m (range {10f * vals[2].x:0.##} m), Unity's bias z {vals[0].z / 100f:0.####} m, " +
+                             $"scale bias w {1f - vals[1].x / 100f:0.####} ({vals[1].x:0.##}% of the distance), strength {1f - vals[1].y:0.##}, cube {1000f * vals[1].z:0} a face, " +
+                             $"fade scale {vals[2].y / 1000f:0.#####}, fade bias {vals[2].z - 10f:0.###}");
+                }
+            }
+            finally
+            {
+                RT.GetField("PointReach").SetValue(_lkReach, pointWas);
+                _lkRef = null; _lkOff.Clear();
+                LightSet("LinearDebug", 0);
+            }
+            Info($"lamp-leak probe '{WxPath(l.transform)}' at {l.transform.position}, range {l.range}: " + string.Join("; ", rows));
+            yield return Frames(4);
+        }
+
+        /// <summary>The probe's median (rgb) over the pixels it wrote (they differ from the base frame).</summary>
+        private static bool LkProbeRead(Color[] px, Color[] basePx, out Vector3 v, out int count)
+        {
+            v = Vector3.zero; count = 0;
+            if (px == null || basePx == null || px.Length != basePx.Length) return false;
+            var r = new List<float>(); var g = new List<float>(); var b = new List<float>();
+            for (int i = 0; i < px.Length; i++)
+            {
+                float dr = px[i].r - basePx[i].r, dg = px[i].g - basePx[i].g, db = px[i].b - basePx[i].b;
+                if (Mathf.Abs(dr) + Mathf.Abs(dg) + Mathf.Abs(db) < 1e-3f) continue;
+                r.Add(dr); g.Add(dg); b.Add(db);
+            }
+            count = r.Count;
+            if (count < 20) return false;
+            r.Sort(); g.Sort(); b.Sort();
+            v = new Vector3(r[count / 2], g[count / 2], b[count / 2]);
             return true;
         }
 
-        /// <summary>The indoor lights' share of a frame: a frame with the off set switched off for the render, then one with
-        /// them on. Lit: brighter by over 0.05 (display luminance). Leaked: lit, on a surface (a ray through the pixel hits a
-        /// collider) that sees none of the lights within their reach (sampled every other pixel each way, counted x4).</summary>
-        private IEnumerator LkMeasure(Camera cam, List<Light> off, List<Light> judgeBy, Action<LkCount> done, float thr = 0.05f)
-        {
-            _lkOff.Clear();
-            foreach (var l in off) _lkOff.Add(l);
-            yield return Frames(3);
-            yield return G13Grab();
-            var a = G13Lum(_g13Grab);
-            _lkOff.Clear();
-            yield return Frames(3);
-            yield return G13Grab();
-            var b = G13Lum(_g13Grab);
-            int w = _g13Grab ? _g13Grab.width : 0, h = _g13Grab ? _g13Grab.height : 0;
-            var res = new LkCount { On = b };
-            if (a == null || b == null || a.Length != b.Length || !cam) { done(res); yield break; }
-            float k = Mathf.Max(1f, (float)_lkReach.GetType().GetField("PointReach").GetValue(_lkReach));
-            var lights = judgeBy.Where(l => l).Select(l => (P: l.transform.position, R: l.range * k + 0.5f)).ToList();
-            float sx = cam.pixelWidth / (float)w, sy = cam.pixelHeight / (float)h;
-            for (int y = 0; y < h; y += 2)
-                for (int x = 0; x < w; x += 2)
-                {
-                    int i = y * w + x;
-                    if (b[i] - a[i] <= thr) continue;
-                    res.Lit += 4;
-                    var ray = cam.ScreenPointToRay(new Vector3((x + 0.5f) * sx, (y + 0.5f) * sy, 0f));
-                    if (!Physics.Raycast(ray, out var hit, 400f, LkMask, QueryTriggerInteraction.Ignore)) { res.Sky += 4; continue; }
-                    var p = hit.point + hit.normal * 0.05f;
-                    bool inReach = false, seen = false;
-                    foreach (var l in lights)
-                    {
-                        if ((l.P - p).sqrMagnitude > l.R * l.R) continue;
-                        inReach = true;
-                        if (LkClear(p, l.P)) { seen = true; break; }
-                    }
-                    if (inReach && !seen) { res.Leak += 4; res.LeakIdx.Add(i); }
-                }
-            done(res);
-        }
+        // ---- 1. scouting ----
 
-        // ---- scouting ----
-
-        private IEnumerator LkScout(Vector3[] stands, LkVariant current, LkVariant unguarded, Action<LkVariant> apply, float ts0, List<LkView> found)
+        private IEnumerator LkScout(Vector3[] stands, float ts0, List<LkView> found, Action<Camera> holding)
         {
-            // The garage whose roof edge leaked in light-g11 (village view, 'Prop_Lights_05/Point Light', range 13.4).
-            var garage = new Vector3(273.2f, 39.1f, -22.8f);
+            var garage = new Vector3(273.2f, 39.1f, -22.8f);   // light-g11's garage ('Prop_Lights_05/Point Light', range 13.4)
             foreach (var stand in stands)
             {
                 Time.timeScale = ts0;
@@ -348,65 +604,274 @@ namespace GraphicsOverhaulSelfTest
                 yield return MoveTo(stand);
                 yield return Wait(3f);
                 var lights = LkIndoorLights(stand, 140f);
-                var pick = lights.Where(l => (l.transform.position - garage).sqrMagnitude < 9f).Concat(lights).Distinct().Take(5).ToList();
+                var pick = new List<Light>();
+                foreach (var l in lights.Where(l => (l.transform.position - garage).sqrMagnitude < 9f).Concat(lights))
+                {
+                    if (pick.Count >= 6) break;
+                    if (pick.Any(p => (p.transform.position - l.transform.position).sqrMagnitude < 36f)) continue;   // one light a building or so
+                    pick.Add(l);
+                }
                 Info($"lamp-leak scout at ({stand.x:0},{stand.z:0}): {lights.Count} indoor point lights within 140 m; trying {string.Join(", ", pick.Select(l => $"'{WxPath(l.transform)}' {l.transform.position} range {l.range:0.#}"))}");
                 foreach (var l in pick)
                 {
-                    foreach (var v in LkEyes(l))
+                    var eyes = LkEyes(l);
+                    if (eyes.Count == 0) continue;
+                    Time.timeScale = ts0;
+                    Unpin();
+                    yield return MoveTo(eyes[0].Stand);
+                    foreach (var v in eyes)
                     {
                         Time.timeScale = ts0;
-                        apply(current);
-                        yield return MoveTo(v.Stand);
                         yield return Pin(v.Eye, v.Look);
                         yield return Wait(2.5f);
                         Time.timeScale = 0f;
                         var cam = G1Cam();
-                        var indoor = LkIndoorLights(v.Eye, 60f);
-                        if (!indoor.Contains(l)) indoor.Add(l);
-                        LkCount n = null;
-                        yield return LkMeasure(cam, indoor, indoor, r => n = r);
-                        v.Current = n?.Leak ?? -1;
-                        apply(unguarded);
-                        yield return Wait(1.5f);
-                        yield return LkMeasure(cam, indoor, indoor, r => n = r);
-                        v.Unguarded = n?.Leak ?? -1;
-                        Info($"lamp-leak scout {v.Name}: eye {v.Eye}, look {v.Look}: leak {v.Current} with the mod's settings, {v.Unguarded} unguarded ({indoor.Count} indoor lights)");
+                        if (!cam) continue;
+                        SvHold(cam, SvStops(cam));
+                        holding(cam);
+                        var lightsV = LkViewLights(cam, v.Eye);
+                        if (v.Light && v.Light.isActiveAndEnabled && !lightsV.Contains(v.Light)) { lightsV.Add(v.Light); LwAdd(v.Light); }
+                        LkFrame real = null, rf = null;
+                        yield return LkContrib(null, lightsV, r => real = r);
+                        v.Lit = real == null ? -1 : real.C.Count(c => c > LkThr);
+                        if (real == null) v.Leak = -1;
+                        else if (v.Lit < LkMinArea) v.Leak = 0;   // the leak can't be more than what the lights light at all
+                        else
+                        {
+                            LkRefPrep(lightsV);
+                            yield return LkContrib(LkRefFor(lightsV), lightsV, r => rf = r);
+                            v.Leak = rf == null ? -1 : LkCompare(real.C, rf.C, real.W, real.H).Leak;
+                        }
+                        SvHold(cam, null);
+                        Info($"lamp-leak scout {v.Name} ({v.Kind}): eye {v.Eye}, look {v.Look}: {lightsV.Count} indoor lights in view, {v.Lit} px lit by them, leak {v.Leak} px");
                         found.Add(v);
                     }
                 }
             }
             Time.timeScale = ts0;
-            apply(current);
         }
 
-        /// <summary>Two eyes on a light from outside its nearest wall: low (3 m over the ground, 9 m out, looking at the light)
-        /// and high (6 m over its roof, 11 m out, looking at the roof's edge over the wall). Only eyes in open air under open sky.</summary>
+        /// <summary>Eyes on a light: outside each wall it has within 15 m (N, E, S, W), low (2.5 m over the ground, 8 m out, looking
+        /// at the light) and over the roof (5 m over it, 10 m out, looking at the roof's edge over the wall); in the room over
+        /// it (its floor within 1.2 m over the ceiling, 2.2 m of air), looking across that room; and in the room under it,
+        /// looking down at the floor under the lamp. Only eyes in open air (and, outside, under open sky).</summary>
         private static List<LkView> LkEyes(Light l)
         {
             var list = new List<LkView>();
             var lp = l.transform.position;
-            Vector3 dir = Vector3.forward; float wall = -1f;
-            for (int k = 0; k < 8; k++)
+            string name = WxPath(l.transform).Replace('/', '.').Replace(' ', '_');
+            if (name.Length > 36) name = name.Substring(name.Length - 36);
+            bool Free(Vector3 e) => !Physics.CheckSphere(e, 0.4f, LkMask, QueryTriggerInteraction.Ignore);
+            bool Sky(Vector3 e) => !Physics.Raycast(e, Vector3.up, 30f, LkMask, QueryTriggerInteraction.Ignore);
+            float Ground(Vector3 e) => Physics.Raycast(new Vector3(e.x, e.y + 40f, e.z), Vector3.down, out var gh, 80f, LkMask, QueryTriggerInteraction.Ignore) ? gh.point.y : lp.y - 2f;
+            float roof = Physics.Raycast(new Vector3(lp.x, lp.y + 30f, lp.z), Vector3.down, out var rh, 40f, LkMask, QueryTriggerInteraction.Ignore) ? rh.point.y : lp.y + 2f;
+            string[] dirs = { "N", "NE", "E", "SE", "S", "SW", "W", "NW" };
+            for (int k = 0; k < 8; k += 2)
             {
                 float a = k * 45f * Mathf.Deg2Rad;
                 var d = new Vector3(Mathf.Sin(a), 0f, Mathf.Cos(a));
-                float h = LkFirstHit(lp, d, 15f, 0.3f, out _);
-                if (h >= 0f && (wall < 0f || h < wall)) { wall = h; dir = d; }
+                float wall = LkFirstHit(lp, d, 15f, 0.3f, out _);
+                if (wall < 0f) continue;
+                var e = lp + d * (wall + 8f);
+                float g = Ground(e);
+                var low = new Vector3(e.x, g + 2.5f, e.z);
+                if (Free(low) && Sky(low))
+                    list.Add(new LkView { Name = $"{name}-{dirs[k]}-low", Kind = "outside-low", Stand = new Vector3(e.x, g, e.z), Eye = low, Look = new Vector3(lp.x, Mathf.Max(g + 1f, lp.y - 1f), lp.z), Light = l });
+                var e2 = lp + d * (wall + 10f);
+                var high = new Vector3(e2.x, roof + 5f, e2.z);
+                if (Free(high) && Sky(high))
+                    list.Add(new LkView { Name = $"{name}-{dirs[k]}-high", Kind = "outside-high", Stand = new Vector3(e2.x, Ground(e2), e2.z), Eye = high, Look = lp + d * wall + Vector3.up * (roof - lp.y), Light = l });
             }
-            if (wall < 0f) return list;
-            float roof = Physics.Raycast(new Vector3(lp.x, lp.y + 30f, lp.z), Vector3.down, out var rh, 40f, LkMask, QueryTriggerInteraction.Ignore) ? rh.point.y : lp.y + 2f;
-            string name = WxPath(l.transform).Replace('/', '.').Replace(' ', '_');
-            if (name.Length > 40) name = name.Substring(name.Length - 40);
-            foreach (var (tag, outM, up, look) in new[] { ("low", 9f, 0f, lp), ("high", 11f, 1f, lp + dir * wall + Vector3.up * (roof - lp.y)) })
+            // The room over the lamp.
+            if (LkFirstHit(lp, Vector3.up, 6f, 0.3f, out var c1) >= 0f
+                && Physics.Raycast(c1.point + Vector3.up * 1.2f, Vector3.down, out var fl, 1.25f, LkMask, QueryTriggerInteraction.Ignore))
             {
-                var e = lp + dir * (wall + outM);
-                float g = Physics.Raycast(new Vector3(e.x, e.y + 40f, e.z), Vector3.down, out var gh, 80f, LkMask, QueryTriggerInteraction.Ignore) ? gh.point.y : lp.y - 2f;
-                e.y = up > 0f ? roof + 6f : g + 3f;
-                if (Physics.CheckSphere(e, 0.5f, LkMask, QueryTriggerInteraction.Ignore)) continue;
-                if (Physics.Raycast(e, Vector3.up, 30f, LkMask, QueryTriggerInteraction.Ignore)) continue;
-                list.Add(new LkView { Name = $"{name}-{tag}", Stand = new Vector3(e.x, g, e.z), Eye = e, Look = look, Light = l });
+                float fy = fl.point.y;
+                var room = new Vector3(lp.x, fy + 1.6f, lp.z);
+                if (Free(room) && !Physics.Raycast(new Vector3(lp.x, fy + 0.1f, lp.z), Vector3.up, 2.2f, LkMask, QueryTriggerInteraction.Ignore))
+                {
+                    Vector3 best = Vector3.forward; float bestD = -1f;
+                    for (int k = 0; k < 8; k++)
+                    {
+                        float a = k * 45f * Mathf.Deg2Rad;
+                        var d = new Vector3(Mathf.Sin(a), 0f, Mathf.Cos(a));
+                        float h = Physics.Raycast(room, d, out var hh, 20f, LkMask, QueryTriggerInteraction.Ignore) ? hh.distance : 20f;
+                        if (h > bestD) { bestD = h; best = d; }
+                    }
+                    var eye = room - best * Mathf.Min(1f, 0.5f * bestD);
+                    if (Free(eye))
+                        list.Add(new LkView { Name = $"{name}-upstairs", Kind = "upstairs", Stand = new Vector3(eye.x, fy, eye.z), Eye = eye, Look = room + best * 4f + Vector3.up * 0.4f, Light = l });
+                }
+            }
+            // The room under the lamp.
+            if (LkFirstHit(lp, Vector3.down, 6f, 0.3f, out var f1) >= 0f
+                && Physics.Raycast(f1.point + Vector3.down * 0.05f, Vector3.down, out var f2, 6f, LkMask, QueryTriggerInteraction.Ignore) && f2.distance > 2.2f)
+            {
+                float fy = f2.point.y;
+                var under = new Vector3(lp.x, fy, lp.z);
+                for (int k = 0; k < 8; k += 2)
+                {
+                    float a = k * 45f * Mathf.Deg2Rad;
+                    var d = new Vector3(Mathf.Sin(a), 0f, Mathf.Cos(a));
+                    var eye = under + d * 2.5f + Vector3.up * 1.6f;
+                    if (!Free(eye) || Physics.Linecast(eye, under + Vector3.up * 0.1f, LkMask, QueryTriggerInteraction.Ignore)) continue;
+                    list.Add(new LkView { Name = $"{name}-downstairs", Kind = "downstairs", Stand = new Vector3(eye.x, fy, eye.z), Eye = eye, Look = under, Light = l });
+                    break;
+                }
             }
             return list;
+        }
+
+        // ---- 2. a view in full ----
+
+        private IEnumerator LkFull(LkView v, int index, float ts0, bool first, string ship, BepInEx.Configuration.ConfigEntryBase q,
+                                   List<(LkView V, LkLightRow R)> lightRows, Dictionary<string, List<int>> causeRows, Action<Camera> holding)
+        {
+            Time.timeScale = ts0;
+            Unpin();
+            q.SetSerializedValue(ship);
+            yield return MoveTo(v.Stand);
+            yield return Pin(v.Eye, v.Look);
+            yield return Wait(3f);
+            Time.timeScale = 0f;   // the cars stand still
+            var cam = G1Cam();
+            if (!cam) { v.Note = " (no camera)"; yield break; }
+            SvHold(cam, SvStops(cam));
+            holding(cam);
+            var lights = LkViewLights(cam, v.Eye);
+            if (v.Light && v.Light.isActiveAndEnabled && !lights.Contains(v.Light)) { lights.Add(v.Light); LwAdd(v.Light); }
+            string tag = $"lk{index:00}-{v.Name}";
+            if (first)
+            {
+                // The ramp: the reference's frame time with 4, 12 and every light (up to 32) shadowed; past 1.5 s a frame the cap drops.
+                LkRefPrep(lights);
+                foreach (int n in new[] { 4, 12, lights.Count }.Where(n => n <= lights.Count).Distinct().OrderBy(n => n))
+                {
+                    var sub = lights.Take(n).ToList();
+                    _lkRef = LkRefFor(sub);
+                    yield return Frames(2);
+                    float t0 = Time.realtimeSinceStartup;
+                    yield return Frames(3);
+                    float per = (Time.realtimeSinceStartup - t0) / 3f;
+                    _lkRef = null;
+                    Info($"lamp-leak ramp: the reference with {sub.Count} lights shadowed: {per * 1000f:0} ms a frame");
+                    if (per > 1.5f) { _lkCap = Mathf.Max(4, sub.Count / 3); Info($"lamp-leak ramp: cap {_lkCap}"); break; }
+                }
+                lights = lights.Take(_lkCap).ToList();
+            }
+            LkRefPrep(lights);
+            int glassR = _lkRefCasters.Count(x => x.R && x.R.sharedMaterials.Any(m => m && m.renderQueue >= 2500));
+            Info($"lamp-leak {v.Name} ({v.Kind}): eye {v.Eye}, look {v.Look}; {lights.Count} indoor lights in view: " +
+                 string.Join(", ", lights.Take(12).Select(l => $"'{WxPath(l.transform)}' {l.transform.position} range {l.range:0.#}")) +
+                 $"; the reference's casters: {_lkRefCasters.Count} meshes ({_lkRefCasters.Count(x => x.Fixture)} fixtures left out, " +
+                 $"{_lkRefCasters.Count(x => x.R && x.R.shadowCastingMode == ShadowCastingMode.Off)} that cast nothing, {glassR} with glass), {_lkRefGlass.Count} glass materials");
+            var rf0 = LkRefFor(lights);
+            LkFrame real = null, rf = null;
+            yield return LkContrib(null, lights, r => real = r);
+            yield return LkContrib(rf0, lights, r => rf = r);
+            if (real == null || rf == null) { v.Note = " (the frames weren't read)"; SvHold(cam, null); yield break; }
+            int w = real.W, h = real.H;
+            var diff = LkCompare(real.C, rf.C, w, h);
+            v.Leak = diff.Leak;
+            v.Lit = real.C.Count(c => c > LkThr);
+            // The mod's state in that frame (the light watch's records, taken after every mod hook).
+            var modShadowed = new HashSet<Light>(lights.Where(l => _lw.TryGetValue(l.GetInstanceID(), out var r) && r.Sh != LightShadows.None && r.Str > 0.5f));
+            Info($"lamp-leak {v.Name} at {ship}: leak {diff}; {v.Lit} px lit by the indoor lights; the mod shadows {modShadowed.Count} of them ({string.Join(", ", modShadowed.Select(l => l.name))}), " +
+                 $"{LkGet("LastCount")} lights in all");
+            LkOverview($"{tag}-{ship}", real, rf);
+            LkCrops($"{tag}-{ship}", real, rf, diff, 4);
+
+            // The noise (first view): the mod's frame against itself. The reference's convergence: at 2048, half the bias.
+            if (first)
+            {
+                LkFrame again = null;
+                yield return LkContrib(null, lights, r => again = r);
+                var n1 = LkCompare(again?.C, real.C, w, h); var n2 = LkCompare(real.C, again?.C, w, h);
+                Info($"lamp-leak noise ({v.Name}): the mod's frame against itself: {n1.Leak} and {n2.Leak} px (over 0.01: {n1.Over1}/{n2.Over1})");
+                Check("lamp-leak: the noise floor: the mod's frame against itself differs in under 20 pixels both ways", n1.Leak >= 0 && n1.Leak < 20 && n2.Leak < 20, $"{n1.Leak}, {n2.Leak}");
+            }
+            {
+                LkFrame fine = null;
+                yield return LkContrib(rf0.With(r => { r.Res = 2048; r.Bias = 0.01f; r.NormalTexels = 0.5f; }), lights, r => fine = r);
+                var c1 = LkCompare(rf.C, fine?.C, w, h); var c2 = LkCompare(fine?.C, rf.C, w, h);
+                Info($"lamp-leak {v.Name}: the reference against itself at 2048 a face and half the bias: {c1.Leak} px brighter, {c2.Leak} px darker");
+                v.Note += $" (convergence {c1.Leak}/{c2.Leak})";
+                if (c1.Leak + c2.Leak >= LkFail / 2) LkCrops($"{tag}-converge", rf, fine, c1.Leak >= c2.Leak ? c1 : c2, 2);
+            }
+
+            // The cause: the reference with one thing as the mod has it; the leak it brings back (against the full reference).
+            float modBias = (float)LkGet("ShadowBias"), modNormal = (float)LkGet("NormalBias"), modNear = (float)LkGet("NearPlane");
+            var abl = new (string Name, LkRef R)[]
+            {
+                ("only the lights the mod shadows", rf0.With(r => r.Only = modShadowed)),
+                ("Unity's cube read", rf0.With(r => r.Exact = false)),
+                ("the caster normal bias", rf0.With(r => r.UNormal = modNormal)),
+                ($"near {modNear} m", rf0.With(r => r.Near = modNear)),
+                ("the mod's casters", rf0.With(r => r.Casters = false)),
+                ("the culling masks", rf0.With(r => r.FullMask = false)),
+                ($"the resolution at {ship} (Low)", rf0.With(r => { r.Tier = LightShadowResolution.Low; r.Res = 0; })),
+                ("all of it (Unity's read, the mod's normal bias, near, casters, masks and resolution)", rf0.With(r =>
+                    { r.Exact = false; r.UNormal = modNormal; r.Near = modNear; r.Casters = false; r.FullMask = false; r.Tier = LightShadowResolution.Low; r.Res = 0; })),
+            };
+            var ablRows = new List<string>();
+            foreach (var (name, ar) in abl)
+            {
+                LkFrame f = null;
+                yield return LkContrib(ar, lights, r => f = r);
+                var d = LkCompare(f?.C, rf.C, w, h);
+                ablRows.Add($"{name} {d.Leak}");
+                if (!causeRows.TryGetValue(name, out var list)) causeRows[name] = list = new List<int>();
+                list.Add(d.Leak);
+                if (d.Leak >= LkFail && f != null) LkCrops($"{tag}-cause-{name.Split(' ').Take(3).Aggregate((p, s) => p + "_" + s)}", f, rf, d, 2);
+            }
+            Info($"lamp-leak cause {v.Name}: leaked pixels with one thing as the mod has it: {string.Join("; ", ablRows)} (the mod's frame: {diff.Leak})");
+
+            // Each light's share: the light alone off, in the mod's frame and in the reference.
+            if (diff.Leak > 0)
+            {
+                var cands = new Dictionary<Light, int>();
+                float k = LkPointReach();
+                foreach (var c in diff.Comps.Take(8))
+                {
+                    var ray = cam.ScreenPointToRay(new Vector3(c.Cx + 0.5f, c.Cy + 0.5f, 0f) * (cam.pixelWidth / (float)w));
+                    if (!Physics.Raycast(ray, out var hit, 400f, LkMask, QueryTriggerInteraction.Ignore)) continue;
+                    foreach (var l in lights)
+                        if (l && (l.transform.position - hit.point).sqrMagnitude < l.range * k * l.range * k)
+                            cands[l] = (cands.TryGetValue(l, out var a) ? a : 0) + c.Area;
+                }
+                foreach (var l in cands.OrderByDescending(x => x.Value).Select(x => x.Key).Take(8).ToList())
+                {
+                    float[] realL = null, refL = null;
+                    yield return LkWithout(null, l, r => realL = r);
+                    yield return LkWithout(rf0, l, r => refL = r);
+                    if (realL == null || refL == null) continue;
+                    var cr = new float[realL.Length]; var cf = new float[refL.Length];
+                    for (int i = 0; i < cr.Length; i++) { cr[i] = real.On[i] - realL[i]; cf[i] = rf.On[i] - refL[i]; }
+                    var d = LkCompare(cr, cf, w, h);
+                    _lw.TryGetValue(l.GetInstanceID(), out var rec);
+                    var lp = l.transform.position;
+                    string Hits(Vector3 dir) => string.Join(", ", Physics.RaycastAll(lp, dir, 10f, LkMask, QueryTriggerInteraction.Ignore)
+                        .OrderBy(x => x.distance).Take(3).Select(x => $"{x.distance:0.00} m '{x.collider.name}'"));
+                    string state = $"{(modShadowed.Contains(l) ? $"shadowed by the mod (strength {rec?.Str:0.##})" : "not shadowed by the mod (the guard)")}, " +
+                                   $"{(lp - v.Eye).magnitude:0} m from the eye, range {l.range:0.#} ({rec?.RR:0.#} as rendered), intensity {l.intensity:0.##}, " +
+                                   $"over it: {Hits(Vector3.up)}; under it: {Hits(Vector3.down)}{(Physics.CheckSphere(lp, 0.02f, LkMask, QueryTriggerInteraction.Ignore) ? ", inside a collider" : "")}, " +
+                                   $"culling mask {l.cullingMask}";
+                    lightRows.Add((v, new LkLightRow { L = l, D = d, State = state }));
+                    Info($"lamp-leak light {v.Name} '{WxPath(l.transform)}' at {lp}: leak {d}; {state}");
+                }
+            }
+
+            // Ultra.
+            q.SetSerializedValue("Ultra");
+            yield return Wait(1.5f);
+            LkFrame realU = null;
+            yield return LkContrib(null, lights, r => realU = r);
+            var diffU = LkCompare(realU?.C, rf.C, w, h);
+            v.LeakU = diffU.Leak;
+            Info($"lamp-leak {v.Name} at Ultra: leak {diffU}; {LkGet("LastCount")} lights shadowed");
+            if (realU != null && diffU.Leak > 0) LkCrops($"{tag}-Ultra", realU, rf, diffU, 2);
+            q.SetSerializedValue(ship);
+            SvHold(cam, null);
         }
     }
 }

@@ -89,6 +89,31 @@ float GOLampGuard(float3 wpos)
 float4 _GOLightReach;         // x a spot's range stretch, y a point's (LightReach.cs: the range is k times the game's while the
                               // camera renders; the falloff stays the inverse square of the game's range, 1 / (1 + 25 d^2 / r^2),
                               // under a smooth window at the stretched edge, so the light fades out instead of stopping)
+float4 _GOLampRef;            // the self-test's (lamp-leak): x 1 the exact cube test for shadowed point lights, y its constant bias
+                              // (m), z its normal offset (texels); w the probe for shadowed point lights (others write 0): 1 Unity's
+                              // projection terms, 2 its bias terms, 3 the cube's size and the fade (decoded in LampLeak.cs)
+
+#if (defined (POINT) || defined (POINT_COOKIE)) && defined (SHADOWS_CUBE) && defined (SHADOWS_CUBE_IN_DEPTH_TEX)
+// A shadowed point light's cube read exactly (lamp-leak's reference): the receiver moved off its surface by a share of a
+// texel along its normal, then a constant bias, and nothing else. Unity's own read (UnitySampleShadowmap) also scales the
+// distance by _LightProjectionParams.w and fades the shadow out at the shadow distance.
+float GOCubeShadowExact(float3 vec, float2 uv)
+{
+    float3 n = normalize(tex2D(_CameraGBufferTexture2, uv).xyz * 2 - 1);
+    float cw, ch;
+    _ShadowMapTexture.GetDimensions(cw, ch);
+    float3 a = abs(vec);
+    float texel = 2.0 * max(a.x, max(a.y, a.z)) / max(1.0, cw);
+    float3 v = vec + n * (_GOLampRef.z * texel);
+    a = abs(v);
+    float axis = max(1e-5, max(a.x, max(a.y, a.z)) - _GOLampRef.y);
+    float d = -_LightProjectionParams.x + _LightProjectionParams.y / axis;
+    #if defined (UNITY_REVERSED_Z)
+    d = 1.0 - d;
+    #endif
+    return UNITY_SAMPLE_TEXCUBE_SHADOW(_ShadowMapTexture, float4(v, d));
+}
+#endif
 
 // The ratio for a point: its ray toward the light meets y = 0 where the map was marched from, so the same clouds.
 float CloudShadowRatio(float3 wpos)
@@ -143,6 +168,9 @@ void GOLightParams (unity_v2f_deferred i, out float3 outWorldPos, out float2 out
         d2r2 = dot(tolight, tolight) * _LightPos.w;
         falloff = tex2D (_LightTextureB0, d2r2.rr).r;
         shadow = UnityDeferredComputeShadow (tolight, fadeDist, uv);
+        #if defined (SHADOWS_CUBE) && defined (SHADOWS_CUBE_IN_DEPTH_TEX)
+        if (_GOLampRef.x > 0.5) shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowExact(tolight, uv));
+        #endif
         #if defined (POINT_COOKIE)
         cookie = texCUBEbias(_LightTexture0, float4(mul(unity_WorldToLight, half4(wpos,1)).xyz, -8)).w;
         #endif
@@ -157,6 +185,24 @@ void GOLightParams (unity_v2f_deferred i, out float3 outWorldPos, out float2 out
     outCookie = cookie;
     outShadow = shadow;
     outD2R2 = d2r2;
+}
+
+// lamp-leak's probe (_GOLampRef.w): Unity's terms for a shadowed point light, positive and scaled so an R11G11B10 target keeps
+// them: 1 (-x, -10 y, 100 z) of _LightProjectionParams; 2 (100 (1 - w), 1 - strength, the cube's side / 1000); 3 (range / 10,
+// 1000 x the shadow fade's scale, its bias + 10). Every other light writes 0.
+float4 GOLampProbe()
+{
+#if (defined (POINT) || defined (POINT_COOKIE)) && defined (SHADOWS_CUBE)
+    float cw = 0, ch = 0;
+    #if defined (SHADOWS_CUBE_IN_DEPTH_TEX)
+    _ShadowMapTexture.GetDimensions(cw, ch);
+    #endif
+    if (_GOLampRef.w < 1.5) return float4(-_LightProjectionParams.x, -10 * _LightProjectionParams.y, 100 * _LightProjectionParams.z, 0);
+    if (_GOLampRef.w < 2.5) return float4(100 * (1 - _LightProjectionParams.w), _LightShadowData.x, cw / 1000, 0);
+    return float4(0.1 / max(1e-6, _LightPositionRange.w), 1000 * _LightShadowData.z, _LightShadowData.w + 10, 0);
+#else
+    return 0;
+#endif
 }
 
 float4 CalculateLinear (unity_v2f_deferred i)
@@ -283,7 +329,11 @@ fixed4
 frag (unity_v2f_deferred i) : SV_Target
 {
     #ifdef UNITY_HDR_ON
-    if (_GOLinOn > 0.5) return CalculateLinear(i);
+    if (_GOLinOn > 0.5)
+    {
+        [branch] if (_GOLampRef.w > 0.5) return GOLampProbe();
+        return CalculateLinear(i);
+    }
     #endif
     half4 c = CalculateLight(i);
     #ifdef UNITY_HDR_ON
