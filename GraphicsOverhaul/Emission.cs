@@ -62,7 +62,8 @@ namespace GraphicsOverhaul
             public readonly string Why;
             public readonly bool Scatter;   // the light cones: Cd is per (1 / m of the air's scattering), times the haze's beta
             public float Kelvin;            // > 0: the class's colour is this colour temperature, not the material's own hue
-            public Class(string name, float cd, string why, bool scatter = false, float kelvin = 0f) { Name = name; Cd = cd; Why = why; Scatter = scatter; Kelvin = kelvin; }
+            public bool Deep;               // the material's hue deepened (each gamma channel squared): a coloured lens, not a pastel
+            public Class(string name, float cd, string why, bool scatter = false, float kelvin = 0f, bool deep = false) { Name = name; Cd = cd; Why = why; Scatter = scatter; Kelvin = kelvin; Deep = deep; }
         }
 
         private readonly struct Rule
@@ -93,6 +94,7 @@ namespace GraphicsOverhaul
             Add(new Class("string", 50f, "a 0.5 W LED C9 x 80 = 40 lm, drawn ~0.3 m across: both faces 0.12 m2, coloured glass x0.7"));
             Add(new Class("bulb", 80f, "a 3 W LED festoon bulb x 80 = 240 lm... drawn ~0.3 m across, frosted: about 80"));
             Add(new Class("fairground", 1500f, "a 25 W fairground bulb x 12 = 300 lm out of a clear 6 cm globe, drawn larger: about 1,500"));
+            Add(new Class("button", 250f, "an illuminated push button's lens, a deep colour (owner: buttons too bright, \"a filament that produces the color and the rest is deeper darker\")", deep: true));
             Add(new Class("lamphead", 10000f, "street lamp head, a frosted diffuser (28,000 was a bit too bright, 18,000 still too bright and too yellow, owner); warm white 2700 K", kelvin: StreetKelvin));
             Add(new Class("lamp", 3500f, "15 W LED x 90 = 1,350 lm from a 20 cm frosted globe, 0.126 m2"));
             Add(new Class("lampdim", 1000f, "5 W LED x 90 = 450 lm from a 20 cm globe"));
@@ -147,8 +149,8 @@ namespace GraphicsOverhaul
             new Rule("Disco_BlueLight", "neon", Kind.Colour, "_EmissionColor"),    // NeonLight, NeonStar (arcade, disco)
             new Rule("Disco_RedLight", "neon", Kind.Colour, "_EmissionColor"),
             new Rule("Disco_GreenLight", "neon", Kind.Colour, "_EmissionColor"),
-            new Rule("Button", "indicator", Kind.Colour, "_EmissionColor"),
-            new Rule("ModButton_On", "indicator", Kind.Colour, "_EmissionColor"),
+            new Rule("Button", "button", Kind.Colour, "_EmissionColor"),
+            new Rule("ModButton_On", "button", Kind.Colour, "_EmissionColor"),
             // Particles/Standard Surface (deferred cutout; the emission is _EmissionColor only, not the particle's colour)
             new Rule("Ember", "embers", Kind.Colour, "_EmissionColor"),
             new Rule("Spark", "sparks", Kind.Colour, "_EmissionColor"),
@@ -297,6 +299,7 @@ namespace GraphicsOverhaul
             }
             TrackLampPosts();
             TrackEmergency();
+            TrackButtons();
             if (swapFlames) SwapFlames();
             LastScanMs = (Time.realtimeSinceStartup - t0) * 1000f;
         }
@@ -389,6 +392,36 @@ namespace GraphicsOverhaul
                 bool bar = _barMats.Contains(t.M);
                 t.C = bar ? Classes[t.R.Class] : decor;
                 if (bar) EmergencyOnBars++; else EmergencyAsDecor++;
+            }
+        }
+
+        // TouchButtonSet.onMaterial / offMaterial: the game's pressable buttons (garage doors, machines; G/TouchButtonSet.cs:139).
+        // Whatever their material is named (a "Green Glow Light" is an indicator elsewhere), a button's lit lens is the button class.
+        private static readonly FieldInfo BtnOn = typeof(TouchButtonSet).GetField("onMaterial", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public),
+            BtnOff = typeof(TouchButtonSet).GetField("offMaterial", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        public int ButtonMaterials { get; private set; }
+        private readonly HashSet<Material> _btnMats = new HashSet<Material>();
+        private void TrackButtons()
+        {
+            if (BtnOn == null || BtnOff == null || !Classes.TryGetValue("button", out var button)) return;
+            _btnMats.Clear();
+            foreach (var o in Resources.FindObjectsOfTypeAll<TouchButtonSet>())
+            {
+                if (BtnOn.GetValue(o) is Material a && a) _btnMats.Add(a);
+                if (BtnOff.GetValue(o) is Material b && b) _btnMats.Add(b);
+            }
+            foreach (var m in _btnMats)
+            {
+                if (_known.Contains(m)) continue;
+                if (m.IsKeywordEnabled("_EMISSION") && m.HasProperty("_EmissionColor"))
+                    Track(m, new List<Rule> { new Rule(m.name, "button", Kind.Colour, "_EmissionColor") });
+            }
+            ButtonMaterials = 0;
+            foreach (var t in _tracked)
+            {
+                if (!t.M || t.Applied || !_btnMats.Contains(t.M)) continue;
+                t.C = button;
+                ButtonMaterials++;
             }
         }
 
@@ -540,6 +573,12 @@ namespace GraphicsOverhaul
                     float kel = !StreetLightsKelvin ? 0f : t.R.Kelvin > 0f ? t.R.Kelvin : t.C.Kelvin;
                     var hue = t.Base;
                     if (kel > 0f && Mathf.Max(t.Base.r, Mathf.Max(t.Base.g, t.Base.b)) > 1e-6f) { hue = KelvinGamma(kel); hue.a = t.Base.a; }
+                    else if (t.C.Deep)
+                    {
+                        hue = new Color(t.Base.r * t.Base.r, t.Base.g * t.Base.g, t.Base.b * t.Base.b, t.Base.a);
+                        // The class is a fully lit lens (brightest channel 1); a dimmer one (a button's off state) keeps its share.
+                        cd *= Mathf.Clamp01(Mathf.Max(t.Base.r, Mathf.Max(t.Base.g, t.Base.b)));
+                    }
                     if (t.R.Kind == Kind.Colour)
                     {
                         if (t.Base != t.SolvedFor) { t.Scale = Solve(hue, cd * perCd, pow); t.SolvedFor = t.Base; }

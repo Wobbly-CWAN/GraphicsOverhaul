@@ -345,6 +345,55 @@ namespace GraphicsOverhaulSelfTest
             }
             else Skip("light-emit: a fire at night", "no fire loaded to clone");
 
+            // (3b) A pressable button at night (the owner: "literally buttons. Like the garage open/close buttons"): the nearest
+            // TouchButtonSet's lens to the village, seen from 1.2 m on its open side.
+            {
+                var fBr = typeof(TouchButtonSet).GetField("buttonRenderer", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
+                MeshRenderer br = null; float bd = float.MaxValue;
+                foreach (var b in UnityEngine.Object.FindObjectsOfType<TouchButtonSet>())
+                {
+                    var r = fBr?.GetValue(b) as MeshRenderer;
+                    if (!r || !r.enabled || !r.gameObject.activeInHierarchy) continue;
+                    float d = (r.bounds.center - village.Stand).sqrMagnitude;
+                    if (d < bd) { bd = d; br = r; }
+                }
+                int btnMats = (int)_emit.GetType().GetProperty("ButtonMaterials").GetValue(_emit);
+                if (br)
+                {
+                    var c = br.bounds.center;
+                    Vector3 face = Vector3.forward; float open = -1f;
+                    foreach (var dir in new[] { br.transform.forward, -br.transform.forward, br.transform.right, -br.transform.right, br.transform.up, -br.transform.up })
+                    {
+                        var h = new Vector3(dir.x, 0f, dir.z);
+                        if (h.sqrMagnitude < 0.25f) continue;
+                        h.Normalize();
+                        float o = Physics.Raycast(c + h * 0.15f, h, out var bh, 3f, ~((1 << 2) | (1 << 5)), QueryTriggerInteraction.Ignore) ? bh.distance : 3f;
+                        if (o > open) { open = o; face = h; }
+                    }
+                    var beye = c + face * Mathf.Clamp(open - 0.1f, 0.5f, 1.2f) + Vector3.up * 0.15f;
+                    Info($"emit button-night: '{br.name}' under '{(br.transform.parent ? br.transform.parent.name : "-")}' at {c}, {bd:0} m2 from the village, material '{(br.sharedMaterial ? br.sharedMaterial.name : "-")}', open {open:0.0} m; button materials {btnMats}");
+                    yield return MoveTo(beye + face * 1.5f);
+                    yield return Pin(beye, c);
+                    yield return SetTimeAndWait(250f);
+                    yield return Wait(4f);
+                    Time.timeScale = 0f;
+                    yield return EmitBeforeAfter("button-night");
+                    EmitFrame fb = null;
+                    yield return EmitGrab(f => fb = f);
+                    if (fb != null)
+                    {
+                        var rb = results["button-night"] = new List<EmitClassResult>();
+                        yield return EmitClasses("button-night", fb, new[] { "button", "indicator", "bulb", "panel", "lamphead", "lamp", "window" }, rb);
+                        var btn = rb.FirstOrDefault(r => r.Class == "button");
+                        Check("light-emit: button-night shows the button class (the garage and machine buttons)", btn != null, btn == null ? "not found by muting" : $"{btn.Px} px");
+                        if (btn != null)
+                            Check("light-emit: button-night, the lens shows its class's light, a lit button and not a lamp (p98 within a factor of 2.5)", btn.X > btn.Want / 2.5f && btn.X < btn.Want * 2.5f, $"x {btn.X:G4}, want {btn.Want:G4}");
+                    }
+                    Time.timeScale = ts0;
+                }
+                else Skip("light-emit: a button at night", $"no TouchButtonSet with a lens loaded (button materials {btnMats})");
+            }
+
             // (4) The village at noon: lit diffuse surfaces (snow on 1.2, sunlit walls) gain no visible glow.
             yield return MoveTo(village.Stand);
             yield return Pin(village.Eye, village.Look);
