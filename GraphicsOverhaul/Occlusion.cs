@@ -71,11 +71,6 @@ namespace GraphicsOverhaul
         /// <summary>Draws in a frame's buffer, at most: its run varies by the renderers (0.8 to 17 us a draw on 1.2, fieldcost-e),
         /// and a run past its estimate made the frames over 1.2 ms.</summary>
         public int MaxDrawsPerFrame = 160;
-        // A mesh the field hasn't drawn before costs more in the buffer's run (its first use on the device: field-cost (c) flying,
-        // the run's worst 2.49 ms against 0.08 mean). At most this many new meshes a frame; the rest wait a frame.
-        public int MaxNewMeshesPerFrame = 16;
-        private readonly HashSet<int> _seenMesh = new HashSet<int>();
-        private int _frameNew, _costNewMax, _costWorstNew;
         /// <summary>The average time a frame (ms) the tiles other than a camera's own may take: missing and load-marked tiles from
         /// a bucket filled by RateMs a frame (up to BurstMs), the age refresh from one filled by RefreshRateMs (up to RefreshBurstMs).</summary>
         public float RateMs = 0.3f, BurstMs = 4f, RefreshRateMs = 0.08f, RefreshBurstMs = 1f;
@@ -803,7 +798,6 @@ namespace GraphicsOverhaul
                 Setup();
                 _cb.Clear();   // the frame's draws: the dynamic layers, the tiles' slices and finishes, run once at the end
                 _frameDraws = 0;
-                _frameNew = 0;
                 try { WatchWorld(); } catch (Exception e) { _log.LogWarning($"Occlusion: chunk loads can't be followed ({e.Message})"); _watchBroken = true; }
                 WatchTerrains(now);
                 long b0 = Stopwatch.GetTimestamp();
@@ -857,8 +851,6 @@ namespace GraphicsOverhaul
             _costFrames++;
             _costPiecesMax = Math.Max(_costPiecesMax, LastPieces);
             _costTilesMax = Math.Max(_costTilesMax, LastTiles);
-            if (LastUpdateMs > _costWorst) _costWorstNew = _frameNew;
-            _costNewMax = Math.Max(_costNewMax, _frameNew);
             _costWorst = Math.Max(_costWorst, LastUpdateMs);
         }
 
@@ -1327,7 +1319,7 @@ namespace GraphicsOverhaul
             while (true)
             {
                 double until = (j.Walk.Last ? stopMs - _finishMs - 2 * drawMs : stopMs) - _runFixedMs;
-                if (looked > 0 && (_watch.Elapsed.TotalMilliseconds + (_frameDraws + draws + 4) * drawMs > until || _frameDraws + draws >= MaxDrawsPerFrame || _frameNew >= MaxNewMeshesPerFrame)) break;
+                if (looked > 0 && (_watch.Elapsed.TotalMilliseconds + (_frameDraws + draws + 4) * drawMs > until || _frameDraws + draws >= MaxDrawsPerFrame)) break;
                 var e = _rends.Next(j.Walk);
                 if (e == null) { done = true; break; }
                 looked++;
@@ -1379,7 +1371,6 @@ namespace GraphicsOverhaul
                 if (b.max.x < rc.xMin || b.min.x > rc.xMax || b.max.z < rc.yMin || b.min.z > rc.yMax) return 0;
             }
             if (e.Draw == null || (e.Mf && !ReferenceEquals(e.Mf.sharedMesh, e.Mesh))) Prepare(e);
-            if (e.Mesh && _seenMesh.Add(e.Mesh.GetInstanceID())) _frameNew++;
             int n = 0;
             for (int s = 0; s < e.Draw.Length; s++)
             {
@@ -1778,7 +1769,6 @@ namespace GraphicsOverhaul
             Array.Clear(_drawN, 0, 2); Array.Clear(_lookN, 0, 2); Array.Clear(_tileDraws, 0, 2); Array.Clear(_tileSlices, 0, 2);
             _costFrames = _costPiecesMax = _costTilesMax = 0;
             _costWorst = 0;
-            _costNewMax = _costWorstNew = 0;
         }
 
         /// <summary>The self-test's: where the update's time went since ResetCosts (ms a frame, mean and worst), the slices and
@@ -1790,7 +1780,7 @@ namespace GraphicsOverhaul
             string L(int l) => (_pieceN[l] == 0 ? "none" : $"{_pieceN[l]} slices, mean {_pieceSum[l] / _pieceN[l]:0.000} ms, worst {_pieceMax[l]:0.00} ms, " +
                                 $"{_drawN[l]} draws of {_lookN[l]} renderers met") +
                                (_tileN[l] == 0 ? "" : $"; {_tileN[l]} tiles, {(double)_tileDraws[l] / _tileN[l]:0} draws and {(double)_tileSlices[l] / _tileN[l]:0.0} slices a tile");
-            return $"{_costFrames} frames, worst {_costWorst:0.00} ms, most slices in a frame {_costPiecesMax}, most tiles {_costTilesMax}, most new meshes {_costNewMax} (the worst frame's {_costWorstNew}); " +
+            return $"{_costFrames} frames, worst {_costWorst:0.00} ms, most slices in a frame {_costPiecesMax}, most tiles {_costTilesMax}; " +
                    $"mean/worst ms: total {P(Part.Total)}, weather {P(Part.Weather)}, renderers listed {P(Part.Census)}, bodies list {P(Part.List)}, " +
                    $"track {P(Part.Track)}, dynamic {P(Part.Dynamic)} ({_dynViews} layers), want {P(Part.Want)}, slices {P(Part.Piece)} (record {P(Part.Record)}, run " +
                    $"{P(Part.Run)}, finish {P(Part.Finish)}), index {P(Part.Index)}; the frame's run {_runFixedMs * 1000f:0} us and {_runUs:0.00} us a draw; fine: {L(0)}; coarse: {L(1)}; " +
