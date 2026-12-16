@@ -1,6 +1,6 @@
 // Graphics Overhaul self-test, mode gi-cards: the screen-space GI's bounce measured against the physical value. A white wall
 // (3 x 2 m) stands with its front turned 8 degrees away from the sun (no direct light on it) beside a sunlit red floor (3 x 3 m)
-// in front of it, both floating 25 m over the village at noon so nothing else lights or shades them. The light buffer is read
+// in front of it, both floating 25 m over the village in the morning (time 60, the sun 60 degrees up) so nothing else lights or shades them. The light buffer is read
 // in linear (after the GI, before the wet reflections and the encode) with the GI Off and adding only its bounce (Debug 1) at
 // each level. At points up the wall's front the bounce's red is compared with the physical one: the wall's albedo x the view
 // factor to the floor's lit part (integrated) x the floor's measured radiance. Checks: the wall turns red (the bounce's red
@@ -79,16 +79,17 @@ namespace GraphicsOverhaulSelfTest
 
             var stand = new Vector3(293, 31, 10);
             yield return MoveTo(stand);
-            yield return SetTimeAndWait(90f);
+            yield return SetTimeAndWait(60f);   // at 90 (noon) the game's sun stands straight overhead: no side to turn from (gicards-a)
             yield return Wait(2f);
 
             // The sun: the direction light comes from.
-            var sun = RenderSettings.sun;
-            if (!sun) sun = UnityEngine.Object.FindObjectsOfType<Light>().FirstOrDefault(l => l.type == LightType.Directional && l.isActiveAndEnabled);
+            var sun = ModTime.Sun ? ModTime.Sun : RenderSettings.sun;
             if (!sun) { Check("gi-cards: a sun", false); yield break; }
             Vector3 toSun = -sun.transform.forward;
             float elev = Mathf.Asin(Mathf.Clamp(toSun.y, -1f, 1f)) * Mathf.Rad2Deg;
-            var hSun = new Vector3(toSun.x, 0f, toSun.z).normalized;
+            var hFlat = new Vector3(toSun.x, 0f, toSun.z);
+            if (hFlat.magnitude < 0.05f) { Check("gi-cards: the sun stands to one side (not overhead)", false, $"{elev:0.0} degrees up"); yield break; }
+            var hSun = hFlat.normalized;
             // The wall's front: across the sun, turned 8 degrees further away from it, so the sun never reaches it.
             var across = Vector3.Cross(Vector3.up, hSun).normalized;
             var nWall = (Quaternion.AngleAxis(8f, Vector3.up) * across);
