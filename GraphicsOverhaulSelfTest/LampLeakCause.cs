@@ -87,7 +87,8 @@ namespace GraphicsOverhaulSelfTest
                 SvHold(cam, null);
             }
             Time.timeScale = ts0;
-            if (cubes == 0) Skip("lamp-leak cause: depth cubes", dn ? "no leaking light" : "Unity's depth-normals shader isn't loaded");
+            if (cubes == 0) Skip("lamp-leak cause: depth cubes", !dn ? "Unity's depth-normals shader isn't loaded" : !dn.isSupported ? "Unity's depth-normals shader isn't supported here" :
+                                 $"no cube drawn for the {done.Count} leakiest lights of {leaking.Count} (no camera at their views)");
             else
             {
                 // Slivers: one texel at 512 a face is 0.18 degrees, 6 mm at 2 m; 20 texels are a seam you'd see as a line of dots.
