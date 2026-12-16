@@ -916,18 +916,21 @@ namespace GraphicsOverhaulSelfTest
                     if (setting != "Off" && cam) yield return LkCubesWait(cam, LkViewLights(cam, v.Eye), $"{v.Name} cost {setting}");
                     GpuResult r = null;
                     var RT = _lkReach.GetType();
-                    double find0 = (double)RT.GetProperty("FindMsTotal").GetValue(_lkReach);
-                    int findN0 = (int)RT.GetProperty("FindFrames").GetValue(_lkReach);
+                    double find0 = (double)RT.GetProperty("FindMsTotal").GetValue(_lkReach), hook0 = (double)RT.GetProperty("HookMsTotal").GetValue(_lkReach);
+                    int findN0 = (int)RT.GetProperty("FindFrames").GetValue(_lkReach), hookN0 = (int)RT.GetProperty("HookRuns").GetValue(_lkReach);
                     yield return GpuProfile($"{mode} cost {v.Name} {label}", x => r = x, 120);
                     int findN = (int)RT.GetProperty("FindFrames").GetValue(_lkReach) - findN0;
                     double findMs = findN > 0 ? ((double)RT.GetProperty("FindMsTotal").GetValue(_lkReach) - find0) / findN : 0;
+                    int hookN = (int)RT.GetProperty("HookRuns").GetValue(_lkReach) - hookN0;
+                    double hookMs = hookN > 0 ? ((double)RT.GetProperty("HookMsTotal").GetValue(_lkReach) - hook0) / hookN : 0;
                     if (r == null || r.Frames == 0) { rows.Add($"{label}: not read"); continue; }
                     double lit = r.Pass.Where(kv => kv.Key.Contains("BeforeLighting>AfterLighting")).Sum(kv => kv.Value);
                     if (setting == "Off" && off == null) off = r;
                     double offLit = off == null ? 0 : off.Pass.Where(kv => kv.Key.Contains("BeforeLighting>AfterLighting")).Sum(kv => kv.Value);
                     rows.Add($"{label}: {LkGet("LastCount")} lights shadowed, {LkGet("CubesReady")} static cubes, GPU {r.GpuMs:0.00} ms ({(off != null ? r.GpuMs - off.GpuMs : 0):+0.00;-0.00}), " +
                              $"the lighting {lit:0.00} ms ({lit - offLit:+0.00;-0.00}), frame {r.FrameMs:0.00} ms, the GPU's headroom {r.HeadroomMs:0.00} ms, {r.Frames} frames; " +
-                             $"the light reach's finding of lights {findMs:0.000} ms a frame ({RT.GetProperty("FindMsMax").GetValue(_lkReach):0.000} at most so far), " +
+                             $"the light reach's finding of lights {findMs:0.000} ms a frame ({RT.GetProperty("FindMsMax").GetValue(_lkReach):0.000} at most so far), its hooks in all " +
+                             $"{hookMs:0.000} ms a render ({RT.GetProperty("Listed").GetValue(_lkReach)} lights listed), " +
                              $"the static cubes {(double)T.GetProperty("LastCubeMs").GetValue(_lkLamp):0.000} ms in the last frame");
                 }
             }
@@ -1036,12 +1039,17 @@ namespace GraphicsOverhaulSelfTest
                 float secs = Vector3.Distance(leg.A, leg.B) / leg.Speed;
                 var ms = new List<double>();
                 var dts = new List<float>();
+                var reachMs = new List<double>();
                 int frames = 0;
+                double hookWas = (double)RT.GetProperty("HookMsTotal").GetValue(_lkReach);
                 for (float t = 0f; t < secs; t += Time.unscaledDeltaTime)
                 {
                     if (_focusGo) _focusGo.transform.SetPositionAndRotation(Vector3.Lerp(leg.A, leg.B, t / secs), rot);
                     yield return null;
                     frames++;
+                    double hookNow = (double)RT.GetProperty("HookMsTotal").GetValue(_lkReach);
+                    reachMs.Add(hookNow - hookWas);   // the light reach's hooks over the frame's renders
+                    hookWas = hookNow;
                     dts.Add(Time.unscaledDeltaTime * 1000f);
                     double m = (double)T.GetProperty("LastCubeMs").GetValue(_lkLamp);
                     if (m > 0.0 && ((int)T.GetProperty("LastCubeDraws").GetValue(_lkLamp) > 0 || (bool)T.GetProperty("CubeBusy").GetValue(_lkLamp))) ms.Add(m);
@@ -1067,6 +1075,10 @@ namespace GraphicsOverhaulSelfTest
                 double findMs = (double)RT.GetProperty("FindMsTotal").GetValue(_lkReach) - find0;
                 int hookN = (int)RT.GetProperty("HookRuns").GetValue(_lkReach) - hookN0;
                 double hookMs = (double)RT.GetProperty("HookMsTotal").GetValue(_lkReach) - hook0;
+                reachMs.Sort();
+                string reachText = reachMs.Count > 0 ? $"{reachMs.Average():0.000} ms a frame on average, 99th percentile {reachMs[Math.Min(reachMs.Count - 1, (int)(0.99 * reachMs.Count))]:0.000}, " +
+                                                       $"worst {reachMs[reachMs.Count - 1]:0.000}" : "no frames";
+                Info($"lamp-leak flight, {leg.Name}: the light reach's main thread (its camera hooks, the finding of lights in them) {reachText}");
                 Info($"lamp-leak flight, {leg.Name}: {text}; the light reach's finding of lights (LightReach.cs List and Scan) {(findN > 0 ? findMs / findN : 0):0.000} ms a frame on average " +
                      $"over {findN} frames, {RT.GetProperty("FindMsMax").GetValue(_lkReach):0.000} at most since the start; its camera hooks in all {(hookN > 0 ? hookMs / hookN : 0):0.000} ms a render " +
                      $"on average, {RT.GetProperty("HookMsMax").GetValue(_lkReach):0.000} at most since the start, {RT.GetProperty("Listed").GetValue(_lkReach)} lights listed");
