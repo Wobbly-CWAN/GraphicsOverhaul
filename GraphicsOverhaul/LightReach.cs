@@ -12,12 +12,13 @@
 //    every point and spot light by its distance across the outer EdgeFade share of that square, to nothing at its edge. In
 //    the shader, so a light the game has just switched on is faded from its first frame, listed here or not.
 //  - Lights are found by their scenes' roots, inactive ones too, so a light the game blinks by switching its object (an
-//    emergency light's flash) stays listed: each loaded scene's roots once, walked a few a frame (WalkMs), and every frame
-//    each scene's count of roots, a new root (a car spawned with its lights on) walked at once, before the frame draws it.
+//    emergency light's flash) stays listed: each loaded scene's roots once, walked a few a frame (WalkMs, and a 60th of the
+//    queue at least), and every frame each scene's count of roots, a new root (a car spawned with its lights on) walked at
+//    once, before the frame draws it.
 //    One found that way hasn't been drawn yet, and eases in from nothing over RampSeconds with its range stretched.
 //    (Unfound, a light renders at its game range under the stretched falloff, about 1/k^2 of itself: light-reach saw a
-//    police car's headlights jump from 0 to 0.16 at 54 m.) One scene's roots are also compared whole each frame in turn,
-//    for a root swapped for another in one frame. What's made under a root already there isn't found (as FieldIndex.cs).
+//    police car's headlights jump from 0 to 0.16 at 54 m.) One scene's roots are also compared whole every SweepSeconds in
+//    turn, for a root swapped for another in one frame. What's made under a root already there isn't found (as FieldIndex.cs).
 //    Not FindObjectsByType, which goes through every light loaded, on or off: as a scan every frame and a list every 0.25 s it
 //    cost 0.08 to 0.19 ms a frame on average in lamp-leak's flight (run m, 1.2), 6.6 ms at most. A light the game switches back on after an OffSeconds pause or more (a street lamp at
 //    dusk, a car's) eases in from nothing the same way; quicker blinks stay crisp.
@@ -36,7 +37,8 @@ namespace GraphicsOverhaul
     {
         public float SpotReach = 2.5f, PointReach = 2f;
         public float EdgeFade = 0.3f;
-        public float WalkMs = 0.05f;        // a newly seen scene's roots walked for lights, this long a frame at most
+        public float WalkMs = 0.05f;        // a newly seen scene's roots walked for lights, this long a frame (or 1/60 of them at least)
+        public float SweepSeconds = 0.25f;  // a scene's roots compared whole, one scene each this often
         public float RampSeconds = 0.4f;    // a light found or back on eases in over this (2.5/s at most on its light)
         public float OffSeconds = 1f;       // switched off for this long or more, it eases back in
         private readonly LightingFeature _lighting;
@@ -54,6 +56,7 @@ namespace GraphicsOverhaul
         private readonly List<Light> _lightTmp = new List<Light>();
         private readonly HashSet<int> _rootNow = new HashSet<int>();
         private int _sweepAt;
+        private float _sweptAt;
         private bool _prune;
         private readonly List<Light> _activePoints = new List<Light>();
         private sealed class State { public float Since, From, OffAt = -1f; public bool On; }
@@ -122,7 +125,8 @@ namespace GraphicsOverhaul
             }
             int n = SceneManager.sceneCount;
             bool start = _scenes.Count == 0;   // the first frame: everything at once, as it's all on screen already
-            int sweep = n + 1 > 0 ? _sweepAt++ % (n + 1) : 0;
+            int sweep = -1;
+            if (now - _sweptAt >= SweepSeconds) { _sweptAt = now; sweep = _sweepAt++ % (n + 1); }
             for (int i = 0; i <= n; i++)
             {
                 var sc = i < n ? SceneManager.GetSceneAt(i) : _ddol;
@@ -148,10 +152,14 @@ namespace GraphicsOverhaul
                 sr.Ids.Clear();
                 sr.Ids.UnionWith(_rootNow);
             }
+            // A few a frame: at least a 60th of the queue, so a scene's lights are all found within a second or so (the game's
+            // chunk lights start hidden and fade in over a second); more while under WalkMs.
             long t0 = System.Diagnostics.Stopwatch.GetTimestamp();
-            while (_walkQueue.Count > 0 && (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency < WalkMs)
+            int least = (_walkQueue.Count + 59) / 60, walked = 0;
+            while (_walkQueue.Count > 0 && (walked < least || (System.Diagnostics.Stopwatch.GetTimestamp() - t0) * 1000.0 / System.Diagnostics.Stopwatch.Frequency < WalkMs))
             {
                 var r = _walkQueue.Dequeue();
+                walked++;
                 if (r) Walk(r, now);
             }
         }
