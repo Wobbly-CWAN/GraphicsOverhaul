@@ -4,7 +4,7 @@
 # plugins and config, and copies the log and screenshots out.
 #
 # Usage: [env...] GraphicsOverhaulSelfTest/run.sh <mode> [exe]
-#   mode  probe | rig-island | rig-space | rig-arcade | sky | clouds | judge | split | console | light-a | light-a2 | light-c | light-d | light-t7 | light-t10 | light-1b | light-1c | light-1d | light-1e | light-1e-top | light-dusk | explore | walk | ao-t | lamp-leak | inside | light-g0 | light-g0-wb | light-g1 | light-g1-recheck | light-g1-cards | light-g3 | light-g4 | light-g5 | light-g5-sweep | light-g6 | wx-probe | wx-sound | gi-b | gi-ssgi | gpu-profile | pass-order | wx-occ | wx-state | refl-p0r | gi-2a | halo | sealed
+#   mode  probe | rig-island | rig-space | rig-arcade | sky | clouds | judge | split | console | light-a | light-a2 | light-c | light-d | light-t7 | light-t10 | light-1b | light-1c | light-1d | light-1e | light-1e-top | light-dusk | explore | walk | ao-t | lamp-leak | inside | light-g0 | light-g0-wb | light-g1 | light-g1-recheck | light-g1-cards | light-g3 | light-g4 | light-g5 | light-g5-sweep | light-g6 | wx-probe | wx-sound | gi-b | gi-ssgi | gpu-profile | pass-order | wx-occ | wx-state | refl-p0r | gi-2a | halo | sealed | wx-acc
 #         (written as [SelfTest] Mode; light-* and gi-* modes run the game at 1280x720 in a window, set by the test plugin)
 #   exe   "Wobbly Life_EOS.exe" (default) or "Wobbly Life.exe"
 # Env (local.env at the repo root, or the environment):
@@ -24,7 +24,7 @@ repo=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 . "$repo/local.env"
 mode="${1:?usage: run.sh <mode> [exe]}"
 exe="${2:-Wobbly Life_EOS.exe}"
-case "$mode" in probe|rig-island|rig-space|rig-arcade|sky|clouds|judge|split|console|light-a|light-a2|light-c|light-d|light-t7|light-t10|light-1b|light-1c|light-1d|light-1e|light-1e-top|light-g0|light-g0-wb|light-g1|light-g1-recheck|light-g1-cards|light-g3|light-g4|light-g5|light-g5-sweep|light-g5-late|light-g6|light-g7|light-g8|light-g9|light-g11|light-g12|light-g13|light-g14|wx-precip|wx-wet|wx-snow|pass-order|wx-probe|wx-sound|light-dusk|explore|walk|ao-t|lamp-leak|inside|gi-b|gi-ssgi|gpu-profile|wx-occ|wx-state|refl-p0r|gi-2a|halo|sealed) ;; *) echo "unknown mode '$mode'" >&2; exit 2 ;; esac
+case "$mode" in probe|rig-island|rig-space|rig-arcade|sky|clouds|judge|split|console|light-a|light-a2|light-c|light-d|light-t7|light-t10|light-1b|light-1c|light-1d|light-1e|light-1e-top|light-g0|light-g0-wb|light-g1|light-g1-recheck|light-g1-cards|light-g3|light-g4|light-g5|light-g5-sweep|light-g5-late|light-g6|light-g7|light-g8|light-g9|light-g11|light-g12|light-g13|light-g14|wx-precip|wx-wet|wx-snow|pass-order|wx-probe|wx-sound|light-dusk|explore|walk|ao-t|lamp-leak|inside|gi-b|gi-ssgi|gpu-profile|wx-occ|wx-state|refl-p0r|gi-2a|halo|sealed|wx-acc) ;; *) echo "unknown mode '$mode'" >&2; exit 2 ;; esac
 tk_repo="${TOOLKIT_REPO:?set TOOLKIT_REPO in local.env}"
 kit="${KIT:?set KIT in local.env: ModdingToolkit.Testing.dll built at the toolkit v0.4.1 tag}"
 ref="${GAME_REF_COPY:?set GAME_REF_COPY in local.env}"

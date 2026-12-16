@@ -160,6 +160,7 @@ namespace GraphicsOverhaulSelfTest
                 case "refl-p0r": yield return Guard("refl-p0r", ReflP0r(), 1200f); break;
                 case "halo": yield return Guard("halo", Halo(), 600f); break;
                 case "wx-snow": yield return Guard("wx-snow", WxSnow(), 1100f); break;
+                case "wx-acc": yield return Guard("wx-acc", WxAcc(), 1200f); break;
                 case "wx-state": yield return Guard("wx-state", WxStateMode(), 300f); break;
                 case "light-g6": yield return Guard("light-g6", LightG6(), 2400f); break;
                 case "light-t10": yield return Guard("light-t10", LightT10(), 1500f); break;
