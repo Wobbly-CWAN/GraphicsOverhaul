@@ -2,7 +2,7 @@
 // top would look significantly better", "raised surfaces and more complex geometry like fences, houses make it obvious it's
 // fake", "build it universally"). Nearby meshes are drawn again (CommandBuffer.DrawRenderer at AfterGBuffer) through a
 // geometry shader that turns each up-facing triangle into a short prism of snow: its top raised by the snow's depth there,
-// three sides leaning out a little at the bottom (a soft lip). The depth is the cover times how up-facing the face is, times
+// its three sides a rounded edge bulging out over it (a half round, the lip's share of the depth out). The depth is the cover times how up-facing the face is, times
 // how open to the sky each corner is (the precipitation's height map, bilinear, with the slope slack the screen-space snow
 // uses), fading out toward the reach. Written into the G-buffer as the game's own surfaces are: RT0 diffuse (albedo x 0.7791,
 // the gamma dielectric) with occlusion 1, RT1 the constant specular 0.2209 and the snow's smoothness, RT2 the normal, RT3 the
@@ -81,7 +81,8 @@ Shader "Hidden/GraphicsOverhaul/SnowShell"
                 return o;
             }
 
-            [maxvertexcount(15)]
+            #define GO_SHELL_BANDS 4
+            [maxvertexcount(3 + 3 * 2 * (GO_SHELL_BANDS + 1))]
             void geom(triangle v2g i[3], inout TriangleStream<g2f> s)
             {
                 float3 p0 = i[0].w, p1 = i[1].w, p2 = i[2].w;
@@ -106,19 +107,23 @@ Shader "Hidden/GraphicsOverhaul/SnowShell"
                 // The top.
                 [unroll] for (int a = 0; a < 3; a++) s.Append(Out(p[a] + lift * t[a], nTop, o[a]));
                 s.RestartStrip();
-                // The sides: from the top edge down to the surface, the bottom pushed out a little (a soft lip).
+                // The sides: a rounded edge (the owner, 2026-12-16: thick, rounded slabs on roofs and tops, not a flat offset),
+                // from the top edge out over the edge and back under to the surface, a half round in GO_SHELL_BANDS bands: at
+                // angle f from the top, up t (1 + cos f) / 2 and out lip x t x sin f, its normal turning from the top's through
+                // outward to down. Inside a mesh's top a side sits under its neighbour's top; it shows where the top ends.
                 [unroll] for (int e = 0; e < 3; e++)
                 {
                     int a = e, b = (e + 1) % 3;
                     float3 edge = p[b] - p[a];
                     float3 outw = normalize(cross(edge, nf));
                     if (dot(outw, (p[a] + p[b]) * 0.5 - ctr) < 0) outw = -outw;
-                    float3 nSide = normalize(outw * 0.8 + float3(0, 0.6, 0));
-                    float3 la = outw * (_GOShell.w * t[a]), lb = outw * (_GOShell.w * t[b]);
-                    s.Append(Out(p[a] + lift * t[a], nSide, o[a]));
-                    s.Append(Out(p[b] + lift * t[b], nSide, o[b]));
-                    s.Append(Out(p[a] + la, nSide, o[a]));
-                    s.Append(Out(p[b] + lb, nSide, o[b]));
+                    [unroll] for (int j = 0; j <= GO_SHELL_BANDS; j++)
+                    {
+                        float f = 3.14159265 * j / GO_SHELL_BANDS, sf = sin(f), cf = cos(f);
+                        float3 nb = j == 0 ? nTop : normalize(outw * (0.5 * sf) + float3(0, _GOShell.w * cf, 0));
+                        s.Append(Out(p[a] + lift * (t[a] * 0.5 * (1 + cf)) + outw * (_GOShell.w * t[a] * sf), nb, o[a]));
+                        s.Append(Out(p[b] + lift * (t[b] * 0.5 * (1 + cf)) + outw * (_GOShell.w * t[b] * sf), nb, o[b]));
+                    }
                     s.RestartStrip();
                 }
             }

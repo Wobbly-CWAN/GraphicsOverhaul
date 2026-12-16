@@ -27,11 +27,12 @@ namespace GraphicsOverhaul
         private readonly ConfigEntry<bool> _on;
         private readonly ConfigEntry<PrecipQuality> _quality;
 
-        // The shells (SnowShell.shader): snow built up as geometry on every nearby opaque mesh. Depth at full cover (m), the lip
-        // (share of the depth the sides lean out at the bottom), the cover snowy places show without snowfall (1.2's island is
-        // white already), the snow's albedo and smoothness. Reach (m) and the most renderers drawn, by the rain-and-snow level
-        // (Game, Low, Medium, High, Ultra; Low draws none, for the 1050 Ti; Game uses Medium's).
-        public float ShellDepth = 0.12f, ShellLip = 0.35f, ShellSnowyBase = 0.5f;
+        // The shells (SnowShell.shader): snow built up as geometry on every nearby opaque mesh. Depth at full cover (m; 0.12
+        // before the owner asked for thick, rounded slabs), the lip (the share of the depth the rounded edge bulges out), the
+        // cover snowy places show without snowfall (1.2's island is white already), the snow's albedo and smoothness. Reach (m)
+        // and the most renderers drawn, by the rain-and-snow level (Game, Low, Medium, High, Ultra; Low draws none, for the
+        // 1050 Ti; Game uses Medium's).
+        public float ShellDepth = 0.16f, ShellLip = 0.45f, ShellSnowyBase = 0.5f;
         public float[] ShellReach = { 45f, 0f, 45f, 70f, 100f };
         public int[] ShellMax = { 500, 0, 500, 1000, 2000 };
         public float ShellListEvery = 3f;
