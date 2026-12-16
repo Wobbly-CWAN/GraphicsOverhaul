@@ -1066,7 +1066,7 @@ namespace GraphicsOverhaulSelfTest
                 var dts = new List<float>();
                 var reachMs = new List<double>();
                 var findF = new List<double>();
-                int frames = 0, cmp0 = (int)RT.GetProperty("Compares").GetValue(_lkReach), findF0 = findN0;
+                int frames = 0, cmp0 = (int)RT.GetProperty("Compares").GetValue(_lkReach), tail0 = (int)RT.GetProperty("Tails").GetValue(_lkReach), findF0 = findN0;
                 double hookWas = (double)RT.GetProperty("HookMsTotal").GetValue(_lkReach);
                 for (float t = 0f; t < secs; t += Time.unscaledDeltaTime)
                 {
@@ -1110,7 +1110,7 @@ namespace GraphicsOverhaulSelfTest
                 findF.Sort();
                 double fMean = findF.Count > 0 ? findF.Average() : -1, fP99 = findF.Count > 0 ? findF[Math.Min(findF.Count - 1, (int)(0.99 * findF.Count))] : -1;
                 string findText = findF.Count > 0 ? $"{fMean:0.000} ms a frame on average, 99th percentile {fP99:0.000}, worst {findF[findF.Count - 1]:0.000} over {findF.Count} frames; " +
-                                                    $"the roots compared whole {(int)RT.GetProperty("Compares").GetValue(_lkReach) - cmp0} times in {secs:0.0} s" : "no frames";
+                                                    $"the roots compared whole {(int)RT.GetProperty("Compares").GetValue(_lkReach) - cmp0} times, their ends on a new count {(int)RT.GetProperty("Tails").GetValue(_lkReach) - tail0} times in {secs:0.0} s" : "no frames";
                 Check($"lamp-leak flight, {leg.Name}: the light reach's finding of lights, mean under 0.05 ms and 99th percentile under 0.3 ms a frame",
                       findF.Count > 0 && fMean < 0.05 && fP99 < 0.3, findText);
                 // The finders' parts, timed here (5 each, the median): every light in the loaded scenes at once (the old finder's
