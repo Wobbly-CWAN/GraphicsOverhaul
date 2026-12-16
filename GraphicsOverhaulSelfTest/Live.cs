@@ -125,7 +125,7 @@ namespace GraphicsOverhaulSelfTest
                 case "help":
                     answer("ok spots | goto <spot> | stand x y z | pin ex ey ez lx ly lz | unpin | where | time <deg> | weather clear|light fog|heavy fog|light|storm | " +
                            "clouds clear|auto | freeze on|off | cfg <section> <key> [value] | get <_field.member> | set <_field.member> <value> | dump <_field> | " +
-                           "mat <name part> <prop> [value] | shadermat <shader part> <prop> <value> | global <prop> <value> | shot <name> | wait <s> | frames <n> | quit");
+                           "mat <name part> <prop> [value] | shadermat <shader part> <prop> <value> | global <prop> <value> | find <name part> [x y z] | shot <name> | wait <s> | frames <n> | quit");
                     yield break;
                 case "spots":
                     answer("ok " + string.Join(", ", IslandSpots.Concat(InteriorSpots).Select(s => s.Name)));
@@ -334,6 +334,20 @@ namespace GraphicsOverhaulSelfTest
                         size = now;
                     }
                     answer(File.Exists(file) ? $"ok {file}" : "error no picture written");
+                    yield break;
+                }
+                case "find":
+                {
+                    // find <name part> [x y z]: the nearest loaded objects whose name has it (to the point, or the camera), with their
+                    // position, forward and parent.
+                    if (a.Length < 2) { answer("error find <name part> [x y z]"); yield break; }
+                    var cam = ModCameras.All.FirstOrDefault(c => c.LocalPlayerId == 0)?.Camera;
+                    Vector3 at = a.Length >= 5 ? new Vector3(F(a[2]), F(a[3]), F(a[4])) : cam ? cam.transform.position : Vector3.zero;
+                    var hits = UnityEngine.Object.FindObjectsOfType<Transform>()
+                        .Where(t => t.name.IndexOf(a[1], StringComparison.OrdinalIgnoreCase) >= 0)
+                        .OrderBy(t => (t.position - at).sqrMagnitude).Take(8)
+                        .Select(t => $"{t.name} under '{(t.parent ? t.parent.name : "-")}' at {S(t.position)} fwd {S(t.forward)} ({S((t.position - at).magnitude)} m)");
+                    answer("ok " + string.Join("\n", hits));
                     yield break;
                 }
                 case "wait":
