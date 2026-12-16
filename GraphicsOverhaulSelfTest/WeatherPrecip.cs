@@ -9,7 +9,8 @@
 // (checked against the storm outside, where hiding them changes it).
 // W2b (weather-design.md 3.2, what follows from R): the counts and impacts follow the rate by the formulas (Marshall-Palmer,
 // Gunn-Marshall, Atlas), the veil shows past the boxes, no step by distance where the boxes meet (F2, at eye height and from
-// 10 m up: the drops of each depth band, alone, change the frame by the same amount per metre), streaks stay visible from a
+// 10 m up: the drops and veil of each depth band, alone, change the frame per metre on a smooth curve through the bands
+// round it), depth of field widens the near drops as the lens does, streaks stay visible from a
 // camera moving at 25 m/s (F1), the whiteout's fog is the light at the flakes x the snow's albedo (F12), and across the
 // jungle's edge on 1.2 both kinds are drawn. The streaks follow each drop's motion relative to the camera, turning and
 // moving (PrecipStreaks.cs).
@@ -24,28 +25,6 @@ namespace GraphicsOverhaulSelfTest
 {
     public partial class SelfTest
     {
-        /// <summary>How sharp the drops' edges are: the frame minus the bare frame (luminance), over the pixels that changed by
-        /// more than 2/255, the mean |Laplacian| over the mean |change|. Lower is softer.</summary>
-        private static (float Sharp, int Pixels) DropSharpness(Texture2D bare, Texture2D frame)
-        {
-            int w = bare.width, h = bare.height;
-            var a = bare.GetPixels32(); var b = frame.GetPixels32();
-            var d = new float[w * h];
-            for (int i = 0; i < d.Length; i++)
-                d[i] = ((b[i].r - a[i].r) * 0.2126f + (b[i].g - a[i].g) * 0.7152f + (b[i].b - a[i].b) * 0.0722f) / 255f;
-            double lap = 0, mag = 0; int n = 0;
-            for (int y = 1; y < h - 1; y++)
-                for (int x = 1; x < w - 1; x++)
-                {
-                    int i = y * w + x;
-                    if (Mathf.Abs(d[i]) <= 2f / 255f) continue;
-                    lap += Mathf.Abs(4f * d[i] - d[i - 1] - d[i + 1] - d[i - w] - d[i + w]);
-                    mag += Mathf.Abs(d[i]);
-                    n++;
-                }
-            return (n > 0 && mag > 0 ? (float)(lap / mag) : float.NaN, n);
-        }
-
         private object _precip;
 
         private (string Kind, float Amount, float Storm, float Wind, int Drops, float FogEnd) PrecipState(Camera cam)
@@ -124,24 +103,33 @@ namespace GraphicsOverhaulSelfTest
             done(outv);
         }
 
-        /// <summary>F2's verdict: every band within tol of the median of its neighbours (no step where the boxes meet).</summary>
+        /// <summary>F2's verdict: no step where the layers meet. Real rain's coverage per metre isn't flat (it falls with the fog
+        /// and the cap), so each band is held against a smooth curve through its neighbours: the line in log(coverage) against
+        /// distance fitted through up to two bands each side, within tol of it. A curve falling 30% a band, linear fog or an
+        /// exponential fall pass; a 1.5x spike or a 0.6x step fail.</summary>
         private void BandCheck(string label, (float A, float B)[] bands, float[] v, float tol)
         {
             var bad = new List<string>();
             for (int i = 0; i < v.Length; i++)
             {
-                if (v[i] < 0f) continue;
-                var nb = new List<float>();
-                if (i > 0 && v[i - 1] >= 0f) nb.Add(v[i - 1]);
-                if (i + 1 < v.Length && v[i + 1] >= 0f) nb.Add(v[i + 1]);
-                if (nb.Count == 0) continue;
-                float med = nb.Count == 1 ? nb[0] : 0.5f * (nb[0] + nb[1]);
-                if (med > 0f && Mathf.Abs(v[i] / med - 1f) > tol) bad.Add($"{bands[i].A:0}-{bands[i].B:0} m {v[i] / med:0.00}x");
+                if (v[i] <= 0f) continue;
+                double n = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+                for (int j = i - 2; j <= i + 2; j++)
+                {
+                    if (j == i || j < 0 || j >= v.Length || v[j] <= 0f) continue;
+                    double x = 0.5 * (bands[j].A + bands[j].B), y = Math.Log(v[j]);
+                    n++; sx += x; sy += y; sxx += x * x; sxy += x * y;
+                }
+                if (n < 2) continue;
+                double den = n * sxx - sx * sx;
+                double slope = Math.Abs(den) > 1e-9 ? (n * sxy - sx * sy) / den : 0, icpt = (sy - slope * sx) / n;
+                float pred = (float)Math.Exp(icpt + slope * 0.5 * (bands[i].A + bands[i].B));
+                if (pred > 0f && Mathf.Abs(v[i] / pred - 1f) > tol) bad.Add($"{bands[i].A:0}-{bands[i].B:0} m {v[i] / pred:0.00}x");
             }
             int counted = v.Count(x => x >= 0f);
             string all = string.Join(", ", bands.Select((b, i) => $"{b.A:0}-{b.B:0} m {(v[i] < 0f ? "-" : (v[i] * 1e4f).ToString("0.00"))}"));
             if (counted < 4) { Skip($"wx-precip: F2 {label}: no step by distance", $"too few bands past the scene: {all}"); return; }
-            Check($"wx-precip: F2 {label}: no step by distance (each depth band within {tol:P0} of its neighbours, per metre)", bad.Count == 0,
+            Check($"wx-precip: F2 {label}: no step by distance (each depth band within {tol:P0} of a smooth fit through its neighbours, per metre)", bad.Count == 0,
                   (bad.Count > 0 ? "off: " + string.Join(", ", bad) + "; " : "") + "x1e-4 per m: " + all);
         }
 
@@ -418,23 +406,10 @@ namespace GraphicsOverhaulSelfTest
                 Check("wx-precip: rain storm: the fog is the air's (no whiteout in rain)", airFog > 0f && Mathf.Abs(s2.FogEnd - airFog) < 1f, $"{s2.FogEnd:0} against the air's {airFog:0} (the game's {RenderSettings.fogEndDistance:0})");
             }
             yield return Shot("wxp-storm-noon-medium");
-            // Depth of field on the drops (the owner's blizzard shot: near flakes sharp as confetti). The drops alone (the frame
-            // against one with them hidden), their edges' sharpness (the mean |Laplacian| over the drops' pixels over their mean
-            // change) with the blur off, then on: on is softer.
-            {
-                var PT = _precip.GetType(); var dofF = PT.GetField("DofAperture"); var hideD = PT.GetField("HideDrops");
-                float apWas = (float)dofF.GetValue(_precip);
-                Texture2D bare = null, sharp = null, soft = null;
-                hideD.SetValue(_precip, true); yield return Wait(0.3f); yield return Capture(t => bare = t);
-                hideD.SetValue(_precip, false); dofF.SetValue(_precip, 0f); yield return Wait(0.3f); yield return Capture(t => sharp = t);
-                dofF.SetValue(_precip, apWas); yield return Wait(0.3f); yield return Capture(t => soft = t);
-                var off = DropSharpness(bare, sharp);
-                var on = DropSharpness(bare, soft);
-                UnityEngine.Object.Destroy(bare); UnityEngine.Object.Destroy(sharp); UnityEngine.Object.Destroy(soft);
-                Info($"wx-precip storm: the drops' edge sharpness {off.Sharp:0.000} without depth of field ({off.Pixels} drop pixels), {on.Sharp:0.000} with it ({on.Pixels}); aperture {apWas} px at 1 m");
-                Check("wx-precip: storm: depth of field softens the drops (edge sharpness down 20% or more)", off.Pixels > 1000 && on.Pixels > 1000 && on.Sharp < 0.8f * off.Sharp,
-                    $"{off.Sharp:0.000} to {on.Sharp:0.000}");
-            }
+            // Depth of field on the drops (the owner's blizzard shot: near flakes sharp as confetti): the drops 1.2 to 1.8 m off
+            // alone, drawn as their profile (the blur's shape, without their opacity), with the blur off, then on. Each drop's
+            // width across (second moments) grows to what the lens gives there (PrecipStreaks.cs's DofWidths).
+            yield return DofWidthCheck(Cam);
             // The height map and the splashes; outside in the storm, hiding the drops changes the frame (the indoor check's control).
             var mc = MapAgainstColliders(Cam());
             Info($"wx-precip the height map against the colliders: {mc.Close} of {mc.Count} within 0.75 m; worst {mc.Worst}");
@@ -470,10 +445,12 @@ namespace GraphicsOverhaulSelfTest
                     // F12: the whiteout. Its fog is the air's extinction plus the snow's (visibility 3/sigma), its colour the
                     // air's and the snow's light (the light at the flakes x the albedo) by their shares of it, and far ground,
                     // fully fogged, shows that colour on the screen.
-                    float air = SF<float>(st2, "AirSigma"), sn = SF<float>(st2, "SnowSigma");
+                    // All from one frame: the snow's extinction follows the gusts (blowing snow), so a fog end read seconds
+                    // earlier doesn't belong to these (run w2b: 78 m in a 25 m/s gust against 86 m from a later frame's sigma).
+                    float air = SF<float>(st2, "AirSigma"), sn = SF<float>(st2, "SnowSigma"), end2 = SF<float>(st2, "FogEnd");
                     float endWant = 3f / Mathf.Max(1e-6f, air + sn);
-                    Check("wx-precip: blizzard: the fog ends at 3 / (the air's + the snow's extinction)", sn > 0f && Mathf.Abs(s2.FogEnd / endWant - 1f) < 0.05f,
-                          $"fog end {s2.FogEnd:0} m, 3/sigma {endWant:0} m (air {air * 1000f:0.0}/km, snow {sn * 1000f:0.0}/km)");
+                    Check("wx-precip: blizzard: the fog ends at 3 / (the air's + the snow's extinction)", sn > 0f && Mathf.Abs(end2 / endWant - 1f) < 0.05f,
+                          $"fog end {end2:0} m, 3/sigma {endWant:0} m (air {air * 1000f:0.0}/km, snow {sn * 1000f:0.0}/km; {s2.FogEnd:0} m earlier)");
                     var white = SF<Color>(st2, "Whiteout");
                     var snowLight = SF<Color>(st2, "SnowLight");
                     float wShare = SF<float>(st2, "SnowShare");

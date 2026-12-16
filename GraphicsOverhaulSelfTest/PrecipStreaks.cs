@@ -41,12 +41,14 @@ namespace GraphicsOverhaulSelfTest
 
         /// <summary>A streak on the screen: its centre (pixels, y up), its direction and its length (pixels, the capsule's ends
         /// left out).</summary>
-        private struct Streak { public Vector2 Mid, Dir; public float Length; public int Pixels; }
+        private struct Streak { public Vector2 Mid, Dir; public float Length, Width; public int Pixels; }
 
-        /// <summary>The streaks on the frozen frame, alone in a depth band (m), a share of the drops drawn (0 all).</summary>
-        private IEnumerator StreaksIn(Vector2 band, float keep, Action<List<Streak>> done)
+        /// <summary>The streaks on the frozen frame, alone in a depth band (m), a share of the drops drawn (0 all). Solid: the
+        /// capsules' cores, each pixel counting once; shape: their profiles (the blur's), each pixel weighted by how much it
+        /// rose. Width: the short extent of a uniform bar with the same second moment across.</summary>
+        private IEnumerator StreaksIn(Vector2 band, float keep, Action<List<Streak>> done, bool shape = false)
         {
-            PSet("TestBand", band); PSet("TestKeep", keep); PSet("TestSolid", true);
+            PSet("TestBand", band); PSet("TestKeep", keep); PSet(shape ? "TestShape" : "TestSolid", true);
             PSet("HideSplashes", true); PSet("HideVeil", true); PSet("HideDrops", true);
             yield return null; yield return null;
             yield return G13Grab();
@@ -56,12 +58,17 @@ namespace GraphicsOverhaulSelfTest
             yield return G13Grab();
             var b = _g13Grab.GetPixels32();
             int w = _g13Grab.width, h = _g13Grab.height;
-            PSet("TestBand", Vector2.zero); PSet("TestKeep", 0f); PSet("TestSolid", false);
+            PSet("TestBand", Vector2.zero); PSet("TestKeep", 0f); PSet("TestSolid", false); PSet("TestShape", false);
             PSet("HideSplashes", false); PSet("HideVeil", false);
 
             var mask = new bool[w * h];
+            var rise = new float[w * h];
             for (int i = 0; i < mask.Length && i < a.Length && i < b.Length; i++)
-                mask[i] = (b[i].r - b[i].g) - (a[i].r - a[i].g) > 80;   // magenta over anything grey
+            {
+                int up = (b[i].r - b[i].g) - (a[i].r - a[i].g);   // magenta over anything grey
+                mask[i] = up > (shape ? 6 : 80);
+                rise[i] = shape ? up : 1f;
+            }
             var outv = new List<Streak>();
             var stack = new Stack<int>();
             for (int i0 = 0; i0 < mask.Length; i0++)
@@ -69,13 +76,14 @@ namespace GraphicsOverhaulSelfTest
                 if (!mask[i0]) continue;
                 mask[i0] = false;
                 stack.Push(i0);
-                double sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0; int n = 0; bool edge = false;
+                double sw = 0, sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0; int n = 0; bool edge = false;
                 while (stack.Count > 0)
                 {
                     int i = stack.Pop();
                     int x = i % w, y = i / w;
                     if (x < 2 || y < 2 || x >= w - 2 || y >= h - 2) edge = true;
-                    sx += x; sy += y; sxx += (double)x * x; syy += (double)y * y; sxy += (double)x * y; n++;
+                    double q = rise[i];
+                    sw += q; sx += q * x; sy += q * y; sxx += q * x * x; syy += q * y * y; sxy += q * x * y; n++;
                     for (int dy = -1; dy <= 1; dy++)
                         for (int dx = -1; dx <= 1; dx++)
                         {
@@ -85,18 +93,72 @@ namespace GraphicsOverhaulSelfTest
                             if (mask[j]) { mask[j] = false; stack.Push(j); }
                         }
                 }
-                if (edge || n < 3) continue;
-                double mx = sx / n, my = sy / n;
-                double cxx = sxx / n - mx * mx, cyy = syy / n - my * my, cxy = sxy / n - mx * my;
+                if (edge || n < 3 || sw <= 0) continue;
+                double mx = sx / sw, my = sy / sw;
+                double cxx = sxx / sw - mx * mx, cyy = syy / sw - my * my, cxy = sxy / sw - mx * my;
                 double tr = cxx + cyy, det = cxx * cyy - cxy * cxy, disc = Math.Sqrt(Math.Max(0, tr * tr / 4 - det));
                 double l1 = tr / 2 + disc, l2 = Math.Max(0, tr / 2 - disc);
                 var dir = Math.Abs(cxy) > 1e-9 ? new Vector2((float)(l1 - cyy), (float)cxy).normalized : cxx >= cyy ? Vector2.right : Vector2.up;
                 // A uniform bar's variance along it is its extent squared over 12: the long extent less the short one is the
                 // streak without its round ends.
                 float len = (float)(Math.Sqrt(12 * l1) - Math.Sqrt(12 * l2));
-                outv.Add(new Streak { Mid = new Vector2((float)mx + 0.5f, (float)my + 0.5f), Dir = dir, Length = Mathf.Max(0f, len), Pixels = n });
+                outv.Add(new Streak { Mid = new Vector2((float)mx + 0.5f, (float)my + 0.5f), Dir = dir, Length = Mathf.Max(0f, len), Width = (float)Math.Sqrt(12 * l2), Pixels = n });
             }
             done(outv);
+        }
+
+        /// <summary>The width a still drop's disc shows (the short extent of a uniform bar with its second moment): the frag's
+        /// profile, 1 out to r - s falling to 0 at r + s, round, what's under `cut` not seen.</summary>
+        private static float DiscWidth(float r, float s, float cut)
+        {
+            double m0 = 0, m2 = 0, R = r + s, dr = R / 400.0;
+            for (double rho = 0.5 * dr; rho < R; rho += dr)
+            {
+                double f = Math.Min(1, Math.Max(0, (r - rho) / (2 * s) + 0.5));
+                if (f < cut) continue;
+                m0 += f * rho; m2 += f * rho * rho * rho;
+            }
+            return m0 > 0 ? (float)Math.Sqrt(12 * 0.5 * m2 / m0) : 0f;
+        }
+
+        /// <summary>Depth of field on the drops: those 1.2 to 1.8 m off alone, hanging still (round discs), drawn as their
+        /// profile, with the lens off and on. The core's radius comes from the sharp discs' width; the blurred ones should be as
+        /// wide as the lens's circle of confusion at the band's median depth makes them (within 30%).</summary>
+        private IEnumerator DofWidthCheck(Func<Camera> cam)
+        {
+            var c = cam();
+            if (!c) { Skip("wx-precip: depth of field widens the near drops", "no camera"); yield break; }
+            float apWas = (float)PGet("DofAperture"), focus = (float)PGet("DofFocus"), dmax = (float)PGet("DofMax");
+            float tsWas = Time.timeScale;
+            Action undo = () => { PSet("DofAperture", apWas); PSet("TestStill", false); Time.timeScale = tsWas > 0f ? tsWas : 1f; };
+            _restore.Add(undo);
+            PSet("TestStill", true);
+            yield return Frames(3);
+            Time.timeScale = 0f;
+            yield return null;
+            var band = new Vector2(1.2f, 1.8f);
+            List<Streak> sharp = null, soft = null;
+            PSet("DofAperture", 0f);
+            yield return StreaksIn(band, 0f, x => sharp = x, shape: true);
+            PSet("DofAperture", apWas);
+            yield return StreaksIn(band, 0f, x => soft = x, shape: true);
+            undo();
+            _restore.Remove(undo);
+
+            const float cut = 6f / 255f, zMid = 1.56f;   // drops per metre of depth grow as z^2: the band's median depth
+            float rows = _g13Grab.height / 1080f;
+            float coc = Mathf.Min(dmax * rows, apWas * rows * Mathf.Abs(1f / zMid - 1f / focus));
+            float w0 = Median(sharp.Select(k => k.Width).ToList()), w1 = Median(soft.Select(k => k.Width).ToList());
+            // The core's radius whose sharp disc is w0 wide (the width grows with it).
+            float lo = 0.1f, hi = 40f;
+            for (int it = 0; it < 40; it++) { float mid = 0.5f * (lo + hi); if (DiscWidth(mid, 0.5f, cut) < w0) lo = mid; else hi = mid; }
+            float r = 0.5f * (lo + hi);
+            float want = DiscWidth(r, 0.5f + 0.5f * coc, cut);
+            Info($"wx-precip depth of field: {sharp.Count} drops 1.2 to 1.8 m off sharp, median width {w0:0.0} px (core radius {r:0.0}); {soft.Count} blurred, {w1:0.0} px; the lens's blur {coc:0.0} px at {zMid} m (aperture {apWas}, focus {focus} m) makes them {want:0.0} px");
+            if (sharp.Count >= 5 && soft.Count >= 5)
+                Check("wx-precip: depth of field widens the drops 1.2 to 1.8 m off as the lens does (width within 30%)",
+                      w0 > 0f && Mathf.Abs(w1 / want - 1f) < 0.3f, $"{w0:0.0} px sharp, {w1:0.0} px blurred against {want:0.0}");
+            else Skip("wx-precip: depth of field widens the drops 1.2 to 1.8 m off as the lens does", $"{sharp.Count} sharp, {soft.Count} blurred drops in the band");
         }
 
         private static float Median(List<float> v)
