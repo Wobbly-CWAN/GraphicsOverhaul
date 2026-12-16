@@ -31,6 +31,7 @@ namespace GraphicsOverhaul
         private AmbientOcclusionFeature _ao;
         private LinearLighting _linear;
         private BloomFeature _bloom;
+        private EmissionClasses _emission;
         private ExposureMeter _meter;
         private ConfigEntry<bool> _weatherSounds;
         private ConfigEntry<PrecipQuality> _precipQuality;
@@ -80,7 +81,7 @@ namespace GraphicsOverhaul
             _shadowQuality = Config.Bind("Lighting", "CloudShadows", CloudShadowQuality.Medium,
                 "The clouds' shadows on the ground, moving with them; under a packed sky, the sun gets through only where the clouds thin. Needs \"Lit by the sky\" and the 3D clouds on. Off: the sun dims evenly by how packed the clouds are. Low, Medium, High: sharper shadows (a map of 512, 1024 or 2048 texels over 8 km), and Ultra the same as High.");
             _bloomQuality = Config.Bind("Lighting", "Bloom", BloomQuality.High,
-                "A glow round lamps, windows, the sun and bright highlights. It runs with the new linear lighting only (being built; not in the menu yet), where only light above white blooms, so snow and sunlit walls don't. Off, Low (fewer samples), High.");
+                "A glow round lamps, flames, the sun and bright highlights. It runs with the new linear lighting only (being built; not in the menu yet). On the physical lighting it spreads a small share of all light, as a lens and the eye do, so a bulb glows and a sunlit wall doesn't visibly; fog and haze widen it. Off, Low (fewer samples), High.");
             _lampShadowQuality = Config.Bind("Lighting", "LampShadows", LampShadowQuality.Medium,
                 "Shadows for the indoor and decor lights nearest you, so walls and roofs stop their light and they shine at their real brightness (the rest stay as dim as the game has them). With the new linear lighting only (being built; not in the menu yet). Off, Low (2 lights), Medium (4), High (8), Ultra (16).");
             _ssgiQuality = Config.Bind("Lighting", "ScreenSpaceGI", SsgiQuality.Off,
@@ -129,8 +130,9 @@ namespace GraphicsOverhaul
             _linear = new LinearLighting(this, Log, _sky, _lighting);
             _ao.Linear = _linear;
             _lighting.LinearPossible = () => _ao.CanRun && _linear.Slotted;
-            _bloom = new BloomFeature(this, Log, _lighting, _bloomQuality);
+            _bloom = new BloomFeature(this, Log, _sky, _lighting, _bloomQuality);
             _meter = new ExposureMeter(this, Log, _sky, _lighting);
+            _emission = new EmissionClasses(this, Log, _lighting, _bloom, _sky);   // the glowing materials in cd/m2 on the physical model
             _lighting.CameraScale = _meter.Scale;
             _weather = new WeatherFeature(this, Log, _clouds, _state, _weatherSounds);
             _state.Places = _weather;
@@ -214,6 +216,8 @@ namespace GraphicsOverhaul
             _ao?.Update();
             _ssgi?.Update();
             _meter?.Update();
+            _bloom?.Update();
+            _emission?.Update();
             _lampShadows?.Update();
             _precip?.Update();
             _occ?.Update();      // the height maps, for whoever asked (the drops, the wetness, the snow, the lamp guard)
@@ -240,6 +244,7 @@ namespace GraphicsOverhaul
             _skyVis?.Dispose();
             _acc?.Dispose();
             _occ?.Dispose();
+            _emission?.Dispose();
             _bloom?.Dispose();
             _ssgi?.Dispose();
             _linear?.Dispose();

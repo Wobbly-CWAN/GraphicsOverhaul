@@ -153,9 +153,11 @@ namespace GraphicsOverhaul
         public float WindowCd = 6f;      // a lit home window (cd/m2): measured district average, Výškovice (physical-values.md 7)
         /// <summary>The home window's emission (`Room_Night_Light`, light-g8 c): the anchor every emission keeps its game ratio to.</summary>
         public static readonly Color WindowEmission = new Color(1.478f, 1.292f, 0.594f);
+        /// <summary>Whether the physical model is on and has its values (the emission classes and the lens bloom follow it).</summary>
+        public bool PhysicalNow => Physical && _p.Valid;
         /// <summary>The emission's scale in the compose now: today's EmissionScale, or on the physical model the home window at
         /// WindowCd (a Lambertian surface of luminance L lights the curve like a white card under pi x L lux), riding Kx.</summary>
-        public float EmissionScaleNow => Physical && _p.Valid
+        public float EmissionScaleNow => PhysicalNow
             ? EmissionScale * (Mathf.PI * WindowCd / LuxPerUnit) * Kx / Mathf.Max(1e-6f, EmissionLum(WindowEmission, EmissionPower))
             : EmissionScale;
         /// <summary>The compose's emission at scale 1 (Linear.shader), as luminance: the encode's inverse of the chroma (clamped

@@ -1,0 +1,528 @@
+// Graphics Overhaul: the game's glowing things in physical units on the physical model (D70: "evaluate and remodel each light
+// source so it ... has proper emission, brightness to get that awesome HDR look"). Each emissive material of the game gets a
+// class (a home window, a sign, a neon tube, a string light, a street lamp's head, a headlight, a flame...) with a luminance
+// in cd/m2 (physical-values.md section 11: estimates from each thing's wattage and size), and the frame is made to hold that
+// luminance at the camera's exposure: a Lambertian surface of luminance L shows x = pi L / 6400 x Kx, as a white card under
+// pi L lux does, so a bulb stands as far above a wet street at dusk as it does in life, and the lens bloom (LensBloom.cs)
+// spreads its light. Unclassed materials keep the window anchor (Lighting.EmissionScaleNow: the home window at WindowCd, the
+// rest at the game's ratio to it).
+// How each kind of shader reaches the frame, and so how it's set:
+//   - deferred, emission in the G-buffer (Standard's _EmissionColor, the Wobbly emissive shaders' colour or strength, the
+//     fairground's animated lights, the Standard Surface particles' embers and sparks): the compose (Linear.shader) maps the
+//     emission it finds to light at the window anchor, in proportion above white. The material's value is scaled by the
+//     class's ratio to its own anchored luminance, solved once per value: the exposure rides the compose's scale.
+//   - forward with an HDR property (the glowing particles' _Emission, the job markers, the legacy _TintColor): drawn after
+//     the encode, straight into the frame. Per camera, the property is set to the frame's value for the class's light at
+//     this exposure (the encode with its tail, BloomFeature.EncodeFor), which the lens bloom undoes to that light.
+//   - forward flames with only a vertex colour (WobblyParticleUnlitCutout and WobblyParticleUnlit: fires, torches, candles,
+//     the explosions' fireballs): their materials are shared with water spray, foam and steam, so the flames' renderers get
+//     EmitParticle.shader (the same draw, with the class's light on the physical model's cameras) while the physical model
+//     is on, and their own material back when it goes off.
+//   - the fake light cones (WobblyVolumetricSpotLight): not emitters but light scattered by the air out of a lamp's beam. Their
+//     luminance is the in-scatter, beta x p x E x l (the air's scattering from its haze, a forward phase, the beam's light and
+//     its depth), so they all but vanish in clear air and show in fog (D70: "makes those light cones significantly more
+//     visible"), until the froxel fog draws real beams and they go.
+// Per gameplay camera, only where the linear path and the physical model run: set in the camera's hook (after the lighting's,
+// so Kx is this camera's) and put back after it, so the gamma path, Physical off, the water's reflection cameras and every
+// other camera see the game's own values. A value the game changed during the camera (a light switched) is left as it set it.
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using BepInEx;
+using BepInEx.Logging;
+using ModdingToolkit;
+using UnityEngine;
+using UnityEngine.SceneManagement;
+
+namespace GraphicsOverhaul
+{
+    internal sealed class EmissionClasses : IDisposable
+    {
+        /// <summary>How a material's glow reaches the frame (and so how it's set).</summary>
+        public enum Kind
+        {
+            /// <summary>A deferred colour property (HDR): scaled so the compose's light is the class's.</summary>
+            Colour,
+            /// <summary>A deferred scalar that multiplies a texture's colour (a white texel is the reference).</summary>
+            Strength,
+            /// <summary>A forward colour: per camera, the frame's value for the class's light.</summary>
+            Forward,
+            /// <summary>A forward scalar on the vertex colour (a white particle is the reference).</summary>
+            ForwardStrength,
+            /// <summary>A flame particle renderer on EmitParticle.shader.</summary>
+            Flame,
+        }
+
+        /// <summary>A class: its luminance (cd/m2) and the estimate behind it.</summary>
+        public sealed class Class
+        {
+            public readonly string Name;
+            public float Cd;
+            public readonly string Why;
+            public readonly bool Scatter;   // the light cones: Cd is per (1 / m of the air's scattering), times the haze's beta
+            public Class(string name, float cd, string why, bool scatter = false) { Name = name; Cd = cd; Why = why; Scatter = scatter; }
+        }
+
+        private readonly struct Rule
+        {
+            public readonly string Material, Class, Prop;
+            public readonly Kind Kind;
+            public readonly float Gain;       // forward: the shader's own factor on the colour (2 for the legacy particles' _TintColor)
+            public readonly bool Coverage;    // forward: the colour's alpha is the coverage (the cones): light / alpha
+            public Rule(string material, string cls, Kind kind, string prop, float gain = 1f, bool coverage = false)
+            { Material = material; Class = cls; Kind = kind; Prop = prop; Gain = gain; Coverage = coverage; }
+        }
+
+        public readonly Dictionary<string, Class> Classes = new Dictionary<string, Class>();
+
+        private void DefineClasses()
+        {
+            // One line each (physical-values.md 11): the thing's light (wattage x efficacy: LED ~90 lm/W, incandescent ~12,
+            // halogen ~25, coloured LEDs less) over its visible area as the game draws it, L = lm / (pi x area); a reflector
+            // aiming it at the viewer, x3. The game's area, not the real thing's: the glow's energy is the light's flux, and the
+            // game draws its decorative bulbs some 30 times the size of real ones (a Christmas bulb about 0.3 m across). At a real
+            // mini bulb's luminance they carried a hundred times a real string's light and washed the city out (light-emit a).
+            Add(new Class("window", 6f, "measured district average (physical-values.md 7)"));
+            Add(new Class("sign", 100f, "measured lit signs, 25 to 400 (physical-values.md 7)"));
+            Add(new Class("neon", 1000f, "15 mm tube, 10 W/m x 15 lm/W = 150 lm/m over 0.047 m2/m"));
+            Add(new Class("string", 150f, "a 7 W C9 bulb x 12 = 84 lm, drawn ~0.3 m across: both faces 0.12 m2, coloured glass x0.7"));
+            Add(new Class("bulb", 200f, "a 15 W fairground or festoon bulb x 12 = 180 lm, drawn ~0.3 m across: a globe of 0.28 m2"));
+            Add(new Class("lamphead", 14000f, "street lamp 6,700 lm (physical-values.md 6) out of a 0.15 m2 diffuser"));
+            Add(new Class("lamp", 3500f, "15 W LED x 90 = 1,350 lm from a 20 cm frosted globe, 0.126 m2"));
+            Add(new Class("lampdim", 1000f, "5 W LED x 90 = 450 lm from a 20 cm globe"));
+            Add(new Class("strip", 3000f, "36 W fluorescent x 80 = 2,900 lm behind a 6 cm x 1.2 m opal cover, 0.3 m2"));
+            Add(new Class("panel", 1000f, "backlit glow panel: 3 W LED x 90 = 270 lm over 0.1 m2"));
+            Add(new Class("headlight", 50000f, "55 W halogen x 25 = 1,400 lm, ~1,000 lm out of a 0.02 m2 lens, x3 reflector"));
+            Add(new Class("tail", 1000f, "5 W x 12 = 60 lm, a red lens passing a fifth, over 0.01 m2, x3 reflector"));
+            Add(new Class("brake", 5000f, "21 W x 12 = 250 lm, a red lens passing a fifth, over 0.01 m2, x3 reflector"));
+            Add(new Class("reverse", 20000f, "21 W x 12 = 250 lm through a clear lens (0.8) over 0.01 m2, x3 reflector"));
+            Add(new Class("emergency", 40000f, "10 W red LED x 40 = 400 lm over a 0.01 m2 lens, x3 reflector"));
+            Add(new Class("emergencyblue", 15000f, "10 W blue LED x 15 = 150 lm over a 0.01 m2 lens, x3 reflector"));
+            Add(new Class("signal", 15000f, "10 W coloured LED x 50 = 500 lm out of a 200 mm lens (0.031 m2), x3 reflector"));
+            Add(new Class("indicator", 2000f, "lit button or warning lamp: 0.1 W LED x 50 = 5 lm behind a 3 cm cap, 7e-4 m2"));
+            Add(new Class("screen", 250f, "a TV or monitor's white, 250 (panel specs)"));
+            Add(new Class("marker", 100f, "game markers and pickups: no real counterpart, set as a lit sign"));
+            Add(new Class("fire", 1000f, "campfire ~2,000 lm from a 0.5 x 0.6 m flame, both faces 0.6 m2"));
+            Add(new Class("torch", 2000f, "torch ~500 lm from a 0.15 x 0.3 m flame, both faces 0.09 m2"));
+            Add(new Class("candle", 10000f, "candle 12 lm from a 1 x 2 cm flame, both faces 4e-4 m2"));
+            Add(new Class("embers", 1000f, "embers off a fire: about its flame"));
+            Add(new Class("sparks", 30000f, "hot steel at ~1,600 C, a blackbody's ~5e4 at half emissivity"));
+            Add(new Class("explosion", 5000f, "a fuel fireball: a fire's flame, thicker and hotter, about x5"));
+            Add(new Class("effect", 5000f, "glowing effects (thrusters, blasts, energy): set as the fireball"));
+            Add(new Class("firework", 20000f, "a firework star is a small flare: about twice a candle"));
+            Add(new Class("cone", 30f, "beam in-scatter beta x p x E x l: p 0.05/sr, E 300 lux, l 2 m (x beta per m)", scatter: true));
+        }
+
+        private void Add(Class c) => Classes[c.Name] = c;
+
+        // ---- which material is which (evidence-game-lights.md sections 2 to 4, scratch/.../scripts-emit's scans) ----
+        private static readonly Rule[] Rules =
+        {
+            // Standard, _EMISSION into the G-buffer
+            new Rule("Room_Night_Light", "window", Kind.Colour, "_EmissionColor"),
+            new Rule("Head_Lights", "headlight", Kind.Colour, "_EmissionColor"),   // also the Space Centre billboards' night mesh
+            new Rule("Brake_Lights", "brake", Kind.Colour, "_EmissionColor"),
+            new Rule("Brake_Dim_Lights", "tail", Kind.Colour, "_EmissionColor"),
+            new Rule("Reverse_Lights", "reverse", Kind.Colour, "_EmissionColor"),
+            new Rule("Emergency_Red_Lights", "emergency", Kind.Colour, "_EmissionColor"),
+            new Rule("Emergency_Blue_Lights", "emergencyblue", Kind.Colour, "_EmissionColor"),
+            new Rule("Taxi Light", "sign", Kind.Colour, "_EmissionColor"),
+            new Rule("TrafficLight_Red", "signal", Kind.Colour, "_EmissionColor"),
+            new Rule("TrafficLight_Yellow", "signal", Kind.Colour, "_EmissionColor"),
+            new Rule("TrafficLight_Green", "signal", Kind.Colour, "_EmissionColor"),
+            new Rule("YellowLight", "bulb", Kind.Colour, "_EmissionColor"),        // market lights, Christmas tree stars
+            new Rule("Yellow Glow Light", "bulb", Kind.Colour, "_EmissionColor"),  // Prop_Lights, IdeaBulb
+            new Rule("White Light", "lamp", Kind.Colour, "_EmissionColor"),        // sewer and Space Centre lamps, tunnels
+            new Rule("Dim White Light", "lampdim", Kind.Colour, "_EmissionColor"), // sewer lanterns
+            new Rule("SpaceStationLight", "lamp", Kind.Colour, "_EmissionColor"),
+            new Rule("Red Glow Light", "indicator", Kind.Colour, "_EmissionColor"),   // alarms, levers, dock warning lights
+            new Rule("Green Glow Light", "indicator", Kind.Colour, "_EmissionColor"),
+            new Rule("Blue Glow Light", "indicator", Kind.Colour, "_EmissionColor"),
+            new Rule("Disco_BlueLight", "neon", Kind.Colour, "_EmissionColor"),    // NeonLight, NeonStar (arcade, disco)
+            new Rule("Disco_RedLight", "neon", Kind.Colour, "_EmissionColor"),
+            new Rule("Disco_GreenLight", "neon", Kind.Colour, "_EmissionColor"),
+            new Rule("Button", "indicator", Kind.Colour, "_EmissionColor"),
+            new Rule("ModButton_On", "indicator", Kind.Colour, "_EmissionColor"),
+            // Particles/Standard Surface (deferred cutout; the emission is _EmissionColor only, not the particle's colour)
+            new Rule("Ember", "embers", Kind.Colour, "_EmissionColor"),
+            new Rule("Spark", "sparks", Kind.Colour, "_EmissionColor"),
+            new Rule("Lightning spark", "sparks", Kind.Colour, "_EmissionColor"),
+            new Rule("Radiation Spark", "sparks", Kind.Colour, "_EmissionColor"),
+            // Wobbly cutout double-sided emissive: a flat _EmissiveColour into the G-buffer
+            new Rule("RedLights", "string", Kind.Colour, "_EmissiveColour"),       // Straight_Christmas_Lights, trains
+            new Rule("GreenLights", "string", Kind.Colour, "_EmissiveColour"),
+            new Rule("PurpleLights", "string", Kind.Colour, "_EmissiveColour"),
+            new Rule("Wobble Run Decals Emissive", "marker", Kind.Colour, "_EmissiveColour"),
+            // Wobbly emissive: texture x strength into the G-buffer
+            new Rule("Props Emissive 3", "lamp", Kind.Strength, "_EmmisiveStrength"),     // outdoor bulbs, sewer lanterns
+            new Rule("Props Emissive 0.8", "strip", Kind.Strength, "_EmmisiveStrength"),  // StripLight, MailBox
+            new Rule("Props Emissive 1.5", "panel", Kind.Strength, "_EmmisiveStrength"),  // Door, Rocket Interior
+            new Rule("Space_Props Emissive", "panel", Kind.Strength, "_EmmisiveStrength"),
+            new Rule("Space Station Decals Cutout Emmissive", "string", Kind.Strength, "_EmmissionStrength"),   // MallTreeLights
+            new Rule("FairGround Animated Lights", "bulb", Kind.Strength, "_Emission"),   // the ferris wheel's bulbs
+            // forward, HDR on the vertex colour
+            new Rule("Particle Billboard Replace Emissive", "firework", Kind.ForwardStrength, "_Emission"),   // fireworks, ship trails
+            new Rule("Particle Billboard Replace Emissive light", "effect", Kind.ForwardStrength, "_Emission"), // blasts, thrusters
+            new Rule("Spark Emissive", "sparks", Kind.ForwardStrength, "_Emission"),
+            new Rule("Explosion", "explosion", Kind.Forward, "_TintColor", gain: 2f),   // legacy Alpha Blended (the cannon)
+            new Rule("JobAccept", "marker", Kind.Forward, "_EmissionColour"),
+            // the fake light cones
+            new Rule("Lamp Post Spotlight", "cone", Kind.Forward, "_Emission", coverage: true),
+            new Rule("QuizSpotLight", "cone", Kind.Forward, "_Emission", coverage: true),
+            new Rule("WindowLightBeam", "cone", Kind.Forward, "_Emission", coverage: true),
+            new Rule("Dream Castle Light Cone Night", "cone", Kind.Forward, "_Emission", coverage: true),
+            new Rule("Cinema Projector Light", "cone", Kind.Forward, "_Emission", coverage: true),
+        };
+
+        // The flames' renderers: their GameObject's name (or its parent's), on the two shared vertex-colour materials.
+        private static readonly (string Prefix, string Class)[] FlameNames =
+        {
+            ("Fire_0", "fire"), ("BurningFlame", "fire"), ("Flame", "fire"), ("FlameWide", "fire"), ("Furnace Fire", "fire"),
+            ("Sewer Furnace Fire", "fire"), ("Fire01", "torch"), ("Small Candle Fire", "candle"), ("Smaller Flame", "candle"),
+            ("Old Explosion", "explosion"), ("Subexplosion", "explosion"),
+        };
+        private static readonly string[] FlameMaterials = { "Particle Billboard Replace Cutout", "Particle Billboard Replace" };
+
+        private sealed class Tracked
+        {
+            public Material M;
+            public Rule R;
+            public Class C;
+            public int Id;
+            public bool IsFloat;
+            public Color Base, Set;           // the game's value read at this camera, and what was set
+            public float BaseF, SetF;
+            public bool Applied;
+            public Color SolvedFor = new Color(-1, -1, -1, -1);
+            public float SolvedForF = -1f;
+            public float Scale = 1f;          // deferred: the solved scale (or strength) for SolvedFor
+        }
+
+        private sealed class FlameMat { public Material Ours; public Class C; }
+
+        private readonly ManualLogSource _log;
+        private readonly LightingFeature _lighting;
+        private readonly BloomFeature _bloom;
+        private readonly SkyFeature _sky;
+        private readonly ModCameraHook _before, _after;
+        private readonly Dictionary<string, List<Rule>> _byName = new Dictionary<string, List<Rule>>(StringComparer.Ordinal);
+        private readonly List<Tracked> _tracked = new List<Tracked>();
+        private readonly HashSet<Material> _known = new HashSet<Material>();
+        private readonly Dictionary<(Material, string), FlameMat> _flameMats = new Dictionary<(Material, string), FlameMat>();
+        private readonly Dictionary<ParticleSystemRenderer, Material> _flames = new Dictionary<ParticleSystemRenderer, Material>();
+        private readonly UnityEngine.Events.UnityAction<Scene, LoadSceneMode> _onLoaded;
+        private static readonly int IdEmitK = Shader.PropertyToID("_GOEmitK"), IdCd = Shader.PropertyToID("_GOCd");
+        private float _scanAt = -100f;
+        private bool _scanSoon = true, _swapped;
+        public float RescanSeconds = 15f;
+
+        /// <summary>The switch (the console's and the self-test's): off, every material keeps the window anchor.</summary>
+        public bool Enabled = true;
+        /// <summary>The self-test's: classes that emit nothing on the physical model (to find their pixels).</summary>
+        public readonly HashSet<string> Mute = new HashSet<string>();
+        /// <summary>The self-test's: what the last camera got (materials set), the air's beta for the cones, the last scan's ms.</summary>
+        public int LastApplied { get; private set; }
+        public float LastBeta { get; private set; }
+        public float LastScanMs { get; private set; }
+        public int Flames => _flames.Count;
+        /// <summary>A white vertex colour's light as EmitParticle.shader reads it (the encode's inverse at 0.98).</summary>
+        public static readonly float WhiteLight = -Mathf.Log(1f - Mathf.Pow(0.98f, 2.2f));
+
+        public EmissionClasses(BaseUnityPlugin mod, ManualLogSource log, LightingFeature lighting, BloomFeature bloom, SkyFeature sky)
+        {
+            _log = log;
+            _lighting = lighting;
+            _bloom = bloom;
+            _sky = sky;
+            DefineClasses();
+            foreach (var r in Rules)
+            {
+                if (!_byName.TryGetValue(r.Material, out var l)) _byName[r.Material] = l = new List<Rule>();
+                l.Add(r);
+            }
+            // After the lighting (-10: Kx), the light reach (-6) and the lamp shadows (-5); before the bloom (0) sets the tail.
+            _before = ModCameras.OnBeforeRender(mod, "emission classes", Before, -4);
+            _after = ModCameras.OnAfterRender(mod, "emission classes", After, -4);
+            _onLoaded = (s, m) => _scanSoon = true;
+            SceneManager.sceneLoaded += _onLoaded;
+            ModConsole.Add(mod, "emission", Usage, Command);
+        }
+
+        /// <summary>A class's luminance now (cd/m2): its own, or for the cones the in-scatter at this haze.</summary>
+        public float CdOf(Class c, float beta) => c.Scatter ? c.Cd * beta : c.Cd;
+
+        /// <summary>The air's scattering coefficient (1/m): the bloom's (clear air's, plus the game's fog over its clear weather).</summary>
+        public float Beta() => _bloom.AirBeta();
+
+        /// <summary>Every tracked material, its class and kind (the self-test's census and the console's).</summary>
+        public IEnumerable<(Material M, string Class, Kind Kind, string Prop)> TrackedList()
+        {
+            foreach (var t in _tracked) if (t.M) yield return (t.M, t.C.Name, t.R.Kind, t.R.Prop);
+            foreach (var kv in _flames)
+                if (kv.Key)
+                    foreach (var f in _flameMats.Values)
+                        if (f.Ours == kv.Key.sharedMaterial) { yield return (f.Ours, f.C.Name, Kind.Flame, "vertex colour"); break; }
+        }
+
+        public void Update()
+        {
+            bool want = Enabled && _lighting.PhysicalNow && _sky.EmitParticleShader;
+            if (_scanSoon || Time.unscaledTime - _scanAt > RescanSeconds) Scan(want);
+            else if (want && !_swapped) Scan(true);
+            if (!want && _swapped) RestoreFlames();
+        }
+
+        /// <summary>Finds the loaded materials the rules name (copies a script made, "X (Instance)", included), the lamp posts'
+        /// lit material, and the flames' renderers (prefabs too, so a fire spawned later is already on the flame shader).</summary>
+        private void Scan(bool swapFlames)
+        {
+            float t0 = Time.realtimeSinceStartup;
+            _scanSoon = false;
+            _scanAt = Time.unscaledTime;
+            _tracked.RemoveAll(t => !t.M);
+            _known.RemoveWhere(m => !m);
+            foreach (var m in Resources.FindObjectsOfTypeAll<Material>())
+            {
+                if (!m || _known.Contains(m)) continue;
+                string n = m.name;
+                int inst = n.IndexOf(" (Instance)", StringComparison.Ordinal);
+                if (inst >= 0) n = n.Substring(0, inst);
+                if (_byName.TryGetValue(n, out var rules)) Track(m, rules);
+            }
+            TrackLampPosts();
+            if (swapFlames) SwapFlames();
+            LastScanMs = (Time.realtimeSinceStartup - t0) * 1000f;
+        }
+
+        private void Track(Material m, List<Rule> rules)
+        {
+            foreach (var r in rules)
+            {
+                if (!Classes.TryGetValue(r.Class, out var c)) continue;
+                int id = Shader.PropertyToID(r.Prop);
+                if (!m.HasProperty(id)) continue;
+                bool isFloat = r.Kind == Kind.Strength || r.Kind == Kind.ForwardStrength;
+                _tracked.Add(new Tracked { M = m, R = r, C = c, Id = id, IsFloat = isFloat });
+                _known.Add(m);
+                return;
+            }
+        }
+
+        // LampPost.lightMaterial: the street lamps' lit head (the material they swap in at night, G/LampPost.cs:100).
+        private static readonly FieldInfo LampPostLit = typeof(LampPost).GetField("lightMaterial", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        private void TrackLampPosts()
+        {
+            if (LampPostLit == null) return;
+            foreach (var o in Resources.FindObjectsOfTypeAll<LampPost>())
+            {
+                var m = LampPostLit.GetValue(o) as Material;
+                if (!m) continue;
+                if (_known.Contains(m))
+                {
+                    // Named by a rule too (a shared "White Light"?): the lamp post's own class wins.
+                    foreach (var t in _tracked) if (t.M == m && !t.Applied) t.C = Classes["lamphead"];
+                    continue;
+                }
+                string prop = m.HasProperty("_EmissionColor") ? "_EmissionColor" : m.HasProperty("_EmissiveColour") ? "_EmissiveColour" : null;
+                if (prop != null) Track(m, new List<Rule> { new Rule(m.name, "lamphead", Kind.Colour, prop) });
+            }
+        }
+
+        private void SwapFlames()
+        {
+            var shader = _sky.EmitParticleShader;
+            if (!shader) return;
+            var ours = Ours();
+            foreach (var r in Resources.FindObjectsOfTypeAll<ParticleSystemRenderer>())
+            {
+                if (!r || _flames.ContainsKey(r)) continue;
+                var m = r.sharedMaterial;
+                if (!m) continue;
+                if (ours.TryGetValue(m, out var game)) { _flames[r] = game; continue; }   // a copy of a prefab already swapped
+                if (Array.IndexOf(FlameMaterials, m.name) < 0) continue;
+                string cls = FlameClass(r.gameObject.name) ?? FlameClass(r.transform.parent ? r.transform.parent.name : null);
+                if (cls == null || !Classes.TryGetValue(cls, out var c)) continue;
+                if (!_flameMats.TryGetValue((m, cls), out var fm)) _flameMats[(m, cls)] = fm = new FlameMat { Ours = FlameMaterial(shader, m), C = c };
+                _flames[r] = m;
+                r.sharedMaterial = fm.Ours;
+            }
+            _swapped = true;
+        }
+
+        /// <summary>Our flame materials, each to the game's it stands for.</summary>
+        private Dictionary<Material, Material> Ours()
+        {
+            var d = new Dictionary<Material, Material>();
+            foreach (var kv in _flameMats) if (kv.Value.Ours) d[kv.Value.Ours] = kv.Key.Item1;
+            return d;
+        }
+
+        private static string FlameClass(string n)
+        {
+            if (string.IsNullOrEmpty(n)) return null;
+            foreach (var (p, c) in FlameNames) if (n.StartsWith(p, StringComparison.Ordinal)) return c;
+            return null;
+        }
+
+        private static Material FlameMaterial(Shader shader, Material game)
+        {
+            bool cutout = game.shader && game.shader.name.EndsWith("Cutout", StringComparison.Ordinal);
+            var m = new Material(shader) { name = game.name + " (GO flame)", renderQueue = game.renderQueue, hideFlags = HideFlags.DontSave };
+            if (game.HasProperty("_ParticleBillboardReplacement"))
+            {
+                m.SetTexture("_ParticleBillboardReplacement", game.GetTexture("_ParticleBillboardReplacement"));
+                m.SetTextureScale("_ParticleBillboardReplacement", game.GetTextureScale("_ParticleBillboardReplacement"));
+                m.SetTextureOffset("_ParticleBillboardReplacement", game.GetTextureOffset("_ParticleBillboardReplacement"));
+            }
+            if (game.HasProperty("_Cutoff")) m.SetFloat("_Cutoff", game.GetFloat("_Cutoff"));
+            m.SetFloat("_GOCutout", cutout ? 1f : 0f);
+            m.SetFloat("_GOSrc", cutout ? (float)UnityEngine.Rendering.BlendMode.One : (float)UnityEngine.Rendering.BlendMode.SrcAlpha);
+            m.SetFloat("_GODst", cutout ? (float)UnityEngine.Rendering.BlendMode.Zero : (float)UnityEngine.Rendering.BlendMode.OneMinusSrcAlpha);
+            m.SetFloat("_GOZWrite", cutout ? 1f : 0f);
+            m.SetFloat("_GORef", 1f / WhiteLight);
+            return m;
+        }
+
+        private void RestoreFlames()
+        {
+            // Every renderer on one of ours, tracked or not (copies the game made of a swapped prefab since the last scan).
+            var ours = Ours();
+            if (ours.Count > 0)
+                foreach (var r in Resources.FindObjectsOfTypeAll<ParticleSystemRenderer>())
+                    if (r && r.sharedMaterial && ours.TryGetValue(r.sharedMaterial, out var game)) r.sharedMaterial = game;
+            _flames.Clear();
+            _swapped = false;
+        }
+
+        private void Before(ModCamera c)
+        {
+            LastApplied = 0;
+            var cam = c.Camera;
+            if (!Enabled || !cam || !_lighting.LinearOn(cam) || !_lighting.PhysicalNow) { Shader.SetGlobalFloat(IdEmitK, 0f); return; }
+            float kx = _lighting.Kx, beta = Beta(), k = Mathf.PI / 6400f * kx;
+            LastBeta = beta;
+            Shader.SetGlobalFloat(IdEmitK, k);
+            // The compose's light per unit of EmissionLum is EmissionScaleNow; the class's light is pi L / 6400 x Kx. So the
+            // material's EmissionLum must be L / WindowCd x EmissionLum(window) (the window anchor's own construction).
+            float pow = _lighting.EmissionPower;
+            float perCd = LightingFeature.EmissionLum(LightingFeature.WindowEmission, pow) / Mathf.Max(1e-3f, _lighting.WindowCd);
+            foreach (var t in _tracked)
+            {
+                if (!t.M) continue;
+                bool mute = Mute.Count > 0 && Mute.Contains(t.C.Name);
+                float cd = CdOf(t.C, beta);
+                if (t.IsFloat)
+                {
+                    t.BaseF = t.M.GetFloat(t.Id);
+                    if (t.BaseF <= 0f) continue;   // a material the game turned off stays off
+                    if (t.R.Kind == Kind.Strength)
+                    {
+                        if (t.BaseF != t.SolvedForF) { t.Scale = SolveGrey(cd * perCd, pow); t.SolvedForF = t.BaseF; }
+                        t.SetF = mute ? 0f : t.Scale;
+                    }
+                    else t.SetF = mute ? 0f : _bloom.EncodeFor(cam, k * cd);   // a white particle at the class's light
+                    t.M.SetFloat(t.Id, t.SetF);
+                }
+                else
+                {
+                    t.Base = t.M.GetColor(t.Id);
+                    if (t.R.Kind == Kind.Colour)
+                    {
+                        if (t.Base != t.SolvedFor) { t.Scale = Solve(t.Base, cd * perCd, pow); t.SolvedFor = t.Base; }
+                        t.Set = mute ? new Color(0f, 0f, 0f, t.Base.a) : Scaled(t.Base, t.Scale);
+                    }
+                    else t.Set = mute ? new Color(0f, 0f, 0f, t.Base.a) : ForwardColour(cam, t.Base, k * cd, t.R.Gain, t.R.Coverage);
+                    t.M.SetColor(t.Id, t.Set);
+                }
+                t.Applied = true;
+                LastApplied++;
+            }
+            foreach (var f in _flameMats.Values)
+                if (f.Ours) f.Ours.SetFloat(IdCd, Mute.Count > 0 && Mute.Contains(f.C.Name) ? 0f : f.C.Cd);
+        }
+
+        private void After(ModCamera c)
+        {
+            Shader.SetGlobalFloat(IdEmitK, 0f);
+            foreach (var t in _tracked)
+            {
+                if (!t.Applied) continue;
+                t.Applied = false;
+                if (!t.M) continue;
+                // Put back what the game had, unless the game set a value of its own meanwhile.
+                if (t.IsFloat) { if (t.M.GetFloat(t.Id) == t.SetF) t.M.SetFloat(t.Id, t.BaseF); }
+                else if (t.M.GetColor(t.Id) == t.Set) t.M.SetColor(t.Id, t.Base);
+            }
+        }
+
+        private static Color Scaled(Color c, float s) => new Color(c.r * s, c.g * s, c.b * s, c.a);
+
+        /// <summary>The scale s for which the compose's luminance of e x s (at scale 1) is target: in proportion above white
+        /// (the multiplier ^ power), the encode's inverse of the chroma below it (bisection).</summary>
+        public static float Solve(Color e, float target, float pow = 1f)
+        {
+            float m = Mathf.Max(e.r, Mathf.Max(e.g, e.b));
+            if (m <= 1e-6f || target <= 0f) return 0f;
+            float atWhite = LightingFeature.EmissionLum(Scaled(e, 1f / m), pow);   // max channel exactly 1
+            if (target >= atWhite)   // EmissionLum(e s) = atWhite x (m s)^pow above white; a half float holds the result
+                return Mathf.Min(Mathf.Pow(target / atWhite, 1f / Mathf.Max(0.05f, pow)), 30000f) / m;
+            float lo = 0f, hi = 1f / m;
+            for (int i = 0; i < 40; i++)
+            {
+                float mid = 0.5f * (lo + hi);
+                if (LightingFeature.EmissionLum(Scaled(e, mid), pow) < target) lo = mid; else hi = mid;
+            }
+            return 0.5f * (lo + hi);
+        }
+
+        /// <summary>The strength k for which a white texel's luminance is target (Solve on grey 1).</summary>
+        public static float SolveGrey(float target, float pow = 1f) => Solve(Color.white, target, pow);
+
+        /// <summary>A forward colour: the base's chroma (the encode's inverse, as the compose reads a colour), at luminance x,
+        /// each channel the frame's value for its light, divided by the shader's own factor (and the coverage for the cones).</summary>
+        private Color ForwardColour(Camera cam, Color b, float x, float gain, bool coverage)
+        {
+            float m = Mathf.Max(b.r, Mathf.Max(b.g, b.b));
+            if (m <= 1e-6f) return b;
+            float Inv(float v) => -Mathf.Log(1f - Mathf.Pow(Mathf.Clamp(v / m, 0f, 0.98f), 2.2f));
+            float r = Inv(b.r), g = Inv(b.g), bl = Inv(b.b);
+            float l = 0.2126f * r + 0.7152f * g + 0.0722f * bl;
+            if (l <= 1e-6f) return b;
+            float k = x / l, inv = 1f / Mathf.Max(1e-3f, gain * (coverage ? Mathf.Max(0.02f, b.a) : 1f));
+            return new Color(_bloom.EncodeFor(cam, r * k) * inv, _bloom.EncodeFor(cam, g * k) * inv, _bloom.EncodeFor(cam, bl * k) * inv, b.a);
+        }
+
+        // The console (F6), live only.
+        private const string Usage = "emission: the classes and what's tracked. emission <on|off>: the classes on the physical model. " +
+                                     "emission <class> <cd/m2>: a class's luminance.";
+
+        private void Command(ConsoleCall call)
+        {
+            var a = call.Args;
+            if (a.Count == 0)
+            {
+                var counts = new Dictionary<string, int>();
+                foreach (var t in TrackedList()) { counts.TryGetValue(t.Class, out int n); counts[t.Class] = n + 1; }
+                var parts = new List<string>();
+                foreach (var kv in Classes) parts.Add($"{kv.Key} {(kv.Value.Scatter ? $"{kv.Value.Cd:G3} x beta" : kv.Value.Cd.ToString("G3"))} ({(counts.TryGetValue(kv.Key, out int k) ? k : 0)})");
+                call.Reply($"Emission classes {(Enabled ? "on" : "off")} (physical model only; last camera {LastApplied} materials, {Flames} flames, " +
+                           $"beta {LastBeta:G3}/m, scan {LastScanMs:0.#} ms), cd/m2 (materials): {string.Join(", ", parts)}.");
+                return;
+            }
+            if (a[0] == "on" || a[0] == "off") { Enabled = a[0] == "on"; call.Reply($"Emission classes {a[0]}."); return; }
+            if (a.Count >= 2 && Classes.TryGetValue(a[0], out var cl) && call.TryFloat(1, out float v) && v >= 0f) { cl.Cd = v; call.Reply($"{a[0]} {v:G4}."); return; }
+            call.Error(Usage);
+        }
+
+        public void Dispose()
+        {
+            After(null);
+            RestoreFlames();
+            foreach (var f in _flameMats.Values) if (f.Ours) UnityEngine.Object.Destroy(f.Ours);
+            _flameMats.Clear();
+            SceneManager.sceneLoaded -= _onLoaded;
+            _before?.Dispose();
+            _after?.Dispose();
+        }
+    }
+}
