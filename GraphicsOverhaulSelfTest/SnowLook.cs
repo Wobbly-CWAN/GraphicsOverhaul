@@ -5,6 +5,7 @@
 // is the owner's call.
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Linq;
 using ModdingToolkit;
 using UnityEngine;
@@ -80,6 +81,29 @@ namespace GraphicsOverhaulSelfTest
                 yield return View("street", street.Eye, street.Look);
                 int known = (int)S.GetProperty("RoadSegments").GetValue(snow), drawn = (int)S.GetProperty("RoadSegmentsDrawn").GetValue(snow);
                 Info($"snow-look roads: {known} lane segments known, {drawn} in the street's map");
+                // The lanes by the street: each segment's middle, its way, its height over the ground under it, and its
+                // sideways distance to the nearest other segment running the same way or against it (a lane's spacing).
+                var near = new List<(Vector3 A, Vector3 B)>();
+                S.GetMethod("RoadSegmentsNear").Invoke(snow, new object[] { street.Look, 30f, near });
+                var parts = new List<string>();
+                foreach (var (a, b) in near.Take(16))
+                {
+                    var mid = (a + b) * 0.5f;
+                    var dir = Vector3.ProjectOnPlane(b - a, Vector3.up).normalized;
+                    float over = Physics.Raycast(mid + Vector3.up * 3f, Vector3.down, out var gh, 10f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore) ? mid.y - gh.point.y : float.NaN;
+                    float side = float.NaN;
+                    foreach (var (a2, b2) in near)
+                    {
+                        if (a2 == a && b2 == b) continue;
+                        var d2 = Vector3.ProjectOnPlane(b2 - a2, Vector3.up).normalized;
+                        if (Mathf.Abs(Vector3.Dot(dir, d2)) < 0.95f) continue;
+                        var off = Vector3.ProjectOnPlane((a2 + b2) * 0.5f - mid, Vector3.up);
+                        float sd = Mathf.Abs(Vector3.Dot(off, Vector3.Cross(Vector3.up, dir)));
+                        if (float.IsNaN(side) || sd < side) side = sd;
+                    }
+                    parts.Add($"({mid.x:0.0}, {mid.y:0.0}, {mid.z:0.0}) way ({dir.x:0.00}, {dir.z:0.00}) {(b - a).magnitude:0.0} m long, {over:0.00} m over the ground, next lane {side:0.0} m aside");
+                }
+                Info($"snow-look lanes within 30 m of the street's look ({near.Count}): {string.Join("; ", parts)}");
                 Check("snow-look: the island's lanes are known and drawn round the street (F16)", known > 0 && drawn > 0, $"{known} known, {drawn} drawn");
                 roadsF.SetValue(snow, false);
                 yield return Wait(0.5f);

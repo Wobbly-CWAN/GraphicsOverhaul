@@ -81,13 +81,26 @@ namespace GraphicsOverhaul
         // slush: SlushTint x the snow, SlushSmooth (wet). The fillets against a kerb stay (snow pushed to the gutter), and no
         // shells on a lane. The map keeps the lane's height, so a roof over a road or a road under a bridge isn't taken. Its
         // side, texel and snap (m); the lanes listed every RoadsEvery s.
-        public float LaneHalf = 1.9f, WheelOffset = 0.8f, WheelHalf = 0.3f, SlushCover = 0.4f, WheelCover = 0.05f, SlushSmooth = 0.55f;
-        public Color SlushTint = new Color(0.62f, 0.6f, 0.57f);
+        // snowlook-a7-win: at a cover of 0.4 the drifts' threshold left the lane bare asphalt with ragged edges, no slush and
+        // no wheel paths to see: the slush is now most of the lane (0.85), darker (wet grey slush, about 0.38 on the game's
+        // snow), and the wheel paths are where the asphalt shows.
+        public float LaneHalf = 1.9f, WheelOffset = 0.8f, WheelHalf = 0.3f, SlushCover = 0.85f, WheelCover = 0.05f, SlushSmooth = 0.6f;
+        public Color SlushTint = new Color(0.5f, 0.48f, 0.45f);
         public float RoadSize = 96f, RoadTexel = 0.25f, RoadSnap = 8f, RoadsEvery = 10f;
         public bool Roads = true;
         /// <summary>The lanes' segments known, and the last map's (the self-test's).</summary>
         public int RoadSegments => _segA.Count;
         public int RoadSegmentsDrawn { get; private set; }
+        /// <summary>The self-test's: the lane segments whose middle is within r of p (from, to).</summary>
+        public void RoadSegmentsNear(Vector3 p, float r, List<(Vector3 A, Vector3 B)> into)
+        {
+            into.Clear();
+            for (int i = 0; i < _segA.Count; i++)
+            {
+                Vector3 a = _segA[i], b = _segB[i];
+                if (((a + b) * 0.5f - p).sqrMagnitude <= r * r) into.Add((a, b));
+            }
+        }
         // A wheel's stamp radius: TyreShare x its tyre's width (the visual wheel's narrowest side: the game's wheel collider holds
         // it as its first child), else, with no visual, the old rule from the collider's radius.
         public float FootRadius = 0.13f, FootDepth = 0.6f, WheelDepth = 1f, WheelMinWidth = 0.18f, TyreShare = 0.7f;
