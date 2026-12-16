@@ -132,6 +132,8 @@ namespace GraphicsOverhaulSelfTest
             yield return Wait(10f);
             yield return Case("storm, standing", 4f, 0f, 0f, 1.7f, Vector4.zero);
             yield return Case("storm, driving 20 m/s", 6f, 20f, 0f, 4f, Vector4.zero);
+            ws.ServerSetWeatherByIndex(clear, true);
+            yield return PopLookChecks(Cam);
             // The snow mountain (snow in its textures on both builds): its look, and a standing camera there.
             ws.ServerSetWeatherByIndex(clear, true);
             var mountain = IslandSpots.First(s => s.Name == "snow-mountain");
@@ -229,6 +231,94 @@ namespace GraphicsOverhaulSelfTest
             RenderTexture.ReleaseTemporary(rt);
             UnityEngine.Object.Destroy(tex);
             Info($"snow-pop the game's snow materials and layers ({lines.Count}):\n  " + string.Join("\n  ", lines));
+        }
+
+        /// <summary>The fresh snow's look on flat open ground at the village, the cover forced: (1) at a grazing angle the bumps
+        /// don't shimmer (the camera creeping 1.5 cm a frame, time stopped, the glints off as they twinkle by design: the mean
+        /// |second difference| of the lower half's brightness, the bumps on against off); (2) close up at half cover the edge
+        /// is sharp, not a blur of the 0.25 to 0.5 m texels under it (the snow term per block: few blocks part-way).</summary>
+        private IEnumerator PopLookChecks(Func<Camera> Cam)
+        {
+            var S = _popSnow.GetType();
+            var village = IslandSpots.First(s => s.Name == "village");
+            if (!AccFlatSpot(village.Stand, 30f, out var flat)) { Skip("snow-pop look: flat open ground near the village's stand", "none within 30 m"); yield break; }
+            var dir = Vector3.ProjectOnPlane(village.Look - village.Eye, Vector3.up).normalized;
+            float bumpWas = (float)S.GetField("BumpStrength").GetValue(_popSnow), detailWas = (float)S.GetField("DetailStrength").GetValue(_popSnow);
+            float glintWas = (float)S.GetField("GlintShare").GetValue(_popSnow);
+            void Look(bool bumps)
+            {
+                S.GetField("BumpStrength").SetValue(_popSnow, bumps ? bumpWas : 0f);
+                S.GetField("DetailStrength").SetValue(_popSnow, bumps ? detailWas : 0f);
+            }
+            Action back = () =>
+            {
+                Look(true);
+                S.GetField("GlintShare").SetValue(_popSnow, glintWas);
+                S.GetField("ForceCover").SetValue(_popSnow, -1f);
+            };
+            _restore.Add(back);
+            S.GetField("GlintShare").SetValue(_popSnow, 0f);
+            S.GetField("ForceCover").SetValue(_popSnow, 1f);
+
+            // (1) Grazing: 0.6 m over the ground looking 25 m ahead along it.
+            var low = flat - dir * 12f + Vector3.up * 0.6f;
+            var far = flat + dir * 13f + Vector3.up * 0.2f;
+            var shimmer = new float[2];
+            for (int k = 0; k < 2; k++)
+            {
+                Look(k == 1);
+                yield return Pin(low, far);
+                yield return Wait(1f);
+                float ts = Time.timeScale;
+                Time.timeScale = 0f;
+                float[] p1 = null, p2 = null;
+                double sum = 0; long n = 0;
+                for (int i = 0; i < 16; i++)
+                {
+                    var off = dir * (0.015f * i);
+                    yield return Pin(low + off, far + off);
+                    yield return G13Grab();
+                    var L = G13Lum(_g13Grab);
+                    int w = _g13Grab ? _g13Grab.width : 0, h = _g13Grab ? _g13Grab.height : 0;
+                    if (L != null && p1 != null && p2 != null && L.Length == p1.Length && L.Length == p2.Length)
+                        for (int j = 0; j < w * (h / 2); j++) { sum += Mathf.Abs(L[j] - 2f * p1[j] + p2[j]); n++; }   // row 0 the bottom
+                    p2 = p1; p1 = L;
+                }
+                Time.timeScale = ts;
+                shimmer[k] = n > 0 ? (float)(sum / n) : -1f;
+                yield return Shot(k == 0 ? "snowpop-grazing-flat" : "snowpop-grazing-bumps");
+            }
+            Info($"snow-pop look, grazing (the lower half's mean |second difference| creeping 1.5 cm a frame, glints off): bumps off {shimmer[0]:0.0000}, on {shimmer[1]:0.0000}");
+            Check("snow-pop: at a grazing angle the snow's bumps don't shimmer (the second difference under 1.5x the flat snow's plus 0.002)",
+                  shimmer[0] >= 0f && shimmer[1] >= 0f && shimmer[1] <= 1.5f * shimmer[0] + 0.002f, $"flat {shimmer[0]:0.0000}, bumps {shimmer[1]:0.0000}");
+
+            // (2) Close up at half cover: 1.5 m over the ground looking down at it.
+            Look(true);
+            S.GetField("ForceCover").SetValue(_popSnow, 0.5f);
+            yield return Pin(flat + Vector3.up * 1.5f - dir * 1.2f, flat + dir * 0.5f);
+            yield return Wait(1f);
+            var da = S.GetField("DebugA").GetValue(_popSnow) as RenderTexture;
+            int part = 0, full = 0, none = 0, all = 0;
+            if (da)
+            {
+                var t = new Texture2D(da.width, da.height, TextureFormat.RGBAHalf, false, true);
+                var was = RenderTexture.active;
+                RenderTexture.active = da; t.ReadPixels(new Rect(0, 0, da.width, da.height), 0, 0, false);
+                RenderTexture.active = was;
+                foreach (var c in t.GetPixels())
+                {
+                    if (c.g < 0.01f) continue;   // no level: not open ground facing up
+                    all++;
+                    if (c.r >= 0.9f) full++; else if (c.r <= 0.1f) none++; else part++;
+                }
+                UnityEngine.Object.Destroy(t);
+            }
+            yield return Shot("snowpop-half-cover-close");
+            Info($"snow-pop look, close up at half cover: {all} blocks with a level; snow 0.9 or more {full}, 0.1 or less {none}, between {part}");
+            Check("snow-pop: close up at half cover the snow's edge is sharp (under a third of the blocks part-way, and patches of both)",
+                  all >= 100 && part < all / 3 && full > all / 10 && none > all / 10, $"{part} part-way, {full} snow, {none} bare of {all}");
+            back();
+            _restore.Remove(back);
         }
 
         private static Vector3 PopEye(Vector3 p, float above)

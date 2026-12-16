@@ -21,6 +21,7 @@ Shader "Hidden/GraphicsOverhaul/Snow"
         CGINCLUDE
         #include "UnityCG.cginc"
         #include "Accumulation.cginc"   // and Occlusion.cginc
+        #include "SnowNoise.cginc"
         Texture2D<float4> _GOSnowMaskA, _GOSnowMaskB;
         Texture2D<float> _GOSnowDepth;
         Texture2D<float4> _GOGBuf0, _GOGBuf1, _GOGBuf2;
@@ -56,17 +57,6 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             return o;
         }
 
-        float Hash(float2 p) { return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453); }
-        float Noise(float2 p)
-        {
-            float2 i = floor(p), f = frac(p);
-            f = f * f * (3 - 2 * f);
-            return lerp(lerp(Hash(i), Hash(i + float2(1, 0)), f.x), lerp(Hash(i + float2(0, 1)), Hash(i + float2(1, 1)), f.x), f.y);
-        }
-        float Drift(float2 xz)   // soft drifts: elongated along x a little, two octaves
-        {
-            return 0.65 * Noise(xz * float2(1.3, 2.1)) + 0.35 * Noise(xz * float2(4.1, 5.3) + 7.7);
-        }
         // Where the sky reaches: Occlusion.cginc (one reader for every effect).
         float Top(float2 xz) { return GO_Top(xz); }
         float Slack(float ny) { return GO_Slack(ny); }
@@ -114,7 +104,24 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             float snowLies = _GOSnowSwitch.z > 0.5 ? 1 : GO_KindAt(w.xz).x;
             // The cover: the ground's memory's (snow's share across the sleet band already in it), else the camera's level.
             float level = _GOSnowAcc.x > 0.5 && GO_AccReady() && _GOSnowSwitch.w < 0.5 ? GO_AccLook(w).snow : _GOSnowLevel.x * snowLies;
-            float fresh = level * open * up;
+            // A pixel's size here (m), and the footprint the noise fades by (stretched at grazing angles: SnowNoise.cginc).
+            float foot = z * 2 * _GOSnowUp.w / _GOSnowClip.w;
+            float fp = GO_Footprint(foot, dot(n, normalize(_GOSnowCam.xyz - w)));
+            // The drifts (soft, elongated a little, two octaves): the bumps' main slope, and the hollows the cover fills first.
+            GOBumps dr = GO_BumpsZero();
+            GO_Octave(dr, w.xz, float2(1.3, 2.1), 0.45, fp, float2(0, 0));
+            GO_Octave(dr, w.xz, float2(4.1, 5.3), 0.25, fp, float2(7.7, 7.7));
+            float d0 = saturate(0.5 + dr.h);   // about 0 in the hollows, 1 on the crests
+            // The fresh cover: the cover (the level where the sky reaches, on ground facing up) against the snow's own height.
+            // It fills the hollows first, and its edge (under an eave, round a parked car) is sharp and as fine as the pixels
+            // up close, where the cover itself is 0.25 to 0.5 m texels (the owner: "pixelated" close to the camera); as the
+            // octaves fade with distance the edge softens back to the cover itself, so nothing aliases.
+            float c = level * open * up;
+            GOBumps fe = dr;
+            GO_Octave(fe, w.xz, float2(12, 12), 0.12, fp, float2(3.3, 1.9));
+            float soft = lerp(0.08, 1, smoothstep(0.004, 0.03, fp));
+            float hgt = lerp(0.5 * soft + 0.01, 1 - 0.5 * soft - 0.01, saturate(0.5 + fe.h));
+            float fresh = c <= 0 ? 0 : saturate((c - hgt) / soft + 0.5);
             open *= snowLies;   // only where snow lies (the jungle's rain zone keeps none; a sleet band at its edge)
             // Snow already in the textures: bright and nearly grey (RT0 is albedo x 0.78 for the gamma dielectric).
             float omr = 1 - max(g1.r, max(g1.g, g1.b));
@@ -127,10 +134,14 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             dbg = float4(snow, level, open, textured);
             if (snow < 0.01) return float4(g0.rgb, 0);
 
-            // Bumps: the drift noise's slope.
-            float e = 0.05;
-            float d0 = Drift(w.xz), dx = Drift(w.xz + float2(e, 0)), dz = Drift(w.xz + float2(0, e));
-            float3 bump = float3(-(dx - d0) / e, 0, -(dz - d0) / e) * _GOSnowLevel.y;
+            // Bumps: the drifts' slope, the swells (metres wide) and the grain (3 cm), each octave faded as it shrinks under the
+            // footprint, its slope then a roughness (below) instead of noise.
+            GOBumps bu = GO_BumpsZero();
+            GO_Octave(bu, w.xz, float2(0.45, 0.45), 0.225 * _GOSnowFx.x, fp, float2(3.1, 3.1));
+            GO_Octave(bu, w.xz, float2(33, 33), 0.0045 * _GOSnowFx.x, fp, float2(5.1, 2.3));
+            float2 slope = dr.g * _GOSnowLevel.y + bu.g;
+            float slopeVar = dr.var * _GOSnowLevel.y * _GOSnowLevel.y + bu.var;
+            float3 bump = float3(-slope.x, 0, -slope.y);
             // Grooves: the track map's slope, where its ground is this surface (not an overpass above a track).
             float2 t0 = Track(w.xz);
             float tw = _GOSnowTrackBox.w;
@@ -138,18 +149,6 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             float tx = Track(w.xz + float2(tw, 0)).x, tz = Track(w.xz + float2(0, tw)).x;
             float depth = t0.x * match;
             float3 groove = float3((tx - t0.x) / tw, 0, (tz - t0.x) / tw) * match * _GOSnowLevel.z;   // a groove's walls face inward
-            // Swells (metres wide) and grain (3 cm, where it spans two pixels or more).
-            float foot = z * 2 * _GOSnowUp.w / _GOSnowClip.w;   // a pixel's size here (m)
-            float eb = 0.3, b0 = Noise(w.xz * 0.45 + 3.1);
-            float bx = Noise((w.xz + float2(eb, 0)) * 0.45 + 3.1), bz = Noise((w.xz + float2(0, eb)) * 0.45 + 3.1);
-            bump += float3(-(bx - b0) / eb, 0, -(bz - b0) / eb) * 0.3 * _GOSnowFx.x;
-            float fine = 1 - smoothstep(0.012, 0.03, foot);
-            if (fine > 0)
-            {
-                float ef = 0.01, f0 = Noise(w.xz * 33);
-                float fx = Noise((w.xz + float2(ef, 0)) * 33), fz = Noise((w.xz + float2(0, ef)) * 33);
-                bump += float3(-(fx - f0) / ef, 0, -(fz - f0) / ef) * 0.006 * fine * _GOSnowFx.x;
-            }
             nNew = normalize(n + snow * (bump + groove));
             // Glints: cells at least 1.5 pixels wide (1.5 cm up close, doubling with distance), a few of them very smooth and
             // tilted at random, so each catches the sun from its own angle and they twinkle as the view moves.
@@ -163,6 +162,9 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             float hollow = saturate((0.45 - d0) * 2.5) * snow * _GOSnowFx.w;
             rgb *= lerp(float3(1, 1, 1), float3(0.86, 0.92, 1.0), hollow);
             sNew = lerp(g1.a, _GOSnowLook.a, fresh);
+            // The faded bumps' slope as roughness (Toksvig: the lobe widens by their variance), on the snow's share.
+            float a2 = pow(1 - sNew, 4) + slopeVar * snow;
+            sNew = 1 - sqrt(sqrt(a2));
             if (glint > 0.5)
             {
                 nNew = normalize(nNew + (gh.yzx * 2 - 1) * 0.35);
