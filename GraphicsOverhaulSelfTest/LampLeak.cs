@@ -178,7 +178,8 @@ namespace GraphicsOverhaulSelfTest
             Time.timeScale = ts0;
             if (judged == 0) Skip("lamp-leak: in every view with a leak, the fixes light no more pixels than Unity's defaults", "no view leaks 500 pixels or more with Unity's defaults");
             else Check("lamp-leak: in every view with a leak, the fixes leak no more pixels than Unity's defaults (5% or 30 pixels' slack)", better == judged, $"{better}/{judged} views judged");
-            Check("lamp-leak: in every view with a leak, the guard alone leaks fewer pixels than every point light physical with no guard", guardViews > 0 && guardBetter == guardViews, $"{guardBetter}/{guardViews} views judged");
+            if (guardViews == 0) Skip("lamp-leak: in every view with a leak, the guard alone leaks fewer pixels than every point light physical with no guard", "no view leaks 500 pixels or more unguarded");
+            else Check("lamp-leak: in every view with a leak, the guard alone leaks fewer pixels than every point light physical with no guard", guardBetter == guardViews, $"{guardBetter}/{guardViews} views judged");
             int curViews = leakBy.Count(kv => kv.Value["current"] >= 500);
             Check("lamp-leak: with the mod's settings no view leaks 500 pixels or more", curViews == 0,
                   string.Join(", ", leakBy.Select(kv => $"{kv.Key} {kv.Value["current"]}")));

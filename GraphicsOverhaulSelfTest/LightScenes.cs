@@ -18,7 +18,11 @@ namespace GraphicsOverhaulSelfTest
     public partial class SelfTest
     {
         /// <summary>The mod's errors while the mode runs: its own log source and the toolkit's ModSafe lines ("[Graphics
-        /// Overhaul] ... failed"), and Unity exceptions whose stack passes through the mod.</summary>
+        /// Overhaul] ... failed"), and Unity exceptions whose stack passes through the mod. Stamped from a stopwatch: the
+        /// threaded log callback can't read Unity's clocks off the main thread.</summary>
+        private static readonly System.Diagnostics.Stopwatch LsClock = System.Diagnostics.Stopwatch.StartNew();
+        private static float LsNow => (float)LsClock.Elapsed.TotalSeconds;
+
         private sealed class LsListener : ILogListener
         {
             public readonly List<(float T, string Text)> Hits = new List<(float, string)>();
@@ -28,7 +32,7 @@ namespace GraphicsOverhaulSelfTest
                 string src = e.Source?.SourceName ?? "", msg = e.Data?.ToString() ?? "";
                 if (src.Contains("SelfTest")) return;
                 if (src == "Graphics Overhaul" || msg.Contains("[Graphics Overhaul]") || msg.Contains("GraphicsOverhaul."))
-                    lock (Hits) Hits.Add((Time.realtimeSinceStartup, $"{src}: {(msg.Length > 400 ? msg.Substring(0, 400) : msg)}"));
+                    lock (Hits) Hits.Add((LsNow, $"{src}: {(msg.Length > 400 ? msg.Substring(0, 400) : msg)}"));
             }
             public void Dispose() { }
         }
@@ -41,7 +45,7 @@ namespace GraphicsOverhaulSelfTest
             if (type != LogType.Exception && type != LogType.Error && type != LogType.Assert) return;
             string all = condition + "\n" + stack;
             if (!all.Contains("GraphicsOverhaul.") || condition.Contains("[selftest]")) return;
-            lock (_lsUnity) _lsUnity.Add((Time.realtimeSinceStartup, condition.Length > 400 ? condition.Substring(0, 400) : condition));
+            lock (_lsUnity) _lsUnity.Add((LsNow, condition.Length > 400 ? condition.Substring(0, 400) : condition));
         }
 
         private void LsListen(bool on)
@@ -77,10 +81,10 @@ namespace GraphicsOverhaulSelfTest
             yield return CloseEarlyAccessNotice();
             yield return Guard("main menu", MenuChecks());
             LsListen(true);
-            float t0 = Time.realtimeSinceStartup;
+            float t0 = LsNow;
             var pe = ModConfig("Quality", "Preset");
             if (pe != null && !string.IsNullOrEmpty(_preset.Value)) pe.SetSerializedValue(_preset.Value);
-            yield return Guard("light-scenes arcade", LsArcade(), 700f);
+            yield return Guard("light-scenes arcade", LsArcade(), 560f);
             // Back to the menu (the pause menu's exit: save, disconnect, load the menu), then the island as the base run does.
             try
             {
@@ -173,11 +177,15 @@ namespace GraphicsOverhaulSelfTest
             if (!cam || _light1d == null || meter == null || lightOn == null) { Check($"light-scenes {name}: a camera, and the mod's lighting and meter", false); yield break; }
             string lightWas = lightOn.GetSerializedValue();
             bool linWas = (bool)_light1d.GetType().GetField("Linear").GetValue(_light1d), phyWas = (bool)_light1d.GetType().GetField("Physical").GetValue(_light1d);
-            float t0 = Time.realtimeSinceStartup;
+            float t0 = LsNow;
             ForceHdr();
             NeutralLuts();
             Info($"light-scenes {name}: scene '{UnityEngine.SceneManagement.SceneManager.GetActiveScene().name}', kind {ModWorld.Kind}, camera hdr {cam.allowHDR}, " +
                  $"sky '{(RenderSettings.skybox ? RenderSettings.skybox.shader.name : "none")}', time {ModTime.TimeOfDay:0} (cycle {ModTime.HasCycle})");
+            // The view pinned where the camera is: the same picture off and on, and the HUD hidden (its pixels would lift a
+            // black frame's mean and pull the on/off ratio toward 1).
+            var pos = cam.transform.position; var fwd = cam.transform.forward;
+            yield return Pin(pos, pos + fwd * 10f);
             try
             {
                 // Off: the mod's lighting feature off.
@@ -211,11 +219,9 @@ namespace GraphicsOverhaulSelfTest
                 if (!ran || !sayOn) Skip($"light-scenes {name}: the exposure settles within its ease", ran ? "the meter has no say here (no physical card)" : "the linear path doesn't run here");
                 else
                 {
-                    var pos = cam.transform.position; var fwd = cam.transform.forward;
                     yield return Pin(pos, pos + fwd * 10f + Vector3.up * 6f);
                     var step = new List<(float T, float Stops, float Target, float Q)>();
                     yield return LsSay(meter, cam, 8f, step);
-                    Unpin();
                     yield return LsSettle(meter, name, step);
                 }
                 var errs = LsErrorsSince(t0);
@@ -224,6 +230,7 @@ namespace GraphicsOverhaulSelfTest
             finally
             {
                 lightOn.SetSerializedValue(lightWas); LightSet("Linear", linWas); LightSet("Physical", phyWas);
+                Unpin();
             }
         }
 
@@ -242,7 +249,8 @@ namespace GraphicsOverhaulSelfTest
             yield return G3Grab(cam, CameraEvent.BeforeImageEffects, r => px = r);
             if (px != null && !px.All(c => c.r == -1f && c.a == -1f))
                 nan = px.Count(c => float.IsNaN(c.r) || float.IsNaN(c.g) || float.IsNaN(c.b) || float.IsInfinity(c.r) || float.IsInfinity(c.g) || float.IsInfinity(c.b));
-            G3Teardown();
+            G3Ungrab();   // not G3Teardown: that unpins
+            if (_g3Rt) { _g3Rt.Release(); UnityEngine.Object.Destroy(_g3Rt); _g3Rt = null; }
             done(mean, black, nan);
         }
 
