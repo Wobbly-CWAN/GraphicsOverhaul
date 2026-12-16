@@ -13,7 +13,7 @@
 //     holds drains away (slowly in a hollow: a texel lower than all its neighbours), it evaporates (slower under a body);
 //     snow builds where snow lies and melts where rain does.
 // Commit copies the scratch onto the state's slots (a step reads its neighbours' old state, never a half-written one).
-// View (the self-test's): the state round a point as one map.
+// View (the self-test's): the state round a point as one map; r -1 where the tile isn't in the index, -2 where it isn't current.
 #pragma kernel Step
 #pragma kernel Commit
 #pragma kernel View
@@ -230,7 +230,7 @@ void View(uint3 id : SV_DispatchThreadID)
     int2 g = (int2)floor(xz / texel);
     int2 tile = (int2)floor((float2)g / n);
     int2 slot;
-    float4 o = float4(-1, -1, -20000, 0);
-    if (SlotOfTile(tile, slot) && _AccFresh[SlotId(slot)] > 0.5) o = _AccState[slot * n + (g - tile * n)];
+    float4 o = float4(-1, -1, -20000, 0);   // its tile isn't in the field's index
+    if (SlotOfTile(tile, slot)) o = _AccFresh[SlotId(slot)] > 0.5 ? _AccState[slot * n + (g - tile * n)] : float4(-2, -2, -20000, 0);   // -2: not stepped this frame
     _AccView[id.xy] = o;
 }

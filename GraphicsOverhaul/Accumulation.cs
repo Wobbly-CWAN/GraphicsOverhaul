@@ -81,7 +81,6 @@ namespace GraphicsOverhaul
         private readonly Vector4[] _ok = new Vector4[Slots / 4];
         private readonly Vector4[] _bodyData = new Vector4[MaxBodies * 4];
         private readonly List<(Rigidbody Rb, Matrix4x4 Box)> _boxes = new List<(Rigidbody, Matrix4x4)>();
-        private readonly Dictionary<Rigidbody, (Vector3 Pos, Quaternion Rot, float MovingUntil)> _motion = new Dictionary<Rigidbody, (Vector3, Quaternion, float)>();
         private readonly List<Vector3> _camPos = new List<Vector3>();
         private readonly Stopwatch _watch = new Stopwatch();
 
@@ -112,6 +111,8 @@ namespace GraphicsOverhaul
         public int Seeded { get; private set; }
         public int Parked { get; private set; }
         public double LastUpdateMs { get; private set; }
+        /// <summary>The self-test's: the share of the last update spent on the parked bodies (ms).</summary>
+        public double LastBodyMs { get; private set; }
         public SurfacePorosity Porosity => _por;
         /// <summary>The self-test's GPU timing: called round the dispatches (true before, false after) in the same buffer.</summary>
         public Action<CommandBuffer, bool> GpuHook { get; set; }
@@ -287,14 +288,15 @@ namespace GraphicsOverhaul
             Stepped = n;
             for (int i = 0; i < _ok.Length; i++) _ok[i] = new Vector4(_fresh[4 * i], _fresh[4 * i + 1], _fresh[4 * i + 2], _fresh[4 * i + 3]);
             if (n == 0) { Off(); return; }
+            double bodiesFrom = _watch.Elapsed.TotalMilliseconds;
             int nb = ParkedBodies(now);
+            LastBodyMs = _watch.Elapsed.TotalMilliseconds - bodiesFrom;
             Parked = nb;
 
             var cs = _sky.AccumulationCompute;
             _slotBuf.SetData(_slotData, 0, 0, 2 * n);
             _validBuf.SetData(_valid);
             _freshBuf.SetData(_fresh);
-            if (nb > 0) _bodyBuf.SetData(_bodyData, 0, 0, nb * 4);
             float evap = Evaporation();
             _cb.Clear();
             GpuHook?.Invoke(_cb, true);
@@ -340,60 +342,122 @@ namespace GraphicsOverhaul
         private Vector4 GridCs => new Vector4(Texels * OcclusionFeature.AtlasTiles, Texels, _occ.FineTile / Texels, OcclusionFeature.TileTexels);
 
         // The parked bodies near a camera, for the step: their boxes (world to box rows for x and z, top and bottom, xz bounds).
+        // Kept cheap on the main thread (a street holds hundreds of bodies, mostly props): the list of bodies near a camera is
+        // refreshed every BodyListEvery, their motion sampled every MotionEvery, a box worked out again only when its body moved,
+        // and the buffer sent only when something changed. The nearest go first when there are more than MaxBodies.
+        private sealed class BodyState
+        {
+            public Rigidbody Rb;
+            public Matrix4x4 Local;          // the box in the body's own space
+            public Vector3 Pos; public Quaternion Rot;
+            public float MovingUntil, Dist;
+            public bool WasParked, Data;
+            public Vector4 R0, R2, Tb, Bb;
+        }
+        private readonly Dictionary<Rigidbody, BodyState> _bodyState = new Dictionary<Rigidbody, BodyState>();
+        private readonly List<BodyState> _near = new List<BodyState>();
+        private float _listAt = -1e6f, _motionAt = -1e6f;
+        private bool _bodiesDirty = true;
+        private int _parkedN;
+        public float BodyListEvery = 2f, MotionEvery = 0.1f, BodyReach = 72f;
+
         private int ParkedBodies(float now)
+        {
+            if (now - _listAt >= BodyListEvery) { RefreshBodies(now); _listAt = now; }
+            if (now - _motionAt >= MotionEvery)
+            {
+                float span = Mathf.Clamp(now - _motionAt, 1e-3f, 1f);
+                _motionAt = now;
+                foreach (var b in _near)
+                {
+                    if (!b.Rb) { if (b.WasParked) _bodiesDirty = true; b.WasParked = false; continue; }
+                    var t = b.Rb.transform;
+                    var pos = t.position; var rot = t.rotation;
+                    float d = (pos - b.Pos).magnitude, a = Quaternion.Angle(rot, b.Rot);
+                    if (d / span > MoverSpeed || a / span > 10f) b.MovingUntil = now + MovingHold;
+                    if (d > 1e-3f || a > 0.05f) { b.Pos = pos; b.Rot = rot; b.Data = false; }
+                    bool parked = now >= b.MovingUntil;
+                    if (parked != b.WasParked || parked && !b.Data) _bodiesDirty = true;
+                    b.WasParked = parked;
+                }
+            }
+            if (!_bodiesDirty) return _parkedN;
+            _bodiesDirty = false;
+            int nb = 0;
+            foreach (var b in _near)
+            {
+                if (nb >= MaxBodies) break;
+                if (!b.Rb || !b.WasParked) continue;
+                if (!b.Data)
+                {
+                    var box = b.Rb.transform.localToWorldMatrix * b.Local;
+                    if (Mathf.Abs(box.determinant) < 1e-6f) continue;   // a flat box (a quad's) has no inverse: Unity's is all zeros, covering everything
+                    var inv = box.inverse;
+                    Vector3 lo = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue), hi = -lo;
+                    for (int c = 0; c < 8; c++)
+                    {
+                        var q = box.MultiplyPoint3x4(new Vector3((c & 1) - 0.5f, ((c >> 1) & 1) - 0.5f, ((c >> 2) & 1) - 0.5f));
+                        lo = Vector3.Min(lo, q); hi = Vector3.Max(hi, q);
+                    }
+                    b.R0 = inv.GetRow(0); b.R2 = inv.GetRow(2);
+                    b.Tb = new Vector4(hi.y, lo.y, 0f, 0f); b.Bb = new Vector4(lo.x, lo.z, hi.x, hi.z);
+                    b.Data = true;
+                }
+                _bodyData[nb * 4] = b.R0; _bodyData[nb * 4 + 1] = b.R2; _bodyData[nb * 4 + 2] = b.Tb; _bodyData[nb * 4 + 3] = b.Bb;
+                nb++;
+            }
+            if (nb > 0) _bodyBuf.SetData(_bodyData, 0, 0, nb * 4);
+            _parkedN = nb;
+            return nb;
+        }
+
+        // The bodies within BodyReach of a camera (the field's list), nearest first. A body seen for the first time is parked
+        // unless its velocity says it moves: a load or a join mid-rain seeds that same frame, and a car parked before the rain
+        // should keep its dry patch.
+        private void RefreshBodies(float now)
         {
             _camPos.Clear();
             foreach (var mc in ModCameras.All) if (mc != null && mc.Camera) _camPos.Add(mc.Camera.transform.position);
-            float reach = 64f + _occ.FineTile + 30f;
+            float reach = BodyReach;
             _occ.BodyBoxes(_boxes, p =>
             {
                 foreach (var c in _camPos) if (Mathf.Abs(p.x - c.x) < reach && Mathf.Abs(p.z - c.z) < reach) return true;
                 return false;
             });
-            float dt = Mathf.Max(1e-3f, Time.unscaledDeltaTime);
-            int nb = 0;
+            _near.Clear();
             foreach (var (rb, box) in _boxes)
             {
-                var t = rb.transform;
-                var pos = t.position; var rot = t.rotation;
-                float until = -1f;
-                if (_motion.TryGetValue(rb, out var m))
+                if (!_bodyState.TryGetValue(rb, out var b))
                 {
-                    until = m.MovingUntil;
-                    if ((pos - m.Pos).magnitude / dt > MoverSpeed || Quaternion.Angle(rot, m.Rot) / dt > 10f) until = now + MovingHold;
+                    var t = rb.transform;
+                    b = new BodyState { Rb = rb, Local = t.worldToLocalMatrix * box, Pos = t.position, Rot = t.rotation };
+                    b.MovingUntil = !rb.isKinematic && rb.velocity.magnitude > MoverSpeed ? now + MovingHold : -1f;
+                    b.WasParked = now >= b.MovingUntil;
+                    _bodyState[rb] = b;
                 }
-                // Just seen (a load or a join mid-rain seeds that same frame): parked unless its velocity says it moves, so a car
-                // parked before the rain gets its dry patch.
-                else if (!rb.isKinematic && rb.velocity.magnitude > MoverSpeed) until = now + MovingHold;
-                _motion[rb] = (pos, rot, until);
-                if (now < until || nb >= MaxBodies) continue;
-                if (Mathf.Abs(box.determinant) < 1e-6f) continue;   // a flat box (a quad's) has no inverse: Unity's is all zeros, covering everything
-                var inv = box.inverse;
-                Vector3 lo = new Vector3(float.MaxValue, float.MaxValue, float.MaxValue), hi = -lo;
-                for (int c = 0; c < 8; c++)
-                {
-                    var q = box.MultiplyPoint3x4(new Vector3((c & 1) - 0.5f, ((c >> 1) & 1) - 0.5f, ((c >> 2) & 1) - 0.5f));
-                    lo = Vector3.Min(lo, q); hi = Vector3.Max(hi, q);
-                }
-                _bodyData[nb * 4] = inv.GetRow(0);
-                _bodyData[nb * 4 + 1] = inv.GetRow(2);
-                _bodyData[nb * 4 + 2] = new Vector4(hi.y, lo.y, 0f, 0f);
-                _bodyData[nb * 4 + 3] = new Vector4(lo.x, lo.z, hi.x, hi.z);
-                nb++;
+                var p = b.Pos;
+                b.Dist = float.MaxValue;
+                foreach (var c in _camPos) b.Dist = Mathf.Min(b.Dist, (p.x - c.x) * (p.x - c.x) + (p.z - c.z) * (p.z - c.z));
+                _near.Add(b);
             }
-            if (_motion.Count > 4 * _boxes.Count + 200)
+            _near.Sort((x, y) => x.Dist.CompareTo(y.Dist));
+            if (_bodyState.Count > 2 * _near.Count + 500)
             {
                 var dead = new List<Rigidbody>();
-                foreach (var kv in _motion) if (!kv.Key || now - kv.Value.MovingUntil > 600f) dead.Add(kv.Key);
-                foreach (var d in dead) _motion.Remove(d);
+                foreach (var kv in _bodyState) if (!kv.Key || !_near.Contains(kv.Value)) dead.Add(kv.Key);
+                foreach (var d in dead) _bodyState.Remove(d);
             }
-            return nb;
+            _bodiesDirty = true;
         }
 
         // ---- the self-test's ----
 
+        /// <summary>Whether a body is in the parked list the step uses (near a camera, still for MovingHold).</summary>
+        public bool IsParked(Rigidbody rb) => rb && _bodyState.TryGetValue(rb, out var b) && b.WasParked && _near.Contains(b);
+
         /// <summary>The state round a point (side m, texels a side) into an RGBAFloat texture: water, snow, top, porosity per
-        /// texel; (-1, -1, -20000, 0) where no current slot holds it. Recreated when the size changes.</summary>
+        /// texel, read through the field's index as the shaders read it; r -1 where the tile isn't in the index, -2 where its
+        /// slot wasn't stepped this frame. Recreated when the size changes.</summary>
         public RenderTexture View(Vector2 center, float side, int texels)
         {
             if (!Ready || !_rt) return null;
