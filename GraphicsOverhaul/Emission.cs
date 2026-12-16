@@ -61,7 +61,8 @@ namespace GraphicsOverhaul
             public float Cd;
             public readonly string Why;
             public readonly bool Scatter;   // the light cones: Cd is per (1 / m of the air's scattering), times the haze's beta
-            public Class(string name, float cd, string why, bool scatter = false) { Name = name; Cd = cd; Why = why; Scatter = scatter; }
+            public float Kelvin;            // > 0: the class's colour is this colour temperature, not the material's own hue
+            public Class(string name, float cd, string why, bool scatter = false, float kelvin = 0f) { Name = name; Cd = cd; Why = why; Scatter = scatter; Kelvin = kelvin; }
         }
 
         private readonly struct Rule
@@ -70,8 +71,9 @@ namespace GraphicsOverhaul
             public readonly Kind Kind;
             public readonly float Gain;       // forward: the shader's own factor on the colour (2 for the legacy particles' _TintColor)
             public readonly bool Coverage;    // forward: the colour's alpha is the coverage (the cones): light / alpha
-            public Rule(string material, string cls, Kind kind, string prop, float gain = 1f, bool coverage = false)
-            { Material = material; Class = cls; Kind = kind; Prop = prop; Gain = gain; Coverage = coverage; }
+            public readonly float Kelvin;     // > 0: this material's colour temperature, over its class's
+            public Rule(string material, string cls, Kind kind, string prop, float gain = 1f, bool coverage = false, float kelvin = 0f)
+            { Material = material; Class = cls; Kind = kind; Prop = prop; Gain = gain; Coverage = coverage; Kelvin = kelvin; }
         }
 
         public readonly Dictionary<string, Class> Classes = new Dictionary<string, Class>();
@@ -91,7 +93,7 @@ namespace GraphicsOverhaul
             Add(new Class("string", 50f, "a 0.5 W LED C9 x 80 = 40 lm, drawn ~0.3 m across: both faces 0.12 m2, coloured glass x0.7"));
             Add(new Class("bulb", 80f, "a 3 W LED festoon bulb x 80 = 240 lm... drawn ~0.3 m across, frosted: about 80"));
             Add(new Class("fairground", 1500f, "a 25 W fairground bulb x 12 = 300 lm out of a clear 6 cm globe, drawn larger: about 1,500"));
-            Add(new Class("lamphead", 18000f, "street lamp 8,500 lm (a 70 W LED head, LampLux 30) out of a 0.15 m2 diffuser (28,000 was a bit too bright, owner)"));
+            Add(new Class("lamphead", 10000f, "street lamp head, a frosted diffuser (28,000 was a bit too bright, 18,000 still too bright and too yellow, owner); warm white 2700 K", kelvin: StreetKelvin));
             Add(new Class("lamp", 3500f, "15 W LED x 90 = 1,350 lm from a 20 cm frosted globe, 0.126 m2"));
             Add(new Class("lampdim", 1000f, "5 W LED x 90 = 450 lm from a 20 cm globe"));
             Add(new Class("strip", 3000f, "36 W fluorescent x 80 = 2,900 lm behind a 6 cm x 1.2 m opal cover, 0.3 m2"));
@@ -171,7 +173,7 @@ namespace GraphicsOverhaul
             new Rule("Explosion", "explosion", Kind.Forward, "_TintColor", gain: 2f),   // legacy Alpha Blended (the cannon)
             new Rule("JobAccept", "marker", Kind.Forward, "_EmissionColour"),
             // the fake light cones
-            new Rule("Lamp Post Spotlight", "cone", Kind.Forward, "_Emission", coverage: true),
+            new Rule("Lamp Post Spotlight", "cone", Kind.Forward, "_Emission", coverage: true, kelvin: StreetKelvin),
             new Rule("QuizSpotLight", "cone", Kind.Forward, "_Emission", coverage: true),
             new Rule("WindowLightBeam", "cone", Kind.Forward, "_Emission", coverage: true),
             new Rule("Dream Castle Light Cone Night", "cone", Kind.Forward, "_Emission", coverage: true),
@@ -315,11 +317,39 @@ namespace GraphicsOverhaul
 
         // LampPost.lightMaterial: the street lamps' lit head (the material they swap in at night, G/LampPost.cs:100).
         private static readonly FieldInfo LampPostLit = typeof(LampPost).GetField("lightMaterial", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+        private static readonly FieldInfo LampPostLight = typeof(LampPost).GetField("light", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
+
+        /// <summary>The street lamps' colour temperature: their heads, cones and lights (the owner: "shift more towards 2700k").</summary>
+        public const float StreetKelvin = 2700f;
+        public bool StreetLightsKelvin = true;
+
+        /// <summary>A colour temperature as a gamma-space colour, the brightest channel 1 (Tanner Helland's fit to the
+        /// blackbody's sRGB, 1000 to 40,000 K).</summary>
+        public static Color KelvinGamma(float k)
+        {
+            float t = Mathf.Clamp(k, 1000f, 40000f) / 100f, r, g, b;
+            if (t <= 66f) { r = 255f; g = 99.4708025861f * Mathf.Log(t) - 161.1195681661f; }
+            else { r = 329.698727446f * Mathf.Pow(t - 60f, -0.1332047592f); g = 288.1221695283f * Mathf.Pow(t - 60f, -0.0755148492f); }
+            b = t >= 66f ? 255f : t <= 19f ? 0f : 138.5177312231f * Mathf.Log(t - 10f) - 305.0447927307f;
+            var c = new Color(Mathf.Clamp01(r / 255f), Mathf.Clamp01(g / 255f), Mathf.Clamp01(b / 255f), 1f);
+            float m = Mathf.Max(c.r, Mathf.Max(c.g, c.b));
+            return new Color(c.r / m, c.g / m, c.b / m, 1f);
+        }
+
+        private static float LinLum(Color c) => 0.2126f * Mathf.Pow(c.r, 2.2f) + 0.7152f * Mathf.Pow(c.g, 2.2f) + 0.0722f * Mathf.Pow(c.b, 2.2f);
+
+        // The street lamps' lights, recoloured to StreetKelvin at the same luminance for the physical model's cameras.
+        private sealed class LampLight { public Light L; public Color Base, Set; public bool Applied; }
+        private readonly List<LampLight> _lampLights = new List<LampLight>();
+        private readonly HashSet<Light> _lampLightSet = new HashSet<Light>();
         private void TrackLampPosts()
         {
             if (LampPostLit == null) return;
+            _lampLights.RemoveAll(l => !l.L);
+            _lampLightSet.RemoveWhere(l => !l);
             foreach (var o in Resources.FindObjectsOfTypeAll<LampPost>())
             {
+                if (LampPostLight != null && LampPostLight.GetValue(o) is Light pl && pl && _lampLightSet.Add(pl)) _lampLights.Add(new LampLight { L = pl });
                 var m = LampPostLit.GetValue(o) as Material;
                 if (!m) continue;
                 if (_known.Contains(m))
@@ -507,12 +537,15 @@ namespace GraphicsOverhaul
                 else
                 {
                     t.Base = t.M.GetColor(t.Id);
+                    float kel = !StreetLightsKelvin ? 0f : t.R.Kelvin > 0f ? t.R.Kelvin : t.C.Kelvin;
+                    var hue = t.Base;
+                    if (kel > 0f && Mathf.Max(t.Base.r, Mathf.Max(t.Base.g, t.Base.b)) > 1e-6f) { hue = KelvinGamma(kel); hue.a = t.Base.a; }
                     if (t.R.Kind == Kind.Colour)
                     {
-                        if (t.Base != t.SolvedFor) { t.Scale = Solve(t.Base, cd * perCd, pow); t.SolvedFor = t.Base; }
-                        t.Set = mute ? new Color(0f, 0f, 0f, t.Base.a) : Scaled(t.Base, t.Scale);
+                        if (t.Base != t.SolvedFor) { t.Scale = Solve(hue, cd * perCd, pow); t.SolvedFor = t.Base; }
+                        t.Set = mute ? new Color(0f, 0f, 0f, t.Base.a) : Scaled(hue, t.Scale);
                     }
-                    else t.Set = mute ? new Color(0f, 0f, 0f, t.Base.a) : ForwardColour(cam, t.Base, k * cd, t.R.Gain, t.R.Coverage);
+                    else t.Set = mute ? new Color(0f, 0f, 0f, t.Base.a) : ForwardColour(cam, hue, k * cd, t.R.Gain, t.R.Coverage);
                     t.M.SetColor(t.Id, t.Set);
                 }
                 t.Applied = true;
@@ -520,6 +553,22 @@ namespace GraphicsOverhaul
             }
             foreach (var f in _flameMats.Values)
                 if (f.Ours) f.Ours.SetFloat(IdCd, Mute.Count > 0 && Mute.Contains(f.C.Name) ? 0f : f.C.Cd);
+            if (StreetLightsKelvin)
+            {
+                var warm = KelvinGamma(StreetKelvin);
+                float warmLum = LinLum(warm);
+                foreach (var l in _lampLights)
+                {
+                    if (!l.L) continue;
+                    l.Base = l.L.color;
+                    float lum = LinLum(l.Base);
+                    if (lum <= 1e-8f) continue;
+                    float s = Mathf.Pow(lum / warmLum, 1f / 2.2f);   // the same light: the linear shader takes pow(colour, 2.2)
+                    l.Set = new Color(warm.r * s, warm.g * s, warm.b * s, l.Base.a);
+                    l.L.color = l.Set;
+                    l.Applied = true;
+                }
+            }
         }
 
         private void After(ModCamera c)
@@ -533,6 +582,12 @@ namespace GraphicsOverhaul
                 // Put back what the game had, unless the game set a value of its own meanwhile.
                 if (t.IsFloat) { if (t.M.GetFloat(t.Id) == t.SetF) t.M.SetFloat(t.Id, t.BaseF); }
                 else if (t.M.GetColor(t.Id) == t.Set) t.M.SetColor(t.Id, t.Base);
+            }
+            foreach (var l in _lampLights)
+            {
+                if (!l.Applied) continue;
+                l.Applied = false;
+                if (l.L && l.L.color == l.Set) l.L.color = l.Base;
             }
         }
 
