@@ -1562,6 +1562,39 @@ namespace GraphicsOverhaulSelfTest
             var modShadowed = new HashSet<Light>(lights.Where(l => _lw.TryGetValue(l.GetInstanceID(), out var r) && r.Sh != LightShadows.None && r.Str > 0.5f));
             Info($"lamp-leak {v.Name} at {ship}: leak {diff}; {v.Lit} px lit by the indoor lights; the mod shadows {modShadowed.Count} of them ({string.Join(", ", modShadowed.Select(l => l.name))}), " +
                  $"{LkGet("LastCount")} lights in all");
+            // The reads' normal offsets, the live and the static together, at a half and a quarter of a texel: the leak each leaves
+            // (window light on the ground at a grazing angle, moved by the offset: the bands) and what each darkens; acne, the
+            // surface shadowing itself, shows in the darker patches (saved, to look at).
+            {
+                var T = _lkLamp.GetType();
+                float c0 = (float)T.GetField("CubeNormalTexels").GetValue(_lkLamp), r0 = (float)T.GetField("ReadNormalTexels").GetValue(_lkLamp);
+                var dk0 = LkCompare(rf.C, real.C, w, h);
+                var rowsO = new List<string> { $"{r0:0.##} and {c0:0.##} (shipping): leak {diff.Leak} ({diff.Strict} strict), darker {diff.Missing} ({dk0.Leak} in patches)" };
+                if (dk0.Leak >= 50) LkCrops($"{tag}-offset1-darker", real, rf, dk0, 2);
+                try
+                {
+                    foreach (float nt in new[] { 0.5f, 0.25f })
+                    {
+                        T.GetField("CubeNormalTexels").SetValue(_lkLamp, nt);
+                        T.GetField("ReadNormalTexels").SetValue(_lkLamp, nt);
+                        yield return Frames(3);
+                        LkFrame fo = null;
+                        yield return LkContrib(null, lights, r => fo = r);
+                        if (fo == null) continue;
+                        var dn = LkCompare(fo.C, rf.C, w, h);
+                        var dk = LkCompare(rf.C, fo.C, w, h);
+                        rowsO.Add($"{nt}: leak {dn.Leak} ({dn.Strict} strict), darker {dn.Missing} ({dk.Leak} in patches)");
+                        if (dk.Leak >= 50) LkCrops($"{tag}-offset{nt:0.##}-darker", fo, rf, dk, 2);
+                    }
+                }
+                finally
+                {
+                    T.GetField("CubeNormalTexels").SetValue(_lkLamp, c0);
+                    T.GetField("ReadNormalTexels").SetValue(_lkLamp, r0);
+                }
+                yield return Frames(3);
+                Info($"lamp-leak offsets {v.Name} at {ship}: the reads' normal offsets (live and static, texels): {string.Join("; ", rowsO)}");
+            }
             // The nearest cubes read back against the physics rays, under each of a face's 8 orientations: the one the cube was
             // drawn in agrees most (LkCubeOrient).
             if (v.Name == "village-close" || v.Name == "city")
