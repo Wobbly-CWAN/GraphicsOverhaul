@@ -23,6 +23,8 @@ namespace GraphicsOverhaulSelfTest
         /// <summary>Harmony postfix on SaveGraphicsData.PostLoad (the game's only Screen.SetResolution): light-* modes run
         /// at 1280x720 in a window whatever the copy's save says. The save itself isn't changed.</summary>
         private static void ResolutionPostfix() => Screen.SetResolution(ResW, ResH, FullScreenMode.Windowed);
+        private const int OwnerW = 3440, OwnerH = 1440;
+        private static void OwnerResolutionPostfix() => Screen.SetResolution(OwnerW, OwnerH, FullScreenMode.FullScreenWindow);
 
         private bool ResolutionOk(string where)
         {

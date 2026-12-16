@@ -64,6 +64,7 @@ namespace GraphicsOverhaul
         public float EmitterRadius = 0.03f, MinTexels = 1.5f;
         public bool SoftOn = true;   // the self-test's switch: off, hard edges (GOCubeShadowExact)
         public int FixedRes = 0;     // the self-test's: over 0, every cube this size (the footprint's choice ignored)
+        public int FixedBudget = 0;  // the self-test's: over 0, this many live shadows at every setting (lamp-cost weighs fewer)
         public int FixedTaps = 0;    // the self-test's: over 0, the soft read's taps at every setting (lamp-cost weighs fewer)
         public static int Taps(LampShadowQuality q) => q == LampShadowQuality.Low ? 8 : q == LampShadowQuality.Medium ? 12 : 16;
         /// <summary>The light a point light gives at a place, in the shader's terms: intensity / (1 + 25 d^2 / r^2), r the game's
@@ -133,7 +134,7 @@ namespace GraphicsOverhaul
         private void Before(ModCamera c)
         {
             var cam = c.Camera;
-            int budget = LiveOn ? Budget(_quality.Value) : 0;
+            int budget = LiveOn ? (FixedBudget > 0 ? FixedBudget : Budget(_quality.Value)) : 0;
             Shader.SetGlobalVector(IdLampShadow, Vector4.zero);
             Shader.SetGlobalVector(IdLampCube, Vector4.zero);
             if (Precip != null && !_keepAdded)

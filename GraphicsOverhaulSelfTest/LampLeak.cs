@@ -909,9 +909,14 @@ namespace GraphicsOverhaulSelfTest
                     T.GetField("SoftOn").SetValue(_lkLamp, soft0 && !label.Contains("hard"));
                     // "N taps": the soft read with N taps (LampShadows.cs FixedTaps)
                     var tw = label.Split(' ');
-                    int taps = 0;
-                    for (int i = 1; i < tw.Length; i++) if (tw[i].StartsWith("tap") && int.TryParse(tw[i - 1], out int t)) taps = t;
+                    int taps = 0, live = 0;
+                    for (int i = 1; i < tw.Length; i++)
+                    {
+                        if (tw[i].StartsWith("tap") && int.TryParse(tw[i - 1], out int t)) taps = t;
+                        if (tw[i] == "live" && int.TryParse(tw[i - 1], out int b)) live = b;   // "N live": N live shadows (FixedBudget)
+                    }
                     T.GetField("FixedTaps").SetValue(_lkLamp, taps);
+                    T.GetField("FixedBudget").SetValue(_lkLamp, live);
                     yield return Wait(1f);
                     if (setting != "Off" && cam) yield return LkCubesWait(cam, LkViewLights(cam, v.Eye), $"{v.Name} cost {setting}");
                     GpuResult r = null;
@@ -937,6 +942,7 @@ namespace GraphicsOverhaulSelfTest
             finally
             {
                 T.GetField("FixedTaps").SetValue(_lkLamp, 0);
+                T.GetField("FixedBudget").SetValue(_lkLamp, 0);
                 T.GetField("CubeOn").SetValue(_lkLamp, true);
             }
             q.SetSerializedValue(ship);
@@ -983,7 +989,9 @@ namespace GraphicsOverhaulSelfTest
             q.SetSerializedValue("Medium");
             yield return SetTimeAndWait(LkNight);
             Info($"lamp-cost: screen {Screen.width}x{Screen.height}, game quality {QualitySettings.GetQualityLevel()}, the copy's lamp shadows {qWas}");
-            var labels = new[] { "Off", "Medium hard (no soft read)", "Medium 4 taps", "Medium 8 taps", "Medium", "Medium without the static cubes", "Ultra hard (no soft read)", "Ultra", "Off" };
+            Check("lamp-cost: the game runs at the owner's 3440x1440", Screen.width == 3440 && Screen.height == 1440, $"{Screen.width}x{Screen.height}, {Screen.fullScreenMode}");
+            var labels = new[] { "Off", "Medium hard (no soft read)", "Medium 4 taps", "Medium 8 taps", "Medium", "Medium 4 live", "Medium 4 live 4 taps",
+                                 "Medium without the static cubes", "Ultra hard (no soft read)", "Ultra", "Off" };
             foreach (var (name, eye, fwd) in new[]
             {
                 ("walk03-facade", new Vector3(-195.6f, 39.7f, -172.9f), new Vector3(0.987f, 0.063f, 0.147f)),

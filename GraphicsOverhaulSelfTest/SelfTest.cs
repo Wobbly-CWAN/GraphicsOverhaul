@@ -91,6 +91,14 @@ namespace GraphicsOverhaulSelfTest
                     postfix: new HarmonyLib.HarmonyMethod(typeof(SelfTest), nameof(ResolutionPostfix)));
                 ResolutionPostfix();
             }
+            else if (_mode.Value == "lamp-cost")
+            {
+                // lamp-cost measures at the owner's screen, 3440x1440, borderless, whatever the copy's save says (realcopy-1's
+                // gave 3440x1440 until 11:29 on 2026-12-16 and 1920x1080 since). The save isn't touched.
+                new HarmonyLib.Harmony(Guid).Patch(HarmonyLib.AccessTools.Method(typeof(SaveGraphicsData), nameof(SaveGraphicsData.PostLoad)),
+                    postfix: new HarmonyLib.HarmonyMethod(typeof(SelfTest), nameof(OwnerResolutionPostfix)));
+                OwnerResolutionPostfix();
+            }
             ModCameras.Added += c => Info($"camera added: id {c.LocalPlayerId}, layer {LayerMask.LayerToName(c.PlayerLayer)}, ModWorld.Kind {ModWorld.Kind}, active scene '{SceneManager.GetActiveScene().name}', in ambient trigger {c.InAmbientTrigger}");
             ModCameras.Removed += c => Info($"camera removed: id {c.LocalPlayerId}, ModWorld.Kind {ModWorld.Kind}");
             ModWorld.Loaded += k => _giWorldAt = Time.realtimeSinceStartup;   // gi-b's settle time (P5)
