@@ -1151,8 +1151,27 @@ namespace GraphicsOverhaulSelfTest
         /// sample of each, the physics ray from the pixel to the light, and the cube's own distance that way (read back): the
         /// first collider between and the mesh there, and the mesh at the cube's nearest surface, each with whether the cube drew
         /// it (LampCubes.cs CubeWhy).</summary>
-        private IEnumerator LkRays(LkView v, Camera cam, List<Light> lights, LkFrame real, LkFrame rf, LkRef rf0, int w, int h)
+        private IEnumerator LkRays(LkView v, Camera cam, List<Light> lights, LkFrame real, LkFrame rf, LkRef rf0, int w, int h, string tag)
         {
+            // The frames above came after the variants; a cube drawn again since (a body moved or came to rest) changes what its
+            // light lights. Once every cube is current (none stale or being drawn for 10 frames), the frames again: what was
+            // darker then and isn't now was a stale cube at capture, and the light-by-light split below uses these frames.
+            var states = lights.Where(l => l && LkIsCube(l)).ToDictionary(l => l, LkCubeState);
+            yield return LkCubesWait(cam, lights, $"{v.Name} rays");
+            LkFrame real2 = null, rf2 = null;
+            yield return LkContrib(null, lights, r => real2 = r);
+            yield return LkContrib(rf0, lights, r => rf2 = r);
+            if (real2 != null && rf2 != null && real2.W == w && real2.H == h)
+            {
+                var d1 = LkCompare(real.C, rf.C, w, h);
+                var d2 = LkCompare(real2.C, rf2.C, w, h);
+                var redrawn = lights.Where(l => l && states.ContainsKey(l) && LkCubeState(l) != states[l]).ToList();
+                Info($"lamp-leak {v.Name}: once every cube is current: {d2.Missing} px darker than the reference (the first frames: {d1.Missing}), " +
+                     $"leak {d2.Leak} px (the first frames: {d1.Leak}); cubes drawn again in between {redrawn.Count}: " +
+                     string.Join("; ", redrawn.Select(l => $"'{WxPath(l.transform)}' was {states[l]}, now {LkCubeState(l)}")));
+                LkOverview($"{tag}-current", real2, rf2);
+                real = real2; rf = rf2;
+            }
             var why = _lkLamp.GetType().GetMethod("CubeWhy");
             var rends = UnityEngine.Object.FindObjectsByType<MeshRenderer>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
             float k = LkPointReach();
@@ -1231,6 +1250,18 @@ namespace GraphicsOverhaulSelfTest
                 }
                 Info($"lamp-leak rays {v.Name} '{WxPath(l.transform)}' at {lp}: {Side(darker, "darker than the reference")}; {Side(brighter, "brighter than the reference")}");
             }
+        }
+
+        /// <summary>A light's static cube (LampCubes.cs): when it was drawn, how often again and why last, whether it's stale.</summary>
+        private string LkCubeState(Light l)
+        {
+            var cubes = _lkLamp.GetType().GetField("_cubes", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)?.GetValue(_lkLamp)
+                        as System.Collections.IDictionary;
+            if (cubes == null || !l || !cubes.Contains(l)) return "no cube";
+            var c = cubes[l];
+            var ct = c.GetType();
+            return $"drawn at {(float)ct.GetField("DrawnAt").GetValue(c):0.0} s, {ct.GetField("Redraws").GetValue(c)} redraws (last: {ct.GetField("Why").GetValue(c) ?? "none"})" +
+                   ((bool)ct.GetField("Stale").GetValue(c) ? ", stale" : "");
         }
 
         /// <summary>The distance a cube read back (6 faces, n a side, -1 / (1 + d)) holds along direction d from its light, as the
@@ -1583,7 +1614,7 @@ namespace GraphicsOverhaulSelfTest
             if (v.Name == "village-close" || v.Name == "city" || v.Name.StartsWith("Jelly") && !_lkRaysJelly)
             {
                 if (v.Name.StartsWith("Jelly")) _lkRaysJelly = true;
-                yield return LkRays(v, cam, lights, real, rf, rf0, w, h);
+                yield return LkRays(v, cam, lights, real, rf, rf0, w, h, tag);
             }
             LkOverview($"{tag}-{ship}", real, rf);
             LkCrops($"{tag}-{ship}", real, rf, diff, 4);
