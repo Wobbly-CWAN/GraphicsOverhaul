@@ -880,11 +880,13 @@ namespace GraphicsOverhaulSelfTest
             var rows = new List<string>();
             GpuResult off = null;
             var T = _lkLamp.GetType();
-            foreach (var label in new[] { "Off", ship + " without the static cubes", ship, "Ultra", "Off" })
+            bool soft0 = (bool)T.GetField("SoftOn").GetValue(_lkLamp);
+            foreach (var label in new[] { "Off", ship + " without the static cubes", ship + " hard (no soft read)", ship, "Ultra hard (no soft read)", "Ultra", "Off" })
             {
                 string setting = label.Split(' ')[0];
                 q.SetSerializedValue(setting);
                 T.GetField("CubeOn").SetValue(_lkLamp, !label.Contains("without"));
+                T.GetField("SoftOn").SetValue(_lkLamp, soft0 && !label.Contains("hard"));
                 yield return Wait(1f);
                 if (setting != "Off" && cam) yield return LkCubesWait(cam, LkViewLights(cam, v.Eye), $"{v.Name} cost {setting}");
                 GpuResult r = null;
@@ -898,6 +900,7 @@ namespace GraphicsOverhaulSelfTest
             }
             q.SetSerializedValue(ship);
             T.GetField("CubeOn").SetValue(_lkLamp, true);
+            T.GetField("SoftOn").SetValue(_lkLamp, soft0);
             Time.timeScale = ts0;
             Info($"lamp-leak cost at {v.Name}: " + string.Join("; ", rows));
         }
