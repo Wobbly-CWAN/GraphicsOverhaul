@@ -49,6 +49,24 @@ namespace GraphicsOverhaulSelfTest
         private ConfigEntry<string> _mode;
         private ConfigEntry<string> _preset;
         private ConfigEntry<float> _traceScale;
+        private ConfigEntry<string> _only;
+        private int _guardDepth;
+
+        /// <summary>The kit's Guard, with [SelfTest] Only: a section inside the mode's own (depth 1 and down) whose name holds
+        /// none of Only's '|'-separated parts is skipped, so an iteration runs just the part it changed (the full mode before a
+        /// merge). The mode's outer section always runs.</summary>
+        private new IEnumerator Guard(string what, IEnumerator e, float limit = -1f)
+        {
+            string only = _only?.Value ?? "";
+            if (only.Length > 0 && _guardDepth > 0 && !only.Split('|').Any(o => o.Length > 0 && what.IndexOf(o.Trim(), StringComparison.OrdinalIgnoreCase) >= 0))
+            {
+                Info($"--- {what}: skipped (Only = {only}) ---");
+                yield break;
+            }
+            _guardDepth++;
+            try { yield return base.Guard(what, e, limit); }
+            finally { _guardDepth--; }
+        }
         private readonly List<IDisposable> _undo = new List<IDisposable>();
         private readonly List<Action> _restore = new List<Action>();
 
@@ -56,6 +74,7 @@ namespace GraphicsOverhaulSelfTest
         {
             _mode = Config.Bind("SelfTest", "Mode", "probe", "probe, rig-island, rig-space, rig-arcade or sky");
             _preset = Config.Bind("SelfTest", "Preset", "Ultra", "the mod's quality preset for the run (the owner plays on Ultra); empty keeps the copy's");
+            _only = Config.Bind("SelfTest", "Only", "", "run only the sections whose names hold one of these ('|'-separated); empty runs the whole mode");
             _traceScale = Config.Bind("SelfTest", "TraceScale", 0f, "judge: force the sphere trace's scale (0.5 runs the edge re-trace on a small window); 0 keeps the mod's");
             if (_mode.Value.StartsWith("light", StringComparison.Ordinal) || _mode.Value.StartsWith("gi-", StringComparison.Ordinal) || _mode.Value == "lamp-leak"
                 || _mode.Value == "snow-fall")
