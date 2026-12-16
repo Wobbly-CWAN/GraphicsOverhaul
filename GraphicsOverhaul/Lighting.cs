@@ -24,8 +24,11 @@ namespace GraphicsOverhaul
     ///     of the clear light, before the curve) and take the sun's direct light (after the curve, as the cloud shadows of step
     ///     1e will). That replaces the clouds' even dimming (CloudsFeature.Shade). The fog is already in the lookup's sun.
     ///   - The mod owns the sun's and moon's shadows (D68): full strength wherever there is direct light.
-    ///   - Indoors (the game's ambient areas, or its indoor flag in buildings without one; T10) the lighting fades back to the
-    ///     game's own, at the game's own rate.
+    ///   - Inside the game's ambient areas that hide the sun and moon (D72): on the linear path the lighting keeps running,
+    ///     the sun and moon hidden as the game hides them. A portal room (sealed: reached through a teleport, not by walking)
+    ///     gets no sky at all, so only its own lamps and glowing surfaces light it, and the exposure adapts to them; a
+    ///     walk-in one (a cave, a road tunnel) gets the sky the height field lets in. On the gamma path (no sky visibility,
+    ///     no auto exposure) and in the areas with a sun of their own, the lighting fades back to the game's, at its rate.
     /// Only where the overhaul sky is up. HDR is forced on for every camera while the lighting is on (D68), and put back when
     /// it's turned off: not flipped per frame, since the post-processing reads the flag before the mod's hook.
     /// </summary>
@@ -108,6 +111,37 @@ namespace GraphicsOverhaul
         public float InsideOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.Inside : 0f;
         public float InsideSeconds = 0.8f;
         public float InsideReflection = 0.25f;   // the sky reflection's share inside a building (until the height field does it per pixel)
+
+        // ---- D72's sealed rooms ----
+        /// <summary>The owner's rule (D72): a room reached through a portal is lit only by its own lights ("no fake ambient
+        /// light"; "or if they have light bulbs and other sources of light inside"). Off: the old hand-back to the game's flat
+        /// ambient in every area that hides the sun (for comparison only).</summary>
+        public bool SealedOwnLight = true;
+        /// <summary>A camera that moves further than this in a frame was teleported (a portal, a respawn, the self-test's pin):
+        /// for CutSeconds after, the sealed share and the sun's hiding cut to where they're going instead of easing, and the
+        /// area is tested every frame (the game's own test ticks every 0.5 s).</summary>
+        public float JumpMetres = 30f;
+        public float CutSeconds = 1f;
+        /// <summary>Whether the sky's visibility runs (the walk-in areas' sky comes from it; without it they're handed back).</summary>
+        public Func<bool> SkyVisReady;
+        /// <summary>A camera's sealed share now (0 to 1): 1 in a portal room, where the sky's light (SH, reflections) is zero.</summary>
+        public float SealedOf(Camera c) => Active && c && _views.TryGetValue(c, out var v) ? Mathf.Max(0f, v.Seal) : 0f;
+        /// <summary>The mod's sun and moon on a camera now (0 to 1): 0 where the game hides them (its ambient areas' rule).</summary>
+        public float SunShownOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.SunShown : -1f;
+        /// <summary>For the self-test and the console: the area a camera is in and how it's classified.</summary>
+        public string AreaOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.AreaWhy : "";
+        /// <summary>The self-test's: what the camera was given in its last frame on the mod's light (the ambient probe set for
+        /// the forward objects and the G-buffer pass, the linear compose's sky SH, the game's flat ambient's share in the probe,
+        /// the sky's share, the sun's share), and that frame.</summary>
+        public SphericalHarmonicsL2 GivenProbeOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.GivenProbe : default;
+        public SphericalHarmonicsL2 GivenShLinOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.GivenShLin : default;
+        public float GivenGameShareOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.GivenGame : -1f;
+        public float GivenSkyShareOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.GivenSky : -1f;
+        public float GivenSunShareOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.GivenSun : -1f;
+        public int GivenFrameOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.GivenFrame : -1;
+        /// <summary>The compensation curve's slope (1 - alpha): log2 of the exposure falls this much per stop of light. The
+        /// exposure meter adapts a sealed room by it, so the room shows as the outdoors would at the same light.</summary>
+        public float CurveSlope => Physical && _p.Valid ? 1f - _p.Alpha : 0.64f;
         public float LampLux = 20f;      // a street lamp's pool centre (lux): Portland's residential lamps measured 23.7 (physical-values.md 6)
         public float LampRef = 0.0427f;  // the median village lamp's value at its pool centre in the shader's units (falloff mode 0; light-g8 a:
                                          // 16 lit lamps 8.4 m up, two kinds: 0.478 at intensity 1, 0.023 to 0.043 at 0.25 to 0.33)
@@ -136,8 +170,11 @@ namespace GraphicsOverhaul
         /// walls and roofs (the owner, on light-g9's sheets: a garage's roof edge and the grass by a house lit from inside). The
         /// owner's fix is shadows (LampShadows.cs): the ones it shadows take the physical scale.</summary>
         public bool PointLampsPhysical = false;
-        /// <summary>The point lights' scale in the linear shader now.</summary>
-        public float PointScaleNow => PointLampsPhysical ? LampScaleNow : LampScale;
+        /// <summary>The point lights' scale in the linear shader now. In a sealed room every one is physical: the lamp guard
+        /// (LampShadows.cs) keeps an indoor light's light under its roof so it can't leak outdoors, and a portal room has no
+        /// outdoors to leak to (the guard's height map is the island's ground far above it, and stands down there).</summary>
+        public float PointScaleNow => PointLampsPhysical || _sealNow >= 0.5f ? LampScaleNow : LampScale;
+        private float _sealNow;   // the sealed share of the camera rendering now (0 between cameras)
         /// <summary>The light on level ground (lux): the sky, and the sun and moon through the clouds. The physical model's when
         /// it's on, else today's model's in the lookup's units x 6,400 (today's night is far brighter than a real one).</summary>
         public float GroundLux => Physical && _p.Valid ? _p.GroundLux : _groundLux;
@@ -176,7 +213,8 @@ namespace GraphicsOverhaul
         public bool LinearRan(Camera c) => c && _views.TryGetValue(c, out var v) && Time.frameCount - v.LinearFrame <= 2;
         /// <summary>For the self-test: why the linear path does or doesn't run.</summary>
         public string LinearWhy(Camera c) => $"switch {Linear}, active {Active}, possible {(LinearPossible != null && LinearPossible())}, " +
-                                             $"outdoor {OutdoorOf(c):0.###}, last frame {(c && _views.TryGetValue(c, out var v) ? v.LinearFrame : -1)} (now {Time.frameCount})";
+                                             $"outdoor {OutdoorOf(c):0.###}, sealed {SealedOf(c):0.###}, area {AreaOf(c)}, " +
+                                             $"last frame {(c && _views.TryGetValue(c, out var v) ? v.LinearFrame : -1)} (now {Time.frameCount})";
 
         // The lookup: SkyCommon.cginc's layout (rows 0-63 radiance by azimuth from the sun and elevation; row 64 single values).
         private const int LutW = 128, LutH = 66, LutRows = 64, MiscSun = 0, MiscMoon = 1, MiscHaze = 5;
@@ -242,8 +280,18 @@ namespace GraphicsOverhaul
             public float LastTime;
             public bool Indoors;
             public float IndoorAt = -1f;
-            public bool Sealed;
-            public float SealedAt = -1f;
+            public bool Hidden;             // the game hides the sun and moon here (its ambient area's rule)
+            public float HiddenAt = -1f;
+            public AmbientTrigger Area;     // that area (null outside one)
+            public bool Portal;             // and it's a portal room (sealed), or joined to one without a step outside
+            public float Seal = -1f;        // the sealed share, eased; -1 until the first frame
+            public float SunShown = -1f;    // the mod's sun and moon, following the game's hiding, eased
+            public Vector3 LastPos;
+            public float CutUntil = -1f;    // after a jump, the shares cut instead of easing until then
+            public string AreaWhy = "";
+            public SphericalHarmonicsL2 GivenProbe, GivenShLin;   // the self-test's: what the camera was given last, on the mod's light
+            public float GivenGame = -1f, GivenSky = -1f, GivenSun = -1f;
+            public int GivenFrame = -1;
             public float Inside;
             // What the game had, put back after the camera renders.
             public bool Saved;
@@ -457,7 +505,7 @@ namespace GraphicsOverhaul
             public bool Valid;
         }
         private ModelState _m;
-        private float _shade, _sunlit, _moonlit, _scale = 1f, _groundNow = 1f;
+        private float _shade, _sunlit, _moonlit, _scale = 1f, _groundNow = 1f, _skyNow = 1f, _sunNow = 1f;
 
         /// <summary>The camera's exposure as a ratio to the time of day's (the exposure control's; null or 1: the time of day's).</summary>
         public Func<Camera, float> CameraScale;
@@ -468,12 +516,16 @@ namespace GraphicsOverhaul
 
         /// <summary>The curve's part of the model, at the time of day's exposure x r: the forward lights and probe (1b's
         /// curve on the totals), and the linear path's values (x Kx). Run on the model's clock at r 1, and per camera when its
-        /// exposure differs.</summary>
-        private void Expose(float r, float g = 1f)
+        /// exposure differs. skyShare: the camera's share of the sky's light (its SH, the ground's bounce, the reflections), 0
+        /// in a sealed room; sunShare: its share of the sun's and moon's, 0 where the game hides them. Neither moves the exposure (Kx):
+        /// the meter does that from what's left.</summary>
+        private void Expose(float r, float g = 1f, float skyShare = 1f, float sunShare = 1f)
         {
             if (!_m.Valid) return;
             _scale = r;
             _groundNow = g;
+            _skyNow = skyShare;
+            _sunNow = sunShare;
             float exposure = _m.Exposure * r;
             var sky = _m.Sky;
             var ground = _m.Ground;
@@ -509,6 +561,17 @@ namespace GraphicsOverhaul
                 SkyUpX = kxp * _p.SkyUpLum;
                 GroundX = Positive(Eval(Scaled(_p.Ground, Gray(sp * g)), Vector3.down));
             }
+            if (skyShare != 1f)
+            {
+                ShLin = Scaled(ShLin, Gray(skyShare));
+                SkyUpX *= skyShare;
+                GroundX *= skyShare;
+            }
+            if (sunShare != 1f)
+            {
+                SunLin *= sunShare;
+                MoonLin *= sunShare;
+            }
             float shadeTarget = Mathf.Pow(Mathf.Clamp01(shade * AmbientScale), 2.2f);   // the shaded card, linear (the shader gamma-encodes SH)
             float k = Ratio(shadeTarget, Lum(Eval(sky, Vector3.up)));
             var skyK = Scaled(sky, Gray(k));
@@ -526,9 +589,10 @@ namespace GraphicsOverhaul
             var shadeCard = CardFrom(_sh, Vector3.up);
             // The clouds' cut after the limit: the clear-sky light is what's limited, so a gap in the clouds (T(x) / avg' on
             // the cloud shadows' path) gets exactly the clear sky's sun.
-            _sunCI = Fit(Chroma(sunE, sat) * sunMag, shadeCard, MaxCard) * through;
-            _moonCI = Fit(Chroma(moonE, sat) * moonMag, shadeCard, MaxCard) * through;
+            _sunCI = Fit(Chroma(sunE, sat) * sunMag, shadeCard, MaxCard) * (through * sunShare);
+            _moonCI = Fit(Chroma(moonE, sat) * moonMag, shadeCard, MaxCard) * (through * sunShare);
             _sunCI.a = _moonCI.a = 1f;
+            if (skyShare != 1f) _sh = Scaled(_sh, Gray(skyShare));   // after the sun's limit, which is the outdoor shade's
         }
 
         // ---- step 5 (3)'s physical model ----
@@ -722,33 +786,55 @@ namespace GraphicsOverhaul
                 if (!_hdrWas.ContainsKey(cam)) _hdrWas[cam] = false;
                 cam.allowHDR = true;
             }
-            // Only a sealed space (an ambient area where the game hides the sun and moon: the bank, the museum's basement, the
-            // caves, sewers, temple and trial rooms) hands the light back to the game. In houses, the museum, the jungle tunnel
-            // and the mine the physical lighting carries on, and the exposure adapts (the owner: "going inside shouldn't
-            // completely swap the lighting system, it should be the same system continuously. Only interior spaces which are
-            // completely sealed from the main world should have the light system change").
-            bool indoor = SealedOf(c, v);
-            bool inside = indoor || IndoorFlag(c, v);
+            // The game's ambient areas that hide the sun and moon (its own rule, HidesSun) are of two kinds (D72):
+            //   - portal rooms (sealed): reached through a teleport, not by walking (the bank, the museum's basement, the
+            //     sewers, the trial rooms, the lab; the jungle temple by its lift shaft; AreaClass). The owner: "rooms which
+            //     aren't directly linked to the outside... like if you go to a marker which portals you to another place". Lit
+            //     only by their own lights: the sky's share is 0 for the camera (its SH, the ground's bounce and the sky's
+            //     reflections; a factor per camera, not the height field, since some sit under the sea or off the island where
+            //     the field reads open), and the exposure meter adapts to what's left.
+            //   - walk-in ones (the caves, the city's road tunnel, the monkey rooms): the sky the height field lets in, which is
+            //     none under cover (SkyVisibility.cs), until the probes bring the openings' sky (strategy.md step 6).
+            // In both the sun and moon follow the game's hiding (D72: "the game's own hiding of the sun in those areas stays,
+            // since rooms placed under the map may not block it with geometry"), and the lighting is the mod's, the linear
+            // path included: with no blend of the game's light there is nothing the linear path can't take (it ran only at a
+            // share of 1 because the game's gamma light and flat ambient can't be mixed into linear light).
+            // Handed back to the game as before (the outdoor share eases to 0): on the gamma path (no sky visibility or auto
+            // exposure, so a room with no ambient would be as dark as its lamps left it), in the three areas with a directional
+            // light of their own (the dream map, the storm and the wizard's forest: open worlds the rule wasn't made for), with
+            // the sky visibility off (a walk-in area would get the open sky), and with SealedOwnLight off (the old rule).
             float now = Time.time;
+            var pos = cam.transform.position;
+            if (v.LastTime > 0f && (pos - v.LastPos).sqrMagnitude > JumpMetres * JumpMetres) { v.CutUntil = now + CutSeconds; v.HiddenAt = -1f; }
+            v.LastPos = pos;
+            bool cut = v.CutUntil >= 0f && now <= v.CutUntil;
+            bool hidden = HidesSun(c, v, cut);
+            var cls = hidden && v.Area ? AreaClass(v.Area) : default;
+            // Through a door from a portal room into a joined area: still sealed. Not after a jump (a teleport, a respawn), which
+            // can land anywhere: there the area's own class.
+            v.Portal = hidden && (cls.Portal || v.Portal && !cut);
+            bool own = SealedOwnLight && Linear && LinearPossible != null && LinearPossible();
+            bool handBack = hidden && (!own || cls.OwnSun || (!v.Portal && SkyVisReady != null && !SkyVisReady()));
+            v.AreaWhy = !hidden ? (v.Area ? $"{AreaName(v.Area)}: keeps the sun" : v.Indoors ? "a building (the game's roof test)" : "open")
+                      : $"{AreaName(v.Area)}: {(v.Portal ? cls.Portal ? "portal room" : "joined to a portal room" : "walk-in")} ({cls.Why})" +
+                        (handBack ? $", handed to the game ({(cls.OwnSun ? "its own sun" : !own ? (SealedOwnLight ? "no linear path" : "the old rule") : "no sky visibility")})" : "");
+            bool inside = hidden || IndoorFlag(c, v);
             {
                 float dti = v.LastTime > 0f ? Mathf.Clamp(now - v.LastTime, 0f, 0.25f) : 1f;
                 v.Inside = Mathf.MoveTowards(v.Inside, inside ? 1f : 0f, dti / Mathf.Max(0.01f, InsideSeconds));
             }
-            if (v.Outdoor < 0f) v.Outdoor = indoor ? 0f : 1f;
-            else
-            {
-                float dt = Mathf.Clamp(now - v.LastTime, 0f, 0.25f);
-                v.Outdoor = Mathf.Lerp(v.Outdoor, indoor ? 0f : 1f, 1f - Mathf.Exp(-dt * FadeRate));   // the same ease at any frame rate (run light1d-a: 0.012 left after 4 s)
-                if (Mathf.Abs(v.Outdoor - (indoor ? 0f : 1f)) < 0.01f) v.Outdoor = indoor ? 0f : 1f;   // the ease's tail (run light1b-c on 1.1: 0.003 after 4 s)
-            }
+            float dt = Mathf.Clamp(now - v.LastTime, 0f, 0.25f);
+            v.Outdoor = Ease(v.Outdoor, handBack ? 0f : 1f, dt, false);
+            // The sealed share and the sun's hiding ease at the game's own rate (DayNightCycle eases a hidden sun at dt x 2), so
+            // the mod's sun leaves with the game's; through a portal (a jump) they cut: the room is dark from its first frame and
+            // the exposure's own ease does the adapting.
+            v.Seal = Ease(v.Seal, !handBack && hidden && v.Portal ? 1f : 0f, dt, cut);
+            v.SunShown = Ease(v.SunShown, hidden ? 0f : 1f, dt, cut);
+            float skyK = Mathf.Clamp01(1f - v.Seal), sunK = handBack ? 1f : v.SunShown;
             // The snow on the ground where the camera stands, eased (the physical model's bounce).
             float snowTarget = ForceSnow >= 0f ? Mathf.Clamp01(ForceSnow) : SnowAt != null && SnowAt(cam.transform.position) ? 1f : 0f;
             if (v.Snow < 0f || ForceSnow >= 0f) v.Snow = snowTarget;
-            else
-            {
-                float dt = Mathf.Clamp(now - v.LastTime, 0f, 0.25f);
-                v.Snow = Mathf.MoveTowards(v.Snow, snowTarget, dt / Mathf.Max(0.01f, SnowSeconds));
-            }
+            else v.Snow = Mathf.MoveTowards(v.Snow, snowTarget, dt / Mathf.Max(0.01f, SnowSeconds));
             v.LastTime = now;
             float w = v.Outdoor;
             // The sky reflection: the capture's cube outdoors, fading out indoors, where the game still reflected the sky.
@@ -761,17 +847,19 @@ namespace GraphicsOverhaul
                 v.ReflIntensity = RenderSettings.reflectionIntensity;
                 RenderSettings.defaultReflectionMode = DefaultReflectionMode.Custom;
                 RenderSettings.customReflectionTexture = Capture.Cube;
-                RenderSettings.reflectionIntensity = v.ReflIntensity * w * Mathf.Lerp(1f, InsideReflection, v.Inside);
+                RenderSettings.reflectionIntensity = v.ReflIntensity * w * Mathf.Lerp(1f, InsideReflection, v.Inside) * skyK;
             }
-            if (w <= 0f) return;   // indoors: the game's own light
+            if (w <= 0f) return;   // handed back: the game's own light
 
             // The camera's exposure (the exposure control's ratio to the time of day's): the curve and the linear values at it,
             // and the sky's. Put back in After.
             float r = CameraScale != null ? CameraScale(cam) : 1f;
             if (float.IsNaN(r) || float.IsInfinity(r) || r <= 0f) r = 1f;
             float g = Physical && _p.Valid ? Mathf.Lerp(1f, PhysSnowAlbedo / Mathf.Max(1e-3f, PhysGroundAlbedo), v.Snow) : 1f;
-            if (Mathf.Abs(r - _scale) > 1e-5f || Mathf.Abs(g - _groundNow) > 1e-5f) Expose(r, g);   // against what's set, not 1: a camera whose After didn't run leaves its ratio
+            if (Mathf.Abs(r - _scale) > 1e-5f || Mathf.Abs(g - _groundNow) > 1e-5f || Mathf.Abs(skyK - _skyNow) > 1e-5f || Mathf.Abs(sunK - _sunNow) > 1e-5f)
+                Expose(r, g, skyK, sunK);   // against what's set, not 1: a camera whose After didn't run leaves its ratio
             _sky.SetCameraScale(r);
+            _sealNow = Mathf.Max(0f, v.Seal);
 
             v.Saved = true;
             v.Mode = RenderSettings.ambientMode;
@@ -780,9 +868,11 @@ namespace GraphicsOverhaul
             v.Moon = LightState.Of(ModTime.Moon);
             _sky.LightOwned = true;
 
-            // Step 1g's (B), outdoors only for now: the deferred surfaces lit in linear light; the game's lights and probe stay
-            // 1b's for the forward objects, x ForwardBoost, and the probe loses its L2 band (the compose subtracts what the
-            // G-buffer pass wrote, which evaluates L2 per vertex: run light-g0).
+            // Step 1g's (B): the deferred surfaces lit in linear light; the game's lights and probe stay 1b's for the forward
+            // objects, x ForwardBoost, and the probe loses its L2 band (the compose subtracts what the G-buffer pass wrote, which
+            // evaluates L2 per vertex: run light-g0). Wherever the light is wholly the mod's (a share of 1): outdoors, in
+            // buildings, and in the areas that hide the sun unless they're handed back. Not while the game's light is blended
+            // in: its flat ambient and gamma sun can't be taken into linear light.
             bool linear = Linear && w >= 0.999f && LinearPossible != null && LinearPossible();
             if (linear) v.LinearFrame = Time.frameCount;
             if (linear) LinearReflectionsFor(v);
@@ -805,6 +895,21 @@ namespace GraphicsOverhaul
             if (linear && !LinearIdentity) probe = NoL2(Scaled(probe, Gray(Mathf.Pow(fb, 2.2f))));
             RenderSettings.ambientMode = AmbientMode.Custom;
             RenderSettings.ambientProbe = probe;
+            v.GivenProbe = probe;
+            v.GivenShLin = ShLin;
+            v.GivenGame = 1f - w;
+            v.GivenSky = skyK;
+            v.GivenSun = sunK;
+            v.GivenFrame = Time.frameCount;
+        }
+
+        /// <summary>Eases a share toward its target at the game's own rate (FadeRate, the same at any frame rate), with its tail
+        /// cut; first frame or cut: straight there.</summary>
+        private static float Ease(float cur, float target, float dt, bool cut)
+        {
+            if (cur < 0f || cut) return target;
+            cur = Mathf.Lerp(cur, target, 1f - Mathf.Exp(-dt * FadeRate));   // run light1d-a: 0.012 left after 4 s
+            return Mathf.Abs(cur - target) < 0.01f ? target : cur;            // the tail (run light1b-c on 1.1: 0.003 after 4 s)
         }
 
         /// <summary>The linear reflections' values for this camera (DeferredReflections.shader). The capture's linear cube holds
@@ -829,7 +934,8 @@ namespace GraphicsOverhaul
 
         private void After(ModCamera c)
         {
-            if (_scale != 1f || _groundNow != 1f) Expose(1f);
+            if (_scale != 1f || _groundNow != 1f || _skyNow != 1f || _sunNow != 1f) Expose(1f);
+            _sealNow = 0f;
             _sky.SetCameraScale(1f);
             CloudShadows.Unbind();
             LinearLighting.Shut();
@@ -890,22 +996,112 @@ namespace GraphicsOverhaul
 
         // TOOLKIT-GAP: whether the game hides the sun and moon for this camera (GameplayCameraAmbient.Update, 1.1 and 1.2 alike):
         // the first ambient area under a 1 cm sphere at the camera, its day/night flag, then the two shadow-setting overrides.
+        // now: test at once, whatever the toolkit says and however recently (after a jump, the game's own test lags up to 0.5 s).
         private readonly Collider[] _overlap = new Collider[64];
-        private bool SealedOf(ModCamera c, View v)
+        private bool HidesSun(ModCamera c, View v, bool now)
         {
-            if (!c.InAmbientTrigger) { v.SealedAt = -1f; return v.Sealed = false; }
-            float now = Time.time;
-            if (v.SealedAt >= 0f && now - v.SealedAt < 0.5f) return v.Sealed;
-            v.SealedAt = now;
+            if (!now && !c.InAmbientTrigger) { v.HiddenAt = -1f; v.Area = null; return v.Hidden = false; }
+            float t0 = Time.time;
+            if (!now && v.HiddenAt >= 0f && t0 - v.HiddenAt < 0.5f) return v.Hidden;
+            v.HiddenAt = t0;
             int n = Physics.OverlapSphereNonAlloc(c.Camera.transform.position, 0.01f, _overlap, int.MaxValue, QueryTriggerInteraction.Collide);
             AmbientTrigger t = null;
             for (int i = 0; i < n && !t; i++) if (_overlap[i]) t = _overlap[i].GetComponentInParent<AmbientTrigger>();
-            if (!t) return v.Sealed;   // the toolkit says inside one but none found: keep the last answer
-            bool shadowsOn = QualitySettings.shadows != ShadowQuality.Disable;
-            bool sunKept = t.IsUseDayNightCycleLight();
-            if (!shadowsOn) { if (t.IsForceDayNightCycleLightOffForDisabledShadows()) sunKept = false; }
-            else if (t.IsOverrideDisableDayNightCycleLightForDisabledShadows()) sunKept = true;
-            return v.Sealed = !sunKept;
+            if (!t)
+            {
+                if (!now) return v.Hidden;   // the toolkit says inside one but none found: keep the last answer
+                v.Area = null;
+                return v.Hidden = false;
+            }
+            v.Area = t;
+            return v.Hidden = !SunKept(t);
+        }
+
+        /// <summary>The game's rule for an ambient area (GameplayCameraAmbient.Update): its day/night flag, then the two
+        /// shadow-setting overrides.</summary>
+        public static bool SunKept(AmbientTrigger t)
+        {
+            bool kept = t.IsUseDayNightCycleLight();
+            if (QualitySettings.shadows == ShadowQuality.Disable) { if (t.IsForceDayNightCycleLightOffForDisabledShadows()) kept = false; }
+            else if (t.IsOverrideDisableDayNightCycleLightForDisabledShadows()) kept = true;
+            return kept;
+        }
+
+        // ---- D72: which areas that hide the sun are portal rooms ----
+        // The rule, at runtime: the area holds a portal's arrival point, where a teleport puts the player: a TeleportExit
+        // (TeleportEnter and TransitionDoor lead to one, TeleportExit.Respawn spawns the player at it) or a SewerGrateScene
+        // (a sewer grate's scene: the player spawns at its SewerGrateSceneSpawn). On 1.2's data (lighting/scripts-interiors,
+        // loaders.jsonl against each trigger's box) no walk-in area holds one: the caves, the city's road tunnel and the
+        // monkey rooms hold none, while the bank, the museum's basement, every sewer, the trial rooms, the JellyMan basement,
+        // the haunted house's basement, the resort house, the clown party, the dream castle, the wizard's tent and the space
+        // centre's test rooms do. A camera that goes from a portal room into a joined area without a step outside stays
+        // sealed (View.Portal). The same classes on 1.1 (identical in the decompile).
+        // Portal rooms the rule can't see, by scene and area (stable names, the same on 1.1 and 1.2):
+        private static readonly Dictionary<string, string> PortalAreas = new Dictionary<string, string>
+        {
+            // The jungle temple's halls: 110 to 190 m under the jungle, reached only by the lift cage in its shaft (tile 9,5's
+            // Temple_Lift; no teleport). The owner names the temple among the sealed places ("bank has one, temple, space").
+            { "WobblyIsland_Jungle/TunnelAmbient", "the temple's halls, under the jungle by a lift shaft" },
+            // The lab: the shrink machine on the mountain (LabShrinkMachine) puts the player on a LabLargeShrinkMachine by GUID.
+            { "WobblyIsland_Special_Lab/WeatherOverride", "the lab, reached by the shrink machine" },
+            // Loaded from inside the JellyMan basement (its loader stands in the basement's box): part of that portal room.
+            { "WobblyIsland_Special_JellyMan_Basement_PlatformerRoom/Ambient_1", "the JellyMan basement's platformer room" },
+        };
+
+        private struct AreaInfo { public bool Portal, OwnSun; public string Why; }
+        private readonly Dictionary<int, AreaInfo> _areaInfo = new Dictionary<int, AreaInfo>();
+        private readonly List<Collider> _areaCols = new List<Collider>();
+
+        /// <summary>An area's name for the tables and the log: its scene and its object's.</summary>
+        public static string AreaName(AmbientTrigger t) => t ? $"{t.gameObject.scene.name}/{t.name}" : "none";
+
+        /// <summary>The self-test's: how an area is classified (whether it hides the sun, and if so the rest).</summary>
+        public string ClassifyArea(AmbientTrigger t)
+        {
+            if (!t) return "none";
+            if (SunKept(t)) return $"{AreaName(t)}: keeps the sun";
+            var a = AreaClass(t);
+            return $"{AreaName(t)}: hides the sun; {(a.Portal ? "portal room" : "walk-in")} ({a.Why}){(a.OwnSun ? "; its own directional light: handed to the game" : "")}";
+        }
+
+        /// <summary>Whether an area is a portal room, and why; once per area while it's loaded (an arrival point is in the
+        /// area's own scene, loaded with it).</summary>
+        private AreaInfo AreaClass(AmbientTrigger t)
+        {
+            int id = t.GetInstanceID();
+            if (_areaInfo.TryGetValue(id, out var a)) return a;
+            if (_areaInfo.Count > 256) _areaInfo.Clear();   // unloaded areas' ids
+            a = new AreaInfo { OwnSun = t.GetOverrideDirectionalLight() != null };
+            string name = AreaName(t);
+            if (PortalAreas.TryGetValue(name, out var why)) { a.Portal = true; a.Why = why; }
+            else
+            {
+                _areaCols.Clear();
+                foreach (var col in t.GetComponentsInChildren<Collider>(true)) if (col && col.isTrigger) _areaCols.Add(col);
+                string hit = null;
+                foreach (var e in UnityEngine.Object.FindObjectsOfType<TeleportExit>(true))
+                    if (e && Within(e.transform.position)) { hit = $"a teleport's exit, '{e.name}'"; break; }
+                if (hit == null)
+                    foreach (var g in UnityEngine.Object.FindObjectsOfType<SewerGrateScene>(true))
+                        if (g && Within(g.transform.position)) { hit = $"a sewer grate's scene, '{g.name}'"; break; }
+                a.Portal = hit != null;
+                a.Why = hit != null ? "holds " + hit : "no portal arrives in it";
+            }
+            _areaInfo[id] = a;
+            _log.LogInfo($"Lighting: area {name} hides the sun: {(a.Portal ? "a portal room" : "walk-in")} ({a.Why}){(a.OwnSun ? "; has its own directional light, so handed to the game" : "")}");
+            return a;
+
+            bool Within(Vector3 p)
+            {
+                foreach (var col in _areaCols)
+                {
+                    if (!col.bounds.Contains(p)) continue;
+                    bool convex = !(col is MeshCollider mc) || mc.convex;
+                    if (!convex || !col.enabled || !col.gameObject.activeInHierarchy) return true;   // ClosestPoint needs an enabled convex shape: the box test
+                    if ((col.ClosestPoint(p) - p).sqrMagnitude < 0.01f) return true;
+                }
+                return false;
+            }
         }
 
         /// <summary>The game's indoor flag for this camera (T10), for buildings without an ambient area.</summary>

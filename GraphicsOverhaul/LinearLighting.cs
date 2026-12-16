@@ -57,7 +57,8 @@ namespace GraphicsOverhaul
             "lighting: show the lighting. lighting linear <on|off>: the surfaces lit in linear light (step 1g, being built). " +
             "lighting <lamps|forward> <value>: every other light's scale, the forward objects' boost under linear light. " +
             "lighting falloff <unity|game|smooth>: how lamps fade with distance under linear light. lighting emission <value>: glowing surfaces' scale. " +
-            "lighting reflections <on|off>: the sky's and probes' reflections under linear light.";
+            "lighting reflections <on|off>: the sky's and probes' reflections under linear light. " +
+            "lighting sealed <own|game>: portal rooms lit by their own lights only (D72), or handed to the game as before (to compare).";
 
         private static readonly string[] Falloffs = { "unity", "game", "smooth" };
 
@@ -70,7 +71,8 @@ namespace GraphicsOverhaul
                 call.Reply($"Lighting {(_lighting.Active ? "on" : "off")}; linear {(_lighting.Linear ? "on" : "off")}" +
                            $"{(_lighting.Linear && !Ready ? " (shaders missing)" : "")}{(cam && _lighting.LinearOn(cam) ? ", running on player 1's view" : "")}; " +
                            $"lamps x{_lighting.LampScale:0.##} ({Falloffs[Mathf.Clamp(_lighting.LampFalloff, 0, 2)]} falloff), emission x{_lighting.EmissionScale:0.##}, " +
-                           $"forward x{_lighting.ForwardBoost:0.##}, reflections {(_lighting.LinearReflections ? "on" : "off")}. {_lighting.Raw}");
+                           $"forward x{_lighting.ForwardBoost:0.##}, reflections {(_lighting.LinearReflections ? "on" : "off")}; " +
+                           $"sealed rooms {(_lighting.SealedOwnLight ? "their own light" : "the game's")}{(cam ? $", player 1 in {_lighting.AreaOf(cam)} (sealed {_lighting.SealedOf(cam):0.##})" : "")}. {_lighting.Raw}");
                 return;
             }
             switch (a[0].ToLowerInvariant())
@@ -79,6 +81,11 @@ namespace GraphicsOverhaul
                     if (a.Count < 2 || !(a[1] == "on" || a[1] == "off")) { call.Error("lighting linear <on|off>"); return; }
                     _lighting.Linear = a[1] == "on";
                     call.Reply($"Linear lighting {a[1]}" + (_lighting.Linear && !Ready ? ", but its shaders aren't in the bundle." : "."));
+                    break;
+                case "sealed":
+                    if (a.Count < 2 || !(a[1] == "own" || a[1] == "game")) { call.Error("lighting sealed <own|game>"); return; }
+                    _lighting.SealedOwnLight = a[1] == "own";
+                    call.Reply(_lighting.SealedOwnLight ? "Sealed rooms lit by their own lights (with linear lighting on)." : "Sealed rooms handed to the game's light, as before.");
                     break;
                 case "reflections":
                     if (a.Count < 2 || !(a[1] == "on" || a[1] == "off")) { call.Error("lighting reflections <on|off>"); return; }

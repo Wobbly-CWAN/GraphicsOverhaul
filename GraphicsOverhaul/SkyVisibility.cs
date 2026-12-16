@@ -117,7 +117,7 @@ namespace GraphicsOverhaul
                 var cam = ModCameras.All.Count > 0 ? ModCameras.All[0].Camera : null;
                 call.Reply($"Sky visibility {(Enabled ? "on" : "off")}{(Ready ? "" : " (not ready: " + (_failed ? "failed" : "no compute shader") + ")")}, " +
                            $"strength {Strength:0.##}; {Tiles} tiles computed ({Computed} computes), {_stale.Count} queued; " +
-                           $"{(cam && Wants(cam) ? "running on player 1's view" : "not running on player 1's view (linear lighting off or indoors)")}.");
+                           $"{(cam && Wants(cam) ? "running on player 1's view" : "not running on player 1's view (linear lighting off, handed to the game, or a sealed room)")}.");
                 return;
             }
             switch (a[0].ToLowerInvariant())
@@ -153,8 +153,9 @@ namespace GraphicsOverhaul
             }
         }
 
-        /// <summary>A camera gets the product where the linear path ran on it lately (its compose is the one that reads it).</summary>
-        public bool Wants(Camera c) => Enabled && c && Ready && _lighting.LinearRan(c);
+        /// <summary>A camera gets the product where the linear path ran on it lately (its compose is the one that reads it),
+        /// except in a sealed room: the sky's light there is 0 whatever the field says (Lighting.SealedOf, D72).</summary>
+        public bool Wants(Camera c) => Enabled && c && Ready && _lighting.LinearRan(c) && _lighting.SealedOf(c) < 1f;
 
         private void OnDrawn(int x, int z, bool fresh) => _drawn[(x, z)] = (_drawn.TryGetValue((x, z), out bool was) && was) || fresh;
 

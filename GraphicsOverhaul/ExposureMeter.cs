@@ -91,6 +91,16 @@ namespace GraphicsOverhaul
         // a lamp-lit room at night darkens, and stepping out eases back (the owner: "going inside, exposure should adjust
         // smoothly to the brighter lights ... going outside same"). Outdoors keeps the approved look (no darker than the curve).
         public float IndoorBeta = 0.8f, IndoorUpStops = 3f, IndoorDownStops = 3f, IndoorDeadbandStops = 0.3f;
+        // In a sealed room (the lighting's SealedOf: a portal room, lit only by its own lights, D72) the time of day means
+        // nothing, so the eye adapts to the room alone: the say is the compensation curve's own slope (beta = 1 - alpha, the
+        // lighting's CurveSlope), with no deadband, so the room shows as the outdoors would under the same light. With q =
+        // the room's light over the clear card's, log2 r = -(1 - alpha) log2 q gives Kx(room) = Kx(noon) x (noon x Albedo /
+        // L)^(1 - alpha): the same at any hour. The hour's own exposure runs 2^(range - NightStops), some 12 stops, from noon
+        // to a full-moon night, and the say has to take all of it back: a lamp-lit room of about 200 lux sits some 4 stops up
+        // at noon and 8 down at night, a brighter one further down. So the limits are wide; they only stop a room with nothing
+        // lit in view from running away.
+        public float SealedBeta = -1f;    // -1: the lighting's CurveSlope
+        public float SealedUpStops = 10f, SealedDownStops = 16f;
         public float MinCoverage = 0.1f, FullCoverage = 0.25f;       // the say fades out as the frame's geometry falls under these
         private struct SayState { public float LogR, Target, Q; public int Frame; public float Time; }
         private readonly Dictionary<Camera, SayState> _say = new Dictionary<Camera, SayState>();
@@ -117,10 +127,18 @@ namespace GraphicsOverhaul
                 q = v.Last.Geo / Mathf.Max(1e-12f, want);
                 float w = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(MinCoverage, FullCoverage, v.Last.Coverage));
                 float l = Mathf.Log(Mathf.Max(1e-9f, q), 2f);
-                float inside = _lighting.InsideOf(cam);
+                float inside = _lighting.InsideOf(cam), seal = _lighting.SealedOf(cam);
                 float dead = Mathf.Lerp(DeadbandStops, IndoorDeadbandStops, inside), beta = Mathf.Lerp(Beta, IndoorBeta, inside);
+                float down = Mathf.Lerp(DownStops, IndoorDownStops, inside), up = Mathf.Lerp(UpStops, IndoorUpStops, inside);
+                if (seal > 0f)
+                {
+                    dead = Mathf.Lerp(dead, 0f, seal);
+                    beta = Mathf.Lerp(beta, SealedBeta >= 0f ? SealedBeta : _lighting.CurveSlope, seal);
+                    down = Mathf.Lerp(down, SealedDownStops, seal);
+                    up = Mathf.Lerp(up, SealedUpStops, seal);
+                }
                 l = Mathf.Sign(l) * Mathf.Max(0f, Mathf.Abs(l) - dead);
-                target = Mathf.Clamp(-beta * l, -Mathf.Lerp(DownStops, IndoorDownStops, inside), Mathf.Lerp(UpStops, IndoorUpStops, inside)) * w;
+                target = Mathf.Clamp(-beta * l, -down, up) * w;
             }
             float tau = target > s.LogR ? BrightenSeconds : DarkenSeconds;
             s.LogR = s.Frame == 0 ? target : s.LogR + (target - s.LogR) * (1f - Mathf.Exp(-dt / Mathf.Max(0.01f, tau)));

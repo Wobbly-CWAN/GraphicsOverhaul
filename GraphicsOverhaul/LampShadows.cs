@@ -84,9 +84,16 @@ namespace GraphicsOverhaul
             if (Precip != null && !_keepAdded)
             {
                 _keepAdded = true;
-                Precip.KeepMaps.Add(k => Guard && _lighting.Physical && _lighting.LinearRan(k));   // LinearRan: this runs in Update, before any render sets this frame's LinearFrame
+                // LinearRan: this runs in Update, before any render sets this frame's LinearFrame. Not in a sealed room: the guard
+                // stands down there (below).
+                Precip.KeepMaps.Add(k => Guard && _lighting.Physical && _lighting.LinearRan(k) && _lighting.SealedOf(k) < 0.5f);
             }
-            if (Guard && Precip != null && cam && Precip.MapOf(cam, out var map, out var mbox))
+            // In a sealed room (a portal room, D72) every point light is physical (Lighting.PointScaleNow) and the guard stands
+            // down: it keeps an indoor light's light under its own roof so none leaks outdoors, and a portal room has no outdoors.
+            // Its height map would be the island's ground far over the room (or the sea), whose tops over a light and over the
+            // floor it lights differ, so it would cut the lamps' light (DeferredShading.shader GOLampGuard: "the same roof").
+            bool sealedRoom = cam && _lighting.SealedOf(cam) >= 0.5f;
+            if (Guard && !sealedRoom && Precip != null && cam && Precip.MapOf(cam, out var map, out var mbox))
             {
                 Shader.SetGlobalTexture(IdLampHeight, map);
                 Shader.SetGlobalVector(IdLampMap, new Vector4(mbox.x, mbox.y, mbox.z, 1f));
