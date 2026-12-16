@@ -36,6 +36,9 @@ namespace GraphicsOverhaul
             _after = ModCameras.OnAfterRender(mod, "weather air", After, -20);
         }
 
+        /// <summary>The camera's cover, 0 open to 1 covered (OcclusionFeature.CoverOf; the plugin sets it).</summary>
+        public Func<Camera, float> CoverOf;
+
         /// <summary>The fog end a camera got last (the self-test's), or -1.</summary>
         public float FogOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.Fog : -1f;
 
@@ -46,7 +49,10 @@ namespace GraphicsOverhaul
             if (!_enabled() || !_state.Live || _state.Broken || !RenderSettings.fog) { if (_views.TryGetValue(cam, out var o)) o.Fog = -1f; return; }
             if (!_views.TryGetValue(cam, out var v)) { Prune(); _views[cam] = v = new View(); }
             float game = RenderSettings.fogEndDistance;   // as the game set it for this camera, a moment ago
-            float target = c.InAmbientTrigger ? game : _state.FogEnd;
+            // Under cover (a tunnel, a roof straight overhead) the air is the same air without the rain's own haze in it; an
+            // interior keeps the game's.
+            float cover = CoverOf != null ? CoverOf(cam) : 0f;
+            float target = c.InAmbientTrigger ? game : 3000f / Mathf.Max(0.3f, 3000f / Mathf.Max(1f, _state.FogEnd) - cover * _state.RainFog);
             float now = Time.unscaledTime;
             float dt = v.Last < 0f ? 0f : Mathf.Clamp(now - v.Last, 0f, 0.5f);
             v.Last = now;

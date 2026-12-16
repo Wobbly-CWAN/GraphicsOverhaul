@@ -303,6 +303,8 @@ namespace GraphicsOverhaul
         public float Lightning { get; private set; }
         /// <summary>The fog's end, metres (95% opaque), and the sky's haze 0-1: the Air group.</summary>
         public float FogEnd { get; private set; } = 2000f;
+        /// <summary>The rain's own part of the fog's extinction (per km): gone under cover.</summary>
+        public float RainFog => WeatherSim.RainFog * Rate;
         public float Haze { get; private set; }
         /// <summary>The wind aloft (m/s, x and z): the clouds drift with it.</summary>
         public Vector2 WindAloft { get; private set; }

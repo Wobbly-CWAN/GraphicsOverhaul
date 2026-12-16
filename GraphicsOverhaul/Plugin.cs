@@ -138,6 +138,7 @@ namespace GraphicsOverhaul
             _ssgi = new SsgiFeature(this, Log, _sky, _lighting, _ao, _ssgiQuality);
             _occ = new OcclusionFeature(this, Log, _sky, _precipQuality);
             _occ.KindAt = _state.KindAt;
+            _weather.CoverOf = _air.CoverOf = _occ.CoverOf;   // one cover: the sound loops and the air's rain haze follow it
             _precip = new PrecipFeature(this, Log, _sky, _clouds, _weather, _lighting, _precipQuality, _occ);
             if (_lampShadows != null) _lampShadows.Precip = _precip;
             _wet = new WetnessFeature(this, Log, _sky, _lighting, _weather, _precip, _ao, _wetOn, _wetReflQuality);

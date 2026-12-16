@@ -482,6 +482,8 @@ namespace GraphicsOverhaul
 
         // ---- the mod's own loops ----
 
+        /// <summary>The camera's cover, 0 open to 1 covered (OcclusionFeature.CoverOf; the plugin sets it).</summary>
+        public Func<Camera, float> CoverOf;
         /// <summary>s: a view's cover (an interior, a tunnel) and a change of what falls there ease over about a second.</summary>
         public float CoverEase = 0.35f;
         /// <summary>s: a loop stops after its level has been 0 this long (and starts again over 0), so it doesn't flicker.</summary>
@@ -508,13 +510,15 @@ namespace GraphicsOverhaul
                 var cam = c.Camera;
                 if (!cam || !cam.isActiveAndEnabled) continue;
                 n++;
-                if (!_views.TryGetValue(cam, out var v)) v = (0f, 0f, -1f, FindTunnel(cam));
+                if (!_views.TryGetValue(cam, out var v)) v = (0f, 0f, -1f, CoverOf == null ? FindTunnel(cam) : null);
                 var kind = At(cam.transform.position);
-                bool covered = c.InAmbientTrigger || InTunnel(v.Tunnel);
+                // The camera's one cover (the occlusion field's: an interior, the game's tunnels, a roof straight overhead, eased
+                // over a second); without the field, the interiors and the tunnels.
+                float open = CoverOf != null ? 1f - CoverOf(cam) : c.InAmbientTrigger || InTunnel(v.Tunnel) ? 0f : 1f;
                 float dt = v.Last < 0f ? 1e3f : Mathf.Clamp(now - v.Last, 0f, 0.5f);
                 float k = 1f - Mathf.Exp(-dt / CoverEase);
-                v.Rain = Mathf.Lerp(v.Rain, !covered && kind == Precip.Rain ? 1f : 0f, k);
-                v.Snow = Mathf.Lerp(v.Snow, !covered && kind == Precip.Snow ? 1f : 0f, k);
+                v.Rain = Mathf.Lerp(v.Rain, kind == Precip.Rain ? open : 0f, k);
+                v.Snow = Mathf.Lerp(v.Snow, kind == Precip.Snow ? open : 0f, k);
                 v.Last = now;
                 _views[cam] = v;
                 rainW += v.Rain;
