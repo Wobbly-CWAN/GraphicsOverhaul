@@ -81,25 +81,47 @@ Shader "Hidden/GraphicsOverhaul/Snow"
         float Top(float2 xz) { return GO_Top(xz); }
         float Slack(float ny) { return GO_Slack(ny); }
         bool InMap(float2 xz) { return GO_InMap(xz); }
-        float3 TrackIn(sampler2D map, float4 box, float2 xz)   // (depth, ground height, rim)
+        // A level at a point as a cubic B-spline, with its slopes: v (depth, ground height, rim), dD and dR the depth's and the
+        // rim's slopes (per m). The bilinear map's slope kinked at every texel, and the steep groove walls and rims lit those
+        // kinks as a staircase along a track running across the grid ("not pixelated like ours", snowlook-a7-win); the cubic's
+        // slope is smooth. 12 bilinear taps (Sigg and Hadwiger's fast cubic filtering: each pair of the 4 weights per axis is
+        // one tap between the two texels; the slope's weights pair the same way, both of a pair one sign).
+        float4 TrackTap(sampler2D map, float res, float2 t) { return tex2Dlod(map, float4((t + 0.5) / res, 0, 0)); }
+        void TrackCubic(sampler2D map, float4 box, float2 xz, out float3 v, out float2 dD, out float2 dR)
         {
-            float2 uv = (xz - box.xy) / box.z;
-            if (any(uv <= 0) || any(uv >= 1)) return float3(0, -1e4, 0);
-            float3 t = tex2Dlod(map, float4(uv, 0, 0)).rgb;
-            return float3(t.r, t.g - 1000, t.b);
+            float res = box.z / box.w;
+            float2 c = (xz - box.xy) / box.w - 0.5, i = floor(c), f = c - i;
+            float2 f2 = f * f, f3 = f2 * f, m = 1 - f;
+            float2 w0 = m * m * m / 6, w1 = (4 - 6 * f2 + 3 * f3) / 6, w2 = (1 + 3 * f + 3 * f2 - 3 * f3) / 6, w3 = f3 / 6;
+            float2 s0 = -0.5 * m * m, s1 = 0.5 * (3 * f2 - 4 * f), s2 = 0.5 * (1 + 2 * f - 3 * f2), s3 = 0.5 * f2;
+            float2 g0 = w0 + w1, g1 = w2 + w3, e0 = s0 + s1, e1 = s2 + s3;   // g > 0; e0 = -e1, never 0
+            float2 h0 = i - 1 + w1 / g0, h1 = i + 1 + w3 / g1, k0 = i - 1 + s1 / e0, k1 = i + 1 + s3 / e1;
+            float4 a = TrackTap(map, res, h0), b = TrackTap(map, res, float2(h1.x, h0.y));
+            float4 cc = TrackTap(map, res, float2(h0.x, h1.y)), d = TrackTap(map, res, h1);
+            float4 val = g0.y * (g0.x * a + g1.x * b) + g1.y * (g0.x * cc + g1.x * d);
+            float4 sx = g0.y * (e0.x * TrackTap(map, res, float2(k0.x, h0.y)) + e1.x * TrackTap(map, res, float2(k1.x, h0.y)))
+                      + g1.y * (e0.x * TrackTap(map, res, float2(k0.x, h1.y)) + e1.x * TrackTap(map, res, float2(k1.x, h1.y)));
+            float4 sz = g0.x * (e0.y * TrackTap(map, res, float2(h0.x, k0.y)) + e1.y * TrackTap(map, res, float2(h0.x, k1.y)))
+                      + g1.x * (e0.y * TrackTap(map, res, float2(h1.x, k0.y)) + e1.y * TrackTap(map, res, float2(h1.x, k1.y)));
+            v = float3(val.r, val.g - 1000, val.b);
+            dD = float2(sx.r, sz.r) / box.w;
+            dR = float2(sx.b, sz.b) / box.w;
         }
-        // How far down the snow's surface is pressed: the groove's depth, less the rim of pushed snow (raised) outside it.
-        float Pressed(float3 t) { return t.x - _GOSnowTrackLook.y * t.z * (1 - t.x); }
         // A level's groove at a point: its depth there (where its ground is this surface: not an overpass above a track) and
-        // the slope of the pressed surface, rims and all (central differences a texel apart).
+        // the slope of the pressed surface (the groove's depth, less the rim of pushed snow raised outside it:
+        // P = D - rimShare x rim x (1 - D)), rims and all. The stamps write the ground's height 3 texels past the rim, so the
+        // cubic's height is whole wherever a groove or rim reaches.
         float3 GrooveIn(sampler2D map, float4 box, float3 w, out float depth)
         {
-            float3 t0 = TrackIn(map, box, w.xz);
-            float tw = box.w;
-            float match = 1 - saturate((abs(w.y - t0.y) - 0.4) / 0.3);
-            float2 g = float2(Pressed(TrackIn(map, box, w.xz + float2(tw, 0))) - Pressed(TrackIn(map, box, w.xz - float2(tw, 0))),
-                              Pressed(TrackIn(map, box, w.xz + float2(0, tw))) - Pressed(TrackIn(map, box, w.xz - float2(0, tw)))) / (2 * tw);
-            depth = t0.x * match;
+            float2 uv = (w.xz - box.xy) / box.z;
+            depth = 0;
+            if (any(uv <= 0) || any(uv >= 1)) return 0;
+            float3 v; float2 dD, dR;
+            TrackCubic(map, box, w.xz, v, dD, dR);
+            float match = 1 - saturate((abs(w.y - v.y) - 0.4) / 0.3);
+            float R = _GOSnowTrackLook.y;
+            float2 g = dD - R * (dR * (1 - v.x) - v.z * dD);
+            depth = v.x * match;
             return float3(g.x, 0, g.y) * match;
         }
         // The fillet map at a point: (the fillet's share 0 to 1, the ground beside the step, the top's normal y or -1, the top);
@@ -127,20 +149,24 @@ Shader "Hidden/GraphicsOverhaul/Snow"
         }
 
         // Both levels: the fine one round the camera, blended to the coarse over its last 1.5 m.
+        // The coarse level only where the fine one doesn't hold the point whole.
         float3 Groove(float3 w, out float depth)
         {
-            float3 g = GrooveIn(_GOSnowTracks, _GOSnowTrackBox, w, depth);
+            float k = 0;
             if (_GOSnowTrackBoxF.z > 0)
             {
                 float2 e2 = min(w.xz - _GOSnowTrackBoxF.xy, _GOSnowTrackBoxF.xy + _GOSnowTrackBoxF.z - w.xz);
-                float k = saturate((min(e2.x, e2.y) - 0.25) / 1.5);
-                if (k > 0)
-                {
-                    float dF;
-                    float3 gF = GrooveIn(_GOSnowTracksF, _GOSnowTrackBoxF, w, dF);
-                    g = lerp(g, gF, k);
-                    depth = lerp(depth, dF, k);
-                }
+                k = saturate((min(e2.x, e2.y) - 0.25) / 1.5);
+            }
+            float3 g = 0;
+            depth = 0;
+            [branch] if (k < 1) g = GrooveIn(_GOSnowTracks, _GOSnowTrackBox, w, depth);
+            [branch] if (k > 0)
+            {
+                float dF;
+                float3 gF = GrooveIn(_GOSnowTracksF, _GOSnowTrackBoxF, w, dF);
+                g = lerp(g, gF, k);
+                depth = lerp(depth, dF, k);
             }
             return g;
         }
@@ -468,7 +494,8 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             {
                 uint s = vid / 6u, corner = vid % 6u;
                 float4 A = _GOStampA[s], B = _GOStampB[s];
-                float2 lo = min(A.xz, B.xz) - 2.1 * A.w, hi = max(A.xz, B.xz) + 2.1 * A.w;   // the rim reaches 2.1 radii
+                float reach = 1.9 * A.w + 3 * _GOSnowTrackBox.w;   // the rim's end, and the ground's height 3 texels past it
+                float2 lo = min(A.xz, B.xz) - reach, hi = max(A.xz, B.xz) + reach;
                 uint cid = corner < 3u ? corner : corner == 3u ? 0u : corner == 4u ? 2u : 3u;
                 float2 q = float2(cid == 2u || cid == 3u ? hi.x : lo.x, cid == 1u || cid == 2u ? hi.y : lo.y);
                 v2t o;
@@ -489,10 +516,10 @@ Shader "Hidden/GraphicsOverhaul/Snow"
                 float k = 1 - smoothstep(0.55, 1.0, x);   // a flat floor, soft walls
                 // Pushed snow just outside, its outer slope over 0.75 radii: over 0.3 (4 cm for a tyre) it was about a fine
                 // texel wide, and the bilinear map's slope steps at each texel, so a track running across the grid showed a
-                // serrated outer edge (snowlook-a34-win, a6-win). The ground's height written out past it (to 2.1 radii), so a
-                // texel at its end isn't blended with an unwritten one.
+                // serrated outer edge (snowlook-a34-win, a6-win). The ground's height written out 3 texels past it, so the
+                // surface's cubic read (4 texels a side) of a groove or rim never takes an unwritten texel's height.
                 float rim = smoothstep(0.8, 1.1, x) * (1 - smoothstep(1.15, 1.9, x));
-                clip(2.1 - x);
+                clip(1.9 * i.a.w + 3 * _GOSnowTrackBox.w - d);
                 float y = lerp(i.a.y, i.b.y, h);
                 return float4(i.b.w * k, y + 1000, i.b.w * rim, 0);
             }
