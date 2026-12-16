@@ -323,7 +323,9 @@ namespace GraphicsOverhaulSelfTest
                 Info($"gi-2a house {label} (strength {strength:0}): " + string.Join("; ", samples.Select(s => $"{s.Where} {s.T:0.0}s {s.Stops:+0.00;-0.00}")));
                 float stOut = samples.Where(s => s.Where == "out").Last().Stops, stIn = samples.Where(s => s.Where == "in").Last().Stops, stBack = samples.Last().Stops;
                 float maxStep = 0f;
-                for (int i = 1; i < samples.Count; i++) maxStep = Mathf.Max(maxStep, Mathf.Abs(samples[i].Stops - samples[i - 1].Stops));
+                // Per a quarter second of real time: moving the camera in takes about a second, so neighbouring samples can be far apart
+                // (runs gi2a-a and inside-2a: 1.14 stops across a 1 s pin, a 1.5 s ease's own pace).
+                for (int i = 1; i < samples.Count; i++) maxStep = Mathf.Max(maxStep, Mathf.Abs(samples[i].Stops - samples[i - 1].Stops) * 0.25f / Mathf.Max(0.25f, samples[i].T - samples[i - 1].T));
                 string detail = $"{stOut:+0.00;-0.00} outside, {stIn:+0.00;-0.00} inside ({stIn - stOut:+0.00;-0.00}), {stBack:+0.00;-0.00} back out; largest quarter-second step {maxStep:0.00}";
                 if (label == "old") { Info($"gi-2a house, as before (strength 0): {detail}"); continue; }
                 Check("gi-2a house: the exposure adapts in the house (0.3 stops or more from outside)", Mathf.Abs(stIn - stOut) >= 0.3f, detail);
@@ -546,9 +548,16 @@ namespace GraphicsOverhaulSelfTest
         {
             yield return MoveTo(village.Stand);
             yield return Pin(village.Eye, village.Look);
+            // The lamps' leak guard keeps the full field too (LampShadows: while the linear, physical path runs), so it's off here
+            // for the costs to be the GI's alone (run gi2a-a: "something else keeps the full field").
+            var lampSh = ModField("_lampShadows");
+            var guardF = lampSh?.GetType().GetField("Guard");
+            object guardWas = guardF?.GetValue(lampSh);
+            if (guardF != null) { guardF.SetValue(lampSh, false); _restore.Add(() => guardF.SetValue(lampSh, guardWas)); }
             yield return SvWaitReady(village.Stand, "costs");
+            yield return Wait(2f);   // the field lets its fine tiles go
             var cam = Cam();
-            Check("gi-2a costs: the weather's readers stay off while only the GI keeps the field (clear weather)", !SvReadersOn(cam),
+            Check("gi-2a costs: the weather's readers stay off while only the GI keeps the field (clear weather, the lamp guard off)", !SvReadersOn(cam),
                   SvReadersOn(cam) ? "on: something else keeps the full field (a drying wetness?)" : "off");
 
             // 6. The compose's buffer (GTAO and the linear compose) with the visibility on and off.

@@ -107,7 +107,9 @@ namespace GraphicsOverhaulSelfTest
                 float maxIn = samples.Where(s => s.Where == "in").Max(s => s.In);
                 float stOut = samples.Where(s => s.Where == "out").Last().Stops, stIn = samples.Where(s => s.Where == "in").Last().Stops, stBack = samples.Last().Stops;
                 float maxStep = 0f;
-                for (int i = 1; i < samples.Count; i++) maxStep = Mathf.Max(maxStep, Mathf.Abs(samples[i].Stops - samples[i - 1].Stops));
+                // Per a quarter second of real time: moving the camera in takes about a second, so neighbouring samples can be far apart
+                // (runs gi2a-a and inside-2a: 1.14 stops across a 1 s pin, a 1.5 s ease's own pace).
+                for (int i = 1; i < samples.Count; i++) maxStep = Mathf.Max(maxStep, Mathf.Abs(samples[i].Stops - samples[i - 1].Stops) * 0.25f / Mathf.Max(0.25f, samples[i].T - samples[i - 1].T));
                 Check($"inside {label}: in the house the lighting stays its own (outdoor share 1)", minOut > 0.99f, $"{minOut:0.00}");
                 Check($"inside {label}: the house counts as inside", maxIn > 0.99f, $"{maxIn:0.00}");
                 Check($"inside {label}: the exposure adapts in the house (0.3 stops or more from outside)", Mathf.Abs(stIn - stOut) >= 0.3f, $"{stOut:+0.00;-0.00} outside, {stIn:+0.00;-0.00} inside");
