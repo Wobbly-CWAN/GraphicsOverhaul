@@ -3,8 +3,9 @@
 // shadow edge there, metres from the light and at a grazing angle, magnifies the cube's texels into steps. The view is found by
 // rays from the garage's light (light-g11): the farthest edge on open ground outside where one ray reaches the ground and its
 // neighbour a degree over stops on something nearer. The camera sits low beyond it, looking back along the edge.
-// The measure: the edge's 50% line in the light's shadow term alone (the shader's probe, on less off: no ground texture, no
-// falloff), crossing by crossing along the edge, against a quadratic fitted through them: the RMS of what's left, in pixels.
+// The measure: the edge's 50% line in the light's shadow term alone (its share of the frame shadowed over its share with no
+// shadow at all, no live shadow, static cube or guard: the ground's texture and the falloff cancel), crossing by crossing
+// along the edge, against a quadratic fitted through them: the RMS of what's left, in pixels.
 // A smooth edge leaves a tenth of a pixel or two; a texel's steps, or a filter pattern's wobble, a pixel or more. (On the
 // frame's light instead, the ground's texture moves a soft edge's 50% line: run g read 0.87 px off a smooth penumbra.) The
 // other point lights near are switched off for it, so the garage's light has a live shadow at any setting. Measured as the
@@ -98,17 +99,16 @@ namespace GraphicsOverhaulSelfTest
                     states[name] = shadowed;
                     string state = shadowed ? $"shadowed (strength {rec.Str:0.##})" : "not shadowed";
                     if (f == null) { rows.Add($"{name}: not read"); continue; }
-                    // The shadow term: the probe's blue (cookie x shadow) with the light on, less with it off.
-                    Color[] pOn = null, pOff = null;
-                    LightSet("LinearDebug", G3Raw | G3NoSpec | G3Probe); yield return Frames(4);
-                    yield return G3Grab(cam, UnityEngine.Rendering.CameraEvent.AfterLighting, r => pOn = r);
-                    l.enabled = false; yield return Frames(4);
-                    yield return G3Grab(cam, UnityEngine.Rendering.CameraEvent.AfterLighting, r => pOff = r);
-                    l.enabled = true; LightSet("LinearDebug", 0);
-                    Time.timeScale = ts0; yield return Wait(1.5f); Time.timeScale = 0f;
-                    if (pOn == null || pOff == null || pOn.Length != f.W * f.H || pOff.Length != pOn.Length) { rows.Add($"{name}: {state}; the shadow term not read"); continue; }
-                    var term = new float[pOn.Length];
-                    for (int i = 0; i < term.Length; i++) term[i] = Mathf.Clamp01(pOn[i].b - pOff[i].b);
+                    // The shadow term: the light's share over its share unshadowed (no live shadow, cube or guard).
+                    LkFrame u = null;
+                    T.GetField("LiveOn").SetValue(_lkLamp, false); T.GetField("CubeOn").SetValue(_lkLamp, false); T.GetField("Guard").SetValue(_lkLamp, false);
+                    Time.timeScale = ts0; yield return Wait(1f); Time.timeScale = 0f;
+                    yield return LkContrib(null, lights, r => u = r);
+                    T.GetField("LiveOn").SetValue(_lkLamp, true); T.GetField("CubeOn").SetValue(_lkLamp, true); T.GetField("Guard").SetValue(_lkLamp, true);
+                    Time.timeScale = ts0; yield return Wait(1f); Time.timeScale = 0f;
+                    if (u == null || u.C.Length != f.C.Length) { rows.Add($"{name}: {state}; the unshadowed frame not read"); continue; }
+                    var term = new float[f.C.Length];
+                    for (int i = 0; i < term.Length; i++) term[i] = u.C[i] > 0.01f ? Mathf.Clamp01(f.C[i] / u.C[i]) : 0f;
                     var sf = new LkFrame { Px = f.Px, C = term, W = f.W, H = f.H };
                     var (r0, mx, n, orient) = LkEdgeSteps(term, f.W, f.H, (int)(sp.x * f.W / cam.pixelWidth), (int)(sp.y * f.H / cam.pixelHeight));
                     rms[name] = r0;
@@ -120,7 +120,7 @@ namespace GraphicsOverhaulSelfTest
             {
                 foreach (var o in others) if (o) o.enabled = true;
                 if (l) l.enabled = true;
-                LightSet("LinearDebug", 0);
+                T.GetField("LiveOn").SetValue(_lkLamp, true); T.GetField("CubeOn").SetValue(_lkLamp, true); T.GetField("Guard").SetValue(_lkLamp, true);
                 T.GetField("OwnRead").SetValue(_lkLamp, own0); T.GetField("SoftOn").SetValue(_lkLamp, soft0); T.GetField("FixedRes").SetValue(_lkLamp, fixed0);
                 q.SetSerializedValue(ship);
                 Time.timeScale = ts0;

@@ -93,6 +93,7 @@ namespace GraphicsOverhaul
             return res;
         }
         public bool TwoSided = true, ForceCasters = false;
+        public bool LiveOn = true;   // the self-test's switch: off, no live shadows (the static cubes and the guard only)
         public float CasterMinSize = 1.5f;
         /// <summary>The guard (DeferredShading.shader): every point light physical, the height map keeping an indoor light's
         /// light under its own roof. Set by the plugin after the precipitation is made.</summary>
@@ -130,7 +131,7 @@ namespace GraphicsOverhaul
         private void Before(ModCamera c)
         {
             var cam = c.Camera;
-            int budget = Budget(_quality.Value);
+            int budget = LiveOn ? Budget(_quality.Value) : 0;
             Shader.SetGlobalVector(IdLampShadow, Vector4.zero);
             Shader.SetGlobalVector(IdLampCube, Vector4.zero);
             if (Precip != null && !_keepAdded)

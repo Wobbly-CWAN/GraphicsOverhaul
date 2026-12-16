@@ -1098,6 +1098,37 @@ namespace GraphicsOverhaulSelfTest
             var modShadowed = new HashSet<Light>(lights.Where(l => _lw.TryGetValue(l.GetInstanceID(), out var r) && r.Sh != LightShadows.None && r.Str > 0.5f));
             Info($"lamp-leak {v.Name} at {ship}: leak {diff}; {v.Lit} px lit by the indoor lights; the mod shadows {modShadowed.Count} of them ({string.Join(", ", modShadowed.Select(l => l.name))}), " +
                  $"{LkGet("LastCount")} lights in all");
+            // The static cubes alone (no live shadows), under each way of reading a direction's texel (LampCubes.cs CubeMap),
+            // against the same reference: the right reading leaves the least difference both ways.
+            if (v.Name == "village-close" || v.Name == "city")
+            {
+                var T = _lkLamp.GetType();
+                int map0 = (int)T.GetField("CubeMap").GetValue(_lkLamp);
+                var maps = new List<string>();
+                try
+                {
+                    T.GetField("LiveOn").SetValue(_lkLamp, false);
+                    for (int m = 0; m <= 4; m++)
+                    {
+                        T.GetField("CubeMap").SetValue(_lkLamp, m);
+                        yield return Wait(1f);   // the live shadows fade out over 0.4 s
+                        LkFrame fm = null;
+                        yield return LkContrib(null, lights, r => fm = r);
+                        if (fm == null) { maps.Add($"{m}: not read"); continue; }
+                        var dm = LkCompare(fm.C, rf.C, w, h);
+                        maps.Add($"{m}: {dm.Leak} px brighter ({dm.Rel} over 1.5 times), {dm.Missing} darker");
+                        if (m == map0) LkOverview($"{tag}-cubes-only", fm, rf);
+                    }
+                }
+                finally
+                {
+                    T.GetField("LiveOn").SetValue(_lkLamp, true);
+                    T.GetField("CubeMap").SetValue(_lkLamp, map0);
+                }
+                yield return Wait(1f);
+                Info($"lamp-leak {v.Name}: the static cubes alone (no live shadows) against the reference, by the cubes' mapping " +
+                     $"(0 as drawn, 1 rows flipped, 2 columns, 3 both, 4 top and bottom swapped; the mod reads {map0}): " + string.Join("; ", maps));
+            }
             LkOverview($"{tag}-{ship}", real, rf);
             LkCrops($"{tag}-{ship}", real, rf, diff, 4);
 

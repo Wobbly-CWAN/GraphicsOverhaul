@@ -28,6 +28,9 @@ namespace GraphicsOverhaul
         public float CubeRadius = 100f;   // lights within this of the camera (on x and z: the game's lit square, LightReach.Edge)
         public int MaxCubes = 160;
         public float CubeBias = 0.03f, CubeNormalTexels = 1f;
+        // How the shader reads a direction's texel (DeferredShading.shader GOCubeLookup): 0 as drawn; 1 each face's rows
+        // flipped, 2 its columns, 3 both, 4 the top and bottom faces swapped. The self-test's: lamp-leak compares them.
+        public int CubeMap = 0;
         /// <summary>The self-test's: faces drawn by the last Update, the CPU time it took, the cubes ready.</summary>
         public int LastCubeFaces { get; private set; }
         public double LastCubeMs { get; private set; }
@@ -50,7 +53,8 @@ namespace GraphicsOverhaul
         private readonly Collider[] _overlap = new Collider[1024];
         private readonly HashSet<Rigidbody> _bodies = new HashSet<Rigidbody>();
         private readonly List<Renderer> _hiddenNow = new List<Renderer>();
-        private static readonly int IdCubeCenter = Shader.PropertyToID("_GOCubeCenter"), IdLampCube = Shader.PropertyToID("_GOLampCube");
+        private static readonly int IdCubeCenter = Shader.PropertyToID("_GOCubeCenter"), IdLampCube = Shader.PropertyToID("_GOLampCube"),
+            IdLampCubeMap = Shader.PropertyToID("_GOLampCubeMap");
 
         private bool CubesWanted => _quality.Value != LampShadowQuality.Off && Sky != null && Sky.LampCubeShader;
 
@@ -61,6 +65,7 @@ namespace GraphicsOverhaul
             _cubeMask = cam.cullingMask;
             _cubeAtSet = true;
             Shader.SetGlobalVector(IdLampCube, CubeOn && CubesWanted ? new Vector4(1f, CubeBias, CubeNormalTexels, CubeRes(_quality.Value)) : Vector4.zero);
+            Shader.SetGlobalFloat(IdLampCubeMap, CubeMap);
         }
 
         private static float Cheb(Vector3 a, Vector3 b) => Mathf.Max(Mathf.Abs(a.x - b.x), Mathf.Abs(a.z - b.z));
