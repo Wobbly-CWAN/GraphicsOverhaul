@@ -25,6 +25,8 @@
 // Wet reflections (Wetness.cs's second buffer, at AfterLighting, before the linear encode): the lit frame is there, in the
 // light the path works in (linear on the linear path, the game's gamma otherwise), so the reflections are added in the same
 // light and get encoded, tone-mapped and bloomed with everything else.
+//   Passes 10 to 17 are the reflections (a Hi-Z trace, a temporal resolve and a filter shaped like the GGX lobe; described
+//   in WetSsr.cginc, which holds them). Passes 7 to 9 are the old path, kept for the self-test's comparison (Wetness.SsrOld):
 //   Pass 7, the trace (half or full size): from each smooth wet pixel the mirror ray marched on the depth in screen space,
 //   jittered per pixel (interleaved gradient noise, fixed: nothing crawls), refined by bisection; rgb the colour it meets x
 //   a confidence, a the confidence (edges, distance, rays toward the camera fade), -1 where nothing was traced.
@@ -765,6 +767,89 @@ Shader "Hidden/GraphicsOverhaul/Wet"
                 if (_GOWetTrace.w > 0.5) probe = max(0, _CameraReflectionsTexture.Load(int3(p, 0)).rgb);
                 return float4(w * (sr * F * g0.a * hit.rgb - hit.a * probe), 0);
             }
+            ENDCG
+        }
+        // 10 to 17: the reflections' Hi-Z path, with the temporal resolve and the lobe filter (WetSsr.cginc)
+        // 10: the Hi-Z's first level
+        Pass
+        {
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment FragSsrHiZ0
+            #pragma target 5.0
+            #include "WetSsr.cginc"
+            ENDCG
+        }
+        // 11: a Hi-Z level from the one below
+        Pass
+        {
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment FragSsrHiZk
+            #pragma target 5.0
+            #include "WetSsr.cginc"
+            ENDCG
+        }
+        // 12: the trace
+        Pass
+        {
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment FragSsrTrace
+            #pragma target 5.0
+            #include "WetSsr.cginc"
+            ENDCG
+        }
+        // 13: temporal
+        Pass
+        {
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment FragSsrTemporal
+            #pragma target 5.0
+            #include "WetSsr.cginc"
+            ENDCG
+        }
+        // 14: a level of the filter's pyramids
+        Pass
+        {
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment FragSsrPyr
+            #pragma target 5.0
+            #include "WetSsr.cginc"
+            ENDCG
+        }
+        // 15: the lobe down the columns
+        Pass
+        {
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment FragSsrV
+            #pragma target 5.0
+            #include "WetSsr.cginc"
+            ENDCG
+        }
+        // 16: the lobe along the rows
+        Pass
+        {
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment FragSsrH
+            #pragma target 5.0
+            #include "WetSsr.cginc"
+            ENDCG
+        }
+        // 17: onto RT3, in place of that share of the probes' reflection
+        Pass
+        {
+            Blend One One
+            ColorMask RGB
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment FragSsrComposite
+            #pragma target 5.0
+            #include "WetSsr.cginc"
             ENDCG
         }
     }

@@ -61,17 +61,23 @@ namespace GraphicsOverhaul
         // Specular anti-aliasing (Kaplanyan's) on the G-buffer's own normal: the screen variance and the cap on the
         // roughness squared it adds (HDRP's defaults are 0.1 and 0.2).
         public float SaaVariance = 0.15f, SaaCap = 0.18f;
-        // The reflections by WetReflectionQuality (Off, Low, Medium, High, Ultra): the trace's steps, its scale (2: half size),
-        // the longest ray (m), the streak's taps a side per pass (two passes: taps squared samples) and its longest reach
-        // (trace pixels). They start at smoothness SsrFrom and are full at SsrFull (standing water, wet asphalt and paint;
-        // damp porous ones, 0.4 at most, keep the probes'); a hit counts when the ray is behind the depth by less than
-        // SsrThickness of it plus 0.15 m.
-        public int[] SsrSteps = { 0, 12, 20, 24, 40 };
+        // The reflections by WetReflectionQuality (Off, Low, Medium, High, Ultra): the Hi-Z trace's most iterations (about 12
+        // on average, 40 at most on a street at 1440 rows), its scale (2: half size) and the longest ray (m). They start at
+        // smoothness SsrFrom and are full at SsrFull (standing water, wet asphalt and paint; damp porous ones, 0.4 at most,
+        // keep the probes'); a hit counts when the ray is behind the depth by less than SsrThickness of it plus 0.15 m.
+        // The temporal resolve: this frame's share, the history's clip (sd of this frame's 3x3), and the camera's move in a
+        // frame (m, degrees) past which the history starts afresh.
+        public int[] SsrIter = { 0, 48, 64, 64, 96 };
         public int[] SsrScale = { 2, 2, 2, 1, 1 };
         public float[] SsrReach = { 0f, 40f, 60f, 80f, 120f };
+        public float SsrFrom = 0.45f, SsrFull = 0.75f, SsrThickness = 0.03f;
+        public float SsrShare = 0.15f, SsrClip = 1.25f, SsrJump = 2f, SsrTurn = 20f;
+        /// <summary>The self-test's: the old path (passes 7 to 9: a jittered march and a streak of sparse taps), for the comparison;
+        /// its steps, streak taps a side per pass (two passes) and longest streak (trace pixels) by quality.</summary>
+        public bool SsrOld = false;
+        public int[] SsrSteps = { 0, 12, 20, 24, 40 };
         public int[] SsrTaps = { 0, 3, 4, 5, 6 };
         public float[] SsrBlur = { 0f, 24f, 48f, 96f, 128f };
-        public float SsrFrom = 0.45f, SsrFull = 0.75f, SsrThickness = 0.03f;
         /// <summary>The self-test's: take the probes' reflection out where a ray hits (else the hit adds on top).</summary>
         public bool SsrReplace = true;
         /// <summary>1: row 0 of the camera's targets is the top of the view; -1 the bottom (the self-test's wx-wet checks it).</summary>
@@ -92,8 +98,9 @@ namespace GraphicsOverhaul
         {
             public CommandBuffer Cb, Ssr;
             public RenderTexture Mask, MaskB, Trace, Blur;
+            public WetSsr Refl;
             public float Level, LastTime = -1f;
-            public bool Running, SsrRunning;
+            public bool Running, SsrRunning, UsedOld;
         }
         private readonly Dictionary<Camera, View> _views = new Dictionary<Camera, View>();
 
@@ -140,6 +147,13 @@ namespace GraphicsOverhaul
 
         /// <summary>Whether the reflections ran on this camera's last frame (the self-test's).</summary>
         public bool ReflectingOn(Camera c) => c && _views.TryGetValue(c, out var v) && v.Running && v.SsrRunning;
+
+        /// <summary>The camera's reflection at the trace's size: rgb the colour met x the confidence, a the confidence (-1 or 0 where
+        /// nothing was traced), from the path that ran (the self-test's).</summary>
+        public RenderTexture ReflectionOf(Camera c) => c && _views.TryGetValue(c, out var v) ? (v.UsedOld ? v.Trace : v.Refl?.Reflection) : null;
+
+        /// <summary>Whether the reflections' history was used on the camera's last frame (the self-test's).</summary>
+        public bool ReflectionHistoryOn(Camera c) => c && _views.TryGetValue(c, out var v) && !v.UsedOld && v.Refl != null && v.Refl.HistoryUsed;
 
         /// <summary>The camera's mask A (the self-test's).</summary>
         public RenderTexture MaskOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.Mask : null;
@@ -305,11 +319,12 @@ namespace GraphicsOverhaul
         /// on both paths, with the streak along the screen's vertical.</summary>
         private void RecordSsr(Camera cam, View v)
         {
-            int q = Mathf.Clamp((int)_reflQuality.Value, 0, SsrSteps.Length - 1);
-            if (Debug || q <= 0 || SsrSteps[q] <= 0)
+            int q = Mathf.Clamp((int)_reflQuality.Value, 0, SsrIter.Length - 1);
+            if (Debug || q <= 0 || SsrIter[q] <= 0)
             {
                 v.Ssr?.Clear();
                 v.SsrRunning = false;
+                v.Refl?.Free();   // its targets are about 200 MB at full size on a 3440x1440 screen
                 return;
             }
             if (v.Ssr == null)
@@ -319,6 +334,35 @@ namespace GraphicsOverhaul
             }
             int w = cam.pixelWidth, h = cam.pixelHeight, s = Mathf.Max(1, SsrScale[q]);
             int tw = (w + s - 1) / s, th = (h + s - 1) / s;
+            var cb = v.Ssr;
+            cb.Clear();
+            SetView(cb, cam, w, h);
+            bool linear = _lighting != null && _lighting.LinearOn(cam);
+            // Unity's reflections pass leaves what it added in _CameraReflectionsTexture, unless the pass is switched off.
+            bool probes = SsrReplace && GraphicsSettings.GetShaderMode(BuiltinShaderType.DeferredReflections) != BuiltinShaderMode.Disabled;
+            cb.SetGlobalVector(IdTrace, new Vector4(tw, th, s, probes ? 1f : 0f));
+            cb.SetGlobalTexture(IdMask, v.Mask);
+            v.UsedOld = SsrOld || !WetSsr.Supported;
+            if (v.UsedOld)
+            {
+                cb.SetGlobalVector(IdSsr, new Vector4(SsrSteps[q], SsrReach[q], SsrThickness, linear ? 1f : 0f));
+                cb.SetGlobalVector(IdSsr2, new Vector4(SsrFrom, SsrFull, SsrTaps[q], SsrBlur[q]));
+                RecordSsrOld(cb, v, q, tw, th);
+            }
+            else
+            {
+                cb.SetGlobalVector(IdSsr, new Vector4(SsrIter[q], SsrReach[q], SsrThickness, linear ? 1f : 0f));
+                cb.SetGlobalVector(IdSsr2, new Vector4(SsrFrom, SsrFull, 0f, 0f));
+                (v.Refl ??= new WetSsr()).Record(cb, _mat, cam, w, h, s, SsrShare, SsrClip, SsrJump, SsrTurn);
+            }
+            // Leave the camera target bound with its depth, as the encode does.
+            cb.SetRenderTarget(BuiltinRenderTextureType.CameraTarget, BuiltinRenderTextureType.CameraTarget);
+            v.SsrRunning = true;
+        }
+
+        /// <summary>The old path (passes 7 to 9), kept for the self-test's comparison (SsrOld).</summary>
+        private void RecordSsrOld(CommandBuffer cb, View v, int q, int tw, int th)
+        {
             if (!v.Trace || v.Trace.width != tw || v.Trace.height != th)
             {
                 Drop(ref v.Trace);
@@ -326,16 +370,6 @@ namespace GraphicsOverhaul
                 v.Trace = Rt(tw, th, RenderTextureFormat.ARGBHalf, "GraphicsOverhaul wet reflections trace");
                 v.Blur = Rt(tw, th, RenderTextureFormat.ARGBHalf, "GraphicsOverhaul wet reflections streak");
             }
-            var cb = v.Ssr;
-            cb.Clear();
-            SetView(cb, cam, w, h);
-            bool linear = _lighting != null && _lighting.LinearOn(cam);
-            // Unity's reflections pass leaves what it added in _CameraReflectionsTexture, unless the pass is switched off.
-            bool probes = SsrReplace && GraphicsSettings.GetShaderMode(BuiltinShaderType.DeferredReflections) != BuiltinShaderMode.Disabled;
-            cb.SetGlobalVector(IdSsr, new Vector4(SsrSteps[q], SsrReach[q], SsrThickness, linear ? 1f : 0f));
-            cb.SetGlobalVector(IdSsr2, new Vector4(SsrFrom, SsrFull, SsrTaps[q], SsrBlur[q]));
-            cb.SetGlobalVector(IdTrace, new Vector4(tw, th, s, probes ? 1f : 0f));
-            cb.SetGlobalTexture(IdMask, v.Mask);
             // The lit frame at the trace's size (a plain copy of the camera target: its own view in split-screen too).
             cb.GetTemporaryRT(IdColor, tw, th, 0, FilterMode.Point, RenderTextureFormat.ARGBHalf);
             cb.Blit(BuiltinRenderTextureType.CameraTarget, IdColor);
@@ -356,9 +390,6 @@ namespace GraphicsOverhaul
             cb.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
             cb.DrawProcedural(Matrix4x4.identity, _mat, 9, MeshTopology.Triangles, 3);
             cb.ReleaseTemporaryRT(IdColor);
-            // Leave the camera target bound with its depth, as the encode does.
-            cb.SetRenderTarget(BuiltinRenderTextureType.CameraTarget, BuiltinRenderTextureType.CameraTarget);
-            v.SsrRunning = true;
         }
 
         public void Update()
@@ -376,6 +407,7 @@ namespace GraphicsOverhaul
             Drop(ref v.MaskB);
             Drop(ref v.Trace);
             Drop(ref v.Blur);
+            v.Refl?.Free();
         }
 
         public void Dispose()
