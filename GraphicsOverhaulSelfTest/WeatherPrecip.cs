@@ -684,7 +684,14 @@ namespace GraphicsOverhaulSelfTest
             // formula's 0.35 is gone), well under a storm's.
             Check($"wx-precip: light weather: {kindHere.ToLowerInvariant()} drawn, the amount following the weather state (its target under 0.6)", s1.Kind == kindHere && s1.Drops > 0 && target1 > 0f && target1 < 0.6f && Mathf.Abs(s1.Amount - target1) < 0.05f, $"{PrecipText(Cam())}, heading for {target1:0.###}");
             Check("wx-precip: light weather: the game's rain and snow at rate 0", rates.Count > 0 && rates.All(r => r.Rate < 1e-3f), string.Join(", ", rates.Select(r => $"{r.Name} {r.Rate:0.#}")));
-            Check("wx-precip: light weather: a light wind (1.5 to 5 m/s)", s1.Wind > 1.5f && s1.Wind < 5f, $"{s1.Wind:0.##}");
+            // The weather's own wind at the ground, before the gust layer: the drawn wind is that times the gusts (2 to 5 s), so
+            // one frame's sample of it wandered over the line (4.66, 4.91, 5.19 m/s in three runs of the same weather).
+            var stateL = ModField("_state");
+            var precipKind = _precip.GetType().Assembly.GetType("GraphicsOverhaul.Precip");
+            float calm1 = stateL != null && precipKind != null
+                ? (float)stateL.GetType().GetMethod("SurfaceWind").Invoke(stateL, new object[] { Enum.Parse(precipKind, kindHere) }) : s1.Wind;
+            float gust1 = stateL != null ? (float)stateL.GetType().GetProperty("Gust").GetValue(stateL) : 1f;
+            Check("wx-precip: light weather: a light wind at the ground before the gusts (1.5 to 5 m/s)", calm1 > 1.5f && calm1 < 5f, $"{calm1:0.##} m/s, the gust factor now {gust1:0.##}, drawn {s1.Wind:0.##}");
             {
                 var st1 = PrecipStats(Cam());
                 float r1 = SF<float>(st1, "Rate"), n1 = SF<float>(st1, "RainCount");
