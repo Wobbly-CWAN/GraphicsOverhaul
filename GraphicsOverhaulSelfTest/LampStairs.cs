@@ -1,0 +1,190 @@
+// lamp-leak's stair-step view (the owner, 1.2 at Ultra: "at specific angles, shadows have a lot of stairstepping ... i'm looking
+// at interior light shadows that go outside"). A lit room's light falls out through its door onto the ground, and a frame's
+// shadow edge there, metres from the light and at a grazing angle, magnifies the cube's texels into steps. The view is found by
+// rays from the garage's light (light-g11): the farthest edge on open ground outside where one ray reaches the ground and its
+// neighbour a degree over stops on something nearer. The camera sits low beyond it, looking back along the edge.
+// The measure: the edge's 50% line in the light's own share of the frame (on less off), crossing by crossing along the edge,
+// against a quadratic fitted through them: the RMS of what's left, in pixels. A smooth edge leaves a tenth of a pixel or two;
+// a texel's steps a pixel or more. Measured as the mod had it (Unity's hard read, a fixed 1024 cube: High at Ultra) and as it
+// has it now, at the shipping setting and at Ultra.
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Linq;
+using ModdingToolkit;
+using UnityEngine;
+
+namespace GraphicsOverhaulSelfTest
+{
+    public partial class SelfTest
+    {
+        private IEnumerator LkStairs(float ts0, BepInEx.Configuration.ConfigEntryBase q, string ship)
+        {
+            Time.timeScale = ts0;
+            if (Mathf.Abs(Mathf.DeltaAngle(ModTime.TimeOfDay, LkNight)) > 1f) yield return SetTimeAndWait(LkNight);
+            var lpos = new Vector3(273.24f, 39.08f, -22.75f);
+            yield return MoveTo(new Vector3(283.8f, 33f, -12.2f));
+            yield return Wait(2f);
+            var l = LkIndoorLights(lpos, 3f).FirstOrDefault();
+            if (!l) { Check("lamp-leak stairs: the garage's light (light-g11) is there", false); yield break; }
+            // The edge: per elevation, rays a degree apart round the light.
+            Vector3 best = Vector3.zero; float bestD = 0f;
+            var L = l.transform.position;
+            for (float el = -8f; el >= -40f; el -= 4f)
+            {
+                Vector3? prevGround = null; bool prevOut = false; float prevDist = 0f;
+                for (float az = 0f; az <= 360f; az += 1f)
+                {
+                    var dir = Quaternion.Euler(-el, az, 0f) * Vector3.forward;
+                    bool outside = false; float dist = 0f; Vector3 hp = Vector3.zero;
+                    if (Physics.Raycast(L, dir, out var hit, 2f * l.range, LkMask, QueryTriggerInteraction.Ignore))
+                    {
+                        dist = hit.distance; hp = hit.point;
+                        outside = hit.normal.y > 0.8f && !Physics.Raycast(hit.point + Vector3.up * 0.1f, Vector3.up, 30f, LkMask, QueryTriggerInteraction.Ignore);
+                    }
+                    // Lit open ground beside something nearer the light: a shadow's edge on the ground outside.
+                    if (az > 0f && outside != prevOut && dist > 0f && prevDist > 0f)
+                    {
+                        var g = outside ? hp : prevGround.Value;
+                        float near = outside ? prevDist : dist, far = outside ? dist : prevDist;
+                        float gd = (g - L).magnitude;
+                        if (near < far - 0.5f && gd > 4f && gd < 14f && gd > bestD) { bestD = gd; best = g; }
+                    }
+                    prevOut = outside; prevDist = dist; prevGround = outside ? hp : (Vector3?)null;
+                    if (!outside) prevGround = hp;
+                }
+            }
+            if (bestD <= 0f) { Check("lamp-leak stairs: an edge of the garage light's shadow on open ground outside was found", false); yield break; }
+            var radial = new Vector3(best.x - L.x, 0f, best.z - L.z).normalized;
+            var eye = best + radial * 3f + Vector3.up * 0.45f;
+            if (Physics.CheckSphere(eye, 0.2f, LkMask, QueryTriggerInteraction.Ignore)) eye += Vector3.up * 0.5f;
+            Info($"lamp-leak stairs: '{WxPath(l.transform)}' at {L}; the edge at {best}, {bestD:0.0} m from it; eye {eye}");
+            yield return MoveTo(best + radial * 5f);
+            yield return Pin(eye, best);
+            yield return Wait(2f);
+            Time.timeScale = 0f;
+            var cam = G1Cam();
+            if (!cam) yield break;
+            if (_lkFov0 > 0f) cam.fieldOfView = _lkFov0;
+            var sp = cam.WorldToScreenPoint(best);
+            var T = _lkLamp.GetType();
+            object soft0 = T.GetField("SoftOn").GetValue(_lkLamp), own0 = T.GetField("OwnRead").GetValue(_lkLamp), fixed0 = T.GetField("FixedRes").GetValue(_lkLamp);
+            var rows = new List<string>();
+            var rms = new Dictionary<string, float>();
+            var lights = new List<Light> { l };
+            try
+            {
+                foreach (var (name, quality, own, soft, fixedRes) in new[]
+                {
+                    ("before (Unity's hard read, 1024)", "Ultra", false, false, 1024),
+                    ($"now at {ship}", ship, true, true, 0),
+                    ("now at Ultra", "Ultra", true, true, 0),
+                })
+                {
+                    q.SetSerializedValue(quality);
+                    T.GetField("OwnRead").SetValue(_lkLamp, own); T.GetField("SoftOn").SetValue(_lkLamp, soft); T.GetField("FixedRes").SetValue(_lkLamp, fixedRes);
+                    Time.timeScale = ts0; yield return Wait(1f); Time.timeScale = 0f;   // the shadow's fade in
+                    LkFrame f = null;
+                    yield return LkContrib(null, lights, r => f = r);
+                    _lw.TryGetValue(l.GetInstanceID(), out var rec);
+                    string state = rec != null && rec.Sh != LightShadows.None ? $"shadowed (strength {rec.Str:0.##}, cube {l.shadowCustomResolution})" : "not shadowed";
+                    if (f == null) { rows.Add($"{name}: not read"); continue; }
+                    var (r0, mx, n, orient) = LkEdgeSteps(f.C, f.W, f.H, (int)(sp.x * f.W / cam.pixelWidth), (int)(sp.y * f.H / cam.pixelHeight));
+                    rms[name] = r0;
+                    rows.Add($"{name}: {state}; the edge's steps RMS {r0:0.###} px, most {mx:0.##} px over {n} crossings ({orient})");
+                    LkStairsCrop(f, (int)(sp.x * f.W / cam.pixelWidth), (int)(sp.y * f.H / cam.pixelHeight), $"lkstairs-{name.Split(' ')[0]}-{quality}");
+                }
+            }
+            finally
+            {
+                T.GetField("OwnRead").SetValue(_lkLamp, own0); T.GetField("SoftOn").SetValue(_lkLamp, soft0); T.GetField("FixedRes").SetValue(_lkLamp, fixed0);
+                q.SetSerializedValue(ship);
+                Time.timeScale = ts0;
+            }
+            Info("lamp-leak stairs: " + string.Join("; ", rows));
+            float before = rms.TryGetValue("before (Unity's hard read, 1024)", out var b) ? b : float.NaN;
+            foreach (var kv in rms.Where(x => !x.Key.StartsWith("before")))
+                Check($"lamp-leak stairs: {kv.Key}, the lamp's shadow edge outside is smooth (steps RMS under 0.3 px, and under half the old read's)",
+                      !float.IsNaN(kv.Value) && kv.Value < 0.3f && (float.IsNaN(before) || kv.Value < 0.5f * before),
+                      $"{kv.Value:0.###} px against {before:0.###} before");
+        }
+
+        /// <summary>The box the steps are measured in, three times over (the frame | the light's share), for the eye.</summary>
+        private static void LkStairsCrop(LkFrame f, int cx, int cy, string name)
+        {
+            int bw = Math.Min(240, f.W / 3), bh = Math.Min(160, f.H / 3), s = 3;
+            int x0 = Mathf.Clamp(cx - bw / 2, 1, f.W - bw - 1), y0 = Mathf.Clamp(cy - bh / 2, 1, f.H - bh - 1);
+            var t = new Texture2D(2 * bw * s + 4, bh * s, TextureFormat.RGBA32, false);
+            var px = new Color32[t.width * t.height];
+            for (int y = 0; y < bh * s; y++)
+                for (int x = 0; x < bw * s; x++)
+                {
+                    int i = (y0 + y / s) * f.W + x0 + x / s;
+                    px[y * t.width + x] = f.Px[i];
+                    byte g = (byte)Mathf.Clamp(f.C[i] * 255f, 0f, 255f);
+                    px[y * t.width + bw * s + 4 + x] = new Color32(g, g, g, 255);
+                }
+            LkSave(t, px, name);
+        }
+
+        /// <summary>An edge's steps: in a box round (cx, cy), the 50% crossings of the lit level along the edge (per column for a
+        /// mostly level edge, per row for an upright one), each the one nearest the last, a quadratic fitted through them, and the
+        /// RMS and most of what's left.</summary>
+        private static (float Rms, float Max, int N, string Orient) LkEdgeSteps(float[] c, int w, int h, int cx, int cy)
+        {
+            int bw = Math.Min(240, w / 3), bh = Math.Min(160, h / 3);
+            int x0 = Mathf.Clamp(cx - bw / 2, 1, w - bw - 1), y0 = Mathf.Clamp(cy - bh / 2, 1, h - bh - 1);
+            var vals = new List<float>();
+            double gx = 0, gy = 0;
+            for (int y = y0; y < y0 + bh; y++)
+                for (int x = x0; x < x0 + bw; x++)
+                {
+                    vals.Add(c[y * w + x]);
+                    gx += Math.Abs(c[y * w + x + 1] - c[y * w + x - 1]);
+                    gy += Math.Abs(c[(y + 1) * w + x] - c[(y - 1) * w + x]);
+                }
+            vals.Sort();
+            float lit = vals[(int)(vals.Count * 0.9f)], level = 0.5f * lit;
+            if (lit < 0.02f) return (float.NaN, float.NaN, 0, "no light in the box");
+            bool level_ = gy > gx;   // the brightness changes up and down: a level edge, crossings per column
+            int along = level_ ? bw : bh, across = level_ ? bh : bw;
+            float At(int a, int b) => level_ ? c[(y0 + b) * w + x0 + a] : c[(y0 + a) * w + x0 + b];
+            var pts = new List<Vector2>();
+            float last = across / 2f;
+            for (int a = 0; a < along; a++)
+            {
+                float bestB = float.NaN, bestDist = float.MaxValue;
+                for (int b = 0; b + 1 < across; b++)
+                {
+                    float v0 = At(a, b), v1 = At(a, b + 1);
+                    if ((v0 - level) * (v1 - level) > 0f || v0 == v1) continue;
+                    float t = (level - v0) / (v1 - v0), pos = b + t;
+                    if (Mathf.Abs(pos - last) < bestDist) { bestDist = Mathf.Abs(pos - last); bestB = pos; }
+                }
+                if (float.IsNaN(bestB) || (pts.Count > 0 && bestDist > 4f)) continue;
+                pts.Add(new Vector2(a, bestB)); last = bestB;
+            }
+            if (pts.Count < 20) return (float.NaN, float.NaN, pts.Count, "too few crossings");
+            // Least squares for b = p0 + p1 a + p2 a^2.
+            double s0 = pts.Count, s1 = 0, s2 = 0, s3 = 0, s4 = 0, t0 = 0, t1 = 0, t2 = 0;
+            foreach (var p in pts) { double a = p.x, a2 = a * a; s1 += a; s2 += a2; s3 += a2 * a; s4 += a2 * a2; t0 += p.y; t1 += a * p.y; t2 += a2 * p.y; }
+            var m = new double[3, 4] { { s0, s1, s2, t0 }, { s1, s2, s3, t1 }, { s2, s3, s4, t2 } };
+            for (int i = 0; i < 3; i++)
+            {
+                int piv = i; for (int k = i + 1; k < 3; k++) if (Math.Abs(m[k, i]) > Math.Abs(m[piv, i])) piv = k;
+                for (int j = 0; j < 4; j++) { var tmp = m[i, j]; m[i, j] = m[piv, j]; m[piv, j] = tmp; }
+                if (Math.Abs(m[i, i]) < 1e-12) return (float.NaN, float.NaN, pts.Count, "degenerate fit");
+                for (int k = 0; k < 3; k++)
+                {
+                    if (k == i) continue;
+                    double fct = m[k, i] / m[i, i];
+                    for (int j = 0; j < 4; j++) m[k, j] -= fct * m[i, j];
+                }
+            }
+            double p0 = m[0, 3] / m[0, 0], p1 = m[1, 3] / m[1, 1], p2 = m[2, 3] / m[2, 2];
+            double ss = 0, mx = 0;
+            foreach (var p in pts) { double r = p.y - (p0 + p1 * p.x + p2 * p.x * p.x); ss += r * r; mx = Math.Max(mx, Math.Abs(r)); }
+            return ((float)Math.Sqrt(ss / pts.Count), (float)mx, pts.Count, level_ ? "a level edge, per column" : "an upright edge, per row");
+        }
+    }
+}

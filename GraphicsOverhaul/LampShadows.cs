@@ -30,7 +30,7 @@ namespace GraphicsOverhaul
         private float _listedAt = -100f;
         private readonly Dictionary<Camera, Dictionary<Light, float>> _fades = new Dictionary<Camera, Dictionary<Light, float>>();
         private readonly Dictionary<Camera, int> _stepped = new Dictionary<Camera, int>();
-        private struct Saved { public Light L; public LightShadows Shadows; public float Strength, Near, Bias, NormalBias; public LightShadowResolution Res; }
+        private struct Saved { public Light L; public LightShadows Shadows; public float Strength, Near, Bias, NormalBias; public LightShadowResolution Res; public int Custom; }
         private readonly List<Saved> _saved = new List<Saved>();
         private readonly Plane[] _planes = new Plane[6];
 
@@ -45,6 +45,39 @@ namespace GraphicsOverhaul
         // after). ForceCasters also makes meshes that cast nothing (Off) cast, both sides, if they're big (any side over
         // CasterMinSize m): the self-test's switch, to learn whether the houses' walls are among them.
         public float ShadowBias = 0.01f, NormalBias = 0.1f;
+        // The mod reads the shadowed lights' cubes itself (DeferredShading.shader GOCubeShadowExact): Unity's read compares the
+        // receiver's distance x 0.97 (lamp-leak's probe: _LightProjectionParams.w), so anything up to 3% of its distance behind
+        // a wall (15 cm at 5 m: a wall's thickness) counts as lit, and it fades the shadow out at the game's shadow distance
+        // (20 m at its Low and Medium). The mod's read: a constant ReadBias and the receiver moved ReadNormalTexels cube texels
+        // along its normal; the casters aren't inset (normal bias 0), which would move the wall's face deeper too.
+        public bool OwnRead = true;
+        public float ReadBias = 0.02f, ReadNormalTexels = 1f;
+        private static readonly int IdLampShadow = Shader.PropertyToID("_GOLampShadow"), IdLampSoft = Shader.PropertyToID("_GOLampSoft");
+        // Soft edges (the owner: "at specific angles, shadows have a lot of stairstepping ... interior light shadows that go
+        // outside"): a cube face's texels, projected metres out through a window onto the ground at a grazing angle, show as
+        // steps. The mod's read filters each shadowed light's cube over the penumbra its emitter casts (EmitterRadius, a bulb;
+        // the penumbra grows with the distance from the blocker, so a frame's shadow is crisp at the sill and soft metres out),
+        // never under MinTexels texels, which hides the steps. Taps by quality: a fixed pattern, no noise (the game has no TAA).
+        public float EmitterRadius = 0.03f, MinTexels = 1.5f;
+        public bool SoftOn = true;   // the self-test's switch: off, hard edges (GOCubeShadowExact)
+        public int FixedRes = 0;     // the self-test's: over 0, every cube this size (the footprint's choice ignored)
+        public static int Taps(LampShadowQuality q) => q == LampShadowQuality.Low ? 8 : q == LampShadowQuality.Medium ? 12 : 16;
+        // The cube's size from the light's footprint on screen: about a texel to TexelPixels pixels on what it lights near the
+        // camera (receivers about half its game range from it), in powers of two from 128 to the quality's most. Low cubes for
+        // lights far off, fine ones near.
+        public float TexelPixels = 2f;
+        public static int MaxRes(LampShadowQuality q) => q == LampShadowQuality.Low ? 256 : q == LampShadowQuality.Medium ? 512 : q == LampShadowQuality.High ? 1024 : 2048;
+        /// <summary>The cube size for a light seen from a camera (also the self-test's).</summary>
+        public int ResFor(Camera cam, Light l)
+        {
+            float d = Mathf.Clamp(0.5f * l.range / Mathf.Max(1f, GuardReach), 2f, 8f);   // the game's range (the reach stretched it)
+            float dc = Mathf.Max(1f, (l.transform.position - cam.transform.position).magnitude - d);
+            float t = Mathf.Tan(0.5f * cam.fieldOfView * Mathf.Deg2Rad);
+            float want = 2f * d / Mathf.Max(1e-4f, 2f * dc * t / Mathf.Max(1, cam.pixelHeight) * TexelPixels);
+            int res = 128;
+            while (res < want && res < MaxRes(_quality.Value)) res *= 2;
+            return res;
+        }
         public bool TwoSided = true, ForceCasters = false;
         public float CasterMinSize = 1.5f;
         /// <summary>The guard (DeferredShading.shader): every point light physical, the height map keeping an indoor light's
@@ -66,7 +99,10 @@ namespace GraphicsOverhaul
         /// <summary>The self-test's: the lights shadowed for the last camera, and their strengths.</summary>
         public int LastCount { get; private set; }
 
-        public static int Budget(LampShadowQuality q) => q == LampShadowQuality.Low ? 2 : q == LampShadowQuality.Medium ? 4 : q == LampShadowQuality.High ? 8 : q == LampShadowQuality.Ultra ? 16 : 0;
+        // How many: every light whose light reaches the view casts through walls at its physical brightness, and the guard that
+        // stands in for the rest can't tell a room from the wall's far side under the same roof. Cube sizes by footprint keep the
+        // far ones small (128 a face is 98k texels), so the budget can cover most lights in a view.
+        public static int Budget(LampShadowQuality q) => q == LampShadowQuality.Low ? 4 : q == LampShadowQuality.Medium ? 8 : q == LampShadowQuality.High ? 12 : q == LampShadowQuality.Ultra ? 16 : 0;
 
         public LampShadows(BaseUnityPlugin mod, ManualLogSource log, LightingFeature lighting, ConfigEntry<LampShadowQuality> quality)
         {
@@ -81,6 +117,7 @@ namespace GraphicsOverhaul
         {
             var cam = c.Camera;
             int budget = Budget(_quality.Value);
+            Shader.SetGlobalVector(IdLampShadow, Vector4.zero);
             if (Precip != null && !_keepAdded)
             {
                 _keepAdded = true;
@@ -140,23 +177,26 @@ namespace GraphicsOverhaul
                     if (f <= 0f && !chosen.Contains(l)) fades.Remove(l); else fades[l] = f;
                 }
             }
-            var res = _quality.Value == LampShadowQuality.Ultra ? LightShadowResolution.High
-                    : _quality.Value == LampShadowQuality.High ? LightShadowResolution.Medium : LightShadowResolution.Low;
             int n = 0;
             foreach (var kv in fades)
             {
                 var l = kv.Key;
                 if (!l || !l.isActiveAndEnabled || kv.Value <= 0f) continue;
-                _saved.Add(new Saved { L = l, Shadows = l.shadows, Strength = l.shadowStrength, Near = l.shadowNearPlane, Res = l.shadowResolution, Bias = l.shadowBias, NormalBias = l.shadowNormalBias });
+                _saved.Add(new Saved { L = l, Shadows = l.shadows, Strength = l.shadowStrength, Near = l.shadowNearPlane, Res = l.shadowResolution, Custom = l.shadowCustomResolution, Bias = l.shadowBias, NormalBias = l.shadowNormalBias });
                 l.shadows = LightShadows.Hard;
                 l.shadowStrength = kv.Value;
                 l.shadowNearPlane = NearPlane;
-                l.shadowResolution = res;
+                l.shadowCustomResolution = FixedRes > 0 ? FixedRes : ResFor(cam, l);
                 l.shadowBias = ShadowBias;
-                l.shadowNormalBias = NormalBias;
+                l.shadowNormalBias = OwnRead ? 0f : NormalBias;
                 n++;
             }
             LastCount = n;
+            if (OwnRead && n > 0)
+            {
+                Shader.SetGlobalVector(IdLampShadow, new Vector4(1f, ReadBias, ReadNormalTexels, 0f));
+                Shader.SetGlobalVector(IdLampSoft, new Vector4(EmitterRadius, MinTexels, SoftOn ? Taps(_quality.Value) : 0, MinTexels));
+            }
             CastBothSides(cam, fades);
         }
 
@@ -261,12 +301,14 @@ namespace GraphicsOverhaul
                 s.L.shadowStrength = s.Strength;
                 s.L.shadowNearPlane = s.Near;
                 s.L.shadowResolution = s.Res;
+                s.L.shadowCustomResolution = s.Custom;
                 s.L.shadowBias = s.Bias;
                 s.L.shadowNormalBias = s.NormalBias;
             }
             _saved.Clear();
             for (int i = _castSaved.Count - 1; i >= 0; i--) if (_castSaved[i].R) _castSaved[i].R.shadowCastingMode = _castSaved[i].Was;
             _castSaved.Clear();
+            Shader.SetGlobalVector(IdLampShadow, Vector4.zero);
         }
 
         public void Update()

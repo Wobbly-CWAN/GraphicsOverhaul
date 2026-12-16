@@ -101,29 +101,111 @@ float GOLightEdge()
     float2 dc = abs(_LightPos.xz - _WorldSpaceCameraPos.xz);
     return smoothstep(_GOLightReach.z, _GOLightReach.w, max(dc.x, dc.y));
 }
-float4 _GOLampRef;            // the self-test's (lamp-leak): x 1 the exact cube test for shadowed point lights, y its constant bias
-                              // (m), z its normal offset (texels); w the probe for shadowed point lights (others write 0): 1 Unity's
+float4 _GOLampShadow;         // LampShadows.cs: x 1 the mod reads its shadowed point lights' cubes itself (GOCubeShadowExact), y the
+                              // constant bias (m), z the receiver's offset along its normal (cube texels)
+float4 _GOLampSoft;           // LampShadows.cs: x the emitter's radius (m), y the filter's least width (cube texels), z taps (0: hard
+                              // edges, GOCubeShadowExact), w the self-test reference's least width (texels of its finer cube)
+float4 _GOLampRef;            // the self-test's (lamp-leak): x 1 the exact cube test for shadowed point lights (2 Unity's own read, 0 the
+                              // mod's choice), y its constant bias
+                              // (m), z its normal offset (texels) (x 3: the soft read with the mod's emitter and taps, at _GOLampSoft.w's least width); w the probe for shadowed point lights (others write 0): 1 Unity's
                               // projection terms, 2 its bias terms, 3 the cube's size and the fade (decoded in LampLeak.cs)
 
 #if (defined (POINT) || defined (POINT_COOKIE)) && defined (SHADOWS_CUBE) && defined (SHADOWS_CUBE_IN_DEPTH_TEX)
 // A shadowed point light's cube read exactly (lamp-leak's reference): the receiver moved off its surface by a share of a
 // texel along its normal, then a constant bias, and nothing else. Unity's own read (UnitySampleShadowmap) also scales the
 // distance by _LightProjectionParams.w and fades the shadow out at the shadow distance.
-float GOCubeShadowExact(float3 vec, float2 uv)
+float GOCubeShadowExact(float3 vec, float2 uv, float bias, float texels)
 {
     float3 n = normalize(tex2D(_CameraGBufferTexture2, uv).xyz * 2 - 1);
     float cw, ch;
     _ShadowMapTexture.GetDimensions(cw, ch);
     float3 a = abs(vec);
     float texel = 2.0 * max(a.x, max(a.y, a.z)) / max(1.0, cw);
-    float3 v = vec + n * (_GOLampRef.z * texel);
+    float3 v = vec + n * (texels * texel);
     a = abs(v);
-    float axis = max(1e-5, max(a.x, max(a.y, a.z)) - _GOLampRef.y);
+    float axis = max(1e-5, max(a.x, max(a.y, a.z)) - bias);
     float d = -_LightProjectionParams.x + _LightProjectionParams.y / axis;
     #if defined (UNITY_REVERSED_Z)
     d = 1.0 - d;
     #endif
     return UNITY_SAMPLE_TEXCUBE_SHADOW(_ShadowMapTexture, float4(v, d));
+}
+
+SamplerState go_point_clamp_sampler;
+// A fixed Poisson disc (no per-pixel rotation: the game has no TAA, so a rotated pattern would crawl and shimmer).
+static const float2 GOPoisson[16] = {
+    float2(-0.613, 0.617), float2(0.170, -0.040), float2(-0.299, 0.791), float2(0.645, 0.493),
+    float2(-0.651, 0.717), float2(0.421, 0.027), float2(-0.817, -0.271), float2(-0.705, -0.668),
+    float2(0.977, -0.108), float2(0.063, -0.729), float2(0.343, -0.900), float2(-0.420, -0.240),
+    float2(-0.188, 0.278), float2(0.526, -0.560), float2(0.170, 0.860), float2(0.920, 0.380) };
+// The cube's comparison depth for a direction, as Unity's caster wrote it: (axis - bias) through the light's projection.
+float GOCubeDepth(float3 v, float bias)
+{
+    float3 a = abs(v);
+    float axis = max(1e-5, max(a.x, max(a.y, a.z)) - bias);
+    float d = -_LightProjectionParams.x + _LightProjectionParams.y / axis;
+    #if defined (UNITY_REVERSED_Z)
+    d = 1.0 - d;
+    #endif
+    return d;
+}
+// The distance along its cube axis of what the cube recorded in a direction.
+float GOCubeOccluder(float3 v)
+{
+    float stored = _ShadowMapTexture.SampleLevel(go_point_clamp_sampler, v, 0).r;
+    #if defined (UNITY_REVERSED_Z)
+    stored = 1.0 - stored;
+    #endif
+    return _LightProjectionParams.y / min(-1e-6, stored + _LightProjectionParams.x);
+}
+// A shadowed point light's cube read with soft edges sized by its emitter (the owner: "at specific angles, shadows have a lot of
+// stairstepping ... interior light shadows that go outside"): the receiver off its surface as in GOCubeShadowExact; a search
+// of what the cube recorded round the receiver's direction for blockers between it and the light; the penumbra those blockers
+// cast from an emitter of radius `emitter` (m), (d - blocker) / blocker x emitter, so a window frame's shadow is crisp at the
+// sill and soft metres out; and a filter over that width, never under `minTexels` cube texels, where a texel's steps would
+// show at grazing angles. `taps` (up to 16) of the fixed disc for the search and as many for the filter; no blocker found in
+// the search: lit, without the filter.
+float GOCubeShadowSoft(float3 vec, float2 uv, float bias, float texels, float emitter, float minTexels, float taps)
+{
+    float3 n = normalize(tex2D(_CameraGBufferTexture2, uv).xyz * 2 - 1);
+    float cw, ch;
+    _ShadowMapTexture.GetDimensions(cw, ch);
+    float3 a = abs(vec);
+    float texel = 2.0 * max(a.x, max(a.y, a.z)) / max(1.0, cw);
+    float3 v = vec + n * (texels * texel);
+    float len = length(v);
+    float3 dir = v / max(1e-5, len);
+    float3 up = abs(dir.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0);
+    float3 t1 = normalize(cross(up, dir)), t2 = cross(dir, t1);
+    // The search: within the emitter's reach of the receiver (blockers nearer the light than half a metre are the fixture's).
+    float searchR = max(2.0 * texel, emitter * (len / 0.5 - 1.0));
+    float sumB = 0, nB = 0;
+    int nt = (int)clamp(taps, 1, 16);
+    {
+        float axisS = max(a.x, max(a.y, a.z));   // the centre: the receiver's own direction
+        float occ = GOCubeOccluder(v);
+        a = abs(v);
+        axisS = max(a.x, max(a.y, a.z));
+        if (occ < axisS - bias) { sumB += occ / axisS; nB += 1; }
+    }
+    [loop] for (int k = 0; k < nt; k++)
+    {
+        float3 sv = v + (t1 * GOPoisson[k].x + t2 * GOPoisson[k].y) * searchR;
+        float3 sa = abs(sv);
+        float axisS = max(sa.x, max(sa.y, sa.z));
+        float occ = GOCubeOccluder(sv);
+        if (occ < axisS - bias) { sumB += occ / axisS; nB += 1; }
+    }
+    if (nB < 0.5) return 1;
+    float dB = max(0.05, len * (sumB / nB));
+    float r = max(minTexels * texel, emitter * (len - dB) / dB);
+    float lit = 0;
+    [loop] for (int j = 0; j < nt; j++)
+    {
+        float3 pv = v + (t1 * GOPoisson[j].x + t2 * GOPoisson[j].y) * r;
+        lit += UNITY_SAMPLE_TEXCUBE_SHADOW(_ShadowMapTexture, float4(pv, GOCubeDepth(pv, bias)));
+    }
+    return lit / nt;
 }
 #endif
 
@@ -181,7 +263,16 @@ void GOLightParams (unity_v2f_deferred i, out float3 outWorldPos, out float2 out
         falloff = tex2D (_LightTextureB0, d2r2.rr).r;
         shadow = UnityDeferredComputeShadow (tolight, fadeDist, uv);
         #if defined (SHADOWS_CUBE) && defined (SHADOWS_CUBE_IN_DEPTH_TEX)
-        if (_GOLampRef.x > 0.5) shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowExact(tolight, uv));
+        if (_GOLampRef.x > 0.5 && _GOLampRef.x < 1.5) shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowExact(tolight, uv, _GOLampRef.y, _GOLampRef.z));
+        else if (_GOLampRef.x > 2.5)
+            shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowSoft(tolight, uv, _GOLampRef.y, _GOLampRef.z, _GOLampSoft.x, _GOLampSoft.w, _GOLampSoft.z));
+        else if (_GOLampRef.x < 0.5 && _GOLampShadow.x > 0.5)
+        {
+            [branch] if (_GOLampSoft.z > 0.5)
+                shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowSoft(tolight, uv, _GOLampShadow.y, _GOLampShadow.z, _GOLampSoft.x, _GOLampSoft.y, _GOLampSoft.z));
+            else
+                shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowExact(tolight, uv, _GOLampShadow.y, _GOLampShadow.z));
+        }
         #endif
         #if defined (POINT_COOKIE)
         cookie = texCUBEbias(_LightTexture0, float4(mul(unity_WorldToLight, half4(wpos,1)).xyz, -8)).w;
@@ -206,9 +297,6 @@ void GOLightParams (unity_v2f_deferred i, out float3 outWorldPos, out float2 out
 // the light, else 0); for any point light, shadowed or not, the guard's terms per pixel: 5 (its value + 1 (0: no map), 10 x the
 // height map's top over the pixel above it, 10 x below it), 6 (10 x |the top over the pixel - the top over the light|, 10 x the
 // top over the light above the light, 1). Every other light writes 0.
-#if (defined (POINT) || defined (POINT_COOKIE)) && defined (SHADOWS_CUBE) && defined (SHADOWS_CUBE_IN_DEPTH_TEX)
-SamplerState go_point_clamp_sampler;
-#endif
 float4 GOLampProbe(unity_v2f_deferred i)
 {
     float4 res = 0;
@@ -300,11 +388,14 @@ float4 CalculateLinear (unity_v2f_deferred i)
     else if (mode > 0.5) lc = pow(max(_LightColor.rgb * falloff * cookie, 0), 2.2);
     else lc = pow(max(_LightColor.rgb, 0), 2.2) * falloff * cookie;
     #if (defined (POINT) || defined (POINT_COOKIE)) && defined (SHADOWS_CUBE)
-    // A point light the mod shadows (LampShadows.cs): its physical scale, blended in with its shadow's strength as it joins
-    // the set (_LightShadowData.x is 1 - the strength), so it's never bright without its shadow.
+    // A point light the mod shadows (LampShadows.cs): as it joins or leaves the set (its shadow's strength s ramps; Unity
+    // hands the shader 1 - s + s x the cube's answer), the picture cross-fades from the unshadowed light (the guard's, or the
+    // game's scale) to the physical light under its shadow, so no pixel is ever brighter than one of the two.
     float guard = GOLampGuard(wpos);
     float unshadowed = guard < 0 ? _GOLinLights.w : _GOLinParams.x * guard;
-    lc *= lerp(unshadowed, _GOLinParams.x, saturate(1 - _LightShadowData.x)) * shadow;
+    float s = saturate(1 - _LightShadowData.x);
+    float vis = s > 1e-3 ? saturate((shadow - (1 - s)) / s) : 1;
+    lc *= lerp(unshadowed, _GOLinParams.x * vis, s);
     #elif defined (POINT) || defined (POINT_COOKIE)
     float guard = GOLampGuard(wpos);
     lc *= (guard < 0 ? _GOLinLights.w : _GOLinParams.x * guard) * shadow;
