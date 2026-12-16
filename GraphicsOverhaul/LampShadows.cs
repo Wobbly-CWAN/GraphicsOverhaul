@@ -4,7 +4,8 @@
 // inside), and the owner's fix is shadows, not dimmer lights. So every point light is physical and stopped by walls: per
 // camera, the point lights in view that give the most light where the camera stands (the setting's count) get live cube-map
 // shadows, soft, with the characters and the bodies that move; every point light near the camera also carries a static
-// occlusion cube drawn once (LampCubes.cs), which stops its light at the walls, floors and roofs when it has no live shadow;
+// occlusion cube, drawn a slice a frame and again when what's round it changes (LampCubes.cs), which stops its light at the
+// walls, floors and roofs when it has no live shadow;
 // a light with neither yet stands under the guard (the height map). A light joining or leaving the live set fades: its shadow
 // strength ramps, and the linear shader blends from its static cube's light to its live shadow's by that strength
 // (DeferredShading.shader). Put back after each camera.
@@ -30,7 +31,6 @@ namespace GraphicsOverhaul
         private readonly ConfigEntry<LampShadowQuality> _quality;
         private readonly ModCameraHook _before, _after;
         private readonly List<Light> _points = new List<Light>();
-        private float _listedAt = -100f;
         private readonly Dictionary<Camera, Dictionary<Light, float>> _fades = new Dictionary<Camera, Dictionary<Light, float>>();
         private readonly Dictionary<Camera, int> _stepped = new Dictionary<Camera, int>();
         private struct Saved { public Light L; public LightShadows Shadows; public float Strength, Near, Bias, NormalBias; public LightShadowResolution Res; public int Custom; }
@@ -99,6 +99,8 @@ namespace GraphicsOverhaul
         /// <summary>The guard (DeferredShading.shader): every point light physical, the height map keeping an indoor light's
         /// light under its own roof. Set by the plugin after the precipitation is made.</summary>
         public PrecipFeature Precip;
+        /// <summary>Set by the plugin: the light reach, which finds the lights.</summary>
+        public LightReach Reach;
         public bool Guard = true;
         private bool _keepAdded;
         private static readonly int IdLampHeight = Shader.PropertyToID("_GOLampHeight"), IdLampMap = Shader.PropertyToID("_GOLampMap"),
@@ -159,13 +161,9 @@ namespace GraphicsOverhaul
                 return;
             }
             CubesBefore(cam);
-            if (Time.unscaledTime - _listedAt > 1f)   // the game turns its lights on and off by distance: list them now and then
-            {
-                _listedAt = Time.unscaledTime;
-                _points.Clear();
-                foreach (var l in UnityEngine.Object.FindObjectsOfType<Light>())
-                    if (l.type == LightType.Point) _points.Add(l);
-            }
+            // The point lights on this frame, as the light reach found them (LightReach.cs ActivePoints; it runs first).
+            _points.Clear();
+            if (Reach != null) _points.AddRange(Reach.ActivePoints);
             if (!_fades.TryGetValue(cam, out var fades)) _fades[cam] = fades = new Dictionary<Light, float>();
             // The point lights whose reach is in view, the brightest where the camera stands first: the light each gives there,
             // intensity / (1 + 25 d^2 / r^2) with the game's range r (the shader's falloff, LightReach.cs), a light chosen last
