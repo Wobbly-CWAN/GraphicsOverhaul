@@ -231,6 +231,15 @@ namespace GraphicsOverhaulSelfTest
                 Info($"sealed tunnel: {cls}");
                 Check("sealed tunnel: the city's road tunnel (it hides the sun) is walk-in, not a portal room", cls.Contains("walk-in"), cls);
                 // A point inside it where the game's test finds it, on its road.
+                // Stand over the tunnel first, so the city's colliders round it are loaded (run sealed-c: from the bank, 55 points
+                // inside its trigger and no road under any of them within 40 m).
+                var tbs = tunnel.GetComponentsInChildren<Collider>().Where(c => c && c.isTrigger && c.enabled).Select(c => c.bounds).ToList();
+                if (tbs.Count > 0)
+                {
+                    var tb = tbs[0];
+                    yield return MoveTo(new Vector3(tb.center.x, tb.max.y + 30f, tb.center.z), ground: true);
+                    yield return Wait(3f);
+                }
                 Vector3? eye = null;
                 // A grid over each trigger's bounds (a long, turned box's centre line can miss it; run sealed-a): points inside the
                 // trigger itself, a ray down to the road, the eye 1.6 m over it inside the area.
