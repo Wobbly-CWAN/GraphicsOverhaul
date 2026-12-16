@@ -115,9 +115,13 @@ Shader "Hidden/GraphicsOverhaul/OcclusionTools"
         o.uv = float4(TRANSFORM_TEX(uv, _MainTex), TRANSFORM_TEX(uv, _MainTexture));
         return o;
     }
-    float4 fragMesh(v2m i) : SV_Target { return float4(i.y + 20000, i.y + 20000, 0, 0); }
+    // What the tile camera saw (it stood at 3000 m, near 0.5, far 8000): nothing above 2999.5 m or below -5000 m, so a dome or a
+    // backdrop over the world isn't its top.
+    void HeightWindow(float y) { clip(2999.5 - y); clip(y + 5000); }
+    float4 fragMesh(v2m i) : SV_Target { HeightWindow(i.y); return float4(i.y + 20000, i.y + 20000, 0, 0); }
     float4 fragMeshCut(v2m i) : SV_Target
     {
+        HeightWindow(i.y);
         clip(min(tex2D(_MainTex, i.uv.xy).a, tex2D(_MainTexture, i.uv.zw).a) - _Cutoff);   // the lower alpha: whichever it draws with
         return float4(i.y + 20000, i.y + 20000, 0, 0);
     }

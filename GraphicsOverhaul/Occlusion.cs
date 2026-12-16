@@ -65,6 +65,8 @@ namespace GraphicsOverhaul
         /// <summary>The most the update may spend in a frame (ms): a tile's slice stops drawing when the next renderer's
         /// estimate would pass it. A camera's own tile gets MinSliceMs a frame whatever the rest took.</summary>
         public float FrameBudgetMs = 0.8f, MinSliceMs = 0.15f;
+        /// <summary>Frames a tile may wait with its bucket full but the budget spent before it, before it gets MinSliceMs anyway.</summary>
+        public int StarveFrames = 20;
         /// <summary>The average time a frame (ms) the tiles other than a camera's own may take: missing and load-marked tiles from
         /// a bucket filled by RateMs a frame (up to BurstMs), the age refresh from one filled by RefreshRateMs (up to RefreshBurstMs).</summary>
         public float RateMs = 0.3f, BurstMs = 4f, RefreshRateMs = 0.08f, RefreshBurstMs = 1f;
@@ -210,6 +212,8 @@ namespace GraphicsOverhaul
         private readonly List<Material> _cut = new List<Material> { null };
         private readonly List<Material> _matTmp = new List<Material>();
         private readonly HashSet<Renderer> _bodyR = new HashSet<Renderer>();   // the listed bodies' renderers: left out
+        private readonly List<Rect> _addedTmp = new List<Rect>();
+        private int _starved;   // frames a job waited with its bucket full and the budget spent before it
 
         private enum Mode { None, Coarse, Near, Full }
         private sealed class View
@@ -794,7 +798,7 @@ namespace GraphicsOverhaul
                 WatchTerrains(now);
                 long b0 = Stopwatch.GetTimestamp();
                 _rends.Step(_watch, _watch.Elapsed.TotalMilliseconds + (_rends.Ready ? ListRendMs : FirstListMs));
-                if (_rends.TakeAdded(out var area)) Dirty(area);   // a scene's renderers listed: its tiles drawn again
+                if (_rends.TakeAdded(_addedTmp)) { foreach (var area in _addedTmp) Dirty(area); _addedTmp.Clear(); }   // renderers listed: their tiles drawn again
                 Add(Part.Census, b0);
                 b0 = Stopwatch.GetTimestamp();
                 ListStep(now);
@@ -1103,9 +1107,11 @@ namespace GraphicsOverhaul
                 Job j = !ra ? (rb ? b : null) : !rb ? a : a.Class != b.Class ? (a.Class < b.Class ? a : b) : coarseFirst ? b : a;
                 if (j == null) break;
                 double at = _watch.Elapsed.TotalMilliseconds, stop = FrameBudgetMs;
-                // A camera's own tile (or the new tile it waits on) draws a little every frame, whatever the rest took.
-                if (LastPieces == 0 && (j.Class == 0 || j.Urgent)) stop = Math.Max(stop, at + MinSliceMs);
-                if (at + 0.02 >= stop) break;
+                // A camera's own tile (or the new tile it waits on) draws a little every frame, whatever the rest took; the rest
+                // a little once in StarveFrames when the frame's budget was spent before them that long.
+                if (LastPieces == 0 && (j.Class == 0 || j.Urgent || _starved >= StarveFrames)) stop = Math.Max(stop, at + MinSliceMs);
+                if (at + 0.05 >= stop) { if (LastPieces == 0) _starved++; break; }
+                _starved = 0;
                 double spent = Slice(j, now, stop);
                 if (j.Class == 3) _tokRefresh -= (float)spent; else if (j.Class != 0 && !j.Urgent) _tokNew -= (float)spent;
                 coarseFirst = j.Key.Layer == 0;
@@ -1278,9 +1284,10 @@ namespace GraphicsOverhaul
             int draws = 0, looked = 0;
             bool done = false;
             // The buffer's run (the draws so far and the next renderer's) and the tile's finish, if this is its last slice, must fit.
-            double runMs = _runUs * 0.001, until = stopMs - _finishMs;
+            double runMs = _runUs * 0.001;
             while (true)
             {
+                double until = j.Walk.Last ? stopMs - _finishMs : stopMs;
                 if (looked > 0 && _watch.Elapsed.TotalMilliseconds + (draws + 4) * runMs > until) break;
                 var e = _rends.Next(j.Walk);
                 if (e == null) { done = true; break; }
@@ -1322,44 +1329,56 @@ namespace GraphicsOverhaul
         private int DrawEntry(Job j, FieldIndex.Entry e)
         {
             var r = e.R;
-            if (!r) { _rends.Drop(e); _rends.Back(j.Walk); return 0; }
-            if ((j.Mask & (1 << e.Layer)) == 0) return 0;
-            if (!r.enabled || r.forceRenderingOff || !r.gameObject.activeInHierarchy) return 0;
-            if (_bodyR.Contains(r)) { j.Skipped++; return 0; }
+            if (!r || !e.Go) { _rends.Drop(e); return 0; }
+            var go = e.Go;
+            if (!go.activeInHierarchy) { _rends.Sleep(e); return 0; }   // listed again where it comes back on
+            if ((j.Mask & (1 << go.layer)) == 0) return 0;
+            if (!r.enabled || r.forceRenderingOff || r.shadowCastingMode == ShadowCastingMode.ShadowsOnly) return 0;
+            if (MapSkipMovers && _bodyR.Contains(r)) { j.Skipped++; return 0; }
+            // A skinned mesh no camera drew this frame has no pose to draw.
+            if (r is SkinnedMeshRenderer && !r.isVisible) return 0;
             var b = r.bounds;
             if ((b.center - e.B.center).sqrMagnitude > 1f || (b.extents - e.B.extents).sqrMagnitude > 1f)
             {
                 _rends.Moved(e, b);
-                _rends.Back(j.Walk);
                 var rc = j.Walk.Rect;
                 if (b.max.x < rc.xMin || b.min.x > rc.xMax || b.max.z < rc.yMin || b.min.z > rc.yMax) return 0;
             }
-            if (e.Draw == null) Prepare(e);
+            if (e.Draw == null || (e.Mf && !ReferenceEquals(e.Mf.sharedMesh, e.Mesh))) Prepare(e);
             int n = 0;
             for (int s = 0; s < e.Draw.Length; s++)
             {
                 int d = e.Draw[s];
                 if (d < 0) continue;
-                _cb.DrawRenderer(r, d == 0 ? _tools : _cut[d], s, d == 0 ? PassMesh : PassMeshCut);
+                _cb.DrawRenderer(r, d == 0 ? _tools : _cut[d], e.Sub[s], d == 0 ? PassMesh : PassMeshCut);
                 n++;
             }
             return n;
         }
 
-        // A renderer's sub-meshes, once: which pass draws each (by its material's RenderType, as the replacement shader picked
-        // them; anything on the Water layer drawn plain, the sea included), none past its mesh's sub-meshes.
+        // A renderer's materials, once (again if its mesh changes): which pass draws each (by its material's RenderType, as the
+        // replacement shader picked them; anything on the Water layer drawn plain, the sea included), and its sub-mesh (a
+        // material past the mesh's sub-meshes over its last one, as the camera drew them; a statically batched renderer's
+        // materials one to one with its own sub-meshes, inside the batch's mesh).
         private void Prepare(FieldIndex.Entry e)
         {
             var r = e.R;
             Mesh mesh = null;
-            if (r is MeshRenderer) { var mf = r.GetComponent<MeshFilter>(); mesh = mf ? mf.sharedMesh : null; }
+            if (r is MeshRenderer) { if (!e.Mf) e.Mf = r.GetComponent<MeshFilter>(); mesh = e.Mf ? e.Mf.sharedMesh : null; }
             else if (r is SkinnedMeshRenderer smr) mesh = smr.sharedMesh;
-            if (!mesh) { e.Draw = Array.Empty<int>(); return; }
+            e.Mesh = mesh;
+            if (!mesh) { e.Draw = Array.Empty<int>(); e.Sub = Array.Empty<int>(); return; }
             r.GetSharedMaterials(_matTmp);
-            int subs = Math.Min(_matTmp.Count, mesh.subMeshCount);
+            bool batched = r.isPartOfStaticBatch;
+            int subs = batched ? Math.Min(_matTmp.Count, mesh.subMeshCount) : _matTmp.Count, last = Math.Max(0, mesh.subMeshCount - 1);
             e.Draw = new int[subs];
+            e.Sub = new int[subs];
             bool water = e.Layer == _waterLayer;
-            for (int s = 0; s < subs; s++) e.Draw[s] = water ? (_matTmp[s] ? 0 : -1) : KindOf(_matTmp[s]);
+            for (int s = 0; s < subs; s++)
+            {
+                e.Draw[s] = water ? (_matTmp[s] ? 0 : -1) : KindOf(_matTmp[s]);
+                e.Sub[s] = batched ? s : Math.Min(s, last);
+            }
         }
 
         private int KindOf(Material m)
@@ -1502,16 +1521,18 @@ namespace GraphicsOverhaul
                     b = new Body { Rb = rb, Tr = tr, Renderers = rb.GetComponentsInChildren<Renderer>(), LastPos = tr.position, LastAt = _simNow };
                     Shape(b);
                     _bodyOf[rb] = b;
-                    if (b.HasBox && MapSkipMovers) foreach (var r in b.Renderers) if (r) _bodyR.Add(r);   // the tiles leave it out
+                    if (b.HasBox) foreach (var r in b.Renderers) if (r) _bodyR.Add(r);   // the tiles leave it out (MapSkipMovers)
                 }
                 else if (_simNow - b.LastAt > 0.5f) { b.LastPos = b.Tr.position; b.LastAt = _simNow; }   // off a while, or far: where it is now
                 if (b.HasBox) _bodiesNext.Add(b);
             }
+            bool same = _bodiesNext.Count == _bodies.Count;
+            for (int i = 0; same && i < _bodies.Count; i++) same = ReferenceEquals(_bodies[i], _bodiesNext[i]);
             (_bodies, _bodiesNext) = (_bodiesNext, _bodies);
             _bodiesNext.Clear();
             _listing = null;
             _bodiesListed = true;
-            _taaStale = true;
+            if (!same) _taaStale = true;   // the job's arrays follow the list
             if (_bodyOf.Count > 2 * _bodies.Count + 500)
             {
                 var dead = new List<Rigidbody>();
@@ -1570,7 +1591,7 @@ namespace GraphicsOverhaul
                 try
                 {
                     if (_taaStale || !_taa.isCreated) BodiesForJob();
-                    new BodyJob { Box = _jobBox, World = _jobWorld, Pos = _jobPos }.Schedule(_taa).Complete();
+                    new BodyJob { Box = _jobBox, World = _jobWorld, Pos = _jobPos }.ScheduleReadOnly(_taa, 32).Complete();
                 }
                 catch (Exception e)
                 {
@@ -1586,8 +1607,9 @@ namespace GraphicsOverhaul
                 bool near = NearDyn(b.LastPos, NearMargin);
                 if (!near && i % Mathf.Max(1, FarEvery) != _trackPhase) continue;
                 Vector3 pos;
-                if (job) { pos = _jobPos[i]; if (float.IsNaN(pos.x)) continue; }   // destroyed since it was listed
-                else { if (!b.Rb) continue; pos = b.Tr.position; }
+                if (!b.Rb) continue;   // destroyed (or its rigidbody taken off) since it was listed
+                if (job) { pos = _jobPos[i]; if (float.IsNaN(pos.x)) continue; }
+                else pos = b.Tr.position;
                 // Speed from the transform: on a network client a remote body's velocity reads 0.
                 float dt = Mathf.Max(1e-3f, _simNow - b.LastAt);
                 float speed = (pos - b.LastPos).magnitude / dt;

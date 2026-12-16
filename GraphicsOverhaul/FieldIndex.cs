@@ -22,13 +22,16 @@ namespace GraphicsOverhaul
         internal sealed class Entry
         {
             public Renderer R;
+            public GameObject Go;
+            public MeshFilter Mf;    // a mesh renderer's filter, and the mesh Draw was made for (made again if it changes)
+            public Mesh Mesh;
             public int Id, Layer;
             public Bounds B;
             public byte Lod = 3;     // 1 drawn in the fine tiles, 2 in the coarse
             public int StampF, StampC;   // the last fine and coarse walks that met it (it sits in every cell its bounds cross)
             public bool Big, Listed, Gone;
             public int X0, Z0, X1, Z1;   // the cells it's listed in
-            public int[] Draw;       // per sub-mesh: -1 none, 0 the plain pass, k > 0 cut out with material k (Prepare)
+            public int[] Draw, Sub;  // per material: -1 none, 0 the plain pass, k > 0 cut out with material k; its sub-mesh (Prepare)
         }
 
         public float CellSize = 32f;
@@ -64,16 +67,17 @@ namespace GraphicsOverhaul
         /// <summary>The self-test's: the objects gone through for scenes loaded later.</summary>
         public long Walked;
         private bool _started;
-        private bool _added;
-        private Rect _addedArea;
+        // Where renderers listed since the last TakeAdded lie: their bounds' union on the ground per 256 m of it (two far apart
+        // mustn't mark everything between).
+        private readonly Dictionary<long, Rect> _addedAt = new Dictionary<long, Rect>();
 
-        /// <summary>Where renderers listed from a scene loaded later lie (their bounds' union on the ground), once.</summary>
-        public bool TakeAdded(out Rect area)
+        /// <summary>Where renderers listed after the first find lie, once each (the tiles there are to be drawn again).</summary>
+        public bool TakeAdded(List<Rect> into)
         {
-            area = _addedArea;
-            bool any = _added;
-            _added = false;
-            return any;
+            if (_addedAt.Count == 0) return false;
+            into.AddRange(_addedAt.Values);
+            _addedAt.Clear();
+            return true;
         }
 
         /// <summary>The first find is gone through (before that, a tile drawn may miss what's not listed yet).</summary>
@@ -118,7 +122,15 @@ namespace GraphicsOverhaul
             }
             while (_found != null)
             {
-                if (_foundAt >= _found.Length) { _found = null; Serial++; break; }
+                if (_foundAt >= _found.Length)
+                {
+                    _found = null;
+                    Serial++;
+                    // The scenes the first find went through, again 8 s on, for what their scripts make at start.
+                    float at = Time.unscaledTime + 8f;
+                    for (int i = 0; i < SceneManager.sceneCount; i++) _scenes.Add((SceneManager.GetSceneAt(i), at));
+                    break;
+                }
                 if ((++n & 15) == 0 && watch.Elapsed.TotalMilliseconds > stopMs) { Serial++; return; }
                 Add(_found[_foundAt++]);
             }
@@ -156,11 +168,11 @@ namespace GraphicsOverhaul
                 if (_asleepAt >= _asleep.Count) _asleepAt = 0;
                 var e = _asleep[_asleepAt];
                 if (!e.R) { _asleep[_asleepAt] = _asleep[_asleep.Count - 1]; _asleep.RemoveAt(_asleep.Count - 1); continue; }
-                if (!e.R.gameObject.activeInHierarchy) { _asleepAt++; continue; }
+                if (!e.Go || !e.Go.activeInHierarchy) { _asleepAt++; continue; }
                 _asleep[_asleepAt] = _asleep[_asleep.Count - 1];
                 _asleep.RemoveAt(_asleep.Count - 1);
                 e.B = e.R.bounds;
-                e.Layer = e.R.gameObject.layer;
+                e.Layer = e.Go.layer;
                 List(e);
                 added = true;
                 Grow(e.B);
@@ -171,9 +183,10 @@ namespace GraphicsOverhaul
         private void Grow(Bounds b)
         {
             var rr = Rect.MinMaxRect(b.min.x, b.min.z, b.max.x, b.max.z);
-            _addedArea = _added ? Rect.MinMaxRect(Mathf.Min(_addedArea.xMin, rr.xMin), Mathf.Min(_addedArea.yMin, rr.yMin),
-                                                  Mathf.Max(_addedArea.xMax, rr.xMax), Mathf.Max(_addedArea.yMax, rr.yMax)) : rr;
-            _added = true;
+            long k = CellKey(Mathf.FloorToInt(b.center.x / 256f), Mathf.FloorToInt(b.center.z / 256f));
+            _addedAt[k] = _addedAt.TryGetValue(k, out var a)
+                ? Rect.MinMaxRect(Mathf.Min(a.xMin, rr.xMin), Mathf.Min(a.yMin, rr.yMin), Mathf.Max(a.xMax, rr.xMax), Mathf.Max(a.yMax, rr.yMax))
+                : rr;
         }
 
         // The level of an LOD group a tile of a side would draw (-1 none), and its renderers' bits.
@@ -209,11 +222,11 @@ namespace GraphicsOverhaul
             if (r is ParticleSystemRenderer || r is TrailRenderer || r is LineRenderer || r is BillboardRenderer || r is SpriteRenderer) return false;
             int id = r.GetInstanceID();
             if (!_known.Add(id)) return false;
-            if (r.shadowCastingMode == ShadowCastingMode.ShadowsOnly) return false;
-            var e = new Entry { R = r, Id = id, Layer = r.gameObject.layer };
+            var go = r.gameObject;
+            var e = new Entry { R = r, Go = go, Id = id, Layer = go.layer };
             if (_lodOf.TryGetValue(id, out byte bits)) e.Lod = bits;
             if (e.Lod == 0) return false;
-            if (!r.gameObject.activeInHierarchy) { _asleep.Add(e); return false; }
+            if (!go.activeInHierarchy) { _asleep.Add(e); return false; }
             e.B = r.bounds;
             List(e);
             _last = e;
@@ -243,10 +256,19 @@ namespace GraphicsOverhaul
         {
             if (!e.Listed) return;
             e.Listed = false;
-            if (e.Big) { _big.Remove(e); return; }
+            if (e.Big) { RemoveFrom(_big, e); return; }
             for (int x = e.X0; x <= e.X1; x++)
                 for (int z = e.Z0; z <= e.Z1; z++)
-                    if (_cells.TryGetValue(CellKey(x, z), out var l)) { l.Remove(e); if (l.Count == 0) _cells.Remove(CellKey(x, z)); }
+                    if (_cells.TryGetValue(CellKey(x, z), out var l)) { RemoveFrom(l, e); if (l.Count == 0) _cells.Remove(CellKey(x, z)); }
+        }
+
+        // Out of one list, every walk in it kept on its next entry (a walk paused mid-list over frames included).
+        private void RemoveFrom(List<Entry> l, Entry e)
+        {
+            int i = l.IndexOf(e);
+            if (i < 0) return;
+            l.RemoveAt(i);
+            foreach (var w in _walks) if (w != null && ReferenceEquals(w.List, l) && w.At > i) w.At--;
         }
 
         /// <summary>A renderer that moved since it was listed: listed again where it is now.</summary>
@@ -257,12 +279,21 @@ namespace GraphicsOverhaul
             List(e);
         }
 
-        /// <summary>A destroyed renderer: out of every cell (its id stays known, so a later pass over its scene skips it... a
-        /// destroyed object's id is never reused).</summary>
+        /// <summary>A destroyed renderer: out of every cell, and forgotten (a destroyed object's id is never met again).</summary>
         public void Drop(Entry e)
         {
             e.Gone = true;
             Unlist(e);
+            _known.Remove(e.Id);
+            _lodOf.Remove(e.Id);
+        }
+
+        /// <summary>A renderer met switched off: out of every cell until it comes on again, then listed where it is then (a
+        /// pooled prop may come back on somewhere else).</summary>
+        public void Sleep(Entry e)
+        {
+            Unlist(e);
+            _asleep.Add(e);
         }
 
         // ---- a walk over a tile's entries, a few at a time
@@ -274,9 +305,13 @@ namespace GraphicsOverhaul
             public Rect Rect;
             public int Stamp, Cell, At;
             public byte Bit;
+            public List<Entry> List;    // the list it's in
+            /// <summary>In its last list (the big one): the next entries may be its last.</summary>
+            public bool Last => Cell >= N * N;
         }
 
         private int _stamp;
+        private readonly Walk[] _walks = new Walk[2];   // the walk going on for each layer
 
         public void Begin(Walk w, Rect tile, bool coarse)
         {
@@ -285,8 +320,9 @@ namespace GraphicsOverhaul
             w.N = Mathf.Max(1, Mathf.RoundToInt(tile.width / CellSize));
             w.Rect = tile;
             w.Stamp = ++_stamp;
-            w.Cell = 0; w.At = 0;
+            w.Cell = 0; w.At = 0; w.List = null;
             w.Bit = (byte)(coarse ? 2 : 1);
+            _walks[coarse ? 1 : 0] = w;
         }
 
         /// <summary>The next entry over the tile for its layer (by the bounds it was listed with), null when the walk is done.</summary>
@@ -297,7 +333,8 @@ namespace GraphicsOverhaul
             {
                 List<Entry> l;
                 if (w.Cell == cells) l = _big;
-                else if (!_cells.TryGetValue(CellKey(w.X0 + w.Cell % w.N, w.Z0 + w.Cell / w.N), out l)) { w.Cell++; w.At = 0; continue; }
+                else if (!_cells.TryGetValue(CellKey(w.X0 + w.Cell % w.N, w.Z0 + w.Cell / w.N), out l)) { w.Cell++; w.At = 0; w.List = null; continue; }
+                if (!ReferenceEquals(w.List, l)) { if (w.List != null) w.At = 0; w.List = l; }   // its list was emptied and made again
                 while (w.At < l.Count)
                 {
                     var e = l[w.At++];
@@ -308,17 +345,15 @@ namespace GraphicsOverhaul
                     if (b.max.x < w.Rect.xMin || b.min.x > w.Rect.xMax || b.max.z < w.Rect.yMin || b.min.z > w.Rect.yMax) continue;
                     return e;
                 }
-                w.Cell++; w.At = 0;
+                w.Cell++; w.At = 0; w.List = null;
             }
             return null;
         }
 
-        /// <summary>The walk's place was shifted by a removal in the list it's in (Drop or Moved of the entry just returned).</summary>
-        public void Back(Walk w) { if (w.At > 0) w.At--; }
-
         public void Clear()
         {
-            _cells.Clear(); _big.Clear(); _known.Clear(); _lodOf.Clear(); _asleep.Clear();
+            _cells.Clear(); _big.Clear(); _known.Clear(); _lodOf.Clear(); _asleep.Clear(); _addedAt.Clear();
+            _walks[0] = _walks[1] = null;
             _found = null; _groups = null; _scenes.Clear(); _rootQueue.Clear(); _stack.Clear();
             _started = false;
             Serial++;
