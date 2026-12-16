@@ -12,8 +12,12 @@
 //    builds, still dry right after it drives off, caught up after more rain; driven through the rain, no dry trail; parked
 //    under an underpass, the deck above builds as the deck round it (a deck that is the field's top there, within 0.3 m of
 //    the ray's hit, from the village, two road bridges and the city).
-//  - F7's ground part: water collects where it can't run off (hollows over flat ground over slopes, sealed texels, classed
-//    by a plane through each 3x3; the city where the village's sealed texels don't fill the classes).
+//  - F7's ground part: water collects where it can't run off. Slopes against flat ground (sealed texels classed by a plane
+//    through each 3x3; the city where the village's sealed texels don't fill the classes); hollows in pits the test lays
+//    (a sealed slab with three one-texel pits 5 cm deep), against the slab's flat top.
+//  - The field's tiles: after the default kind is set, every drawn tile is marked to be drawn again (its kinds are drawn
+//    with the default of the time), and each wait after a move holds until the camera's fine tiles are all drawn since; the
+//    field's draw budget is raised tenfold while the cases run and put back before the costs.
 //  - Porosity (the owner: "Dirt doesn't reflect as much as the road"): a road next to dirt or grass, wet from the same rain:
 //    the road's G-buffer smoothness clearly above the dirt's, the dirt darkening at least as much. The patch is listed.
 //  - Costs: the update's main-thread time, the porosity's (every slot measured again over the window, its worst frame under
@@ -31,8 +35,11 @@ namespace GraphicsOverhaulSelfTest
 {
     public partial class SelfTest
     {
-        private object _accF, _accSt;
+        private object _accF, _accSt, _accOcc;
+        // When the test set the scene's default kind (Time.unscaledTime): a fine tile drawn before it still has the old kinds.
+        private float _accKindsAt = float.NegativeInfinity;
         private Rigidbody _accCar;
+        private Action _accBudgetBack;
 
         private T AccGet<T>(string name) => (T)_accF.GetType().GetProperty(name).GetValue(_accF);
         private void AccReset(float film, float pit, float snow) => _accF.GetType().GetMethod("Reset").Invoke(_accF, new object[] { film, pit, snow });
@@ -51,17 +58,38 @@ namespace GraphicsOverhaulSelfTest
         private object AccPor => AccGet<object>("Porosity");
         private T AccPorGet<T>(string name) { var p = AccPor; return (T)p.GetType().GetProperty(name).GetValue(p); }
 
-        /// <summary>After a move: the camera's fine tiles drawn and stepped (9 or more), or 15 s; then their porosity measured
-        /// (no new tile waiting for its first measure, or 20 s more: a tile's measure is spread over frames under the
-        /// porosity's budget; measures again of tiles already measured don't hold it up).</summary>
+        // The field's fine tiles a camera wants now: how many, how many aren't drawn yet, how many were drawn before the test
+        // set the default kind (their kinds are the old default's until they're drawn again), and the oldest such slot's age.
+        private (int Wanted, int Missing, int Old) AccFine()
+        {
+            var t = _accOcc.GetType();
+            int wanted = (int)t.GetProperty("WantedFine").GetValue(_accOcc), missing = (int)t.GetProperty("MissingFine").GetValue(_accOcc), old = 0;
+            var slotOf = t.GetMethod("SlotOf");
+            float now = Time.unscaledTime;
+            var args = new object[6];
+            for (int i = 0; i < 256; i++)
+            {
+                args[0] = i;
+                if (!(bool)slotOf.Invoke(_accOcc, args) || (int)args[1] != 0 || now - (float)args[4] > 0.5f) continue;
+                if ((float)args[5] < _accKindsAt) old++;
+            }
+            return (wanted, missing, old);
+        }
+
+        /// <summary>After a move: every fine tile round the camera drawn, none left from before the test's default kind (or
+        /// 120 s: the field draws tiles in pieces under a frame budget), and the state stepped; then the new tiles' porosity
+        /// measured (or 20 s more: a tile's measure is spread over frames under the porosity's budget; measures again of
+        /// tiles already measured don't hold it up).</summary>
         private IEnumerator AccWaitTiles(string label)
         {
             float t0 = Time.unscaledTime;
-            yield return WaitFor(() => AccGet<bool>("Ready") && AccGet<int>("Stepped") >= 9, 15f);
+            yield return WaitFor(() => { var f = AccFine(); return f.Wanted > 0 && f.Missing == 0 && f.Old == 0 && AccGet<bool>("Ready"); }, 120f);
             float t1 = Time.unscaledTime;
+            var fine = AccFine();
             yield return WaitFor(() => AccPorGet<int>("FirstPending") == 0, 20f);
             int left = AccPorGet<int>("FirstPending");
-            Info($"wx-acc {label}: {AccGet<int>("Stepped")} slots stepped after {t1 - t0:0.0} s (ready {AccGet<bool>("Ready")}); the porosity's new tiles " +
+            Info($"wx-acc {label}: the field's fine tiles round the camera {fine.Wanted} wanted, {fine.Missing} not drawn, {fine.Old} with the old default's kinds after {t1 - t0:0.0} s; " +
+                 $"{AccGet<int>("Stepped")} slots stepped (ready {AccGet<bool>("Ready")}); the porosity's new tiles " +
                  $"{(left == 0 ? "all measured" : left + " still unmeasured")} after {Time.unscaledTime - t1:0.0} s more ({AccPorGet<int>("Measured")} tiles measured since load, " +
                  $"{AccPorGet<int>("Pending")} queued, failed {AccPorGet<bool>("Failed")})");
         }
@@ -176,6 +204,7 @@ namespace GraphicsOverhaulSelfTest
                 _restore.Add(() => { if (_accCar) UnityEngine.Object.Destroy(_accCar.gameObject); _accCar = null; });
                 Info("wx-acc: spawned the test's car, a kinematic 1.8 x 1.4 x 4.2 m box body with a cube's renderer and no collider");
             }
+            _accCar.gameObject.SetActive(true);
             var rot = Quaternion.LookRotation(new Vector3(fwd.x, 0f, fwd.z).normalized);
             _accCar.transform.SetPositionAndRotation(ground + Vector3.up * 0.75f, rot);
             _accCar.position = ground + Vector3.up * 0.75f; _accCar.rotation = rot;
@@ -197,9 +226,10 @@ namespace GraphicsOverhaulSelfTest
             float startTime = ModTime.TimeOfDay;
             _restore.Insert(0, () => SetTime(startTime));
             FreezeClock();
-            _accF = ModField("_acc"); _accSt = ModField("_state");
+            _accF = ModField("_acc"); _accSt = ModField("_state"); _accOcc = ModField("_occ");
+            _accKindsAt = float.NegativeInfinity;
             var clouds = ModField("_clouds"); var wet = ModField("_wet"); var sky = ModField("_sky"); _precip = ModField("_precip");
-            bool loaded = _accF != null && _accSt != null && clouds != null && wet != null && sky != null && UnitySingleton<WeatherSystem>.InstanceExists;
+            bool loaded = _accF != null && _accSt != null && _accOcc != null && clouds != null && wet != null && sky != null && UnitySingleton<WeatherSystem>.InstanceExists;
             Check("wx-acc: the mod is loaded with its accumulation, weather state and a weather system", loaded);
             if (!loaded) yield break;
             bool compute = sky.GetType().GetProperty("AccumulationCompute")?.GetValue(sky) != null;
@@ -225,6 +255,17 @@ namespace GraphicsOverhaulSelfTest
             int storm = Array.FindIndex(all, w => w?.data != null && w.data.bIsStorm);
             if (storm < 0) { Check("wx-acc: a storm weather exists", false); yield break; }
             Camera Cam() => ModCameras.All.FirstOrDefault(c => c.LocalPlayerId == 0)?.Camera;
+            // The field draws its tiles in pieces under a frame budget (0.4 ms a frame for new tiles): a move's fine tiles
+            // took a minute or more at the village (run wxacc-d: 3 to 5 of them after 15 s). The test isn't about the field's
+            // cost, so it gives the field ten times the time while it runs; the cost case puts the budget back first.
+            var ot = _accOcc.GetType();
+            var budget = new[] { "FrameBudgetMs", "RateMs", "BurstMs", "RefreshRateMs", "RefreshBurstMs" }.Select(n => ot.GetField(n)).ToArray();
+            var budgetWas = budget.Select(f => f?.GetValue(_accOcc)).ToArray();
+            void BudgetBack() { for (int i = 0; i < budget.Length; i++) if (budget[i] != null && budgetWas[i] != null) budget[i].SetValue(_accOcc, budgetWas[i]); }
+            _accBudgetBack = BudgetBack;
+            _restore.Add(BudgetBack);
+            for (int i = 0; i < budget.Length; i++) if (budget[i] != null && budgetWas[i] is float v) budget[i].SetValue(_accOcc, v * 10f);
+            Info($"wx-acc: the field's budget raised tenfold for the test: {string.Join(", ", budget.Select((f, i) => f == null ? "?" : $"{f.Name} {budgetWas[i]} to {f.GetValue(_accOcc)}"))}");
             yield return SetTimeAndWait(90f);
             ws.ServerSetWeatherByIndex(storm, true);
             Force(clouds, null);
@@ -238,13 +279,22 @@ namespace GraphicsOverhaulSelfTest
             yield return AccEdge(Cam);
             // Rain lies wherever the default rules from here on (1.2's island is snow by default); the field's new tiles take it.
             ws.defaultRainingType = WeatherRainingType.Rain;
-            Info($"wx-acc: the scene's default kind set to Rain for the rest (was {defaultWas})");
-            yield return Wait(6f);   // the field lists the weather volumes every 5 s; tiles drawn from now on take the new default
+            // The field reads the default when it draws a tile's kinds, so the tiles drawn before keep the old one until drawn
+            // again (run wxacc-d: the village's tile kept 1.2's snow, so the porosity case's road and soil had 3.6 mm of snow
+            // and no water, and the wet pass drew nothing). Every drawn tile marked for a redraw, as after a load; the waits
+            // after each move hold until the camera's fine tiles are all from after the change.
+            _accKindsAt = Time.unscaledTime;
+            var dirty = ot.GetMethod("Dirty", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance, null, new[] { typeof(Rect) }, null);
+            dirty?.Invoke(_accOcc, new object[] { new Rect(-1e5f, -1e5f, 2e5f, 2e5f) });
+            Info($"wx-acc: the scene's default kind set to Rain for the rest (was {defaultWas}); " +
+                 (dirty != null ? "every drawn tile marked to be drawn again" : "the field has no Dirty(Rect): its tiles keep their kinds until the age refresh"));
+            yield return Wait(6f);   // the field lists the weather volumes every 2 s
             yield return AccParked(Cam);
             yield return AccDrivenThrough(Cam);
             yield return AccUnderpass(Cam);
             yield return AccHollows(Cam);
             yield return AccPorosity(Cam, wet);
+            _accBudgetBack?.Invoke();
             yield return AccCosts(Cam);
         }
 
@@ -513,8 +563,9 @@ namespace GraphicsOverhaulSelfTest
         {
             // The village first; the city where the village's sealed texels don't fill a class. Run wxacc-b on 1.2 found 6521
             // sealed texels in the village's window against 1.1's 9564 (the flat ground the F5 cases stand on reads 0.70 there,
-            // Snow, against 1.1's 0.15), none flat: the road by the stand rises about 10 cm in 3 m, past the step's 2%.
-            bool pitsDone = false, slopesDone = false;
+            // Snow, against 1.1's 0.15), none flat: the road by the stand rises about 10 cm in 3 m, past the step's 2%. The
+            // hollows from the test's own pits (AccPits), where the slopes ran.
+            bool slopesDone = false;
             var notes = new List<string>();
             string last = null;
             foreach (var name in new[] { "village", "city" })
@@ -534,24 +585,103 @@ namespace GraphicsOverhaulSelfTest
                 Info($"wx-acc F7 ground ({name}): after 300 s of storm, the water (median) on sealed {sl.Text}");
                 Info($"wx-acc F7 ground ({name}): on porous {po.Text}; the open levels {AccGet<float>("FilmOpen"):0.000} flat, {AccGet<float>("PitOpen"):0.000} hollow");
                 yield return Shot($"wxacc-hollows-{name}");
-                float mp = AccLie.Med(sl.Pit), mf = AccLie.Med(sl.Flat), ms = AccLie.Med(sl.Slope);
-                if (!pitsDone && sl.Pit.Count >= 3 && sl.Flat.Count >= 10)
-                {
-                    Check($"wx-acc F7: water collects in hollows (their median over 1.5x the flat's; {name})", mp > 1.5f * mf, $"{mp:0.000} ({sl.Pit.Count}) against {mf:0.000} mm ({sl.Flat.Count})");
-                    pitsDone = true;
-                }
+                float mf = AccLie.Med(sl.Flat), ms = AccLie.Med(sl.Slope);
                 if (!slopesDone && sl.Flat.Count >= 10 && sl.Slope.Count >= 10)
                 {
                     Check($"wx-acc F7: water runs off slopes (their median under the flat's; {name})", ms < mf, $"{ms:0.000} on slopes ({sl.Slope.Count}), {mf:0.000} flat ({sl.Flat.Count})");
                     slopesDone = true;
                 }
                 notes.Add($"{name}: {sl.Pit.Count} hollow, {sl.Flat.Count} flat, {sl.Slope.Count} sloped sealed texels");
-                if (pitsDone && slopesDone) break;
+                if (slopesDone) break;
             }
-            if (!pitsDone) Skip("wx-acc F7: water collects in hollows", $"under 3 sealed hollow or 10 flat texels: {string.Join("; ", notes)}");
             if (!slopesDone) Skip("wx-acc F7: water runs off slopes", $"under 10 sealed flat or sloped texels: {string.Join("; ", notes)}");
+            yield return AccPits(IslandSpots.First(s => s.Name == last).Stand, last);
             // The porosity case searches round the spots' stands with the colliders loaded: back to the village.
             if (last != "village") yield return MoveTo(IslandSpots.First(s => s.Name == "village").Stand);
+        }
+
+        // ---- F7's hollows, made on purpose ----
+        // The game's ground is flat-shaded planes: next to no texel lies under all eight round it (run wxacc-d: none in the
+        // village's or the city's 64 m, against 428 flat sealed texels in the city's). So the test lays its own on flat open
+        // ground: a slab of boxes 45 cm over the ground (no body, so static and drawn into the field like any mesh; colliders
+        // with no surface label, so General and sealed) with three pits 5 cm deep, each one 0.5 m texel on the state's grid
+        // with the slab on all eight sides and a texel of slab between them. Its own flat top is the comparison: the same
+        // surface, the same rain, the same place.
+        private IEnumerator AccPits(Vector3 near, string where)
+        {
+            const string name = "wx-acc F7: water collects in hollows (the test's pits)";
+            if (!AccFlatSpot(near, 40f, out var g)) { Skip(name, $"no flat open ground within 40 m of the {where} stand"); yield break; }
+            if (_accCar) _accCar.gameObject.SetActive(false);
+            float x0 = Mathf.Round((g.x - 1.25f) * 2f) / 2f, z0 = Mathf.Round((g.z - 0.25f) * 2f) / 2f;   // the first pit's corner, on the grid
+            float yb = g.y + 0.40f, yr = g.y + 0.45f, xa = x0 - 1.5f, xb = x0 + 4f, za = z0 - 1.5f, zb = z0 + 2f;
+            var c0 = new Vector3(x0 + 1.25f, yr, z0 + 0.25f);
+            // The player off it first (it stands where the flat spot is looked for).
+            yield return MoveTo(new Vector3(c0.x, g.y, za - 6f));
+            var root = new GameObject("GO wx-acc pits");
+            _restore.Add(() => { if (root) UnityEngine.Object.Destroy(root); });
+            void Box(float ax, float az, float bx, float bz, float top, float bottom)
+            {
+                var c = GameObject.CreatePrimitive(PrimitiveType.Cube);
+                c.transform.SetParent(root.transform, false);
+                c.transform.position = new Vector3((ax + bx) / 2f, (top + bottom) / 2f, (az + bz) / 2f);
+                c.transform.localScale = new Vector3(bx - ax, top - bottom, bz - az);
+            }
+            Box(xa, za, xb, zb, yb, g.y - 0.3f);                                   // the floor: the pits' bottom
+            Box(xa, za, xb, z0, yr, yb); Box(xa, z0 + 0.5f, xb, zb, yr, yb);       // the slab before and behind the pits' row
+            Box(xa, z0, x0, z0 + 0.5f, yr, yb);                                    // in the row: left of, between and right of them
+            Box(x0 + 0.5f, z0, x0 + 1f, z0 + 0.5f, yr, yb);
+            Box(x0 + 1.5f, z0, x0 + 2f, z0 + 0.5f, yr, yb);
+            Box(x0 + 2.5f, z0, xb, z0 + 0.5f, yr, yb);
+            var pits = new[] { new Vector3(x0 + 0.25f, yb, z0 + 0.25f), new Vector3(x0 + 1.25f, yb, z0 + 0.25f), new Vector3(x0 + 2.25f, yb, z0 + 0.25f) };
+            Info($"wx-acc F7 pits ({where}): a slab {xb - xa:0.0} x {zb - za:0.0} m with its top at {yr:0.00} on ground at {g.y:0.00}, three pits to {yb:0.00} at z {z0:0.0}, x {x0:0.0}, {x0 + 1f:0.0}, {x0 + 2f:0.0}");
+            yield return Pin(c0 + new Vector3(0f, 9f, -9f), c0);
+            // Its tiles drawn again (marked as after a load) and their porosity measured again.
+            float built = Time.unscaledTime;
+            var area = new Rect(xa, za, xb - xa, zb - za);
+            _accOcc.GetType().GetMethod("Dirty", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance, null, new[] { typeof(Rect) }, null)
+                ?.Invoke(_accOcc, new object[] { area });
+            bool Redrawn()
+            {
+                var slotOf = _accOcc.GetType().GetMethod("SlotOf");
+                var args = new object[6]; int seen = 0;
+                for (int i = 0; i < 256; i++)
+                {
+                    args[0] = i;
+                    if (!(bool)slotOf.Invoke(_accOcc, args) || (int)args[1] != 0) continue;
+                    var r = new Rect((int)args[2] * 32f, (int)args[3] * 32f, 32f, 32f);
+                    if (!r.Overlaps(area)) continue;
+                    if ((float)args[5] < built) return false;
+                    seen++;
+                }
+                return seen > 0;
+            }
+            yield return WaitFor(Redrawn, 60f);
+            bool drawn = Redrawn();
+            _accF.GetType().GetMethod("RemeasurePorosity").Invoke(_accF, null);
+            yield return WaitFor(() => AccPorGet<int>("Pending") == 0, 30f);
+            yield return null; yield return null;
+            Info($"wx-acc F7 pits: their tiles drawn again {(drawn ? "" : "not all ")}after {Time.unscaledTime - built:0.0} s; the porosity's queue {AccPorGet<int>("Pending")}");
+            AccReset(0f, 0f, 0f);
+            yield return null; yield return null;
+            yield return AccRain(300f);
+            var m = AccMap("F7 pits", new Vector3(x0 + 1f, yr, z0), 12f);   // a corner on the grid: the read's texels are the state's
+            if (m.Px == null) { Check("wx-acc F7 pits: the state is read", false, $"ready {AccGet<bool>("Ready")}, {AccGet<int>("Stepped")} slots stepped"); yield break; }
+            for (int i = 0; i < pits.Length; i++) AccProbe(m, $"pit {i + 1}", pits[i]);
+            var slab = new Vector3(c0.x, yr, za + 0.75f);
+            AccProbe(m, "the slab", slab);
+            var pa = pits.Select(p => AccAt(m, p.x, p.z)).ToArray(); var sa = AccAt(m, slab.x, slab.z);
+            bool seenRight = pa.All(c => c.r >= 0f && Mathf.Abs(c.b - yb) < 0.02f && c.a <= 0.3f) && sa.r >= 0f && Mathf.Abs(sa.b - yr) < 0.02f && sa.a <= 0.3f;
+            Check("wx-acc F7 pits: the field and the porosity have them (the tops within 2 cm, sealed)", seenRight,
+                $"pits' tops {string.Join(", ", pa.Select(c => c.b.ToString("0.000")))} for {yb:0.000}, the slab's {sa.b:0.000} for {yr:0.000}; porosity {string.Join(", ", pa.Select(c => c.a.ToString("0.00")))}, the slab's {sa.a:0.00}");
+            var (sl, _) = AccClasses(m);
+            Info($"wx-acc F7 pits ({where}): after 300 s of storm, the water (median) on sealed {sl.Text}; the open levels {AccGet<float>("FilmOpen"):0.000} flat, {AccGet<float>("PitOpen"):0.000} hollow");
+            yield return Shot("wxacc-pits");
+            float mp = AccLie.Med(sl.Pit), mf = AccLie.Med(sl.Flat);
+            Check("wx-acc F7: water collects in hollows (the test's pits: their median over 1.5x the slab's flat top)",
+                seenRight && sl.Pit.Count >= 3 && sl.Flat.Count >= 10 && mp > 1.5f * mf, $"{mp:0.000} mm in {sl.Pit.Count} pits against {mf:0.000} on {sl.Flat.Count} flat texels");
+            UnityEngine.Object.Destroy(root);
+            _accOcc.GetType().GetMethod("Dirty", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance, null, new[] { typeof(Rect) }, null)
+                ?.Invoke(_accOcc, new object[] { area });   // drawn again without it
         }
 
         // ---- F19 / F17's ground part: the edge of a weather volume that differs from the scene's default ----
@@ -702,6 +832,8 @@ namespace GraphicsOverhaulSelfTest
             var m = AccMap("porosity", mid, 32f);
             AccProbe(m, "the road", patch.Road); AccProbe(m, "the soil", patch.Soil);
             var cr = AccAt(m, patch.Road.x, patch.Road.z); var cs = AccAt(m, patch.Soil.x, patch.Soil.z);
+            Check("wx-acc porosity: rain lies on the patch (water on both points, no snow)", cr.r > 0.05f && cs.r > 0.05f && cr.g < 0.01f && cs.g < 0.01f,
+                $"road {cr.r:0.000} mm water, {cr.g:0.000} mm snow; soil {cs.r:0.000} mm water, {cs.g:0.000} mm snow");
             if (dry == null || wetG == null) { Check("wx-acc porosity: the G-buffer is read", false); yield break; }
             int w = cam.pixelWidth, h = cam.pixelHeight;
             (float Smooth, float Lum) Px(Color[][] g, Vector3 p)
@@ -720,7 +852,7 @@ namespace GraphicsOverhaulSelfTest
                 rw.Smooth - sw.Smooth >= 0.15f, $"road {rw.Smooth:0.00}, soil {sw.Smooth:0.00}");
             Check("wx-acc porosity: the rain raises the road's smoothness more than the dirt's (by 0.1 or more)",
                 (rw.Smooth - rd.Smooth) - (sw.Smooth - sd.Smooth) >= 0.1f, $"road +{rw.Smooth - rd.Smooth:0.00}, soil +{sw.Smooth - sd.Smooth:0.00}");
-            Check("wx-acc porosity: the dirt darkens at least as much as the road", sRatio > 0f && rRatio > 0f && sRatio <= rRatio + 0.02f, $"soil x{sRatio:0.00}, road x{rRatio:0.00}");
+            Check("wx-acc porosity: the dirt darkens (by 2% or more), at least as much as the road", sRatio > 0f && rRatio > 0f && sRatio <= 0.98f && sRatio <= rRatio + 0.02f, $"soil x{sRatio:0.00}, road x{rRatio:0.00}");
         }
 
         // ---- costs ----
