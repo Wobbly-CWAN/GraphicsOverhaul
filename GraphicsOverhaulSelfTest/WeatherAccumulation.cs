@@ -667,6 +667,9 @@ namespace GraphicsOverhaulSelfTest
             var c0 = new Vector3(x0 + 1.25f, yr, z0 + 0.25f);
             // The player off it first (it stands where the flat spot is looked for).
             yield return MoveTo(new Vector3(c0.x, g.y, za - 6f));
+            var rends = _accOcc.GetType().GetField("_rends", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)?.GetValue(_accOcc);
+            int RootsWalked() => rends == null ? -1 : (int)rends.GetType().GetProperty("NewRoots").GetValue(rends);
+            int rootsBefore = RootsWalked();
             var root = new GameObject("GO wx-acc pits");
             _restore.Add(() => { if (root) UnityEngine.Object.Destroy(root); });
             void Box(float ax, float az, float bx, float bz, float top, float bottom)
@@ -685,6 +688,11 @@ namespace GraphicsOverhaulSelfTest
             var pits = new[] { new Vector3(x0 + 0.25f, yb, z0 + 0.25f), new Vector3(x0 + 1.25f, yb, z0 + 0.25f), new Vector3(x0 + 2.25f, yb, z0 + 0.25f) };
             Info($"wx-acc F7 pits ({where}): a slab {xb - xa:0.0} x {zb - za:0.0} m with its top at {yr:0.00} on ground at {g.y:0.00}, three pits to {yb:0.00} at z {z0:0.0}, x {x0:0.0}, {x0 + 1f:0.0}, {x0 + 2f:0.0}");
             yield return Pin(c0 + new Vector3(0f, 9f, -9f), c0);
+            // The field's index finds the pits as a new root (FieldIndex.CheckRoots), then their tiles are drawn again.
+            float listedIn = 0f;
+            yield return WaitFor(() => { listedIn += Time.unscaledDeltaTime; return RootsWalked() > rootsBefore; }, 10f);
+            yield return null; yield return null;
+            Info($"wx-acc F7 pits: the field's index walked {RootsWalked() - rootsBefore} new roots within {listedIn:0.0} s");
             // Its tiles drawn again (marked as after a load) and their porosity measured again.
             var area = new Rect(xa, za, xb - xa, zb - za);
             bool drawn = false; float took = 0f;

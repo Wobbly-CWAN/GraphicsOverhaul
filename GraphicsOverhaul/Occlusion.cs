@@ -1769,7 +1769,7 @@ namespace GraphicsOverhaul
                    $"mean/worst ms: total {P(Part.Total)}, weather {P(Part.Weather)}, renderers listed {P(Part.Census)}, bodies list {P(Part.List)}, " +
                    $"track {P(Part.Track)}, dynamic {P(Part.Dynamic)} ({_dynViews} layers), want {P(Part.Want)}, slices {P(Part.Piece)} (record {P(Part.Record)}, run " +
                    $"{P(Part.Run)}, finish {P(Part.Finish)}), index {P(Part.Index)}; the frame's run {_runFixedMs * 1000f:0} us and {_runUs:0.00} us a draw; fine: {L(0)}; coarse: {L(1)}; " +
-                   $"renderers {_rends.Entries} listed in {_rends.Cells} cells (first find {_rends.FindMs:0.0} ms, {_rends.Found} found{(_rends.Ready ? "" : ", still listing")}), " +
+                   $"renderers {_rends.Entries} listed in {_rends.Cells} cells (first find {_rends.FindMs:0.0} ms, {_rends.Found} found{(_rends.Ready ? "" : ", still listing")}; {_rends.NewRoots} new roots walked), " +
                    $"{_matKind.Count} materials ({_cut.Count - 1} cut out); bodies {_bodies.Count}, {_nearSet.Count} looked at every frame, {_near.Count} in a dynamic layer's reach";
         }
 

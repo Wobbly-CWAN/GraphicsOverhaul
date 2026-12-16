@@ -8,6 +8,10 @@
 // wider than 8 cells in the big list every tile looks at. An LOD group's renderers count only at the level a tile's scale
 // picks, as the tile camera picked them (screen height size / side x 4, Occlusion.TileLodBias): the fine tiles and the coarse
 // apart. A destroyed renderer is dropped where a tile's draw meets it; one moved is listed again where it is.
+// Made at runtime: each loaded scene's roots are looked at again, a scene a check (all of them every RootCheckSeconds), and a
+// root that wasn't there the time before is walked like a scene's (what Instantiate or new GameObject makes as a new root).
+// What's made under a root that was there already isn't found (a limit; the bodies' layer has what moves). Run wxacc-main-1.2:
+// without it, the test's pits (a new root) never reached the field.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -66,6 +70,16 @@ namespace GraphicsOverhaul
         private readonly Stack<Transform> _stack = new Stack<Transform>();
         /// <summary>The self-test's: the objects gone through for scenes loaded later.</summary>
         public long Walked;
+        // ---- the roots looked at again
+        /// <summary>Every loaded scene's roots are looked at again within this (one scene a check).</summary>
+        public float RootCheckSeconds = 0.5f;
+        private float _rootCheckAt;
+        private int _rootScene;
+        private readonly Dictionary<int, HashSet<int>> _rootsOf = new Dictionary<int, HashSet<int>>();   // scene handle -> its roots' ids
+        private readonly HashSet<int> _rootsNow = new HashSet<int>();
+        private readonly List<int> _handlesGone = new List<int>();
+        /// <summary>The self-test's: new roots found and walked.</summary>
+        public int NewRoots { get; private set; }
         private bool _started;
         // Where renderers listed since the last TakeAdded lie: their bounds' union on the ground per 256 m of it (two far apart
         // mustn't mark everything between).
@@ -147,6 +161,7 @@ namespace GraphicsOverhaul
                 s.GetRootGameObjects(_roots);
                 foreach (var r in _roots) _rootQueue.Enqueue(r);
             }
+            if (_found == null && _groups == null && _rootQueue.Count == 0 && _stack.Count == 0 && now >= _rootCheckAt) CheckRoots(now);
             bool added = false;
             while (_stack.Count > 0 || _rootQueue.Count > 0)
             {
@@ -178,6 +193,43 @@ namespace GraphicsOverhaul
                 Grow(e.B);
             }
             if (added) Serial++;
+        }
+
+        // One scene's roots against the last time: the new ones walked. A scene seen the first time only records them (its
+        // load's walk, or the first find, has them).
+        private void CheckRoots(float now)
+        {
+            int n = SceneManager.sceneCount;
+            _rootCheckAt = now + RootCheckSeconds / Mathf.Max(1, n);
+            if (_rootScene >= n)
+            {
+                _rootScene = 0;
+                // Scenes unloaded since: their records go.
+                _handlesGone.Clear();
+                foreach (var h in _rootsOf.Keys)
+                {
+                    bool loaded = false;
+                    for (int i = 0; i < n && !loaded; i++) { var sc = SceneManager.GetSceneAt(i); loaded = sc.handle == h && sc.isLoaded; }
+                    if (!loaded) _handlesGone.Add(h);
+                }
+                foreach (var h in _handlesGone) _rootsOf.Remove(h);
+            }
+            if (n == 0) return;
+            var s = SceneManager.GetSceneAt(_rootScene++);
+            if (!s.IsValid() || !s.isLoaded) return;
+            _roots.Clear();
+            s.GetRootGameObjects(_roots);
+            bool first = !_rootsOf.TryGetValue(s.handle, out var seen);
+            if (first) { seen = new HashSet<int>(); _rootsOf[s.handle] = seen; }
+            _rootsNow.Clear();
+            foreach (var r in _roots)
+            {
+                int id = r.GetInstanceID();
+                _rootsNow.Add(id);
+                if (!first && !seen.Contains(id)) { _rootQueue.Enqueue(r); NewRoots++; }
+            }
+            seen.Clear();
+            seen.UnionWith(_rootsNow);
         }
 
         private void Grow(Bounds b)
@@ -354,7 +406,7 @@ namespace GraphicsOverhaul
         {
             _cells.Clear(); _big.Clear(); _known.Clear(); _lodOf.Clear(); _asleep.Clear(); _addedAt.Clear();
             _walks[0] = _walks[1] = null;
-            _found = null; _groups = null; _scenes.Clear(); _rootQueue.Clear(); _stack.Clear();
+            _found = null; _groups = null; _scenes.Clear(); _rootQueue.Clear(); _stack.Clear(); _rootsOf.Clear();
             _started = false;
             Serial++;
         }
