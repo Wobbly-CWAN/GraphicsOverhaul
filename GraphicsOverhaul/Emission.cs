@@ -96,7 +96,7 @@ namespace GraphicsOverhaul
             Add(new Class("fairground", 1500f, "a 25 W fairground bulb x 12 = 300 lm out of a clear 6 cm globe, drawn larger: about 1,500"));
             Add(new Class("button", 250f, "an illuminated push button's lens, a deep colour (owner: buttons too bright, \"a filament that produces the color and the rest is deeper darker\")", deep: true));
             Add(new Class("buttonlens", 2000f, "the game's push-button lens on EmitButton.shader: its core, an LED die seen through the lens; the rest of the lens 6% of it, in its own colour"));
-            Add(new Class("lamphead", 10000f, "street lamp head, a frosted diffuser (28,000 was a bit too bright, 18,000 still too bright and too yellow, owner); warm white 2700 K", kelvin: StreetKelvin));
+            Add(new Class("lamphead", 10000f, "street lamp head, a frosted diffuser (28,000 was a bit too bright, 18,000 still too bright and too yellow, owner); warm white 3500 K (2700 K too orange, owner)", kelvin: StreetKelvin));
             Add(new Class("lamp", 3500f, "15 W LED x 90 = 1,350 lm from a 20 cm frosted globe, 0.126 m2"));
             Add(new Class("lampdim", 1000f, "5 W LED x 90 = 450 lm from a 20 cm globe"));
             Add(new Class("strip", 3000f, "36 W fluorescent x 80 = 2,900 lm behind a 6 cm x 1.2 m opal cover, 0.3 m2"));
@@ -355,8 +355,9 @@ namespace GraphicsOverhaul
         private static readonly FieldInfo LampPostLit = typeof(LampPost).GetField("lightMaterial", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
         private static readonly FieldInfo LampPostLight = typeof(LampPost).GetField("light", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public);
 
-        /// <summary>The street lamps' colour temperature: their heads, cones and lights (the owner: "shift more towards 2700k").</summary>
-        public const float StreetKelvin = 2700f;
+        /// <summary>The street lamps' colour temperature: their heads, cones and lights (the owner: "shift more towards 2700k", then
+        /// "2700k is too orange, like a 3500k").</summary>
+        public const float StreetKelvin = 3500f;
         public bool StreetLightsKelvin = true;
 
         /// <summary>A colour temperature as a gamma-space colour, the brightest channel 1 (Tanner Helland's fit to the
