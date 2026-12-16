@@ -81,6 +81,11 @@ namespace GraphicsOverhaul
         // gale (BlowMax per m from BlowFrom to BlowTo m/s at the ground), with the in-scattered colour: the light at the flakes
         // x the snow's albedo (white by day, dark at night). Under cover the near air clears (the camera's cover).
         public float WhiteoutBoost = 1f, BlowMax = 0.008f, BlowFrom = 10f, BlowTo = 20f, SnowAlbedo = 0.9f;
+        // The whiteout over the sky and the clouds (Sky.shader, CloudComposite.shader): the snow a view up crosses, the falling
+        // snow's over WhiteoutColumn m and the blowing snow's over BlowColumn m, towards the fog's colour. A view up to the clouds
+        // crosses about 1 km of falling snow, which would close the sky in light snow too (5/km: a depth of 5); 300 m keeps the
+        // clouds' shapes faint in light snow (a depth of 1.5 overhead) and closes the sky in a blizzard (38/km: 11).
+        public float WhiteoutColumn = 300f, BlowColumn = 20f;
         /// <summary>s: the fade when the camera goes under cover (the amount itself has the state's inertia).</summary>
         public float EaseSeconds = 2f;
         /// <summary>m: a kind is drawn when it falls within this of the camera (the field decides each drop).</summary>
@@ -229,6 +234,8 @@ namespace GraphicsOverhaul
             public Color Whiteout, SnowLight;
             public Color FlakeLight;
             public float SnowShare;
+            /// <summary>The whiteout's depth a view straight up crosses (the sky and the clouds behind the snow; 0 none).</summary>
+            public float SkyDepth;
         }
         /// <summary>A camera's numbers (null before it has drawn).</summary>
         public Stats StatsOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.Stats : null;
@@ -337,6 +344,7 @@ namespace GraphicsOverhaul
         {
             var cam = c.Camera;
             if (!cam) return;
+            Shader.SetGlobalVector(IdWhiteout, Vector4.zero);   // set again below where snow falls on this camera
             if (!Active)
             {
                 if (_views.TryGetValue(cam, out var old)) { old.Cb?.Clear(); old.Drops = 0; }
@@ -374,7 +382,8 @@ namespace GraphicsOverhaul
             IdVeilMid = Shader.PropertyToID("_GOVeilMid"), IdViewHalf = Shader.PropertyToID("_GOPrecipViewHalf"),
             IdViewFull = Shader.PropertyToID("_GOPrecipViewFull"), IdTest = Shader.PropertyToID("_GOPrecipTest"),
             IdRain = Shader.PropertyToID("_GOPrecipRain"), IdVeilLook = Shader.PropertyToID("_GOVeilLook"),
-            IdVeilLeft = Shader.PropertyToID("_GOVeilLeft"), IdVeilRel = Shader.PropertyToID("_GOVeilRel");
+            IdVeilLeft = Shader.PropertyToID("_GOVeilLeft"), IdVeilRel = Shader.PropertyToID("_GOVeilRel"),
+            IdWhiteout = Shader.PropertyToID("_GOWhiteout"), IdWhiteoutUp = Shader.PropertyToID("_GOWhiteoutUp");
 
         private void Draw(ModCamera c, Camera cam)
         {
@@ -462,8 +471,10 @@ namespace GraphicsOverhaul
             float rs = rate * SnowWater;
             float windSnow = (live ? st.SurfaceWind(Precip.Snow) : 0f) * gust * (1f + BurstGust * burst);
             var flakeLight = 0.5f * (ambUp + ambSide) + 0.5f * sunCol;
-            float sigmaSnow = (WhiteoutBoost * PrecipPhysics.SnowExtinction(rs) + BlowMax * Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(BlowFrom, BlowTo, windSnow)) * Mathf.Clamp01(rs / 0.5f))
+            float sigmaFall = WhiteoutBoost * PrecipPhysics.SnowExtinction(rs) * v.SnowAir * (1f - 0.8f * cover);
+            float sigmaBlow = BlowMax * Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(BlowFrom, BlowTo, windSnow)) * Mathf.Clamp01(rs / 0.5f)
                               * v.SnowAir * (1f - 0.8f * cover);
+            float sigmaSnow = sigmaFall + sigmaBlow;
             float sigmaAir = 3f / Mathf.Max(1f, v.FogEndWas);
             stats.AirSigma = sigmaAir;
             stats.SnowSigma = 0f;
@@ -471,6 +482,7 @@ namespace GraphicsOverhaul
             stats.Whiteout = v.FogColorWas;
             stats.SnowLight = SnowAlbedo * flakeLight;
             stats.SnowShare = 0f;
+            stats.SkyDepth = 0f;
             if (sigmaSnow > 1e-6f && RenderSettings.fog && RenderSettings.fogMode == FogMode.Linear)
             {
                 float total = sigmaAir + sigmaSnow, w = sigmaSnow / total;
@@ -482,6 +494,14 @@ namespace GraphicsOverhaul
                 stats.SnowSigma = sigmaSnow;
                 stats.SnowShare = w;
                 stats.Whiteout = RenderSettings.fogColor;
+                // The sky and the clouds behind the same snow: its depth straight up, and what the composite needs for each
+                // pixel's view up (a symmetric view: forward + x right tan + y up tan, for x and y -1 to 1).
+                float depthUp = sigmaFall * WhiteoutColumn + sigmaBlow * BlowColumn;
+                var ct = cam.transform;
+                float ty = Mathf.Tan(0.5f * cam.fieldOfView * Mathf.Deg2Rad), tx = ty * cam.aspect;
+                Shader.SetGlobalVector(IdWhiteout, new Vector4(depthUp, tx * tx, ty * ty, 0f));
+                Shader.SetGlobalVector(IdWhiteoutUp, new Vector4(ct.forward.y, ct.right.y * tx, ct.up.y * ty, 0f));
+                stats.SkyDepth = depthUp;
             }
             v.FogEnd = RenderSettings.fogEndDistance;
             stats.FogEnd = v.FogEnd;
@@ -859,6 +879,7 @@ namespace GraphicsOverhaul
         private void After(ModCamera c)
         {
             var cam = c.Camera;
+            Shader.SetGlobalVector(IdWhiteout, Vector4.zero);   // other cameras (the probes, the sky capture) draw the sky without it
             if (!cam || !_views.TryGetValue(cam, out var v) || !v.FogSaved) return;
             v.FogSaved = false;
             RenderSettings.fogStartDistance = v.FogStartWas;

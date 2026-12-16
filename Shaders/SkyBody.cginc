@@ -192,11 +192,21 @@ float3 OverhaulSky(v2f i, float3 toCam)
     return lerp(col, overcast, smoothstep(0.5, 1.0, saturate(_GOHaze)));
 }
 
+// The whiteout (Precip.cs, F12): falling and blowing snow between the eye and the sky, set per camera. x is its depth a view
+// straight up crosses (0: none); a view at height y crosses x / y, and takes the fog's colour (the air's and the snow's
+// light by their shares, as fully fogged ground shows it) by what it doesn't let through. The capture keeps the clear sky.
+float4 _GOWhiteout;
+float3 GoWhiteout(float3 col, float3 view)
+{
+    [branch] if (_GOWhiteout.x <= 0 || _GOCapture > 0.5) return col;
+    return lerp(unity_FogColor.rgb, col, exp(-_GOWhiteout.x / max(view.y, 0.02)));
+}
+
 float4 frag (v2f i) : SV_Target
 {
     float3 toCam = normalize(_WorldSpaceCameraPos - i.worldPos);
-    [branch] if (_GOMode < 0.5) return float4(GameSky(i, toCam), 1);
-    return float4(OverhaulSky(i, toCam), 1);
+    [branch] if (_GOMode < 0.5) return float4(GoWhiteout(GameSky(i, toCam), -toCam), 1);
+    return float4(GoWhiteout(OverhaulSky(i, toCam), -toCam), 1);
 }
 
 // ---- the sky capture's passes (SkyCapture.cs): one cube face at a time into a viewport of its atlas ----

@@ -783,6 +783,27 @@ namespace GraphicsOverhaulSelfTest
                               $"{cells} cells past {1.3f * s2.FogEnd:0} m: {seen:0.000} against {wl:0.000}; the snow's light alone {sl:0.000} ({seen / Mathf.Max(1e-4f, sl):0.00}x), its share {wShare:0.00}");
                     }
                     else Skip("wx-precip: blizzard (F12): fully fogged ground shows the whiteout's colour", $"{cells} cells past {1.3f * s2.FogEnd:0} m");
+
+                    // The sky and the clouds behind the same snow (wxprecip-f2-1.2: they stayed dark through the whiteout): where
+                    // a view crosses enough of it (under 5 % let through), the sky shows the fog's colour as the far ground does.
+                    float depthUp = SF<float>(PrecipStats(cam2), "SkyDepth");
+                    double skySum = 0, openSum = 0; int sky = 0, open = 0;
+                    for (int cy = 0; cy < gh; cy += 16)
+                        for (int cx = 0; cx < gw; cx += 16)
+                        {
+                            var ray = cam2.ScreenPointToRay(new Vector3((cx + 8f) * cam2.pixelWidth / gw, (cy + 8f) * cam2.pixelHeight / gh, 0f));
+                            if (Physics.Raycast(ray, 3000f, ~0, QueryTriggerInteraction.Ignore)) continue;
+                            float l = lum[Mathf.Min(gh - 1, cy + 8) * gw + Mathf.Min(gw - 1, cx + 8)];
+                            if (Mathf.Exp(-depthUp / Mathf.Max(ray.direction.y, 0.02f)) < 0.05f) { skySum += l; sky++; }
+                            else { openSum += l; open++; }
+                        }
+                    Info($"wx-precip blizzard sky: depth up {depthUp:0.00}; {sky} sky cells closed by the snow (mean {(sky > 0 ? skySum / sky : -1):0.000}), " +
+                         $"{open} still open (mean {(open > 0 ? openSum / open : -1):0.000}); the fog colour {wl:0.000}");
+                    if (sky >= 10)
+                        Check("wx-precip: blizzard (F12): the sky and the clouds take the whiteout too (the sky the snow closes shows the fog's colour, within 30%)",
+                              depthUp > 0f && wl > 0f && Mathf.Abs((float)(skySum / sky) / wl - 1f) < 0.3f,
+                              $"{sky} cells: {skySum / sky:0.000} against {wl:0.000} (depth up {depthUp:0.00})");
+                    else Skip("wx-precip: blizzard (F12): the sky and the clouds take the whiteout too", $"{sky} sky cells closed by the snow in view (depth up {depthUp:0.00})");
                 }
             }
 
