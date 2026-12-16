@@ -90,6 +90,14 @@ namespace GraphicsOverhaulSelfTest
                 luts.Length == 0 ? "no SimpleLUT found" :
                 string.Join(", ", luts.Select(l => $"'{l.name}' brightness {l.Brightness:0.###} contrast {l.Contrast:0.###}")) +
                 (off.Count > 0 ? "; set both to 0 in the copy's Settings/Graphics.sav" : ""));
+            // D73: the mod keeps the UI camera's copy of the game's brightness off, so the slider applies once.
+            {
+                var held = ModField("_brightness");
+                int n = held != null ? (int)held.GetType().GetProperty("HeldOff").GetValue(held) : -1;
+                var copies = luts.Where(l => !l.GetComponent<GameplayCameraSimpleLUT>()).ToList();
+                Check("screen: the UI cameras' copies of the brightness effect are off (D73: the slider applies once)", copies.Count > 0 && copies.All(l => !l.enabled),
+                    $"{copies.Count} copies, {copies.Count(l => l.enabled)} on; the mod holds {n} off");
+            }
             // The owner plays on Ultra ("let's default every setting to ultra in the tests"): every run starts from that preset,
             // and a test that varies a setting puts it back to this. The runner restores the copy's config afterwards.
             if (!string.IsNullOrEmpty(_preset.Value))
@@ -147,6 +155,7 @@ namespace GraphicsOverhaulSelfTest
                 case "wx-wet": yield return Guard("wx-wet", WxWet(), 1500f); break;
                 case "pass-order": yield return Guard("pass-order", PassOrderTest(), 600f); break;
                 case "refl-p0r": yield return Guard("refl-p0r", ReflP0r(), 1200f); break;
+                case "halo": yield return Guard("halo", Halo(), 600f); break;
                 case "wx-snow": yield return Guard("wx-snow", WxSnow(), 1100f); break;
                 case "wx-state": yield return Guard("wx-state", WxStateMode(), 300f); break;
                 case "light-g6": yield return Guard("light-g6", LightG6(), 2400f); break;

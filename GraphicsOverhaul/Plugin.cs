@@ -48,6 +48,7 @@ namespace GraphicsOverhaul
         private ConfigEntry<LampShadowQuality> _lampShadowQuality;
         private LampShadows _lampShadows;
         private LightReach _reach;
+        private BrightnessOnce _brightness;
         private ConfigEntry<SsgiQuality> _ssgiQuality;
         private SsgiFeature _ssgi;
 
@@ -136,6 +137,7 @@ namespace GraphicsOverhaul
             _lighting.SnowAt = p => _occ != null ? _occ.Near(p, Precip.Snow, 60f) : _weather.GroundAt(p) == Precip.Snow;
             _lampShadows = new LampShadows(this, Log, _lighting, _lampShadowQuality);
             _reach = new LightReach(this, Log, _lighting);
+            _brightness = new BrightnessOnce(Log);
             _ssgi = new SsgiFeature(this, Log, _sky, _lighting, _ao, _ssgiQuality);
             _occ = new OcclusionFeature(this, Log, _sky, _precipQuality);
             _occ.KindAt = _state.KindAt;
@@ -188,6 +190,7 @@ namespace GraphicsOverhaul
         private void Update()
         {
             _state?.Update();    // first: the weather everything reads this frame
+            _brightness?.Update();
             _clouds?.Update();   // the clouds set the sky's storminess
             _weather?.Update();  // the weather's sounds follow the clouds' mood
             _sky?.Update();
@@ -214,6 +217,7 @@ namespace GraphicsOverhaul
             _meter?.Dispose();
             _lampShadows?.Dispose();
             _reach?.Dispose();
+            _brightness?.Dispose();
             _snow?.Dispose();
             _wet?.Dispose();
             _precip?.Dispose();
