@@ -45,8 +45,11 @@ namespace GraphicsOverhaul
         /// <summary>The cubes' main-thread time a frame (ms): the walk, the draws recorded and the buffer's run.</summary>
         public float CubeBudgetMs = 0.3f;
         /// <summary>A renderer whose bounds hold the light with every side within this (m) encloses it (a lamp's shell): not a
-        /// caster for that light. A room's walls stand farther off on some side.</summary>
-        public float ShellReach = 1.5f;
+        /// caster for that light. A room's walls stand farther off on some side. Lamp-leak's survey of the 965 meshes holding a
+        /// light with a cube (run n, the village and the city): the jelly lamp's body has its farthest side at 1.49 m, the
+        /// next is a ladder round a strip light at 2.68 m, then the lifts round their lights (3.36 m, rooms: drawn), and 945
+        /// over 6 m (houses); 2 m sits mid-gap.</summary>
+        public float ShellReach = 2f;
         private const float CubeNear = 0.05f;
         /// <summary>The self-test's: the draws recorded and the main-thread time of the last Update's cube work; the cubes
         /// ready, finished, and the time over the frames that worked.</summary>
