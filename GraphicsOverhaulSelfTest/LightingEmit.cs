@@ -222,7 +222,7 @@ namespace GraphicsOverhaulSelfTest
                 int frames = 0;
                 for (; frames < 600 && (bool)scanning.GetValue(_emit); frames++) yield return null;
                 scanMs = Mathf.Max(scanMs, (float)_emit.GetType().GetProperty("LastScanMs").GetValue(_emit));
-                Info($"emit: scan {i + 1} over {frames + 1} frames, worst {(float)_emit.GetType().GetProperty("LastScanMs").GetValue(_emit):0.00} ms");
+                Info($"emit: scan {i + 1} over {frames + 1} frames, worst {(float)_emit.GetType().GetProperty("LastScanMs").GetValue(_emit):0.00} ms ({_emit.GetType().GetProperty("ScanPhases").GetValue(_emit)})");
             }
             Info($"emit: the material scan's worst frame {scanMs:0.00} ms (worst of 3)");
             Check("light-emit: the material scan takes under 2 ms in any one frame", scanMs < 2f, $"{scanMs:0.00} ms");

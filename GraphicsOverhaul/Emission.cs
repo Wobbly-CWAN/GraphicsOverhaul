@@ -95,7 +95,7 @@ namespace GraphicsOverhaul
             Add(new Class("bulb", 80f, "a 3 W LED festoon bulb x 80 = 240 lm... drawn ~0.3 m across, frosted: about 80"));
             Add(new Class("fairground", 1500f, "a 25 W fairground bulb x 12 = 300 lm out of a clear 6 cm globe, drawn larger: about 1,500"));
             Add(new Class("button", 250f, "an illuminated push button's lens, a deep colour (owner: buttons too bright, \"a filament that produces the color and the rest is deeper darker\")", deep: true));
-            Add(new Class("buttonlens", 2000f, "the game's push-button lens on EmitButton.shader: its core, an LED die seen through the lens; the rest of the lens 6% of it, in its own colour"));
+            Add(new Class("buttonlens", 2000f, "the game's push-button lens on EmitButton.shader: its core, an LED die seen through the lens; the rest of the lens 1.5% of it, in its own colour (6% read as a bright red disc, emit-k-win)"));
             Add(new Class("lamphead", 10000f, "street lamp head, a frosted diffuser (28,000 was a bit too bright, 18,000 still too bright and too yellow, owner); warm white 3500 K (2700 K too orange, owner)", kelvin: StreetKelvin));
             Add(new Class("lamp", 3500f, "15 W LED x 90 = 1,350 lm from a 20 cm frosted globe, 0.126 m2"));
             Add(new Class("lampdim", 1000f, "5 W LED x 90 = 450 lm from a 20 cm globe"));
@@ -292,7 +292,11 @@ namespace GraphicsOverhaul
         private int _phase = -1, _matAt;
         private Material[] _mats;
         private float _scanWorst;
+        private readonly float[] _phaseMs = new float[6];
         public float ScanBudgetMs = 1f;
+        /// <summary>The last scan's worst frame per step (ms): the list, the names, the lamp posts, the light bars, the buttons,
+        /// the flames.</summary>
+        public string ScanPhases => $"list {_phaseMs[0]:0.00}, names {_phaseMs[1]:0.00}, lamps {_phaseMs[2]:0.00}, bars {_phaseMs[3]:0.00}, buttons {_phaseMs[4]:0.00}, flames {_phaseMs[5]:0.00}";
         /// <summary>True while a scan is under way (the self-test's: it waits for the next to finish).</summary>
         public bool Scanning => _phase >= 0;
 
@@ -301,6 +305,8 @@ namespace GraphicsOverhaul
         private void ScanStep(bool swapFlames)
         {
             float t0 = Time.realtimeSinceStartup;
+            int ph = Mathf.Clamp(_phase, 0, 5);
+            if (_phase == 0) Array.Clear(_phaseMs, 0, _phaseMs.Length);
             switch (_phase)
             {
                 case 0:
@@ -333,7 +339,9 @@ namespace GraphicsOverhaul
                     _phase = -1;
                     break;
             }
-            _scanWorst = Mathf.Max(_scanWorst, (Time.realtimeSinceStartup - t0) * 1000f);
+            float dt = (Time.realtimeSinceStartup - t0) * 1000f;
+            _phaseMs[ph] = Mathf.Max(_phaseMs[ph], dt);
+            _scanWorst = Mathf.Max(_scanWorst, dt);
             if (_phase < 0) LastScanMs = _scanWorst;
         }
 
@@ -500,11 +508,14 @@ namespace GraphicsOverhaul
             var shader = _sky.EmitParticleShader;
             if (!shader) return;
             var ours = Ours();
+            if (_notFlame.Count > 4096) _notFlame.Clear();
             foreach (var r in Resources.FindObjectsOfTypeAll<ParticleSystemRenderer>())
             {
                 if (!r || _flames.ContainsKey(r)) continue;
                 var m = r.sharedMaterial;
                 if (!m) continue;
+                // Judged before on this material: not a flame (its name and its parents' looked at once, not every scan).
+                if (_notFlame.TryGetValue(r, out var was) && ReferenceEquals(was, m)) continue;
                 if (ours.TryGetValue(m, out var game))   // a copy of a prefab already swapped
                 {
                     _flames[r] = game;
@@ -513,9 +524,9 @@ namespace GraphicsOverhaul
                     r.SetPropertyBlock(_mpb);
                     continue;
                 }
-                if (Array.IndexOf(FlameMaterials, m.name) < 0) continue;
+                if (Array.IndexOf(FlameMaterials, m.name) < 0) { _notFlame[r] = m; continue; }
                 string cls = FlameClass(r.gameObject.name) ?? FlameClass(r.transform.parent ? r.transform.parent.name : null);
-                if (cls == null || !Classes.TryGetValue(cls, out var c)) continue;
+                if (cls == null || !Classes.TryGetValue(cls, out var c)) { _notFlame[r] = m; continue; }
                 if (!_flameMats.TryGetValue((m, cls), out var fm)) _flameMats[(m, cls)] = fm = new FlameMat { Ours = FlameMaterial(shader, m), C = c };
                 _flames[r] = m;
                 r.sharedMaterial = fm.Ours;
@@ -529,6 +540,7 @@ namespace GraphicsOverhaul
         }
 
         private readonly MaterialPropertyBlock _mpb = new MaterialPropertyBlock();
+        private readonly Dictionary<ParticleSystemRenderer, Material> _notFlame = new Dictionary<ParticleSystemRenderer, Material>();
         private static readonly int IdRef = Shader.PropertyToID("_GORef");
 
         /// <summary>The light of a particle system's brightest vertex colour (its start colours times its colours over
