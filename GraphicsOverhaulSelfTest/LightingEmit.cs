@@ -205,6 +205,16 @@ namespace GraphicsOverhaulSelfTest
             QualitySettings.vSyncCount = vs0; Application.targetFrameRate = fr0;
             Info($"emit frame time: Off {ms["Off"]:0.00} ms, Low {ms["Low"]:0.00} (+{ms["Low"] - ms["Off"]:0.00}), High {ms["High"]:0.00} (+{ms["High"] - ms["Off"]:0.00})");
             Check("light-emit: the lens bloom (High) costs under 2 ms a frame at 1280x720", ms["High"] - ms["Off"] < 2f, $"+{ms["High"] - ms["Off"]:0.00} ms");
+            // The material scan (every RescanSeconds and on each scene load) is one main-thread frame's work.
+            float scanMs = 0f;
+            for (int i = 0; i < 3; i++)
+            {
+                _emit.GetType().GetField("_scanSoon", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).SetValue(_emit, true);
+                yield return null; yield return null;
+                scanMs = Mathf.Max(scanMs, (float)_emit.GetType().GetProperty("LastScanMs").GetValue(_emit));
+            }
+            Info($"emit: the material scan takes {scanMs:0.00} ms (worst of 3)");
+            Check("light-emit: the material scan takes under 2 ms of one frame", scanMs < 2f, $"{scanMs:0.00} ms");
 
             // Physical off: nothing the classes do shows (the flames back on the game's material, the lens bloom off).
             LightSet("Physical", false);
