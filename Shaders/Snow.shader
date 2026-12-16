@@ -250,8 +250,12 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             float lum = dot(alb, float3(0.2126, 0.7152, 0.0722));
             float chroma = max(alb.r, max(alb.g, alb.b)) - min(alb.r, min(alb.g, alb.b));
             float refLum = dot(_GOSnowLook.rgb, float3(0.2126, 0.7152, 0.0722));
+            // The game's snow is its texture's blue-white (b over r by about 0.12) or the palette's near-white (0.955): a
+            // neutral grey as pale (a kerb, a pavement, concrete at 0.6 to 0.8) isn't snow, and takes the fresh cover (the
+            // owner's street before W3's smooth look: the pavement only looked snowy through the old grain's sparkle).
+            float snowish = max(smoothstep(0.02, 0.06, alb.b - alb.r), smoothstep(0.86, 0.92, lum));
             float textured = up * open * smoothstep(refLum - 0.28, refLum - 0.14, lum) * (1 - smoothstep(0.18, 0.26, chroma))
-                           * (1 - smoothstep(0.03, 0.10, alb.r - alb.b));   // open: not a pale floor indoors
+                           * (1 - smoothstep(0.03, 0.10, alb.r - alb.b)) * snowish;   // open: not a pale floor indoors
             float texturedOld = up * open * smoothstep(0.6, 0.75, lum) * (1 - smoothstep(0.08, 0.16, chroma));
             if (_GOSnowSwitch.x > 1.5) textured = texturedOld;
             else if (_GOSnowSwitch.x > 0.5) textured = 0;

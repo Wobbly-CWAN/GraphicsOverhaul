@@ -108,9 +108,9 @@ namespace GraphicsOverhaulSelfTest
             else Skip("snow-look: a roof edge near the street", "no flat roof within 45 m");
 
             // (3) A wall's foot: the nearest wall from the street's stand, seen from 4 m in front at eye height.
-            if (SnowLookWall(street.Stand, 20f, out var foot, out var normal))
+            if (SnowLookWall(street.Stand, 40f, out var foot, out var normal))
                 yield return View("wall-foot", foot + normal * 4f + Vector3.up * 1.6f, foot + normal * 0.3f + Vector3.up * 0.15f);
-            else Skip("snow-look: a wall near the street", "none within 20 m");
+            else Skip("snow-look: a wall near the street", "none within 40 m");
 
             // (4) Tracks up close on open flat ground: a wheel's pair and a line of footprints, looked down at from 1.6 m.
             var village = IslandSpots.First(s => s.Name == "village");
@@ -151,6 +151,11 @@ namespace GraphicsOverhaulSelfTest
                     if (h.rigidbody && !h.rigidbody.isKinematic) continue;
                     float d = dx * dx + dz * dz;
                     if (d >= best) continue;
+                    // A roof, not a fence's rail or a post's top: flat 1.5 m round in four ways (snowlook-a12-win found a rail).
+                    bool wide = true;
+                    for (int k = 0; k < 4 && wide; k++)
+                        wide = Down(h.point + Quaternion.Euler(0f, k * 90f, 0f) * Vector3.forward * 1.5f, out var hw) && Mathf.Abs(hw.point.y - h.point.y) < 0.3f;
+                    if (!wide) continue;
                     // Its edge: the first of eight ways where the roof drops 1.5 m within 8 m.
                     for (int k = 0; k < 8; k++)
                     {
@@ -178,16 +183,21 @@ namespace GraphicsOverhaulSelfTest
             foot = default; normal = default;
             var g = Physics.Raycast(c + Vector3.up * 3f, Vector3.down, out var gh, 20f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore) ? gh.point : c;
             float best = float.MaxValue;
-            for (int k = 0; k < 24; k++)
+            for (int k = 0; k < 48; k++)
             {
-                var way = Quaternion.Euler(0f, k * 15f, 0f) * Vector3.forward;
+                var way = Quaternion.Euler(0f, k * 7.5f, 0f) * Vector3.forward;
                 if (!Physics.Raycast(g + Vector3.up * 0.4f, way, out var h, reach, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore)) continue;
                 if (Mathf.Abs(h.normal.y) > 0.2f || h.rigidbody || h.distance < 4.5f || h.distance >= best) continue;
                 var n = Vector3.ProjectOnPlane(h.normal, Vector3.up).normalized;
-                // A wall at least 2 m high and the ground before it open to the sky.
+                // A wall at least 2 m high and the ground before it open to the sky (from 0.5 m out, or 1.2 m under an eave;
+                // snowlook-a12-win found none within 20 m when the ground right at the foot had to be open).
                 if (!Physics.Raycast(h.point + n * 0.05f + Vector3.up * 2f, -n, 0.3f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore)) continue;
                 var before = h.point + n * 0.5f;
-                if (Physics.Raycast(before, Vector3.up, 30f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore)) continue;
+                if (Physics.Raycast(before, Vector3.up, 30f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore))
+                {
+                    before = h.point + n * 1.2f;
+                    if (Physics.Raycast(before, Vector3.up, 30f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore)) continue;
+                }
                 if (!Physics.Raycast(before + Vector3.up * 0.5f, Vector3.down, out var fh, 3f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore)) continue;
                 best = h.distance;
                 foot = new Vector3(h.point.x, fh.point.y, h.point.z);
