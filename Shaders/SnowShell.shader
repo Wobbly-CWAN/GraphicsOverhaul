@@ -25,13 +25,20 @@ Shader "Hidden/GraphicsOverhaul/SnowShell"
             #pragma fragment frag
             #pragma target 5.0
             #include "UnityCG.cginc"
-            #include "Occlusion.cginc"
+            #include "Accumulation.cginc"   // and Occlusion.cginc
 
             float4 _GOShell;            // x depth at full (m), y the cover (0 to 1), z the reach (m), w the lip (share of the depth)
             float4 _GOShellLook;        // rgb albedo (gamma), a smoothness
             float4 _GOSHAr, _GOSHAg, _GOSHAb, _GOSHBr, _GOSHBg, _GOSHBb, _GOSHC;
 
-            float Open(float3 w, float ny) { return GO_Open(w, ny) * GO_KindAt(w.xz).x; }   // where the sky reaches and snow lies
+            float4 _GOShellAcc;         // x 1: the cover per corner from the ground's memory (then _GOShell.y is 1), y a snowy place's base cover
+            // Where the sky reaches and snow lies; with the ground's memory, x what built up there (the snowy place's base at least).
+            float Open(float3 w, float ny)
+            {
+                float k = GO_KindAt(w.xz).x;
+                if (_GOShellAcc.x > 0.5 && GO_AccReady()) k = max(GO_AccLook(w).snow, _GOShellAcc.y * k);
+                return GO_Open(w, ny) * k;
+            }
             float3 SH(float3 n)
             {
                 float4 n4 = float4(n, 1);

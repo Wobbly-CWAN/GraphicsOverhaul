@@ -37,6 +37,7 @@ namespace GraphicsOverhaul
         private PrecipFeature _precip;
         private OcclusionFeature _occ;
         private SkyVisibility _skyVis;
+        private AccumulationFeature _acc;
         private WeatherState _state;
         private WeatherAir _air;
         private ConfigEntry<bool> _wetOn;
@@ -153,6 +154,11 @@ namespace GraphicsOverhaul
             _wet.Snow = _snow;   // the snow owns the pixels it covers; the wetness leaves them alone
             _skyVis = new SkyVisibility(this, Log, _sky, _lighting, _occ);   // the sky's visibility for the linear compose (step 2a)
             _lighting.SkyVisReady = () => _skyVis.Enabled && _skyVis.Ready;   // the walk-in areas that hide the sun take their sky from it
+            // The ground remembers: water and snow per texel of the field, once a frame for every camera.
+            _acc = new AccumulationFeature(Log, _sky, _occ, _state, () => _wetOn.Value || _snowOn.Value);
+            _acc.RainNear = _wet.RainNear;
+            _acc.SnowNear = _snow.SnowNear;
+            _wet.Acc = _snow.Acc = _acc;
             PassOrder.Start(this);   // last, so its check runs after every feature recorded
             Log.LogInfo($"Graphics Overhaul {MyPluginInfo.PLUGIN_VERSION} on game {GameInfo.Version} ({GameInfo.Flavour}): sky {(_sky.Ready ? _skyMode.Value.ToString() : "off (no shaders)")}, " +
                         $"clouds {(_clouds.Ready ? (_cloudsOn.Value ? _cloudQuality.Value + " quality" : "off") : "off (no shaders)")}; lighting {(_lightingOn.Value ? "on" : "off")}, " +
@@ -206,6 +212,7 @@ namespace GraphicsOverhaul
             _precip?.Update();
             _occ?.Update();      // the height maps, for whoever asked (the drops, the wetness, the snow, the lamp guard)
             _skyVis?.Update();   // the sky's visibility over the coarse tiles the field just drew
+            _acc?.Update();      // on the field's tiles drawn this frame, before the wetness and the snow read it
             _wet?.Update();
             _snow?.Update();
         }
@@ -223,6 +230,7 @@ namespace GraphicsOverhaul
             _wet?.Dispose();
             _precip?.Dispose();
             _skyVis?.Dispose();
+            _acc?.Dispose();
             _occ?.Dispose();
             _bloom?.Dispose();
             _ssgi?.Dispose();

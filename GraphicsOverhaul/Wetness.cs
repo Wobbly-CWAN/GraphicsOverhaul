@@ -83,6 +83,10 @@ namespace GraphicsOverhaul
 
         /// <summary>The fresh snow, which owns the pixels it covers (set by the plugin; null without it).</summary>
         public SnowFeature Snow;
+        /// <summary>The ground's memory (Accumulation.cs; the plugin sets it): when it's ready and nothing is forced, the shader
+        /// takes the wetness, the standing water and the porosity per texel from it instead of the camera's level.</summary>
+        public AccumulationFeature Acc;
+        private bool _accOn;
 
         private sealed class View
         {
@@ -96,7 +100,7 @@ namespace GraphicsOverhaul
         private static readonly int IdMask = Shader.PropertyToID("_GOWetMask"), IdMaskB = Shader.PropertyToID("_GOWetMaskB"), IdDepth = Shader.PropertyToID("_GOWetDepth"),
             IdHeight = Shader.PropertyToID("_GOWetHeight"), IdMap = Shader.PropertyToID("_GOWetMap"), IdMapTexel = Shader.PropertyToID("_GOWetMapTexel"), IdCam = Shader.PropertyToID("_GOWetCam"),
             IdRight = Shader.PropertyToID("_GOWetRight"), IdUp = Shader.PropertyToID("_GOWetUp"), IdFwd = Shader.PropertyToID("_GOWetFwd"),
-            IdClip = Shader.PropertyToID("_GOWetClip"), IdLevel = Shader.PropertyToID("_GOWetLevel"), IdPuddle = Shader.PropertyToID("_GOWetPuddle"),
+            IdClip = Shader.PropertyToID("_GOWetClip"), IdLevel = Shader.PropertyToID("_GOWetLevel"), IdPuddle = Shader.PropertyToID("_GOWetPuddle"), IdAcc = Shader.PropertyToID("_GOWetAcc"),
             IdLook = Shader.PropertyToID("_GOWetLook"), IdRain = Shader.PropertyToID("_GOWetRain"), IdDebug = Shader.PropertyToID("_GOWetDebug"),
             IdShape = Shader.PropertyToID("_GOWetShape"), IdSnowMask = Shader.PropertyToID("_GOWetSnowMask"), IdStreakStep = Shader.PropertyToID("_GOWetStreakStep"),
             IdRow0 = Shader.PropertyToID("_GOWetRow0Up"),
@@ -124,7 +128,7 @@ namespace GraphicsOverhaul
             // the AO's (-5), and after the snow's (-7, added later but run in order): it binds the snow's mask, which the snow
             // may recreate on a resize while it records, so the snow has to have recorded this frame first.
             _before = ModCameras.OnBeforeRender(mod, "wetness", Before, -6);
-            _keep = c => LevelOf(c) > 0.001f || ForceLevel > 0f;   // the map stays current while it dries
+            _keep = c => LevelOf(c) > 0.001f || ForceLevel > 0f;   // the map stays current while it dries (the ground's memory keeps its own)
             _precip?.KeepMaps.Add(_keep);
         }
 
@@ -165,6 +169,9 @@ namespace GraphicsOverhaul
             float rainNow = ForceRain >= 0f ? Mathf.Clamp01(ForceRain) : rain;
             // Today's stand-in for a water map: the standing water fills as the level passes PuddleStart.
             float fill = ForceFill >= 0f ? Mathf.Clamp01(ForceFill) : Mathf.Clamp01((level - PuddleStart) / Mathf.Max(1e-3f, 1f - PuddleStart));
+            // The ground's memory, unless the self-test forces a level: wet where it says, for as long as it says.
+            bool acc = _accOn = Acc != null && Acc.Ready && ForceLevel < 0f && ForceFill < 0f && (RainNear == null || RainNear(cam.transform.position));
+            if (acc) level = Mathf.Max(level, Acc.WetLevel);
 
             bool want = !_failed && _on.Value && _sky.WetShader && _sky.LightOwned && RenderSettings.ambientMode == AmbientMode.Custom && cam.allowHDR && (level > 0.001f || Debug);
             if (!want)
@@ -253,6 +260,7 @@ namespace GraphicsOverhaul
             float film = ForceCover >= 0f ? 0f : FilmCover;
             cb.SetGlobalVector(IdLevel, new Vector4(level, PorousFactor, WetSmoothSealed, WaterSmooth));
             cb.SetGlobalVector(IdPuddle, new Vector4(fill, PuddleScale, cover, film));
+            cb.SetGlobalVector(IdAcc, new Vector4(_accOn ? 1f : 0f, 0f, 0f, 0f));
             cb.SetGlobalVector(IdLook, new Vector4(WetSmoothPorous, BumpSlope, WaterFactor, Mathf.LinearToGammaSpace(0.02f)));
             cb.SetGlobalVector(IdShape, new Vector4(DepressionDepth, SaaVariance, SaaCap, snow ? 1f : 0f));
             cb.SetGlobalVector(IdRain, new Vector4(rain, Time.time % 960f, RippleStrength, DripStrength));   // 960 s: the rings' 0.8 s period divides it

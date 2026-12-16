@@ -112,6 +112,8 @@ namespace GraphicsOverhaul
         public ComputeShader ShadowCompute { get; private set; }
         /// <summary>The screen-space GI's kernels (Ssgi.compute) and its full-resolution passes (Ssgi.shader).</summary>
         public ComputeShader SsgiCompute { get; private set; }
+        /// <summary>The ground's memory (Accumulation.cs): its step, commit and view kernels.</summary>
+        public ComputeShader AccumulationCompute { get; private set; }
         public Shader SsgiShader { get; private set; }
         /// <summary>The sky's visibility over the height field's coarse tiles (SkyVis.compute, step 2a).</summary>
         public ComputeShader SkyVisCompute { get; private set; }
@@ -216,6 +218,7 @@ namespace GraphicsOverhaul
                 else if (c.name == "CloudShadow") ShadowCompute = c;
                 else if (c.name == "Ssgi") SsgiCompute = c;
                 else if (c.name == "SkyVis") SkyVisCompute = c;
+                else if (c.name == "Accumulation") AccumulationCompute = c;
             }
             if (!Ready)
             {

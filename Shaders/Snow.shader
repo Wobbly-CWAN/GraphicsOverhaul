@@ -19,7 +19,7 @@ Shader "Hidden/GraphicsOverhaul/Snow"
 
         CGINCLUDE
         #include "UnityCG.cginc"
-        #include "Occlusion.cginc"
+        #include "Accumulation.cginc"   // and Occlusion.cginc
         Texture2D<float4> _GOSnowMaskA, _GOSnowMaskB;
         Texture2D<float> _GOSnowDepth;
         Texture2D<float4> _GOGBuf0, _GOGBuf1, _GOGBuf2;
@@ -29,6 +29,7 @@ Shader "Hidden/GraphicsOverhaul/Snow"
         float4 _GOSnowRight, _GOSnowUp, _GOSnowFwd;   // the camera's axes; w of right tan(half fov x), of up tan(half fov y)
         float4 _GOSnowClip;               // x near, y far, z width, w height (pixels)
         float _GOSnowRow0Up;              // as the wetness's Row0Up
+        float4 _GOSnowAcc;                // x 1: the fresh cover per texel from the ground's memory (Accumulation.cginc)
         float4 _GOSnowLevel;              // x the fresh cover (0 to 1), y the bumps' strength, z the grooves' strength, w packed snow's albedo factor
         float4 _GOSnowLook;               // rgb fresh snow's albedo (gamma), a its smoothness
         float4 _GOSnowFx;                 // x the swells' and grain's strength, y the share of cells that glint, z a glint's smoothness, w the hollows' blue
@@ -104,8 +105,11 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             float up = smoothstep(0.35, 0.75, n.y);
             if (up <= 0) return float4(g0.rgb, 0);
             float open = GO_Open(w, n.y) * (1 - GO_OnMover(w));   // where the sky reaches; a moving body keeps its own (W3b)
-            open *= GO_KindAt(w.xz).x;   // only where snow lies (the jungle's rain zone keeps none; a sleet band at its edge)
-            float fresh = _GOSnowLevel.x * open * up;
+            float snowLies = GO_KindAt(w.xz).x;
+            // The cover: the ground's memory's (snow's share across the sleet band already in it), else the camera's level.
+            float level = _GOSnowAcc.x > 0.5 && GO_AccReady() ? GO_AccLook(w).snow : _GOSnowLevel.x * snowLies;
+            float fresh = level * open * up;
+            open *= snowLies;   // only where snow lies (the jungle's rain zone keeps none; a sleet band at its edge)
             // Snow already in the textures: bright and nearly grey (RT0 is albedo x 0.78 for the gamma dielectric).
             float omr = 1 - max(g1.r, max(g1.g, g1.b));
             float3 alb = omr > 0.02 ? g0.rgb / omr : 0;

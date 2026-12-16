@@ -101,7 +101,7 @@ namespace GraphicsOverhaul
             IdDepth = Shader.PropertyToID("_GOSnowDepth"), IdHeight = Shader.PropertyToID("_GOSnowHeight"), IdTracks = Shader.PropertyToID("_GOSnowTracks"),
             IdMap = Shader.PropertyToID("_GOSnowMap"), IdShell = Shader.PropertyToID("_GOShell"), IdShellLook = Shader.PropertyToID("_GOShellLook"), IdFx = Shader.PropertyToID("_GOSnowFx"), IdMapTexel = Shader.PropertyToID("_GOSnowMapTexel"), IdTrackBox = Shader.PropertyToID("_GOSnowTrackBox"), IdCam = Shader.PropertyToID("_GOSnowCam"),
             IdRight = Shader.PropertyToID("_GOSnowRight"), IdUp = Shader.PropertyToID("_GOSnowUp"), IdFwd = Shader.PropertyToID("_GOSnowFwd"),
-            IdClip = Shader.PropertyToID("_GOSnowClip"), IdRow0 = Shader.PropertyToID("_GOSnowRow0Up"), IdLevel = Shader.PropertyToID("_GOSnowLevel"),
+            IdClip = Shader.PropertyToID("_GOSnowClip"), IdRow0 = Shader.PropertyToID("_GOSnowRow0Up"), IdLevel = Shader.PropertyToID("_GOSnowLevel"), IdAcc = Shader.PropertyToID("_GOSnowAcc"), IdShellAcc = Shader.PropertyToID("_GOShellAcc"),
             IdLook = Shader.PropertyToID("_GOSnowLook"), IdRefill = Shader.PropertyToID("_GOSnowRefill"), IdOld = Shader.PropertyToID("_GOSnowOld"),
             IdOldBox = Shader.PropertyToID("_GOSnowOldBox"), IdStampA = Shader.PropertyToID("_GOStampA"), IdStampB = Shader.PropertyToID("_GOStampB"),
             IdG0 = Shader.PropertyToID("_GOGBuf0"), IdG1 = Shader.PropertyToID("_GOGBuf1"), IdG2 = Shader.PropertyToID("_GOGBuf2");
@@ -136,6 +136,12 @@ namespace GraphicsOverhaul
         /// <summary>Whether snow lies anywhere in view of a point (the occlusion field's weather volumes; the plugin sets it). The
         /// shader keeps the snow to where it lies, per texel; without it, the game's rule at the point.</summary>
         public Func<Vector3, bool> SnowNear;
+
+        /// <summary>The ground's memory (Accumulation.cs; the plugin sets it): when it's ready and nothing is forced, the fresh
+        /// snow and the shells take their cover per texel from it instead of the camera's level.</summary>
+        public AccumulationFeature Acc;
+        private bool _accOn;
+        private float _accBase;
         private bool SnowNearby(Vector3 p) => SnowNear != null ? SnowNear(p) : _weather != null && _weather.GroundAt(p) == Precip.Snow;
 
         // How hard it snows in view (the cover grows with it; the shader keeps it to where snow lies): indoors or in the jungle
@@ -217,6 +223,10 @@ namespace GraphicsOverhaul
             if (fall > 0.02f) v.Cover = Mathf.MoveTowards(v.Cover, 1f, dt * fall / CoverSeconds);
             else if (!snowyPlace) v.Cover = Mathf.MoveTowards(v.Cover, 0f, dt / MeltSeconds);
             float cover = ForceCover >= 0f ? ForceCover : v.Cover;
+            // The ground's memory, unless the self-test forces a cover: snow where it built up, for as long as it lies.
+            _accOn = Acc != null && Acc.Ready && ForceCover < 0f && snowyPlace;
+            _accBase = snowyPlace ? ShellSnowyBase : 0f;
+            if (_accOn) cover = Mathf.Max(cover, Acc.SnowLevel);
 
             bool want = !_failed && _on.Value && _sky.SnowShader && _sky.LightOwned && RenderSettings.ambientMode == AmbientMode.Custom
                         && cam.allowHDR && (cover > 0.001f || snowyPlace || ForceCover >= 0f);
@@ -228,7 +238,7 @@ namespace GraphicsOverhaul
             try
             {
                 Record(cam, v, cover, fall, dt);
-                RecordShells(cam, v, ForceCover >= 0f ? ForceCover : Mathf.Max(v.Cover, snowyPlace ? ShellSnowyBase : 0f));
+                RecordShells(cam, v, ForceCover >= 0f ? ForceCover : Mathf.Max(_accOn ? cover : v.Cover, snowyPlace ? ShellSnowyBase : 0f));
                 v.Running = true;
             }
             catch (Exception e)
@@ -334,7 +344,9 @@ namespace GraphicsOverhaul
             }
             if (_shellNear.Count > max) _shellNear.Sort((x, y) => x.D.CompareTo(y.D));
 
-            cb.SetGlobalVector(IdShell, new Vector4(ShellDepth, cover, reach, ShellLip));
+            // With the ground's memory the cover is per corner (SnowShell.shader), the snowy place's base under it.
+            cb.SetGlobalVector(IdShell, new Vector4(ShellDepth, _accOn ? 1f : cover, reach, ShellLip));
+            cb.SetGlobalVector(IdShellAcc, new Vector4(_accOn ? 1f : 0f, _accBase, 0f, 0f));
             cb.SetGlobalVector(IdShellLook, new Vector4(SnowAlbedo.r, SnowAlbedo.g, SnowAlbedo.b, SnowSmooth));
             var sh = RenderSettings.ambientProbe;
             for (int c = 0; c < 3; c++)
@@ -457,6 +469,7 @@ namespace GraphicsOverhaul
             cb.SetGlobalVector(IdClip, new Vector4(cam.nearClipPlane, cam.farClipPlane, w, h));
             cb.SetGlobalFloat(IdRow0, Row0Up);
             cb.SetGlobalVector(IdLevel, new Vector4(cover, BumpStrength, GrooveStrength, PackedFactor));
+            cb.SetGlobalVector(IdAcc, new Vector4(_accOn ? 1f : 0f, 0f, 0f, 0f));
             cb.SetGlobalVector(IdLook, new Vector4(SnowAlbedo.r, SnowAlbedo.g, SnowAlbedo.b, SnowSmooth));
             cb.SetGlobalVector(IdFx, new Vector4(DetailStrength, GlintShare, GlintSmooth, HollowBlue));
             var sh = RenderSettings.ambientProbe;

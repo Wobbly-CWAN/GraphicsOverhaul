@@ -1,0 +1,236 @@
+// Graphics Overhaul: the ground remembers (Accumulation.cs, weather-design.md 3.3, step W3a). Water and snow kept per world
+// texel on the occlusion field's fine tiles (Occlusion.cs), on the same atlas slots at half their resolution: 0.5 m texels,
+// 64 to a 32 m tile. The state (RGBAFloat; float, since a frame's rain is 1e-4 mm on a film of 1 mm):
+//   r the water held (mm): what the surface absorbed (up to its porosity x the most it takes) and the free film on top;
+//   g the snow's depth (mm); b the static top's height there (m, -20000 nothing drawn; the neighbours' flow reads it);
+//   a the surface's porosity (Porosity.cginc, 0 sealed to 1 soaking), copied here so a neighbour's flow reads it with the rest.
+// Step, once a frame over the slots in use (8 x 8 groups, z the slot in the list), reading the state and writing a scratch:
+//   - a slot new to its tile is seeded from the open-sky levels (Accumulation.cs integrates them from the weather), times
+//     what lies there (the kinds: snow, rain) and the share of it no parked body covers;
+//   - else one step: the free film runs to lower neighbours by the drop of the water's surface (not up or down a step of
+//     more than StepMax: off a roof's edge it's lost, so no roof water reaches a porch), rain adds where rain lies and
+//     no parked body covers, porous ground absorbs and lets through (infiltration), the free film above what a surface
+//     holds drains away (slowly in a hollow: a texel lower than all its neighbours), it evaporates (slower under a body);
+//     snow builds where snow lies and melts where rain does.
+// Commit copies the scratch onto the state's slots (a step reads its neighbours' old state, never a half-written one).
+// View (the self-test's): the state round a point as one map.
+#pragma kernel Step
+#pragma kernel Commit
+#pragma kernel View
+#include "HLSLSupport.cginc"
+#include "Porosity.cginc"
+
+Texture2D<float2> _AccOcc;          // the occlusion atlas: r the top + 20000 (terrain stamped in), 0 nothing drawn
+Texture2D<float4> _AccKinds;        // what lies there: r snow, g rain (0 to 1, a sleet band between)
+Texture2D<float4> _AccIndex;        // the field's index: x < 64 the fine tiles; (slot x, slot y, tile x, tile z), x < 0 empty
+Texture2D<float4> _AccPrev;         // the state, read by Step
+RWTexture2D<float4> _AccState;      // the state, written by Commit, read by View
+RWTexture2D<float4> _AccScratch;    // Step's output, 16 slots a row
+RWTexture2D<float4> _AccView;
+StructuredBuffer<float4> _AccSlots; // per slot in the list: (slot x, slot y, tile x, tile z), (1 seed, dt (s), the flow's dt (s), 0)
+StructuredBuffer<float> _AccValid;  // per atlas slot: 1 when its state was current before this frame (a neighbour can be read)
+StructuredBuffer<float> _AccFresh;  // per atlas slot: 1 when its state is current now (View)
+StructuredBuffer<float4> _AccBodies;// per parked body: its box's local x and z as rows of the world-to-box matrix, (top, bottom), xz bounds
+float4 _AccRates;   // x the water rain adds where rain lies (mm/s), y the snow's depth (mm/s), z evaporation (mm/s), w its share under a body
+float4 _AccWater;   // x the free film a sealed surface holds before it drains (mm; less the more porous), y 1 / the drain's time (1/s), z the same in a hollow, w the highest step water crosses (m)
+float4 _AccSoil;    // x what a porous surface (1) absorbs (mm), y what it lets through (mm/s at 1), z the flow's share a second at full slope, w the drop over a texel for full speed (m)
+float4 _AccSnow;    // x snow's melt where rain lies (mm/s), y its cap (mm), z the highest a body's bottom is over the top and still covers it (m), w the bodies
+float4 _AccSeed;    // x the open sky's water, y the same in a hollow, z its snow (mm)
+float4 _AccGrid;    // x the state atlas's side (texels), y a tile's side (texels), z a texel (m), w the occlusion's tile side (texels)
+float4 _AccViewBox; // xy the view's low corner, z its side (m), w its side (texels)
+
+static const int GO_IndexSide = 64;
+
+int SlotsPerRow() { return (int)(_AccGrid.x / _AccGrid.y); }
+
+// A fine tile's slot, through the field's index (wrapped on the world's tile grid); false when it isn't drawn.
+bool SlotOfTile(int2 tile, out int2 slot)
+{
+    int2 idx = tile - GO_IndexSide * (int2)floor((float2)tile / GO_IndexSide);
+    float4 e = _AccIndex.Load(int3(idx, 0));
+    slot = (int2)e.xy;
+    return e.x >= 0 && all(abs(e.zw - (float2)tile) < 0.5);
+}
+
+int SlotId(int2 slot) { return slot.y * SlotsPerRow() + slot.x; }
+
+// A neighbour's old state, across a tile's edge through the index; false where there's none to read.
+bool Neighbour(int2 slot, int2 tile, int2 loc, out float4 s)
+{
+    int n = (int)_AccGrid.y;
+    int2 t = tile, l = loc;
+    if (l.x < 0) { t.x--; l.x += n; } else if (l.x >= n) { t.x++; l.x -= n; }
+    if (l.y < 0) { t.y--; l.y += n; } else if (l.y >= n) { t.y++; l.y -= n; }
+    int2 sl = slot, other = slot;
+    s = 0;
+    if (any(t != tile))
+    {
+        if (!SlotOfTile(t, other) || _AccValid[SlotId(other)] < 0.5) return false;
+        sl = other;
+    }
+    s = _AccPrev.Load(int3(sl * n + l, 0));
+    return true;
+}
+
+// The share of the film that runs to a neighbour this step: by the drop of the water's surface, at most an eighth.
+float Run(float drop, float dist, float fdt)
+{
+    return drop <= 0 ? 0 : min(0.125, fdt * _AccSoil.z / dist * saturate(drop / (_AccSoil.w * dist)));
+}
+
+// The static top under a texel of a slot (the highest of the four field texels under it), m; -20000 nothing drawn.
+float TopOf(int2 slot, int2 loc)
+{
+    int2 oc = slot * (int)_AccGrid.w + loc * 2;
+    float t = max(max(_AccOcc.Load(int3(oc, 0)).r, _AccOcc.Load(int3(oc + int2(1, 0), 0)).r),
+                  max(_AccOcc.Load(int3(oc + int2(0, 1), 0)).r, _AccOcc.Load(int3(oc + int2(1, 1), 0)).r));
+    return t > 0.5 ? t - 20000 : -20000;
+}
+
+groupshared uint gsN;
+groupshared uint gsList[64];
+
+[numthreads(8, 8, 1)]
+void Step(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID, uint gi : SV_GroupIndex)
+{
+    float4 sa = _AccSlots[gid.z * 2], sb = _AccSlots[gid.z * 2 + 1];
+    int n = (int)_AccGrid.y;
+    float texel = _AccGrid.z;
+    int2 slot = (int2)sa.xy, tile = (int2)sa.zw;
+    int2 loc = (int2)(gid.xy * 8 + gt.xy);
+
+    // The parked bodies whose bounds reach this group's square.
+    if (gi == 0) gsN = 0;
+    GroupMemoryBarrierWithGroupSync();
+    float2 lo = (float2)(tile * n + (int2)gid.xy * 8) * texel, hi = lo + 8 * texel;
+    uint nb = (uint)_AccSnow.w;
+    for (uint b = gi; b < nb; b += 64)
+    {
+        float4 bb = _AccBodies[b * 4 + 3];
+        if (bb.x <= hi.x && bb.z >= lo.x && bb.y <= hi.y && bb.w >= lo.y)
+        {
+            uint k;
+            InterlockedAdd(gsN, 1u, k);
+            if (k < 64) gsList[k] = b;
+        }
+    }
+    GroupMemoryBarrierWithGroupSync();
+
+    // The static top (the highest of the four field texels under this one) and what lies there.
+    int2 oc = slot * (int)_AccGrid.w + loc * 2;
+    float h = TopOf(slot, loc);
+    bool surface = h > -10000;
+    float4 kd = 0.25 * (_AccKinds.Load(int3(oc, 0)) + _AccKinds.Load(int3(oc + int2(1, 0), 0))
+                      + _AccKinds.Load(int3(oc + int2(0, 1), 0)) + _AccKinds.Load(int3(oc + int2(1, 1), 0)));
+    float snowShare = kd.r, rainShare = kd.g;
+
+    // A parked body over the static top covers it: four samples in the texel, a body's box tested in its own space (x and
+    // z), its top over the surface and its bottom near it (a car in an underpass doesn't cover the deck above it).
+    uint covered = 0;
+    uint m = min(gsN, 64u);
+    for (uint i = 0; i < m; i++)
+    {
+        uint bi = gsList[i];
+        float4 rx = _AccBodies[bi * 4], rz = _AccBodies[bi * 4 + 1], tb = _AccBodies[bi * 4 + 2];
+        if (!(surface && tb.x > h + 0.05 && tb.y < h + _AccSnow.z)) continue;
+        float y = 0.5 * (tb.x + tb.y);
+        [unroll] for (uint s = 0; s < 4; s++)
+        {
+            float2 xz = ((float2)(tile * n + loc) + float2(0.25 + 0.5 * (s & 1), 0.25 + 0.5 * (s >> 1))) * texel;
+            float3 p = float3(xz.x, y, xz.y);
+            if (abs(dot(rx.xyz, p) + rx.w) <= 0.5 && abs(dot(rz.xyz, p) + rz.w) <= 0.5) covered |= 1u << s;
+        }
+    }
+    float cover = countbits(covered) * 0.25;
+    float open = 1 - cover;
+
+    float4 prev = _AccPrev.Load(int3(slot * n + loc, 0));
+    float por = GO_PorosityTexel(slot * n + loc).x;
+    float W, S;
+    if (sb.x > 0.5 || !surface)
+    {
+        // Seeded (or nothing drawn here): the open sky's levels (a hollow's where every neighbour in the tile is higher), by
+        // what lies here and what no parked body covers.
+        bool hollow = surface;
+        [unroll] for (int dy = -1; dy <= 1; dy++)
+        [unroll] for (int dx = -1; dx <= 1; dx++)
+        {
+            int2 l = loc + int2(dx, dy);
+            if ((dx == 0 && dy == 0) || any(l < 0) || any(l >= n)) continue;
+            float hn = TopOf(slot, l);
+            if (hn > -10000 && hn < h + 0.003) hollow = false;
+        }
+        W = (hollow ? _AccSeed.y : _AccSeed.x) * rainShare * (surface ? open : 1);
+        S = _AccSeed.z * snowShare * (surface ? open : 1);
+    }
+    else
+    {
+        float dt = sb.y, fdt = sb.z;
+        W = prev.r; S = prev.g;
+        float cap = por * _AccSoil.x;
+        float freeW = max(0, W - cap);
+        float si = h + 0.001 * freeW;
+        float outW = 0, inW = 0;
+        bool hollow = true;
+        [unroll] for (int dy = -1; dy <= 1; dy++)
+        [unroll] for (int dx = -1; dx <= 1; dx++)
+        {
+            if (dx == 0 && dy == 0) continue;
+            float4 q;
+            if (!Neighbour(slot, tile, loc + int2(dx, dy), q) || q.b < -10000) continue;
+            float dist = dx != 0 && dy != 0 ? 1.41421356 : 1;
+            float freeJ = max(0, q.r - q.a * _AccSoil.x);
+            float sj = q.b + 0.001 * freeJ;
+            float dh = h - q.b;
+            if (abs(dh) > _AccWater.w)
+            {
+                if (dh > 0) outW += Run(si - sj, dist, fdt) * freeW;   // off the edge: lost (drips)
+                continue;
+            }
+            if (q.b < h + 0.003) hollow = false;
+            outW += Run(si - sj, dist, fdt) * freeW;
+            inW += Run(sj - si, dist, fdt) * freeJ;
+        }
+        W += inW - outW;
+        W += _AccRates.x * rainShare * open * dt;
+        W -= _AccRates.z * lerp(1, _AccRates.w, cover) * dt;
+        W = max(W, 0);
+        // Porous ground lets the free film through; the free film over what a surface holds drains away (the slopes and
+        // drains a texel can't show), slowly in a hollow.
+        float held = min(W, cap);
+        freeW = max(0, W - held - por * _AccSoil.y * dt);
+        float store = _AccWater.x * (1 - por);
+        if (freeW > store) freeW = store + (freeW - store) / (1 + (hollow ? _AccWater.z : _AccWater.y) * dt);
+        W = held + freeW;
+        S += _AccRates.y * snowShare * open * dt - _AccSnow.x * (1 - snowShare) * dt;
+        S = clamp(S, 0, _AccSnow.y);
+    }
+    int per = SlotsPerRow();
+    _AccScratch[int2((gid.z % per) * n + loc.x, (gid.z / per) * n + loc.y)] = float4(W, S, h, por);
+}
+
+[numthreads(8, 8, 1)]
+void Commit(uint3 gid : SV_GroupID, uint3 gt : SV_GroupThreadID)
+{
+    float4 sa = _AccSlots[gid.z * 2];
+    int n = (int)_AccGrid.y;
+    int2 loc = (int2)(gid.xy * 8 + gt.xy);
+    int per = SlotsPerRow();
+    _AccState[(int2)sa.xy * n + loc] = _AccScratch[int2((gid.z % per) * n + loc.x, (gid.z / per) * n + loc.y)];
+}
+
+[numthreads(8, 8, 1)]
+void View(uint3 id : SV_DispatchThreadID)
+{
+    int side = (int)_AccViewBox.w;
+    if ((int)id.x >= side || (int)id.y >= side) return;
+    int n = (int)_AccGrid.y;
+    float texel = _AccGrid.z;
+    float2 xz = _AccViewBox.xy + ((float2)id.xy + 0.5) * _AccViewBox.z / side;
+    int2 g = (int2)floor(xz / texel);
+    int2 tile = (int2)floor((float2)g / n);
+    int2 slot;
+    float4 o = float4(-1, -1, -20000, 0);
+    if (SlotOfTile(tile, slot) && _AccFresh[SlotId(slot)] > 0.5) o = _AccState[slot * n + (g - tile * n)];
+    _AccView[id.xy] = o;
+}

@@ -241,6 +241,26 @@ namespace GraphicsOverhaul
             return (box, _compose);
         }
 
+        // ---- for the accumulation (Accumulation.cs, W3a): it keeps its state on the same slots, so it needs the atlas (above),
+        // the kinds and the index, which tile each slot holds, and the bodies (parked ones pause it).
+        public RenderTexture KindAtlas => _kinds;
+        public Texture2D Index => _index;
+        /// <summary>Slot i's tile (layer 0 fine, 1 coarse), when a camera last wanted it and when it was last drawn (both
+        /// Time.unscaledTime); false while the slot is free.</summary>
+        public bool SlotOf(int i, out int layer, out int x, out int z, out float wantedAt, out float drawnAt)
+        {
+            var s = _slots[i];
+            layer = s.Key.Layer; x = s.Key.X; z = s.Key.Z; wantedAt = s.WantedAt; drawnAt = s.DrawnAt;
+            return s.Used;
+        }
+        /// <summary>Every listed body that near accepts (by its rigidbody's position), with its box: a unit cube's matrix.</summary>
+        public void BodyBoxes(List<(Rigidbody Rb, Matrix4x4 Box)> into, Func<Vector3, bool> near)
+        {
+            into.Clear();
+            foreach (var b in _bodies)
+                if (b.Rb && near(b.Rb.position)) into.Add((b.Rb, b.Rb.transform.localToWorldMatrix * Matrix4x4.TRS(b.Center, Quaternion.identity, b.Size)));
+        }
+
         // ---- the camera's own cover: in an interior (the game's ambient areas), in a tunnel (its TunnelTrigger volumes, which
         // stop its own rain), or under something drawn straight overhead; eased over CoverSeconds. It drives the fog now (and
         // the sound and haze with W2b); the drops are culled per drop against the field.

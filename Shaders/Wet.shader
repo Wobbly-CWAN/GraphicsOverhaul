@@ -43,7 +43,7 @@ Shader "Hidden/GraphicsOverhaul/Wet"
 
         CGINCLUDE
         #include "UnityCG.cginc"
-        #include "Occlusion.cginc"
+        #include "Accumulation.cginc"   // and Occlusion.cginc
         Texture2D<float4> _GOWetMask;     // mask A
         Texture2D<float4> _GOWetMaskB;    // mask B
         Texture2D<float4> _GOWetSnowMask; // the fresh snow's mask A (a: the snow changed the pixel)
@@ -60,6 +60,7 @@ Shader "Hidden/GraphicsOverhaul/Wet"
         float4 _GOWetPuddle;              // x the standing water's fill (0 to 1), y the depressions' noise scale (1/m), z the share of flat open ground covered at full fill, w the share heavy rain adds (a running film)
         float4 _GOWetLook;                // x a porous surface's wet smoothness, y the bumps' slope (RMS per octave), z the albedo's factor under standing water, w water's F0 as RT1 holds it (sRGB-encoded 0.02)
         float4 _GOWetRain;                // x the rain now (0 to 1: the ripples' and drips' rate), y time (s), z the ripples' strength, w the drips' strength
+        float4 _GOWetAcc;                 // x 1: the wetness, standing water and porosity per texel from the ground's memory (Accumulation.cginc)
         float4 _GOWetShape;               // x the depressions' depth (m), y the specular anti-aliasing's screen variance, z its cap (added roughness squared), w 1: the snow's mask is current
         float _GOWetDebug;                // 1: the debug mask (no writes)
 
@@ -233,7 +234,7 @@ Shader "Hidden/GraphicsOverhaul/Wet"
         // so asphalt and grass look alike there. For now from the albedo (RT0 / (1 - F0), sRGB): greens (vegetation) and
         // earthy colours soak; greys by brightness, dark asphalt nearly sealed, pale stone and concrete mostly porous;
         // strong vivid colours (paint, plastic) sealed; anything smooth in the G-buffer sealed. One function, so the
-        // terrain's splat weights (Tarmac sealed, grass and soil porous) can take over where there's terrain.
+        // surface's own porosity (Porosity.cginc: the ground's labels, later its PBR material) can take over where it says.
         float Porosity(float3 alb, float smooth)
         {
             float mx = Max3(alb), mn = min(alb.r, min(alb.g, alb.b));
@@ -305,12 +306,20 @@ Shader "Hidden/GraphicsOverhaul/Wet"
             // Where rain reaches: up-facing at the map's top; a wall if the point 0.6 m out from it is open above.
             float up = saturate(n.y * 2.5);
             float open, atTop = 1;
+            float level = _GOWetLevel.x, fillHere = _GOWetPuddle.x;
+            float2 por = 0;
             if (InMap(w.xz))
             {
                 float topHere = Top(w.xz);
                 float topOut = Top(w.xz + n.xz * 0.6);
                 float openUp = GO_Open(w, n.y);   // each texel answers, then they blend (no leak under roof edges)
-                openUp *= max(GO_KindAt(w.xz).y, _GOWetFwd.w);   // only where rain lies (not on the snow beside the jungle)
+                if (_GOWetAcc.x > 0.5 && GO_AccReady())
+                {
+                    // What this texel holds (its kind's share already in it), off the top the open sky's.
+                    GOAccLook acc = GO_AccLook(w);
+                    level = acc.level; fillHere = acc.fill; por = acc.por;
+                }
+                else openUp *= max(GO_KindAt(w.xz).y, _GOWetFwd.w);   // only where rain lies (not on the snow beside the jungle)
                 float openOut = saturate((w.y - topOut + 0.35) / 0.25);
                 open = lerp(openOut * 0.6, openUp, up);
                 // Standing water only on the surface the map sees from above (it leaves out cars and people, so their
@@ -318,7 +327,7 @@ Shader "Hidden/GraphicsOverhaul/Wet"
                 atTop = topHere < -900 ? 1 : 1 - saturate((abs(w.y - topHere) - 0.3) / 0.3);
             }
             else open = GO_HasMap() ? lerp(0.6, 1, up) : 0;   // past the map: outdoors; no map at all: nothing (safe)
-            float wet = _GOWetLevel.x * open * saturate(n.y + 1.2);   // undersides stay dry
+            float wet = level * open * saturate(n.y + 1.2);   // undersides stay dry
             if (wet < 0.002) return o;
             o.on = true;
 
@@ -329,6 +338,7 @@ Shader "Hidden/GraphicsOverhaul/Wet"
             float smooth = g1.a;
             float m0 = Max3(g1.rgb);
             float porous = Porosity(m0 < 0.98 ? g0.rgb / (1 - m0) : g0.rgb, smooth);
+            porous = lerp(porous, por.x, por.y);   // the surface's own where it says (Porosity.cginc), the albedo's hint where it doesn't
             float rain = _GOWetRain.x;
 
             // The micro-height field on the surface's plane (the plane nearest its normal).
@@ -346,12 +356,12 @@ Shader "Hidden/GraphicsOverhaul/Wet"
             float flat = smoothstep(0.93, 0.97, n.y);
             float zg = h, water = 0;
             float2 gz = gh;
-            if (flat > 0 && _GOWetPuddle.x > 0)
+            if (flat > 0 && fillHere > 0)
             {
                 float2 gd;
                 zg += Depressions(w.xz, gd);
                 gz += gd;
-                float q = clamp(_GOWetPuddle.x * saturate(_GOWetPuddle.z + _GOWetPuddle.w * rain), 0, 0.97);
+                float q = clamp(fillHere * saturate(_GOWetPuddle.z + _GOWetPuddle.w * rain), 0, 0.97);
                 if (q > 0.002)
                 {
                     float wl = sd * log(q / (1 - q)) / 1.702;   // the logistic stand-in for the normal quantile
