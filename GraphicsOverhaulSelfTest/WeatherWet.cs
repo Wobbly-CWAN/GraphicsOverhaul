@@ -106,9 +106,7 @@ namespace GraphicsOverhaulSelfTest
             if (inside != null)
             {
                 Unpin();
-                var iv = InteriorView(inside);   // on its real floor (the stand is under it)
-                yield return MoveTo(iv.Stand, ground: false);
-                yield return Pin(iv.Eye, iv.Look);
+                yield return GoInside(inside);   // on its real floor (the stand is under it)
                 Forced(1f);
                 yield return Wait(3f);
                 bool runsIn = Running();

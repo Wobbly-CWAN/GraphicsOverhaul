@@ -122,14 +122,8 @@ namespace GraphicsOverhaulSelfTest
                 Say(instant ? $"weather: {kind} (at once)" : $"weather: {kind} (changing gradually)");
             }
             void At(float t) { if (!frozen) { FreezeClock(); frozen = true; } var c = DayNightCycle.InstanceExists ? DayNightCycle.Instance : null; if (c) c.SetSpeed(0f); SetTime(t); }
-            void Go(Spot s) => StartCoroutine(MoveTo(s.Interior ? Floor(s) : s.Stand, ground: !s.Interior));
+            void Go(Spot s) => StartCoroutine(s.Interior ? GoInside(s, pin: false, got: v => { if (v.Stand == s.Stand) Say($"{s.Name}: no floor found near its stand"); }) : MoveTo(s.Stand, ground: true));
             // An interior's stand is where its ambient area is, which may be under the floor: its real floor (Rig.cs).
-            Vector3 Floor(Spot s)
-            {
-                var f = InteriorFloor(s);
-                if (f == null) { Say($"{s.Name}: no floor found near its stand"); return s.Stand; }
-                return f.Value + Vector3.up * 0.4f;
-            }
             string Cycle(string sec, string key)
             {
                 var e = Cfg(sec, key);

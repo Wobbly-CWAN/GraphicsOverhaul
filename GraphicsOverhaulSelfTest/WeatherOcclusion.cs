@@ -303,9 +303,8 @@ namespace GraphicsOverhaulSelfTest
             // The museum: its roof is in the field over its floor (the museum keeps the outdoor light, so the field alone keeps
             // the snow and the wet out).
             var museum = InteriorSpots.First(s => s.Name == "museum");
-            var mv = InteriorView(museum);
-            yield return MoveTo(mv.Stand, ground: false);
-            yield return Pin(mv.Eye, mv.Look);
+            (Vector3 Stand, Vector3 Eye, Vector3 Look) mv = default;
+            yield return GoInside(museum, got: v => mv = v);
             yield return Wait(3f);
             var mh = OccPair("HeightOf", cam);
             if (!mh.Map) Check("wx-occ museum: the field can be read", false);

@@ -42,15 +42,30 @@ namespace GraphicsOverhaulSelfTest
             return best;
         }
 
-        /// <summary>An interior spot's view moved onto its real floor: (stand, eye, look), the eye and look raised as the stand is.</summary>
-        private (Vector3 Stand, Vector3 Eye, Vector3 Look) InteriorView(Spot s)
+        /// <summary>Into an interior spot: to its stand first, then onto its real floor once one is found (up to 8 s), pinned to
+        /// its view, the eye and look raised as the stand is, when pin is set. The world streams in 100 m chunks, so from afar the
+        /// rooms aren't loaded and no floor can be found (wxsnow-w2: "no floor found", the shot from under the museum again).
+        /// got gets the view (stand, eye, look); with no floor, the spot's own.</summary>
+        private IEnumerator GoInside(Spot s, bool pin = true, Action<(Vector3 Stand, Vector3 Eye, Vector3 Look)> got = null)
         {
-            var f = InteriorFloor(s);
+            yield return MoveTo(s.Stand, ground: false);
+            Vector3? f = InteriorFloor(s);
+            for (float t = 0f; t < 8f && f == null; t += 0.5f)
+            {
+                yield return Wait(0.5f);
+                f = InteriorFloor(s);
+            }
             Info(f == null ? $"rig: {s.Name}: no floor found near its stand; its own view kept" : $"rig: {s.Name}: floor at {f.Value} (the stand {s.Stand})");
-            if (f == null) return (s.Stand, s.Eye, s.Look);
-            var stand = f.Value + Vector3.up * 0.4f;
-            var dy = Vector3.up * (stand.y - s.Stand.y);
-            return (stand, s.Eye + dy, s.Look + dy);
+            var view = (Stand: s.Stand, Eye: s.Eye, Look: s.Look);
+            if (f != null)
+            {
+                var stand = f.Value + Vector3.up * 0.4f;
+                var dy = Vector3.up * (stand.y - s.Stand.y);
+                view = (stand, s.Eye + dy, s.Look + dy);
+                yield return MoveTo(view.Stand, ground: false);
+            }
+            if (pin) yield return Pin(view.Eye, view.Look);
+            got?.Invoke(view);
         }
 
         /// <summary>A rig ability (weather-design.md P0): drive a body along a straight line at a set speed, kinematically (no
