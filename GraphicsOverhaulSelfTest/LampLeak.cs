@@ -189,6 +189,30 @@ namespace GraphicsOverhaulSelfTest
         }
         private float LkPointReach() => Mathf.Max(1f, (float)_lkReach.GetType().GetField("PointReach").GetValue(_lkReach));
 
+        // An iteration runs a part ([SelfTest] Only, SelfTest.cs Guard; the full mode is the gate before a merge): the views and
+        // sections Only names, and of each view the rows [SelfTest] LeakRows names ('|'-separated: before, offsets, cheaper,
+        // glass, own, size, orient, alone, rays, converge, cause, perlight, ultra; empty: all). The leak at the shipping
+        // quality, its darker patch and the noise floor are always measured.
+        private BepInEx.Configuration.ConfigEntry<string> _lkRows;
+        private bool LkRow(string row)
+        {
+            string rows = _lkRows?.Value ?? "";
+            return rows.Trim().Length == 0 || rows.Split('|').Any(x => x.Trim().Equals(row, StringComparison.OrdinalIgnoreCase));
+        }
+        private bool LkOnlySkips(string what)
+        {
+            string only = _only?.Value ?? "";
+            return only.Length > 0 && !only.Split('|').Any(o => o.Trim().Length > 0 && what.IndexOf(o.Trim(), StringComparison.OrdinalIgnoreCase) >= 0);
+        }
+        // A section, timed (so its limit can sit near its real length).
+        private IEnumerator LkGuard(string what, IEnumerator e, float limit)
+        {
+            bool skip = LkOnlySkips(what);
+            float t0 = Time.realtimeSinceStartup;
+            yield return Guard(what, e, limit);
+            if (!skip) Info($"lamp-leak time: {what} took {Time.realtimeSinceStartup - t0:0} s (limit {limit:0} s)");
+        }
+
         private IEnumerator LampLeak()
         {
             _withLook = false;
@@ -199,6 +223,7 @@ namespace GraphicsOverhaulSelfTest
             _light1d = ModField("_lighting");
             _lkLamp = ModField("_lampShadows");
             _lkReach = ModField("_reach");
+            _lkRows = Config.Bind("SelfTest", "LeakRows", "", "lamp-leak: each view's rows to run ('|'-separated); empty runs them all");
             var lightOn = ModConfig("Lighting", "Enabled");
             var q = ModConfig("Lighting", "LampShadows");
             LkQ = q;
@@ -236,14 +261,17 @@ namespace GraphicsOverhaulSelfTest
                  $"({lightsAll.Count(l => l.type == LightType.Point && l.cookie)} with a cookie, {lightsAll.Count(l => l.type == LightType.Point && l.shadows != LightShadows.None)} with shadows of their own)");
 
             // ---- 0. Unity's terms, on the garage's light (light-g11) from the village ----
-            Time.timeScale = ts0;
-            yield return MoveTo(new Vector3(283.8f, 33f, -12.2f));
-            yield return Pin(new Vector3(283.8f, 36f, -12.2f), new Vector3(273.2f, 39.1f, -22.8f));
-            yield return Wait(3f);
-            var cam0 = G1Cam();
-            var garage = LkIndoorLights(new Vector3(273.2f, 39.1f, -22.8f), 3f).FirstOrDefault();
-            if (!cam0 || !garage) Check("lamp-leak probe: the garage's light (light-g11) is there", false);
-            else yield return Guard("lamp-leak probe", LkProbe(cam0, garage), 240f);
+            if (!LkOnlySkips("lamp-leak probe"))
+            {
+                Time.timeScale = ts0;
+                yield return MoveTo(new Vector3(283.8f, 33f, -12.2f));
+                yield return Pin(new Vector3(283.8f, 36f, -12.2f), new Vector3(273.2f, 39.1f, -22.8f));
+                yield return Wait(3f);
+                var cam0 = G1Cam();
+                var garage = LkIndoorLights(new Vector3(273.2f, 39.1f, -22.8f), 3f).FirstOrDefault();
+                if (!cam0 || !garage) Check("lamp-leak probe: the garage's light (light-g11) is there", false);
+                else yield return LkGuard("lamp-leak probe", LkProbe(cam0, garage), 240f);
+            }
 
             // ---- 1. the views ----
             var views = new List<LkView>();
@@ -272,14 +300,22 @@ namespace GraphicsOverhaulSelfTest
                 new LkView { Name = "city", Kind = "fixed", Stand = IslandSpots[2].Stand, Eye = IslandSpots[2].Eye, Look = IslandSpots[2].Look },
             });
             var scouted = new List<LkView>();
-            yield return Guard("lamp-leak scout", LkScout(new[] { IslandSpots[0].Stand, IslandSpots[2].Stand }, ts0, scouted, c => held = c), 1000f);
+            var scoutStands = new[] { IslandSpots[0].Stand, IslandSpots[2].Stand };
+            if (LkOnlySkips("lamp-leak scout"))
+            {
+                // Not measured: the scout's views by name, those Only names kept as they are (a jelly view on its own).
+                yield return LkScoutNames(scoutStands, ts0, scouted);
+                views.AddRange(scouted.Where(v => !LkOnlySkips($"lamp-leak view {v.Name}")));
+                scouted.Clear();
+            }
+            else yield return LkGuard("lamp-leak scout", LkScout(scoutStands, ts0, scouted, c => held = c), 1000f);
             var kept = scouted.Where(v => v.Leak >= LkFail / 2).OrderByDescending(v => v.Leak).Take(5).ToList();
             foreach (var kind in new[] { "outside-low", "outside-high", "upstairs", "downstairs" })
             {
                 var best = scouted.Where(v => v.Kind == kind && v.Leak >= LkMinArea && !kept.Contains(v)).OrderByDescending(v => v.Leak).FirstOrDefault();
                 if (best != null && kept.Count(v => v.Kind == kind) == 0) kept.Add(best);
             }
-            Info($"lamp-leak scout: {scouted.Count} views measured at {Ship}; leak by kind: " +
+            if (scouted.Count > 0) Info($"lamp-leak scout: {scouted.Count} views measured at {Ship}; leak by kind: " +
                  string.Join("; ", scouted.GroupBy(v => v.Kind).Select(g => $"{g.Key} {g.Count()} views, {g.Count(v => v.Leak >= LkFail)} at {LkFail}+ px, most {g.Max(v => v.Leak)}")) +
                  $"; kept {string.Join(", ", kept.Select(v => $"{v.Name} ({v.Leak})"))}");
             views.AddRange(kept);
@@ -288,15 +324,18 @@ namespace GraphicsOverhaulSelfTest
             var lightRows = new List<(LkView V, LkLightRow R)>();
             var causeRows = new Dictionary<string, List<int>>();
             bool first = true;
+            var ran = new List<LkView>();
             for (int vi = 0; vi < views.Count; vi++)
             {
                 var v = views[vi];
-                yield return Guard($"lamp-leak view {v.Name}", LkFull(v, vi + 1, ts0, first, Ship, q, lightRows, causeRows, c => held = c), 420f);
+                if (LkOnlySkips($"lamp-leak view {v.Name}")) { Info($"--- lamp-leak view {v.Name}: skipped (Only) ---"); continue; }
+                ran.Add(v);
+                yield return LkGuard($"lamp-leak view {v.Name}", LkFull(v, vi + 1, ts0, first, Ship, q, lightRows, causeRows, c => held = c), 420f);
                 first = false;
                 q.SetSerializedValue(Ship);
             }
             Time.timeScale = ts0;
-            Info("lamp-leak: the leak by view: " + string.Join("; ", views.Select(v => $"{v.Name} ({v.Kind}) {v.LeakBefore} px at {Ship} as the mod was, {v.Leak} now, {v.LeakU} at Ultra (with no edge allowance {v.StrictBefore}, {v.Strict}, {v.StrictU}){v.Note}")));
+            Info("lamp-leak: the leak by view: " + string.Join("; ", ran.Select(v => $"{v.Name} ({v.Kind}) {v.LeakBefore} px at {Ship} as the mod was, {v.Leak} now, {v.LeakU} at Ultra (with no edge allowance {v.StrictBefore}, {v.Strict}, {v.StrictU}){v.Note}")));
             Info("lamp-leak cause, summed over the views (leaked pixels against the reference with that one thing as the mod has it): " +
                  string.Join("; ", causeRows.Select(kv => $"{kv.Key} {kv.Value.Sum()} ({string.Join("/", kv.Value)})")));
             LkShellLog();
@@ -305,39 +344,47 @@ namespace GraphicsOverhaulSelfTest
 
             // ---- the cost, at the city facade (the most indoor lights near): the GPU's work per setting ----
             var costV = views.FirstOrDefault(x => x.Name == "walk03-facade");
-            if (costV != null) yield return Guard("lamp-leak cost", LkCost(costV, ts0, q, Ship), 300f);
+            if (costV != null) yield return LkGuard("lamp-leak cost", LkCost(costV, ts0, q, Ship), 300f);
 
             // ---- the static cubes' main-thread time, flying through the village and the city ----
-            yield return Guard("lamp-leak flight", LkFlight(ts0), 300f);
+            yield return LkGuard("lamp-leak flight", LkFlight(ts0), 300f);
 
             // ---- the lamps' shadow edges outside, at a grazing angle ----
-            yield return Guard("lamp-leak stairs", LkStairs(ts0, q, Ship), 240f);
+            yield return LkGuard("lamp-leak stairs", LkStairs(ts0, q, Ship), 240f);
 
             // ---- 3. the leakiest lights' geometry and normals ----
             if (byLight.Count > 0)
-                yield return Guard("lamp-leak cause", LampLeakCause(byLight.Select(x => (x.V, x.R.L, x.R.D)).ToList(), ts0, c => held = c), 600f);
+                yield return LkGuard("lamp-leak cause", LampLeakCause(byLight.Select(x => (x.V, x.R.L, x.R.D)).ToList(), ts0, c => held = c), 600f);
 
             // ---- 4. the checks ----
-            var measured = views.Where(v => v.Leak >= 0).ToList();
+            // The views that ran (all of them in the full mode, the gate; an iteration's Only picks some).
+            var measured = ran.Where(v => v.Leak >= 0).ToList();
             // The metric sees what the owner saw: each of the owner's three sightings leaks as the mod was.
-            var owners = views.Where(v => v.Kind == "owner" && !v.Name.EndsWith("-zoom")).ToList();
-            var ownersZ = views.Where(v => v.Kind == "owner").ToList();
-            Check("lamp-leak: the owner's sightings (walk01-03) leak as the mod was, at the logged pose or zoomed on the lines (the metric flags them)",
-                  owners.Count == 3 && owners.All(o => Math.Max(o.LeakBefore, ownersZ.Where(z => z.Name == o.Name + "-zoom").Select(z => z.LeakBefore).DefaultIfEmpty(-1).Max()) >= LkFail),
-                  string.Join(", ", ownersZ.Select(v => $"{v.Name} {v.LeakBefore}")));
+            var owners = ran.Where(v => v.Kind == "owner" && !v.Name.EndsWith("-zoom")).ToList();
+            var ownersZ = ran.Where(v => v.Kind == "owner").ToList();
+            if (ownersZ.Count == 6 && LkRow("before"))
+                Check("lamp-leak: the owner's sightings (walk01-03) leak as the mod was, at the logged pose or zoomed on the lines (the metric flags them)",
+                      owners.Count == 3 && owners.All(o => Math.Max(o.LeakBefore, ownersZ.Where(z => z.Name == o.Name + "-zoom").Select(z => z.LeakBefore).DefaultIfEmpty(-1).Max()) >= LkFail),
+                      string.Join(", ", ownersZ.Select(v => $"{v.Name} {v.LeakBefore}")));
+            else Info($"lamp-leak: the owner's sightings as the mod was: not run here ({ownersZ.Count} of their 6 views, the 'before' row {(LkRow("before") ? "on" : "off")})");
             Check("lamp-leak: every wait for the static cubes ended with every light near carrying its cube", _lkCubesShort.Count == 0,
                   string.Join(", ", _lkCubesShort));
-            Check($"lamp-leak: every view was measured ({views.Count})", measured.Count == views.Count,
-                  string.Join(", ", views.Where(v => v.Leak < 0).Select(v => v.Name)));
-            // Light the mod takes away: a light shut in by its own fixture loses its whole pool of light (the jellies' window light,
-            // run s: 25356 to 36064 px in one patch). A thin edge the two shadows put a little apart is far smaller.
-            Check($"lamp-leak: at {Ship} (shipping) no view misses a patch of light the reference has of 1% of the frame or more (it lights {LkThr} over the mod within {LkShift} px)",
-                  measured.Count > 0 && measured.All(v => v.DarkPatch >= 0 && v.DarkPatch * 100 < v.Px),
-                  string.Join(", ", measured.Select(v => $"{v.Name} {v.DarkPatch} of {v.Px / 100}")));
-            Check($"lamp-leak: at {Ship} (shipping) no view leaks {LkFail} pixels or more against the reference (lit {LkThr} over what it lights within {LkShift} px)",
-                  measured.Count > 0 && measured.All(v => v.Leak < LkFail), string.Join(", ", measured.Select(v => $"{v.Name} {v.Leak} ({v.Strict} strict)")));
-            Check($"lamp-leak: at Ultra no view leaks {LkFail} pixels or more against the reference (lit {LkThr} over what it lights within {LkShift} px)",
-                  measured.Count > 0 && measured.All(v => v.LeakU >= 0 && v.LeakU < LkFail), string.Join(", ", measured.Select(v => $"{v.Name} {v.LeakU} ({v.StrictU} strict)")));
+            if (ran.Count == 0) Info("lamp-leak: no view ran here (Only)");
+            else
+            {
+                Check($"lamp-leak: every view that ran was measured ({ran.Count} of {views.Count})", measured.Count == ran.Count,
+                      string.Join(", ", ran.Where(v => v.Leak < 0).Select(v => v.Name)));
+                // Light the mod takes away: a light shut in by its own fixture loses its whole pool of light (the jellies' window
+                // light, run s: 25356 to 36064 px in one patch). A thin edge the two shadows put a little apart is far smaller.
+                Check($"lamp-leak: at {Ship} (shipping) no view misses a patch of light the reference has of 1% of the frame or more (it lights {LkThr} over the mod within {LkShift} px)",
+                      measured.Count > 0 && measured.All(v => v.DarkPatch >= 0 && v.DarkPatch * 100 < v.Px),
+                      string.Join(", ", measured.Select(v => $"{v.Name} {v.DarkPatch} of {v.Px / 100}")));
+                Check($"lamp-leak: at {Ship} (shipping) no view leaks {LkFail} pixels or more against the reference (lit {LkThr} over what it lights within {LkShift} px)",
+                      measured.Count > 0 && measured.All(v => v.Leak < LkFail), string.Join(", ", measured.Select(v => $"{v.Name} {v.Leak} ({v.Strict} strict)")));
+                if (LkRow("ultra"))
+                    Check($"lamp-leak: at Ultra no view leaks {LkFail} pixels or more against the reference (lit {LkThr} over what it lights within {LkShift} px)",
+                          measured.Count > 0 && measured.All(v => v.LeakU >= 0 && v.LeakU < LkFail), string.Join(", ", measured.Select(v => $"{v.Name} {v.LeakU} ({v.StrictU} strict)")));
+            }
             Time.timeScale = ts0;
             q.SetSerializedValue(qWas);
             Unpin();
@@ -989,6 +1036,7 @@ namespace GraphicsOverhaulSelfTest
             _light1d = ModField("_lighting");
             _lkLamp = ModField("_lampShadows");
             _lkReach = ModField("_reach");
+            _lkRows = Config.Bind("SelfTest", "LeakRows", "", "lamp-leak: each view's rows to run ('|'-separated); empty runs them all");
             var lightOn = ModConfig("Lighting", "Enabled");
             var q = ModConfig("Lighting", "LampShadows");
             LkQ = q;
@@ -1386,9 +1434,37 @@ namespace GraphicsOverhaulSelfTest
 
         // ---- 1. scouting ----
 
-        private IEnumerator LkScout(Vector3[] stands, float ts0, List<LkView> found, Action<Camera> holding)
+        // The scout's lights near a stand: the garage's first, then one a building or so, 6 at most.
+        private List<Light> LkScoutPick(Vector3 stand)
         {
             var garage = new Vector3(273.2f, 39.1f, -22.8f);   // light-g11's garage ('Prop_Lights_05/Point Light', range 13.4)
+            var lights = LkIndoorLights(stand, 140f);
+            var pick = new List<Light>();
+            foreach (var l in lights.Where(l => (l.transform.position - garage).sqrMagnitude < 9f).Concat(lights))
+            {
+                if (pick.Count >= 6) break;
+                if (pick.Any(p => (p.transform.position - l.transform.position).sqrMagnitude < 36f)) continue;   // one light a building or so
+                pick.Add(l);
+            }
+            return pick;
+        }
+
+        /// <summary>The scout's views by name, not measured (an iteration that runs some of them alone, [SelfTest] Only).</summary>
+        private IEnumerator LkScoutNames(Vector3[] stands, float ts0, List<LkView> found)
+        {
+            foreach (var stand in stands)
+            {
+                Time.timeScale = ts0;
+                Unpin();
+                yield return MoveTo(stand);
+                yield return Wait(3f);   // the chunks round the stand come on
+                foreach (var l in LkScoutPick(stand)) found.AddRange(LkEyes(l));
+            }
+            Info($"lamp-leak scout (by name, not measured): {found.Count} views; run here: {string.Join(", ", found.Where(v => !LkOnlySkips($"lamp-leak view {v.Name}")).Select(v => v.Name))}");
+        }
+
+        private IEnumerator LkScout(Vector3[] stands, float ts0, List<LkView> found, Action<Camera> holding)
+        {
             foreach (var stand in stands)
             {
                 Time.timeScale = ts0;
@@ -1396,13 +1472,7 @@ namespace GraphicsOverhaulSelfTest
                 yield return MoveTo(stand);
                 yield return Wait(3f);
                 var lights = LkIndoorLights(stand, 140f);
-                var pick = new List<Light>();
-                foreach (var l in lights.Where(l => (l.transform.position - garage).sqrMagnitude < 9f).Concat(lights))
-                {
-                    if (pick.Count >= 6) break;
-                    if (pick.Any(p => (p.transform.position - l.transform.position).sqrMagnitude < 36f)) continue;   // one light a building or so
-                    pick.Add(l);
-                }
+                var pick = LkScoutPick(stand);
                 Info($"lamp-leak scout at ({stand.x:0},{stand.z:0}): {lights.Count} indoor point lights within 140 m; trying {string.Join(", ", pick.Select(l => $"'{WxPath(l.transform)}' {l.transform.position} range {l.range:0.#}"))}");
                 foreach (var l in pick)
                 {
@@ -1415,7 +1485,7 @@ namespace GraphicsOverhaulSelfTest
                     {
                         Time.timeScale = ts0;
                         yield return Pin(v.Eye, v.Look);
-                        yield return Wait(2.5f);
+                        yield return Wait(1.5f);   // the camera moved within the stand's chunks: the eases (0.4 s), a chunk's fade (1 s)
                         Time.timeScale = 0f;
                         var cam = G1Cam();
                         if (!cam) continue;
@@ -1527,7 +1597,7 @@ namespace GraphicsOverhaulSelfTest
             if (Mathf.Abs(Mathf.DeltaAngle(ModTime.TimeOfDay, want)) > 1f) yield return SetTimeAndWait(want);
             yield return MoveTo(v.Stand);
             yield return Pin(v.Eye, v.Look);
-            yield return Wait(3f);
+            yield return Wait(2f);   // a chunk's lights fade in over 1 s, the reach's and the live set's eases 0.4 s
             Time.timeScale = 0f;   // the cars stand still
             var cam = G1Cam();
             if (!cam) { v.Note = " (no camera)"; yield break; }
@@ -1570,9 +1640,10 @@ namespace GraphicsOverhaulSelfTest
             var rf0 = LkRefFor(lights);
             // As the mod was (Unity's hard read at the old fixed sizes, the caster normal bias), against a hard reference: the
             // leak the owner saw, and why, light by light and pixel by pixel.
+            if (LkRow("before"))
             {
                 LkModBefore(true, ship);
-                yield return Wait(1f);
+                yield return Wait(0.5f);   // the live shadows' blend, 0.4 s
                 var rfHard = rf0.With(r => r.Soft = false);
                 LkFrame realB = null, rfB = null;
                 yield return LkContrib(null, lights, r => realB = r);
@@ -1588,7 +1659,7 @@ namespace GraphicsOverhaulSelfTest
                     yield return LkPerLight(v, cam, lights, realB, rfB, diffB, shB, rfHard, realB.W, realB.H, lightRows, "before");
                 }
                 LkModBefore(false, ship);
-                yield return Wait(1f);
+                yield return Wait(0.5f);
             }
             LkFrame real = null, rf = null;
             yield return LkContrib(null, lights, r => real = r);
@@ -1602,6 +1673,7 @@ namespace GraphicsOverhaulSelfTest
                 var dk = LkCompare(rf.C, real.C, w, h);
                 v.DarkPatch = dk.Comps.Count > 0 ? dk.Comps.Max(c => c.Area) : 0;
                 v.Px = w * h;
+                if (dk.Leak >= 50) LkCrops($"{tag}-{ship}-darker", real, rf, dk, 2);
             }
             // The mod's state in that frame (the light watch's records, taken after every mod hook).
             var modShadowed = new HashSet<Light>(lights.Where(l => _lw.TryGetValue(l.GetInstanceID(), out var r) && r.Sh != LightShadows.None && r.Str > 0.5f));
@@ -1611,6 +1683,7 @@ namespace GraphicsOverhaulSelfTest
             // reads the receiver's plane): the leak each leaves (window light on the ground at a grazing angle, moved by the
             // offset: the bands) and what each darkens; acne, the surface shadowing itself, shows in the darker patches (saved, to
             // look at).
+            if (LkRow("offsets"))
             {
                 var T = _lkLamp.GetType();
                 float r0 = (float)T.GetField("ReadNormalTexels").GetValue(_lkLamp);
@@ -1638,6 +1711,7 @@ namespace GraphicsOverhaulSelfTest
             }
             // The cheaper settings lamp-cost weighs: fewer live shadows (the rest on their static cubes), fewer taps in the soft
             // read, both; the leak each leaves here.
+            if (LkRow("cheaper"))
             {
                 var T = _lkLamp.GetType();
                 var rowsC = new List<string>();
@@ -1647,7 +1721,7 @@ namespace GraphicsOverhaulSelfTest
                     {
                         T.GetField("FixedBudget").SetValue(_lkLamp, live);
                         T.GetField("FixedTaps").SetValue(_lkLamp, taps);
-                        yield return Wait(1f);   // the live shadows fade over 0.4 s
+                        yield return Wait(0.5f);   // the live shadows fade over 0.4 s
                         LkFrame fc = null;
                         yield return LkContrib(null, lights, r => fc = r);
                         if (fc == null) continue;
@@ -1660,11 +1734,12 @@ namespace GraphicsOverhaulSelfTest
                     T.GetField("FixedBudget").SetValue(_lkLamp, 0);
                     T.GetField("FixedTaps").SetValue(_lkLamp, 0);
                 }
-                yield return Wait(1f);
+                yield return Wait(0.5f);
                 Info($"lamp-leak cheaper {v.Name} at {ship} (leak {diff.Leak}): {string.Join("; ", rowsC)}");
             }
             // Glass casts nothing into the live shadows (LampShadows.GlassOff), as into the static cubes and the reference; the
             // same frame with Unity's casting (the glass in): what that darkens (a lamp's window light on the ground outside).
+            if (LkRow("glass"))
             {
                 var T = _lkLamp.GetType();
                 int kept = (int)T.GetProperty("LastGlassOff").GetValue(_lkLamp);
@@ -1685,11 +1760,11 @@ namespace GraphicsOverhaulSelfTest
                     Info($"lamp-leak glass {v.Name} at {ship}: {kept} glass materials kept from casting; with Unity's casting (the glass in): leak {dg.Leak} ({dg.Strict} strict), " +
                          $"darker {dg.Missing} ({kg.Leak} in patches); as shipped: leak {diff.Leak} ({diff.Strict} strict), darker {diff.Missing} ({k0.Leak} in patches)");
                     if (kg.Leak >= 50) LkCrops($"{tag}-glassin-darker", fg, rf, kg, 2);
-                    if (k0.Leak >= 50) LkCrops($"{tag}-{ship}-darker", real, rf, k0, 2);
                 }
             }
             // The shadowed lights' own fixtures and shells cast nothing into the live shadows (LampShadows.OwnOff), as the cubes
             // and the reference leave them out; the same frame with them casting (as before): what that darkens.
+            if (LkRow("own"))
             {
                 var T = _lkLamp.GetType();
                 int kept = (int)T.GetProperty("LastOwnOff").GetValue(_lkLamp);
@@ -1718,7 +1793,7 @@ namespace GraphicsOverhaulSelfTest
             }
             // A view that fails: its leak with the static cubes twice the size (3 MB a cube, not 0.75), so what's left of it at
             // the shipping size can be put down to the cubes' texels (or not).
-            if (diff.Leak >= LkFail)
+            if (diff.Leak >= LkFail && LkRow("size"))
             {
                 var T = _lkLamp.GetType();
                 var rowsR = new List<string> { $"{T.GetProperty("CubeResNow", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)?.GetValue(_lkLamp)} (shipping): leak {diff.Leak} ({diff.Strict} strict)" };
@@ -1746,14 +1821,14 @@ namespace GraphicsOverhaulSelfTest
             }
             // The nearest cubes read back against the physics rays, under each of a face's 8 orientations: the one the cube was
             // drawn in agrees most (LkCubeOrient).
-            if (v.Name == "village-close" || v.Name == "city")
+            if ((v.Name == "village-close" || v.Name == "city") && LkRow("orient"))
                 foreach (var l in lights.Where(x => x && LkIsCube(x)).OrderBy(x => (x.transform.position - v.Eye).sqrMagnitude).Take(3).ToList())
                 {
                     string o = null;
                     yield return LkCubeOrient(l, x => o = x);
                     Info($"lamp-leak cube orientation {v.Name} '{WxPath(l.transform)}': {o}");
                 }
-            if (v.Name == "village-close" || v.Name == "city" || v.Name == "street" || v.Name.StartsWith("Jelly"))
+            if ((v.Name == "village-close" || v.Name == "city" || v.Name == "street" || v.Name.StartsWith("Jelly")) && LkRow("alone"))
             {
                 // The static cubes alone (no live shadows) against the same reference; acne (the surface shadowing itself) would
                 // be in the darker crops.
@@ -1762,7 +1837,7 @@ namespace GraphicsOverhaulSelfTest
                 try
                 {
                     T.GetField("LiveOn").SetValue(_lkLamp, false);
-                    yield return Wait(1f);   // the live shadows fade out over 0.4 s
+                    yield return Wait(0.5f);   // the live shadows fade out over 0.4 s
                     LkFrame fm = null;
                     yield return LkContrib(null, lights, r => fm = r);
                     if (fm == null) row = "not read";
@@ -1775,10 +1850,10 @@ namespace GraphicsOverhaulSelfTest
                     }
                 }
                 finally { T.GetField("LiveOn").SetValue(_lkLamp, true); }
-                yield return Wait(1f);
+                yield return Wait(0.5f);
                 Info($"lamp-leak {v.Name}: the static cubes alone (no live shadows) against the reference: {row}");
             }
-            if (v.Name == "village-close" || v.Name == "city" || v.Name.StartsWith("Jelly") && !_lkRaysJelly)
+            if ((v.Name == "village-close" || v.Name == "city" || v.Name.StartsWith("Jelly") && !_lkRaysJelly) && LkRow("rays"))
             {
                 if (v.Name.StartsWith("Jelly")) _lkRaysJelly = true;
                 yield return LkRays(v, cam, lights, real, rf, rf0, w, h, tag);
@@ -1795,6 +1870,7 @@ namespace GraphicsOverhaulSelfTest
                 Info($"lamp-leak noise ({v.Name}): the mod's frame against itself: {n1.Leak} and {n2.Leak} px (over 0.01: {n1.Over1}/{n2.Over1})");
                 Check("lamp-leak: the noise floor: the mod's frame against itself differs in under 20 pixels both ways", n1.Leak >= 0 && n1.Leak < 20 && n2.Leak < 20, $"{n1.Leak}, {n2.Leak}");
             }
+            if (LkRow("converge"))
             {
                 LkFrame fine = null;
                 yield return LkContrib(rf0.With(r => { r.Res = 2048; r.ResScale = 0f; r.Bias = 0.005f; r.NormalTexels = 0.5f; }), lights, r => fine = r);
@@ -1805,6 +1881,31 @@ namespace GraphicsOverhaulSelfTest
             }
 
             // The cause: the reference with one thing as the mod has it; the leak it brings back (against the full reference).
+            if (LkRow("cause")) yield return LkAblate(v, lights, rf0, rf, w, h, modShadowed, ship, tag, causeRows, diff.Leak);
+
+            // Each light's share, now (if it still leaks).
+            if (diff.Leak >= LkFail && LkRow("perlight")) yield return LkPerLight(v, cam, lights, real, rf, diff, modShadowed, rf0, w, h, lightRows, "now");
+
+            // Ultra.
+            if (LkRow("ultra"))
+            {
+                q.SetSerializedValue("Ultra");
+                yield return Wait(1f);   // the live set's blend (0.4 s) and the cube sizes' redraw
+                LkFrame realU = null, rfU = null;
+                yield return LkContrib(null, lights, r => realU = r);
+                yield return LkContrib(rf0, lights, r => rfU = r);   // at Ultra's cube sizes and taps
+                var diffU = LkCompare(realU?.C, rfU?.C, w, h);
+                v.LeakU = diffU.Leak; v.StrictU = diffU.Strict;
+                Info($"lamp-leak {v.Name} at Ultra: leak {diffU}; {LkGet("LastCount")} lights shadowed");
+                if (realU != null && rfU != null && diffU.Leak > 0) LkCrops($"{tag}-Ultra", realU, rfU, diffU, 2);
+                q.SetSerializedValue(ship);
+            }
+            SvHold(cam, null);
+        }
+
+        private IEnumerator LkAblate(LkView v, List<Light> lights, LkRef rf0, LkFrame rf, int w, int h, HashSet<Light> modShadowed, string ship, string tag,
+                                     Dictionary<string, List<int>> causeRows, int leakNow)
+        {
             float modBias = (float)LkGet("ShadowBias"), modNormal = (float)LkGet("NormalBias"), modNear = (float)LkGet("NearPlane");
             var abl = new (string Name, LkRef R)[]
             {
@@ -1832,23 +1933,7 @@ namespace GraphicsOverhaulSelfTest
                 list.Add(d.Leak);
                 if (d.Leak >= LkFail && f != null) LkCrops($"{tag}-cause-{name.Split(' ').Take(3).Aggregate((p, s) => p + "_" + s)}", f, rf, d, 2);
             }
-            Info($"lamp-leak cause {v.Name}: leaked pixels with one thing as the mod has it: {string.Join("; ", ablRows)} (the mod's frame: {diff.Leak})");
-
-            // Each light's share, now (if it still leaks).
-            if (diff.Leak >= LkFail) yield return LkPerLight(v, cam, lights, real, rf, diff, modShadowed, rf0, w, h, lightRows, "now");
-
-            // Ultra.
-            q.SetSerializedValue("Ultra");
-            yield return Wait(1.5f);
-            LkFrame realU = null, rfU = null;
-            yield return LkContrib(null, lights, r => realU = r);
-            yield return LkContrib(rf0, lights, r => rfU = r);   // at Ultra's cube sizes and taps
-            var diffU = LkCompare(realU?.C, rfU?.C, w, h);
-            v.LeakU = diffU.Leak; v.StrictU = diffU.Strict;
-            Info($"lamp-leak {v.Name} at Ultra: leak {diffU}; {LkGet("LastCount")} lights shadowed");
-            if (realU != null && rfU != null && diffU.Leak > 0) LkCrops($"{tag}-Ultra", realU, rfU, diffU, 2);
-            q.SetSerializedValue(ship);
-            SvHold(cam, null);
+            Info($"lamp-leak cause {v.Name}: leaked pixels with one thing as the mod has it: {string.Join("; ", ablRows)} (the mod's frame: {leakNow})");
         }
     }
 }

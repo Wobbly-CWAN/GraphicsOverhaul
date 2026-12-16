@@ -93,7 +93,7 @@ namespace GraphicsOverhaulSelfTest
                     q.SetSerializedValue(quality);
                     T.GetField("OwnRead").SetValue(_lkLamp, own); T.GetField("SoftOn").SetValue(_lkLamp, soft); T.GetField("FixedRes").SetValue(_lkLamp, fixedRes);
                     T.GetField("FixedTaps").SetValue(_lkLamp, taps);
-                    Time.timeScale = ts0; yield return Wait(1f); Time.timeScale = 0f;   // the shadow's fade in
+                    Time.timeScale = ts0; yield return Wait(0.5f); Time.timeScale = 0f;   // the shadow's fade in (0.4 s)
                     LkFrame f = null;
                     yield return LkContrib(null, lights, r => f = r);
                     _lw.TryGetValue(l.GetInstanceID(), out var rec);
@@ -104,10 +104,10 @@ namespace GraphicsOverhaulSelfTest
                     // The shadow term: the light's share over its share unshadowed (no live shadow, cube or guard).
                     LkFrame u = null;
                     T.GetField("LiveOn").SetValue(_lkLamp, false); T.GetField("CubeOn").SetValue(_lkLamp, false); T.GetField("Guard").SetValue(_lkLamp, false);
-                    Time.timeScale = ts0; yield return Wait(1f); Time.timeScale = 0f;
+                    Time.timeScale = ts0; yield return Wait(0.5f); Time.timeScale = 0f;
                     yield return LkContrib(null, lights, r => u = r);
                     T.GetField("LiveOn").SetValue(_lkLamp, true); T.GetField("CubeOn").SetValue(_lkLamp, true); T.GetField("Guard").SetValue(_lkLamp, true);
-                    Time.timeScale = ts0; yield return Wait(1f); Time.timeScale = 0f;
+                    Time.timeScale = ts0; yield return Wait(0.5f); Time.timeScale = 0f;
                     if (u == null || u.C.Length != f.C.Length) { rows.Add($"{name}: {state}; the unshadowed frame not read"); continue; }
                     var term = new float[f.C.Length];
                     for (int i = 0; i < term.Length; i++) term[i] = u.C[i] > 0.01f ? Mathf.Clamp01(f.C[i] / u.C[i]) : 0f;
