@@ -69,7 +69,9 @@ namespace GraphicsOverhaul
         public int FixedRes = 0;     // the self-test's: over 0, every cube this size (the footprint's choice ignored)
         public int FixedBudget = 0;  // the self-test's: over 0, this many live shadows at every setting (lamp-cost weighs fewer)
         public int FixedTaps = 0;    // the self-test's: over 0, the soft read's taps at every setting (lamp-cost weighs fewer)
-        public static int Taps(LampShadowQuality q) => q == LampShadowQuality.Low ? 8 : q == LampShadowQuality.Medium ? 12 : 16;
+        // Low and Medium 4: lamp-cost (lampcost-d, 1080p) put Medium's extra GPU time at 2.16 ms in walk01 with 12 taps and 1.62
+        // with 4, and lamp-leak's stairs found the edge as smooth (its 50% line 0.262 px RMS from a smooth curve, 0.261 with 12).
+        public static int Taps(LampShadowQuality q) => q <= LampShadowQuality.Medium ? 4 : 16;
         /// <summary>The light a point light gives at a place, in the shader's terms: intensity / (1 + 25 d^2 / r^2), r the game's
         /// range (the reach stretched it).</summary>
         public float AtCamera(Light l, Vector3 at)

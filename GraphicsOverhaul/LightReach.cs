@@ -13,8 +13,8 @@
 //    the shader, so a light the game has just switched on is faded from its first frame, listed here or not.
 //  - Lights are found by their scenes' roots, inactive ones too, so a light the game blinks by switching its object (an
 //    emergency light's flash) stays listed: each loaded scene's roots once, walked a few a frame (WalkMs, and a 60th of the
-//    queue at least), and every frame each scene's count of roots, a new root (a car spawned with its lights on) walked at
-//    once, before the frame draws it.
+//    queue at least), and every frame each scene's count of roots: on a change its roots are compared (at most every
+//    CompareSeconds, as the island's change most frames) and a new root (a car spawned with its lights on) walked at once.
 //    One found that way hasn't been drawn yet, and eases in from nothing over RampSeconds with its range stretched.
 //    (Unfound, a light renders at its game range under the stretched falloff, about 1/k^2 of itself: light-reach saw a
 //    police car's headlights jump from 0 to 0.16 at 54 m.) One scene's roots are also compared whole every SweepSeconds in
@@ -40,6 +40,7 @@ namespace GraphicsOverhaul
         public float EdgeFade = 0.3f;
         public float WalkMs = 0.05f;        // a newly seen scene's roots walked for lights, this long a frame (or 1/60 of them at least)
         public float SweepSeconds = 0.25f;  // a scene's roots compared whole, one scene each this often
+        public float CompareSeconds = 0.1f; // a scene whose count of roots changed is compared at most this often
         public float RampSeconds = 0.4f;    // a light found or back on eases in over this (2.5/s at most on its light)
         public float OffSeconds = 1f;       // switched off for this long or more, it eases back in
         private readonly LightingFeature _lighting;
@@ -50,7 +51,7 @@ namespace GraphicsOverhaul
         private readonly UnityEngine.Events.UnityAction<Scene> _onUnloaded;
         private readonly Scene _ddol;   // the DontDestroyOnLoad scene: not among SceneManager's loaded ones
         private int _dead;
-        private sealed class SceneRoots { public int Count = -1; public readonly HashSet<int> Ids = new HashSet<int>(); }
+        private sealed class SceneRoots { public int Count = -1; public float ComparedAt; public readonly HashSet<int> Ids = new HashSet<int>(); }
         private readonly Dictionary<int, SceneRoots> _scenes = new Dictionary<int, SceneRoots>();
         private readonly Queue<GameObject> _walkQueue = new Queue<GameObject>();
         private readonly List<GameObject> _rootTmp = new List<GameObject>();
@@ -76,6 +77,8 @@ namespace GraphicsOverhaul
         public double HookMsMax { get; private set; }
         public int HookRuns { get; private set; }
         public int Listed => _lights.Count;
+        /// <summary>The self-test's: the scenes' roots compared whole (GetRootGameObjects), since the start.</summary>
+        public int Compares { get; private set; }
         /// <summary>The point lights on as of this frame's first render (null-checked before use): the lamp shadows' list.</summary>
         public IReadOnlyList<Light> ActivePoints => _activePoints;
         private readonly System.Diagnostics.Stopwatch _findWatch = new System.Diagnostics.Stopwatch(), _hookWatch = new System.Diagnostics.Stopwatch();
@@ -133,9 +136,14 @@ namespace GraphicsOverhaul
                 if (!sc.IsValid() || !sc.isLoaded) continue;
                 if (!_scenes.TryGetValue(sc.handle, out var sr)) _scenes[sc.handle] = sr = new SceneRoots();
                 int rc = sc.rootCount;
-                if (rc == sr.Count && i != sweep) continue;
-                bool first = sr.Count < 0, changed = rc != sr.Count;
+                bool first = sr.Count < 0;
+                // Compared on a new count, at most every CompareSeconds: the island's roots come and go most frames (effects,
+                // NPCs), and a whole compare there is some 0.3 ms.
+                if (!first && i != sweep && (rc == sr.Count || now - sr.ComparedAt < CompareSeconds)) continue;
+                bool changed = rc != sr.Count;
                 sr.Count = rc;
+                sr.ComparedAt = now;
+                Compares++;
                 _rootTmp.Clear();
                 sc.GetRootGameObjects(_rootTmp);
                 foreach (var r in _rootTmp)

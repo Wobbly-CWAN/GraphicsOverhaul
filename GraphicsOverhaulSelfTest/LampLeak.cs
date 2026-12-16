@@ -1053,7 +1053,8 @@ namespace GraphicsOverhaulSelfTest
                 var ms = new List<double>();
                 var dts = new List<float>();
                 var reachMs = new List<double>();
-                int frames = 0;
+                var findF = new List<double>();
+                int frames = 0, cmp0 = (int)RT.GetProperty("Compares").GetValue(_lkReach), findF0 = findN0;
                 double hookWas = (double)RT.GetProperty("HookMsTotal").GetValue(_lkReach);
                 for (float t = 0f; t < secs; t += Time.unscaledDeltaTime)
                 {
@@ -1063,6 +1064,8 @@ namespace GraphicsOverhaulSelfTest
                     double hookNow = (double)RT.GetProperty("HookMsTotal").GetValue(_lkReach);
                     reachMs.Add(hookNow - hookWas);   // the light reach's hooks over the frame's renders
                     hookWas = hookNow;
+                    int fN = (int)RT.GetProperty("FindFrames").GetValue(_lkReach);
+                    if (fN != findF0) { findF.Add((double)RT.GetProperty("LastFindMs").GetValue(_lkReach)); findF0 = fN; }
                     dts.Add(Time.unscaledDeltaTime * 1000f);
                     double m = (double)T.GetProperty("LastCubeMs").GetValue(_lkLamp);
                     if (m > 0.0 && ((int)T.GetProperty("LastCubeDraws").GetValue(_lkLamp) > 0 || (bool)T.GetProperty("CubeBusy").GetValue(_lkLamp))) ms.Add(m);
@@ -1092,6 +1095,12 @@ namespace GraphicsOverhaulSelfTest
                 string reachText = reachMs.Count > 0 ? $"{reachMs.Average():0.000} ms a frame on average, 99th percentile {reachMs[Math.Min(reachMs.Count - 1, (int)(0.99 * reachMs.Count))]:0.000}, " +
                                                        $"worst {reachMs[reachMs.Count - 1]:0.000}" : "no frames";
                 Info($"lamp-leak flight, {leg.Name}: the light reach's main thread (its camera hooks, the finding of lights in them) {reachText}");
+                findF.Sort();
+                double fMean = findF.Count > 0 ? findF.Average() : -1, fP99 = findF.Count > 0 ? findF[Math.Min(findF.Count - 1, (int)(0.99 * findF.Count))] : -1;
+                string findText = findF.Count > 0 ? $"{fMean:0.000} ms a frame on average, 99th percentile {fP99:0.000}, worst {findF[findF.Count - 1]:0.000} over {findF.Count} frames; " +
+                                                    $"the roots compared whole {(int)RT.GetProperty("Compares").GetValue(_lkReach) - cmp0} times in {secs:0.0} s" : "no frames";
+                Check($"lamp-leak flight, {leg.Name}: the light reach's finding of lights, mean under 0.05 ms and 99th percentile under 0.3 ms a frame",
+                      findF.Count > 0 && fMean < 0.05 && fP99 < 0.3, findText);
                 Info($"lamp-leak flight, {leg.Name}: {text}; the light reach's finding of lights (LightReach.cs List and Scan) {(findN > 0 ? findMs / findN : 0):0.000} ms a frame on average " +
                      $"over {findN} frames, {RT.GetProperty("FindMsMax").GetValue(_lkReach):0.000} at most since the start; its camera hooks in all {(hookN > 0 ? hookMs / hookN : 0):0.000} ms a render " +
                      $"on average, {RT.GetProperty("HookMsMax").GetValue(_lkReach):0.000} at most since the start, {RT.GetProperty("Listed").GetValue(_lkReach)} lights listed");
