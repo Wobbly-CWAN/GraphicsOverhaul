@@ -201,20 +201,61 @@ void GOLightParams (unity_v2f_deferred i, out float3 outWorldPos, out float2 out
 
 // lamp-leak's probe (_GOLampRef.w): Unity's terms for a shadowed point light, positive and scaled so an R11G11B10 target keeps
 // them: 1 (-x, -10 y, 100 z) of _LightProjectionParams; 2 (100 (1 - w), 1 - strength, the cube's side / 1000); 3 (range / 10,
-// 1000 x the shadow fade's scale, its bias + 10). Every other light writes 0.
-float4 GOLampProbe()
-{
-#if (defined (POINT) || defined (POINT_COOKIE)) && defined (SHADOWS_CUBE)
-    float cw = 0, ch = 0;
-    #if defined (SHADOWS_CUBE_IN_DEPTH_TEX)
-    _ShadowMapTexture.GetDimensions(cw, ch);
-    #endif
-    if (_GOLampRef.w < 1.5) return float4(-_LightProjectionParams.x, -10 * _LightProjectionParams.y, 100 * _LightProjectionParams.z, 0);
-    if (_GOLampRef.w < 2.5) return float4(100 * (1 - _LightProjectionParams.w), _LightShadowData.x, cw / 1000, 0);
-    return float4(0.1 / max(1e-6, _LightPositionRange.w), 1000 * _LightShadowData.z, _LightShadowData.w + 10, 0);
-#else
-    return 0;
+// 1000 x the shadow fade's scale, its bias + 10); 4 per pixel, how far the receiver lies behind what the cube recorded along
+// its direction, in metres along the cube's axis: (10 x behind, 10 x in front, the receiver's axis distance / 10 where it faces
+// the light, else 0); for any point light, shadowed or not, the guard's terms per pixel: 5 (its value + 1 (0: no map), 10 x the
+// height map's top over the pixel above it, 10 x below it), 6 (10 x |the top over the pixel - the top over the light|, 10 x the
+// top over the light above the light, 1). Every other light writes 0.
+#if (defined (POINT) || defined (POINT_COOKIE)) && defined (SHADOWS_CUBE) && defined (SHADOWS_CUBE_IN_DEPTH_TEX)
+SamplerState go_point_clamp_sampler;
 #endif
+float4 GOLampProbe(unity_v2f_deferred i)
+{
+    float4 res = 0;
+#if defined (POINT) || defined (POINT_COOKIE)
+    i.ray = i.ray * (_ProjectionParams.z / i.ray.z);
+    float2 uv = i.uv.xy / i.uv.w;
+    float depth = Linear01Depth(SAMPLE_DEPTH_TEXTURE(_CameraDepthTexture, uv));
+    float3 wpos = mul(unity_CameraToWorld, float4(i.ray * depth, 1)).xyz;
+    float3 vec = wpos - _LightPos.xyz;
+    [branch] if (_GOLampRef.w > 4.5)
+    {
+        float guard = GOLampGuard(wpos);
+        bool map = _GOLampMap.w > 0.5 && GO_HasMap();
+        float tp = map ? GOLampTop(wpos.xz) : -1000, tl = map ? GOLampTop(_LightPos.xz) : -1000;
+        if (_GOLampRef.w < 5.5)
+            res = float4(guard + 1, tp < -900 ? 0 : 10 * max(0, tp - wpos.y), tp < -900 ? 0 : 10 * max(0, wpos.y - tp), 0);
+        else
+            res = float4(tp < -900 || tl < -900 ? 0 : 10 * abs(tp - tl), tl < -900 ? 0 : 10 * max(0, tl - _LightPos.y), 1, 0);
+    }
+    #if defined (SHADOWS_CUBE)
+    else
+    {
+        float cw = 0, ch = 0;
+        #if defined (SHADOWS_CUBE_IN_DEPTH_TEX)
+        _ShadowMapTexture.GetDimensions(cw, ch);
+        if (_GOLampRef.w > 3.5)
+        {
+            float3 a = abs(vec);
+            float axis = max(a.x, max(a.y, a.z));
+            float stored = _ShadowMapTexture.SampleLevel(go_point_clamp_sampler, vec, 0).r;
+            #if defined (UNITY_REVERSED_Z)
+            stored = 1.0 - stored;
+            #endif
+            float occ = _LightProjectionParams.y / min(-1e-6, stored + _LightProjectionParams.x);
+            float3 n = normalize(tex2D(_CameraGBufferTexture2, uv).xyz * 2 - 1);
+            float behind = axis - occ;
+            res = float4(10 * max(0, behind), 10 * max(0, -behind), dot(n, vec) < 0 ? 0.1 * axis : 0, 0);
+        }
+        else
+        #endif
+        if (_GOLampRef.w < 1.5) res = float4(-_LightProjectionParams.x, -10 * _LightProjectionParams.y, 100 * _LightProjectionParams.z, 0);
+        else if (_GOLampRef.w < 2.5) res = float4(100 * (1 - _LightProjectionParams.w), _LightShadowData.x, cw / 1000, 0);
+        else res = float4(0.1 / max(1e-6, _LightPositionRange.w), 1000 * _LightShadowData.z, _LightShadowData.w + 10, 0);
+    }
+    #endif
+#endif
+    return res;
 }
 
 float4 CalculateLinear (unity_v2f_deferred i)
@@ -344,7 +385,7 @@ frag (unity_v2f_deferred i) : SV_Target
     #ifdef UNITY_HDR_ON
     if (_GOLinOn > 0.5)
     {
-        [branch] if (_GOLampRef.w > 0.5) return GOLampProbe();
+        [branch] if (_GOLampRef.w > 0.5) return GOLampProbe(i);
         return CalculateLinear(i);
     }
     #endif

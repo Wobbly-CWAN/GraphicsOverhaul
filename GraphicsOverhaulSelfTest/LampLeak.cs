@@ -64,6 +64,8 @@ namespace GraphicsOverhaulSelfTest
             public LkRef With(Action<LkRef> set) { var r = (LkRef)MemberwiseClone(); set(r); return r; }
         }
         private LkRef _lkRef;
+        private const float LkNight = 210f;
+        private float _lkFov0 = -1f;
         private readonly List<(Renderer R, bool Fixture)> _lkRefCasters = new List<(Renderer, bool)>();
         private readonly List<Material> _lkRefGlass = new List<Material>();
         private struct LkSaved { public Light L; public LightShadows Sh; public float Str, Bias, NBias, Near; public LightShadowResolution Res; public int Custom, Mask; }
@@ -75,6 +77,8 @@ namespace GraphicsOverhaulSelfTest
         private sealed class LkView
         {
             public string Name, Kind; public Vector3 Stand, Eye, Look; public Light Light;
+            public float Time = -1f, Fov = -1f;   // the time of day and field of view the view needs (-1: the mode's)
+            public readonly List<string> Why = new List<string>();
             public int Leak = -1, LeakU = -1, Lit = -1;
             public string Note = "";
         }
@@ -96,6 +100,15 @@ namespace GraphicsOverhaulSelfTest
             if (fi != null) return fi.GetValue(_lkLamp);
             var pi = t.GetProperty(f);
             return pi != null ? pi.GetValue(_lkLamp) : null;
+        }
+        /// <summary>The ray through a pixel of the owner's frames (3440 x 1440 shown at 2576 x 1078, vertical fov 75), from
+        /// the camera's forward.</summary>
+        private static Vector3 LkOwnerRay(Vector3 fwd, float px, float py)
+        {
+            var rot = Quaternion.LookRotation(fwd, Vector3.up);
+            float t = Mathf.Tan(37.5f * Mathf.Deg2Rad), aspect = 3440f / 1440f;
+            var d = new Vector3((px / 2576f * 2f - 1f) * t * aspect, (1f - py / 1078f * 2f) * t, 1f);
+            return (rot * d).normalized;
         }
         private float LkPointReach() => Mathf.Max(1f, (float)_lkReach.GetType().GetField("PointReach").GetValue(_lkReach));
 
@@ -135,7 +148,7 @@ namespace GraphicsOverhaulSelfTest
             LightSet("Linear", true); LightSet("Physical", true);
             const string Ship = "Medium";
             q.SetSerializedValue(Ship);
-            yield return SetTimeAndWait(210f);
+            yield return SetTimeAndWait(LkNight);
             var lightsAll = UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Include, FindObjectsSortMode.None);
             Info($"lamp-leak: lamp shadows at {Ship} (shipping; the copy has {qWas}): bias {LkGet("ShadowBias")}, normal bias {LkGet("NormalBias")}, " +
                  $"two-sided {LkGet("TwoSided")}, guard {LkGet("Guard")}, near {LkGet("NearPlane")}, max distance {LkGet("MaxDistance")}; reach point x{LkPointReach()}; " +
@@ -154,13 +167,31 @@ namespace GraphicsOverhaulSelfTest
             else yield return Guard("lamp-leak probe", LkProbe(cam0, garage), 240f);
 
             // ---- 1. the views ----
-            var views = new List<LkView>
+            var views = new List<LkView>();
+            // The owner's own sightings (walk01-03, 1.2, game at Ultra, 186.8 = 6:27 pm): thin bright lines on the faces turned
+            // toward the lights inside (a door's jambs, an eave's underside, a shop's reveals, a facade's recesses) while the walls
+            // facing out stay dark. Each at the logged pose (3440 x 1440, fov 75), and zoomed on the lines, since this test's
+            // 1280 x 720 draws them a third as wide.
+            foreach (var (name, eye, fwd, zx, zy, zf) in new[]
+            {
+                ("walk01-house", new Vector3(272.0f, 33.3f, 12.3f), new Vector3(-0.641f, 0.392f, -0.660f), 1750f, 480f, 40f),
+                ("walk02-toyshop", new Vector3(-152.8f, 38.9f, -96.6f), new Vector3(-0.975f, 0.220f, 0.007f), 1200f, 450f, 50f),
+                ("walk03-facade", new Vector3(-195.6f, 39.7f, -172.9f), new Vector3(0.987f, 0.063f, 0.147f), 1400f, 400f, 45f),
+            })
+            {
+                var f = fwd.normalized;
+                var flat = new Vector3(f.x, 0f, f.z).normalized;
+                var stand = eye - flat * 1.5f - Vector3.up * 1.5f;   // the player just behind the camera, out of the picture
+                views.Add(new LkView { Name = name, Kind = "owner", Stand = stand, Eye = eye, Look = eye + 10f * f, Time = 186.8f, Fov = 75f });
+                views.Add(new LkView { Name = name + "-zoom", Kind = "owner", Stand = stand, Eye = eye, Look = eye + 10f * LkOwnerRay(f, zx, zy), Time = 186.8f, Fov = zf });
+            }
+            views.AddRange(new[]
             {
                 new LkView { Name = "village", Kind = "fixed", Stand = IslandSpots[0].Stand, Eye = IslandSpots[0].Eye, Look = IslandSpots[0].Look },
                 new LkView { Name = "street", Kind = "fixed", Stand = IslandSpots[1].Stand, Eye = IslandSpots[1].Eye, Look = IslandSpots[1].Look },
                 new LkView { Name = "village-close", Kind = "fixed", Stand = new Vector3(293, 31, 10), Eye = new Vector3(293, 40, 10), Look = new Vector3(240, 26, -40) },
                 new LkView { Name = "city", Kind = "fixed", Stand = IslandSpots[2].Stand, Eye = IslandSpots[2].Eye, Look = IslandSpots[2].Look },
-            };
+            });
             var scouted = new List<LkView>();
             yield return Guard("lamp-leak scout", LkScout(new[] { IslandSpots[0].Stand, IslandSpots[2].Stand }, ts0, scouted, c => held = c), 1000f);
             var kept = scouted.Where(v => v.Leak >= LkFail / 2).OrderByDescending(v => v.Leak).Take(5).ToList();
@@ -580,6 +611,84 @@ namespace GraphicsOverhaulSelfTest
             yield return Frames(4);
         }
 
+        /// <summary>Why one light lights its leaked pixels, from the mod's own frame with only that light on (the others are switched
+        /// off after the mod picked its shadowed set, so its state is the frame's). Probe 4, if the mod shadows it: how far each
+        /// pixel lies behind what the cube recorded along its direction, against Unity's margin (its read compares (d - bias) x
+        /// 0.97 with the occluder, so a receiver up to 3% of its distance plus the bias behind the wall counts as lit) and the
+        /// cube's texel there. Probes 5 and 6, shadowed or not: the guard's value, the height map's top over the pixel against
+        /// the pixel's height, and the tops over the pixel and over the light (the guard's "same roof").</summary>
+        private IEnumerator LkPixelCause(Camera cam, Light l, List<int> idx, int w, int h, Action<string> done)
+        {
+            var others = UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Exclude, FindObjectsSortMode.None)
+                .Where(x => x != l && (x.type == LightType.Point || x.type == LightType.Spot)).ToList();
+            var probe = new LkRef { Lights = new List<Light>(), Exact = false, Casters = false, FullMask = false, ShadowDistance = 0f };
+            var px = new Dictionary<int, Color[]>();
+            Color[] basePx = null;
+            LightSet("LinearDebug", G3Raw | G3NoSpec);
+            try
+            {
+                _lkOff.Clear();
+                foreach (var x in others) _lkOff.Add(x);
+                _lkOff.Add(l);
+                _lkRef = probe.With(r => r.Probe = 4f);
+                yield return G3Grab(cam, CameraEvent.AfterLighting, r => basePx = r);
+                _lkOff.Remove(l);
+                foreach (int m in new[] { 4, 5, 6 })
+                {
+                    _lkRef = probe.With(r => r.Probe = m);
+                    Color[] got = null;
+                    yield return G3Grab(cam, CameraEvent.AfterLighting, r => got = r);
+                    px[m] = got;
+                }
+            }
+            finally
+            {
+                _lkRef = null; _lkOff.Clear();
+                LightSet("LinearDebug", 0);
+            }
+            if (basePx == null || px.Values.Any(a => a == null) || basePx.Length != w * h)
+            { done($"the probes weren't read ({basePx?.Length} px against {w}x{h})"); yield break; }
+            _lw.TryGetValue(l.GetInstanceID(), out var rec);
+            bool sh = rec != null && rec.Sh != LightShadows.None && rec.Str > 0.01f;
+            float bias = rec != null ? rec.Bias : 0f;
+            var take = idx.Count <= 20000 ? idx : idx.Where((x, i) => i % (idx.Count / 20000 + 1) == 0).ToList();
+            int inVol = 0, wrote4 = 0, sees = 0, margin = 0, beyond = 0, guardOn = 0, guardNone = 0, faces = 0;
+            var behindL = new List<float>(); var axisL = new List<float>(); var gL = new List<float>(); var covL = new List<float>(); var sameL = new List<float>();
+            float topOverLight = float.NaN;
+            foreach (int i in take)
+            {
+                Color D(int m) => px[m][i] - basePx[i];
+                var c6 = D(6);
+                if (c6.b < 0.5f) continue;   // the light's volume doesn't reach the pixel
+                inVol++;
+                var c5 = D(5);
+                float g = c5.r - 1f;
+                if (g < -0.5f) guardNone++; else { gL.Add(g); if (g > 0.5f) guardOn++; }
+                covL.Add((c5.g - c5.b) / 10f);
+                sameL.Add(c6.r / 10f);
+                if (float.IsNaN(topOverLight)) topOverLight = c6.g / 10f;
+                var c4 = D(4);
+                if (c4.r > 1e-3f || c4.g > 1e-3f || c4.b > 1e-3f) wrote4++;
+                if (c4.b > 1e-3f)
+                {
+                    faces++;
+                    float axis = c4.b * 10f, behind = (c4.r - c4.g) / 10f;
+                    behindL.Add(behind); axisL.Add(axis);
+                    float marginM = 0.03f * axis + 0.97f * bias;
+                    if (behind <= 0.005f) sees++; else if (behind <= marginM) margin++; else beyond++;
+                }
+            }
+            float Med(List<float> a) { if (a.Count == 0) return float.NaN; var o = a.OrderBy(x => x).ToList(); return o[o.Count / 2]; }
+            float P90(List<float> a) { if (a.Count == 0) return float.NaN; var o = a.OrderBy(x => x).ToList(); return o[(int)(o.Count * 0.9f)]; }
+            float axM = Med(axisL);
+            done($"{take.Count} of its leaked px read, {inVol} in its volume; {(sh ? $"shadowed by the mod (strength {rec.Str:0.##}, bias {rec.Bias:0.###}, normal bias {rec.NBias:0.###})" : "not shadowed by the mod")}; " +
+                 $"the cube (probe 4) wrote {wrote4} px, {faces} facing the light: {sees} where the cube sees the pixel itself (nothing in front: a gap or a caster missing), " +
+                 $"{margin} behind what it recorded but inside Unity's margin (3% of the distance + the bias), {beyond} farther behind; " +
+                 $"behind median {Med(behindL):0.###} m, 90% {P90(behindL):0.###} m, at a median {axM:0.##} m from the light (Unity's margin there {0.03f * axM + 0.97f * bias:0.###} m; a cube texel there {2f * axM / 256f:0.###} m at 256 a face, {2f * axM / 1024f:0.###} at 1024); " +
+                 $"the guard (probes 5, 6): {guardNone} px with no map, value median {Med(gL):0.##} ({guardOn} over 0.5), the height map's top over the pixel above it median {Med(covL):0.##} m, " +
+                 $"|top over the pixel - top over the light| median {Med(sameL):0.##} m, the top over the light {topOverLight:0.##} m above it");
+        }
+
         /// <summary>The probe's median (rgb) over the pixels it wrote (they differ from the base frame).</summary>
         private static bool LkProbeRead(Color[] px, Color[] basePx, out Vector3 v, out int count)
         {
@@ -737,12 +846,19 @@ namespace GraphicsOverhaulSelfTest
             Time.timeScale = ts0;
             Unpin();
             q.SetSerializedValue(ship);
+            float want = v.Time >= 0f ? v.Time : LkNight;
+            if (Mathf.Abs(Mathf.DeltaAngle(ModTime.TimeOfDay, want)) > 1f) yield return SetTimeAndWait(want);
             yield return MoveTo(v.Stand);
             yield return Pin(v.Eye, v.Look);
             yield return Wait(3f);
             Time.timeScale = 0f;   // the cars stand still
             var cam = G1Cam();
             if (!cam) { v.Note = " (no camera)"; yield break; }
+            if (_lkFov0 < 0f) { _lkFov0 = cam.fieldOfView; var c0 = cam; float f0 = _lkFov0; _restore.Add(() => { if (c0) c0.fieldOfView = f0; }); }
+            float fovWas = cam.fieldOfView;
+            cam.fieldOfView = v.Fov > 0f ? v.Fov : _lkFov0;
+            yield return Frames(3);
+            Info($"lamp-leak {v.Name}: time of day {ModTime.TimeOfDay:0.0}, field of view {cam.fieldOfView:0.#} (was {fovWas:0.#}), camera at {cam.transform.position}, forward {cam.transform.forward}");
             SvHold(cam, SvStops(cam));
             holding(cam);
             var lights = LkViewLights(cam, v.Eye);
@@ -837,6 +953,7 @@ namespace GraphicsOverhaulSelfTest
             if (diff.Leak > 0)
             {
                 var cands = new Dictionary<Light, int>();
+                var viewRows = new List<(Light L, LkDiff D)>();
                 float k = LkPointReach();
                 foreach (var c in diff.Comps.Take(8))
                 {
@@ -864,7 +981,16 @@ namespace GraphicsOverhaulSelfTest
                                    $"over it: {Hits(Vector3.up)}; under it: {Hits(Vector3.down)}{(Physics.CheckSphere(lp, 0.02f, LkMask, QueryTriggerInteraction.Ignore) ? ", inside a collider" : "")}, " +
                                    $"culling mask {l.cullingMask}; its own light: {cr.Count(x => x > LkThr)} px in the mod's frame, {cf.Count(x => x > LkThr)} in the reference";
                     lightRows.Add((v, new LkLightRow { L = l, D = d, State = state }));
+                    viewRows.Add((l, d));
                     Info($"lamp-leak light {v.Name} '{WxPath(l.transform)}' at {lp}: leak {d}; {state}");
+                }
+                // Why the leakiest lights light their leaked pixels, pixel by pixel (shadowed: the cube's margin; not: the guard).
+                foreach (var (l, d) in viewRows.Where(x => x.D.Leak > 0).OrderByDescending(x => x.D.Leak).Take(3).ToList())
+                {
+                    string why = null;
+                    yield return LkPixelCause(cam, l, d.Idx, w, h, x => why = x);
+                    Info($"lamp-leak why {v.Name} '{WxPath(l.transform)}' ({d.Leak} px): {why}");
+                    v.Why.Add($"'{l.name}' {why}");
                 }
             }
 
