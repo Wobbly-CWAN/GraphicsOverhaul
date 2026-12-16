@@ -63,7 +63,12 @@ namespace GraphicsOverhaul
         // Rain's near fade (m): drops closer than this fade out (within a metre a streak crosses the screen).
         public float RainNear = 0.8f;
         // Rain's brightness floor: a drop shows the sky round it, never darker than the haze behind it.
-        public float RainOverHaze = 1.15f, SnowOverHaze = 1.3f;
+        public float RainOverHaze = 1.05f, SnowOverHaze = 1.3f;
+        /// <summary>Rain's light (drops, veil, splashes): a drop is a small lens showing the light round the way it's seen and a
+        /// little of the sky above, so this gain on the ambient (RainUpShare of it from above, the rest from the side) is about
+        /// 1: over the sky a drop is about the sky's brightness and shows against dark ground (the owner, of bright streaks over
+        /// a storm sky: "what are these streaks?"; it was 1.4 with three quarters from above). RainGlint: the sun's glint.</summary>
+        public float RainGain = 1f, RainUpShare = 0.5f, RainGlint = 0.6f;
         // The soft fade against what's behind (m): small for snow, so flakes near the ground don't fade before they land.
         public float RainSoft = 0.3f, SnowSoft = 0.05f;
         public float SnowFlutter = 0.12f;                      // m: the circle a flake flutters round its path
@@ -119,6 +124,10 @@ namespace GraphicsOverhaul
         public float SnowGrowMax = 5f;
         public int VeilSegments = 48, VeilRows = 8;
         public float VeilLow = -35f, VeilHigh = 65f, VeilContrast = 0.6f;
+        /// <summary>The veil's streaks by how wide a drawn drop is there (pixels): fully at x and up, a uniform haze at y and
+        /// under (at 1440 rows full to 10 m, gone by 17 m): far rain is a grey curtain, its light the same, not a screen door
+        /// of crisp lines over the sky.</summary>
+        public Vector2 VeilStreakPx = new Vector2(0.75f, 0.45f);
         // The wind's eddies (Precip.shader's Eddies): their reach (m) in calm air, a rain storm and a blizzard, and their rate.
         // A blizzard's wind is gusty and swirls (the owner: "wind strength and direction isn't constant, they change a lot, and
         // you often get the effect of swirls"): the eddies move drops several metres off their line, and the wind's direction
@@ -171,6 +180,10 @@ namespace GraphicsOverhaul
         public bool HideSplashes = false;
         /// <summary>The self-test's: the veil alone not drawn.</summary>
         public bool HideVeil = false;
+        /// <summary>The self-test's: the boxes' drops and the splashes not drawn, the veil alone.</summary>
+        public bool HideBoxes = false;
+        /// <summary>The self-test's: drops and veil drawn under cover too (the height map not read: the layers alone, F2).</summary>
+        public bool TestNoCover = false;
         /// <summary>The self-test's: only drops (and veil sheets) at a view depth in this band (m) drawn; y 0 for all.</summary>
         public Vector2 TestBand = Vector2.zero;
         /// <summary>The self-test's: the surface wind forced (m/s), or -1 for the state's.</summary>
@@ -186,6 +199,9 @@ namespace GraphicsOverhaul
         /// behind them and of the post stack. The frame itself shows none.</summary>
         public RenderTexture TestLight = null;
         public Camera TestLightCam = null;
+        /// <summary>The self-test's: with TestLight, the scene's view depth per pixel (m) drawn onto this (RFloat, TestLight's
+        /// size) first, the same way up, so the open pixels are exact.</summary>
+        public RenderTexture TestDepth = null;
 
         /// <summary>A camera's numbers on its last frame (the self-test's; one object per camera, filled in place).</summary>
         public sealed class Stats
@@ -334,7 +350,7 @@ namespace GraphicsOverhaul
         private readonly float[] _d = new float[4];
         private readonly Vector3[] _gVel = new Vector3[4];
         private readonly float[] _gArea = new float[4], _gPath = new float[4];
-        private readonly Vector4[] _grp = new Vector4[4], _disp = new Vector4[4], _sheets = new Vector4[6];
+        private readonly Vector4[] _grp = new Vector4[4], _disp = new Vector4[4], _sheets = new Vector4[6], _veilRel = new Vector4[4];
         private static readonly int IdBox = Shader.PropertyToID("_GOPrecipBox"), IdInner = Shader.PropertyToID("_GOPrecipInner"),
             IdEdge = Shader.PropertyToID("_GOPrecipEdge"), IdDisp = Shader.PropertyToID("_GOPrecipDisp"), IdGroup = Shader.PropertyToID("_GOPrecipGroup"),
             IdVel = Shader.PropertyToID("_GOPrecipVel"), IdSize = Shader.PropertyToID("_GOPrecipSize"), IdLook = Shader.PropertyToID("_GOPrecipLook"),
@@ -348,7 +364,9 @@ namespace GraphicsOverhaul
             IdSplashLook = Shader.PropertyToID("_GOPrecipSplashLook"), IdVeilSheet = Shader.PropertyToID("_GOVeilSheet"), IdVeil = Shader.PropertyToID("_GOVeil"),
             IdVeilFall = Shader.PropertyToID("_GOVeilFall"), IdVeilWind = Shader.PropertyToID("_GOVeilWind"), IdVeilNear = Shader.PropertyToID("_GOVeilNear"),
             IdVeilMid = Shader.PropertyToID("_GOVeilMid"), IdViewHalf = Shader.PropertyToID("_GOPrecipViewHalf"),
-            IdViewFull = Shader.PropertyToID("_GOPrecipViewFull"), IdTest = Shader.PropertyToID("_GOPrecipTest");
+            IdViewFull = Shader.PropertyToID("_GOPrecipViewFull"), IdTest = Shader.PropertyToID("_GOPrecipTest"),
+            IdRain = Shader.PropertyToID("_GOPrecipRain"), IdVeilLook = Shader.PropertyToID("_GOVeilLook"),
+            IdVeilLeft = Shader.PropertyToID("_GOVeilLeft"), IdVeilRel = Shader.PropertyToID("_GOVeilRel");
 
         private void Draw(ModCamera c, Camera cam)
         {
@@ -487,8 +505,10 @@ namespace GraphicsOverhaul
             var boxNear = BoxAt(pos, ahead, LayerBox[0]);
             var boxMid = BoxAt(pos, ahead, LayerBox[1]);
             var edge = new Vector4(EdgeSoft, TopSoft, BottomSoft, 0f);
-            float leftNear = 0f, leftMid = 0f, rainFall = 6f;
+            float rainFall = 6f;
             Vector2 rainWind = Vector2.zero;
+            var veilLeft = Vector4.zero;   // rain's: the near box's k, the middle box's, the cap, the shutter (the veil's VeilLeft)
+            var look = cam.transform.forward;
 
             // Each kind's layers: the sizes and count per m^3 from R, each group's fall speed and cross-section, each drawn
             // drop's share k and its opacity numerator.
@@ -511,8 +531,11 @@ namespace GraphicsOverhaul
                 {
                     float size = snow ? PrecipPhysics.FlakeRatio * _d[g] : _d[g];
                     float fall = snow ? PrecipPhysics.FlakeSpeed(size) * SnowSpread[g] : PrecipPhysics.Atlas(_d[g]);
-                    _gPath[g] = (new Vector3(wd.x * wind, -fall, wd.y * wind) - v.CamVel).magnitude;
                     _gVel[g] = TestStill ? Vector3.zero : new Vector3(wd.x * wind, -fall, wd.y * wind);
+                    // Its speed against the camera across the view's middle ray: what its streak there shows (the stats'
+                    // leftover; the veil takes it per ray).
+                    var rel = _gVel[g] - v.CamVel;
+                    _gPath[g] = (rel - Vector3.Dot(rel, look) * look).magnitude;
                     _gArea[g] = PrecipPhysics.Area(size);
                     meanFall += 0.25f * fall; meanArea += 0.25f * _gArea[g]; meanSize += 0.25f * size;
                 }
@@ -520,6 +543,16 @@ namespace GraphicsOverhaul
                 float width = snow ? SnowWidth * Mathf.Clamp(meanSize / SnowWidthAt, 0.6f, 1.4f) : RainWidth;
                 float boost = snow ? SnowBoost : RainBoost, cap = snow ? SnowCap : RainCap;
                 float kNear = 0f;
+                if (!snow)
+                {
+                    for (int g = 0; g < 4; g++)
+                    {
+                        var rel = _gVel[g] - v.CamVel;
+                        _veilRel[g] = new Vector4(rel.x, rel.y, rel.z, boost * _gArea[g] / width);
+                    }
+                    veilLeft.z = cap;
+                    veilLeft.w = shutter;
+                }
                 // The camera as it was half a shutter and a shutter ago.
                 var viewHalf = ViewThen(v, cam, nowToWorld, now - 0.5f * shutter);
                 var viewFull = ViewThen(v, cam, nowToWorld, now - shutter);
@@ -553,7 +586,8 @@ namespace GraphicsOverhaul
                     int n = Mathf.RoundToInt(nFull * v.Share);
                     float kk = nFull >= 1f ? rho * vol / nFull : 0f;
                     for (int g = 0; g < 4; g++) _grp[g] = new Vector4(_gVel[g].x, _gVel[g].y, _gVel[g].z, kk * boost * _gArea[g]);
-                    // What each size group's drops would want over the cap, against all they want: the veil carries it (rain).
+                    // What each size group's drops would want over the cap, against all they want, along the view's middle
+                    // ray: the veil carries it (rain; the veil's own per ray, Precip.shader's VeilLeft).
                     float wantAll = 0f, shownAll = 0f;
                     for (int g = 0; g < 4; g++)
                     {
@@ -567,7 +601,7 @@ namespace GraphicsOverhaul
                     if (l == 0) kNear = kk;
                     float match = snow && l == 1 && kNear > 0f ? kk / kNear : 0f;
                     if (snow && l == 1) stats.SnowGrow = match;
-                    if (!snow) { if (l == 0) { leftNear = left; stats.RainK0 = kk; stats.RainLeft0 = left; } else { leftMid = left; stats.RainK1 = kk; stats.RainLeft1 = left; } }
+                    if (!snow) { if (l == 0) { veilLeft.x = kk; stats.RainK0 = kk; stats.RainLeft0 = left; } else { veilLeft.y = kk; stats.RainK1 = kk; stats.RainLeft1 = left; } }
                     else if (l == 0) stats.SnowK0 = kk; else stats.SnowK1 = kk;
                     if (n <= 0) continue;
                     int segs = l != 0 || _quality.Value == PrecipQuality.Low ? 1 : snow ? (Ribbons ? 3 : 1) : Mathf.Clamp(RainSegments, 1, 3);
@@ -580,7 +614,7 @@ namespace GraphicsOverhaul
                     p.SetVector(IdVel, new Vector4(match, Mathf.Max(1f, SnowGrowMax), 0f, shutter));
                     p.SetMatrix(IdViewHalf, viewHalf);
                     p.SetMatrix(IdViewFull, viewFull);
-                    p.SetVector(IdTest, new Vector4(TestKeep, TestShape ? 2f : TestSolid ? 1f : 0f, toLight ? 1f : 0f, 0f));
+                    p.SetVector(IdTest, new Vector4(TestKeep, TestShape ? 2f : TestSolid ? 1f : 0f, toLight ? 1f : 0f, TestNoCover ? 1f : 0f));
                     p.SetVector(IdSize, new Vector4(width, snow ? MinPixels : RainMinPixels, l == 0 ? (snow ? 0.3f : RainNear) : 2f, 17 + l * 101 + k * 53));
                     p.SetVector(IdLook, new Vector4(snow ? 1f : 0f, cap, snow ? SnowSoft : RainSoft, snow && !TestStill ? SnowFlutter : 0f));
                     p.SetVector(IdMode, new Vector4(segs, forced ? 1f : 0f, TestBand.x, TestBand.y));
@@ -618,13 +652,16 @@ namespace GraphicsOverhaul
                     var p = v.Props[5];
                     p.SetVectorArray(IdVeilSheet, _sheets);
                     p.SetVector(IdVeil, new Vector4(sheets, VeilSegments, VeilRows, VeilContrast));
-                    p.SetVector(IdVeilFall, new Vector4(sigma, leftNear, leftMid, rainFall));
+                    p.SetVector(IdVeilFall, new Vector4(sigma, 0f, 0f, rainFall));
+                    p.SetVector(IdVeilLeft, veilLeft);
+                    p.SetVectorArray(IdVeilRel, _veilRel);
+                    p.SetVector(IdVeilLook, new Vector4(RainWidth, VeilStreakPx.x, VeilStreakPx.y, 0f));
                     p.SetVector(IdVeilWind, new Vector4(rainWind.x, VeilHigh * Mathf.Deg2Rad, rainWind.y, VeilLow * Mathf.Deg2Rad));
                     p.SetVector(IdVeilNear, boxNear);
                     p.SetVector(IdVeilMid, boxMid);
                     p.SetVector(IdEdge, edge);
                     p.SetVector(IdMode, new Vector4(0f, forced ? 1f : 0f, TestBand.x, TestBand.y));
-                    p.SetVector(IdTest, new Vector4(0f, 0f, toLight ? 1f : 0f, 0f));
+                    p.SetVector(IdTest, new Vector4(0f, 0f, toLight ? 1f : 0f, TestNoCover ? 1f : 0f));
                     SetLight(p, ambUp, ambSide, sunCol, sunDir, fog, fogColor, new Vector4(cam.pixelWidth, cam.pixelHeight, pixAt1, RainOverHaze), 0);
                 }
             }
@@ -651,11 +688,19 @@ namespace GraphicsOverhaul
             // Far to near, as transparent things go: the veil, the middle boxes, the impacts on the ground, the near boxes.
             if (!HideDrops)
             {
-                if (toLight) { v.Cb.SetRenderTarget(TestLight); v.Cb.ClearRenderTarget(false, true, Color.clear); }
+                if (toLight)
+                {
+                    if (TestDepth != null) { v.Cb.SetRenderTarget(TestDepth); v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 3, MeshTopology.Triangles, 3, 1); }
+                    v.Cb.SetRenderTarget(TestLight);
+                    v.Cb.ClearRenderTarget(false, true, Color.clear);
+                }
                 if (sheets > 0 && !HideVeil) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 2, MeshTopology.Triangles, sheets * VeilSegments * VeilRows * 6, 1, v.Props[5]);
-                for (int k = 0; k < 2; k++) if (v.Count[k * 2 + 1] > 0) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 0, MeshTopology.Triangles, v.Count[k * 2 + 1] * 6, 1, v.Props[k * 2 + 1]);
-                if (splashes > 0 && !HideSplashes) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 1, MeshTopology.Triangles, splashes * (1 + crown + flung) * 6, 1, v.Props[4]);
-                for (int k = 0; k < 2; k++) if (v.Count[k * 2] > 0) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 0, MeshTopology.Triangles, v.Count[k * 2] * 6, 1, v.Props[k * 2]);
+                if (!HideBoxes)
+                {
+                    for (int k = 0; k < 2; k++) if (v.Count[k * 2 + 1] > 0) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 0, MeshTopology.Triangles, v.Count[k * 2 + 1] * 6, 1, v.Props[k * 2 + 1]);
+                    if (splashes > 0 && !HideSplashes) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 1, MeshTopology.Triangles, splashes * (1 + crown + flung) * 6, 1, v.Props[4]);
+                    for (int k = 0; k < 2; k++) if (v.Count[k * 2] > 0) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 0, MeshTopology.Triangles, v.Count[k * 2] * 6, 1, v.Props[k * 2]);
+                }
                 if (toLight) v.Cb.SetRenderTarget(BuiltinRenderTextureType.CameraTarget, BuiltinRenderTextureType.CameraTarget);
             }
             v.Splashes = splashes;
@@ -734,6 +779,7 @@ namespace GraphicsOverhaul
             p.SetVector(IdFog, fog);
             p.SetVector(IdFogColor, fogColor);
             p.SetVector(IdScreen, screen);
+            p.SetVector(IdRain, new Vector4(RainGain, RainUpShare, RainGlint, 0f));
             p.SetVectorArray(IdLightPos, _lPos);
             p.SetVectorArray(IdLightCol, _lCol);
             p.SetVectorArray(IdLightDir, _lDir);
