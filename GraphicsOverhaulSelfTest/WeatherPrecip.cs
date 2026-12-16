@@ -11,7 +11,8 @@
 // Gunn-Marshall, Atlas), the veil shows past the boxes, no step by distance where the boxes meet (F2, at eye height and from
 // 10 m up: the drops of each depth band, alone, change the frame by the same amount per metre), streaks stay visible from a
 // camera moving at 25 m/s (F1), the whiteout's fog is the light at the flakes x the snow's albedo (F12), and across the
-// jungle's edge on 1.2 both kinds are drawn.
+// jungle's edge on 1.2 both kinds are drawn. The streaks follow each drop's motion relative to the camera, turning and
+// moving (PrecipStreaks.cs).
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -535,16 +536,15 @@ namespace GraphicsOverhaulSelfTest
                 float go = Mathf.Min(40f, run - 5f) / 25f;
                 if (go > 0.6f && _focusGo != null)
                 {
-                    float t0 = Time.time;
-                    while (Time.time - t0 < go)
-                    {
-                        _focusGo.transform.position = street.Eye + flat * (25f * (Time.time - t0));
-                        yield return null;
-                    }
+                    // Time stops on the frame the move ends, so the frozen frames keep the motion (the pose history).
+                    float tsF = Time.timeScale;
+                    var rotF = _focusGo.transform.rotation;
+                    yield return MoveThenFreeze(e => (street.Eye + flat * (25f * e), rotF), go);
                     var camV = SF<Vector3>(PrecipStats(Cam()), "CamVel");
                     float moving = -1f;
                     yield return DropsShare(f => moving = f);
                     yield return Shot("wxp-f1-moving");
+                    Time.timeScale = tsF > 0f ? tsF : 1f;
                     Info($"wx-precip F1: standing {standing:P2}, moving {moving:P2}; the camera's velocity {camV.magnitude:0.0} m/s; {StatsText(Cam())}");
                     Check("wx-precip: F1: the drops see the camera's own motion (25 m/s)", Mathf.Abs(camV.magnitude - 25f) < 4f, $"{camV.magnitude:0.0} m/s");
                     Check("wx-precip: F1: from a camera moving at 25 m/s the drops stay visible (at least half the pixels change as standing)", standing > 0f && moving >= 0.5f * standing, $"standing {standing:P2}, moving {moving:P2}");
@@ -552,6 +552,10 @@ namespace GraphicsOverhaulSelfTest
                 else Skip("wx-precip: F1: from a camera moving at 25 m/s the drops stay visible", $"no open run from the street ({run:0} m)");
                 yield return Pin(view.Eye, view.Look);
             }
+
+            // The streaks follow each drop's motion relative to the camera (PrecipStreaks.cs), on the street as F1 and F2.
+            yield return StreakMotionChecks(IslandSpots[1].Eye, Cam);
+            yield return Pin(view.Eye, view.Look);
 
             // Frame time per level in the storm (vsync off).
             var times = new Dictionary<string, float>();
