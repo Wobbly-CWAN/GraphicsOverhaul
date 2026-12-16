@@ -52,7 +52,8 @@ Shader "Hidden/GraphicsOverhaul/Wet"
         Texture2D<float4> _GOGBuf1;       // RT1: specular colour, smoothness
         Texture2D<float4> _GOGBuf2;       // RT2: world normal x 0.5 + 0.5
         float4 _GOWetCam;                 // xyz the camera's position, w 1 reversed Z
-        float4 _GOWetRight, _GOWetUp, _GOWetFwd;   // the camera's axes; w of right tan(half fov x), of up tan(half fov y)
+        float4 _GOWetRight, _GOWetUp, _GOWetFwd;   // the camera's axes; w of right tan(half fov x), of up tan(half fov y),
+                                                   // of forward 1 when a test forces the level (then wet wherever it's open)
         float4 _GOWetClip;                // x near, y far, z width, w height (pixels)
         float _GOWetRow0Up;               // 1: row 0 is the top of the view, -1 the bottom (the self-test finds which)
         float4 _GOWetLevel;               // x the wetness (0 to 1), y a porous surface's albedo factor soaked (linear), z a sealed surface's wet smoothness, w standing water's smoothness
@@ -309,7 +310,7 @@ Shader "Hidden/GraphicsOverhaul/Wet"
                 float topHere = Top(w.xz);
                 float topOut = Top(w.xz + n.xz * 0.6);
                 float openUp = GO_Open(w, n.y);   // each texel answers, then they blend (no leak under roof edges)
-                openUp *= GO_KindAt(w.xz).y;      // only where rain lies (not on the snow beside the jungle)
+                openUp *= max(GO_KindAt(w.xz).y, _GOWetFwd.w);   // only where rain lies (not on the snow beside the jungle)
                 float openOut = saturate((w.y - topOut + 0.35) / 0.25);
                 open = lerp(openOut * 0.6, openUp, up);
                 // Standing water only on the surface the map sees from above (it leaves out cars and people, so their

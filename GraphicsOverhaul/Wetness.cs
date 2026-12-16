@@ -217,7 +217,9 @@ namespace GraphicsOverhaul
             var r = tr.right; var u = tr.up; var f = tr.forward;
             cb.SetGlobalVector(IdRight, new Vector4(r.x, r.y, r.z, 1f / P.m00));
             cb.SetGlobalVector(IdUp, new Vector4(u.x, u.y, u.z, 1f / P.m11));
-            cb.SetGlobalVector(IdFwd, new Vector4(f.x, f.y, f.z, 0f));
+            // w: a forced level (the self-test's) wets wherever the sky reaches, rain or snow, so 1.2's snowy village can test
+            // the surface; unforced, only where rain lies.
+            cb.SetGlobalVector(IdFwd, new Vector4(f.x, f.y, f.z, ForceLevel > 0f ? 1f : 0f));
             cb.SetGlobalVector(IdClip, new Vector4(cam.nearClipPlane, cam.farClipPlane, w, h));
             cb.SetGlobalFloat(IdRow0, Row0Up);
         }
