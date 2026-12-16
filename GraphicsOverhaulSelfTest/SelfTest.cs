@@ -81,7 +81,7 @@ namespace GraphicsOverhaulSelfTest
             _preset = Config.Bind("SelfTest", "Preset", "Ultra", "the mod's quality preset for the run (the owner plays on Ultra); empty keeps the copy's");
             _only = Config.Bind("SelfTest", "Only", "", "run only the sections whose names hold one of these ('|'-separated); empty runs the whole mode");
             _traceScale = Config.Bind("SelfTest", "TraceScale", 0f, "judge: force the sphere trace's scale (0.5 runs the edge re-trace on a small window); 0 keeps the mod's");
-            if (_mode.Value.StartsWith("light", StringComparison.Ordinal) || _mode.Value.StartsWith("gi-", StringComparison.Ordinal) || _mode.Value == "lamp-leak" || _mode.Value == "interior-light" || _mode.Value == "sky-edges")
+            if (_mode.Value.StartsWith("light", StringComparison.Ordinal) || _mode.Value.StartsWith("gi-", StringComparison.Ordinal) || _mode.Value == "lamp-leak" || _mode.Value == "interior-light" || _mode.Value == "sky-edges" || _mode.Value == "live")
             {
                 // Lighting runs (light-*, gi-*, interior-light, lamp-leak: its pixel counts are at this size) stay at 1280x720 (the GPU is the owner's desktop's): after the game applies its saved resolution,
                 // and once now in case it already has. The copy's Graphics.sav isn't touched.
@@ -208,6 +208,7 @@ namespace GraphicsOverhaulSelfTest
                 case "wx-probe": yield return Guard("wx-probe", WxProbe(), 600f); break;
                 case "wx-sound": yield return Guard("wx-sound", WxSound(), 900f); break;
                 case "walk": yield return Walk(); break;   // the owner plays, stepping through scenarios (Walk.cs)
+                case "live": yield return Guard("live", Live(), 6 * 3600f); break;   // look tuning in a game left open (Live.cs)
                 case "explore":   // the owner plays: no checks, nothing touched; the run ends when the game is closed
                     Info("explore: free play with the mod on; close the game when done; F9 logs the view and saves a shot, F10 moves the sky on to its next mood");
                     float labelUntil = 0f;
