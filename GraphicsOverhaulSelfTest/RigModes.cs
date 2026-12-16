@@ -134,6 +134,7 @@ namespace GraphicsOverhaulSelfTest
 
         protected override IEnumerator Run()
         {
+            if (_mode.Value == "light-scenes") { yield return LightScenesRun(); yield break; }
             if (_mode.Value != "rig-arcade") { yield return base.Run(); yield break; }
             yield return Wait(3f);
             yield return Guard("main menu", MenuChecks());
