@@ -124,7 +124,7 @@ namespace GraphicsOverhaul
             // while the ground is wet.
             _quality.Add(_wetReflQuality, heavy: true, low: WetReflectionQuality.Low, medium: WetReflectionQuality.Medium, high: WetReflectionQuality.High, ultra: WetReflectionQuality.Ultra);
             // Not timed on the RTX 3060 Ti yet (the laptop's sun-shadows runs gave the shape, not the numbers): a full-screen
-            // pass a shadowed directional light, its taps by level, plus the sun's map at 4096 from Medium.
+            // pass per shadowed directional light, its taps by level, plus the sun's map at 4096 from Medium.
             _quality.Add(_sunShadowQuality, heavy: false, low: SunShadowQuality.Low, medium: SunShadowQuality.Medium, high: SunShadowQuality.High, ultra: SunShadowQuality.Ultra);
             _quality.Add(_contactQuality, heavy: false, low: ContactShadowQuality.Off, medium: ContactShadowQuality.Medium, high: ContactShadowQuality.High, ultra: ContactShadowQuality.Ultra);
             _quality.Reconcile();

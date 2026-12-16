@@ -25,7 +25,7 @@ namespace GraphicsOverhaul
     internal sealed class SunShadows : IDisposable
     {
         private static readonly int IdSun = Shader.PropertyToID("_GOSun"), IdTaps = Shader.PropertyToID("_GOSunTaps"),
-            IdBias = Shader.PropertyToID("_GOSunBias"), IdContact = Shader.PropertyToID("_GOContact");
+            IdBias = Shader.PropertyToID("_GOSunBias"), IdContact = Shader.PropertyToID("_GOContact"), IdFilter = Shader.PropertyToID("_GOSunFilter");
 
         // Physical defaults (D70). The sun's disc is 0.53 degrees across, the full moon's 0.52.
         public float DiscDegrees = 0.53f;
@@ -39,6 +39,10 @@ namespace GraphicsOverhaul
         public float ContactLength = 0.5f;   // the contact march, m toward the light
         public float ContactThickness = 0.25f;   // what's behind a surface seen in the depth buffer counts as solid this deep
         public float ContactFar = 60f;       // the contact shadows fade out toward this distance from the camera, m
+        // A penumbra too wide for the filter's taps (over about 2 texels apart, where a texel's steps show through as a
+        // ripple) is read from the next cascade, and the taps grow with it up to this many times the level's.
+        public bool Promote = true;
+        public float TapsMost = 2.5f;
         public int Debug = 0;                // the self-test's: SunShadows.shader's debug outputs
         public bool UnityRead = false;       // the self-test's: Unity's own PCF 7x7 from the mod's shader
 
@@ -90,6 +94,7 @@ namespace GraphicsOverhaul
             Shader.SetGlobalVector(IdSun, new Vector4(UnityRead ? 0f : 1f, tanH, MinTexels, SearchMeters));
             Shader.SetGlobalVector(IdTaps, new Vector4(SearchTaps(q), FilterTaps(q), BlendBand, Mathf.Max(1, QualitySettings.shadowCascades)));
             Shader.SetGlobalVector(IdBias, new Vector4(NormalTexels, DepthBias, SlopeLimit, Debug));
+            Shader.SetGlobalVector(IdFilter, new Vector4(Promote ? 1f : 0f, TapsMost, 0f, 0f));
             var cq = _contact.Value;
             Shader.SetGlobalVector(IdContact, new Vector4(ContactLength, ContactSteps(cq), ContactThickness, ContactFar));
             // The sun's and moon's maps: the level's floor, or the game's setting if finer.

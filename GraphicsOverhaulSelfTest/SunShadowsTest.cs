@@ -80,6 +80,8 @@ namespace GraphicsOverhaulSelfTest
                 _ssCbs.Clear();
                 _ssProbeBuf?.Release();
                 if (_ssMaskRt) { _ssMaskRt.Release(); UnityEngine.Object.Destroy(_ssMaskRt); }
+                SsHold(false);
+                SsSet("Promote", true); SsSet("TapsMost", 2.5f);
                 foreach (var o in _ssMade) if (o) UnityEngine.Object.Destroy(o);
                 SsSet("Debug", 0); SsSet("UnityRead", false);
                 _ssQ.SetSerializedValue(qWas); _ssC.SetSerializedValue(cWas);
@@ -124,8 +126,8 @@ namespace GraphicsOverhaulSelfTest
             Camera.onPreCull += _ssPre;
             SsArm();
             _ssCount = new Dictionary<string, int>();
-            yield return Frames(10);
-            Info($"sun-shadows: cameras culling over 10 frames: {string.Join(", ", _ssCount.Select(kv => $"'{kv.Key}' {kv.Value}"))}");
+            yield return SetTimeAndWait(25f);
+            Info($"sun-shadows: cameras culling while the time was set: {string.Join(", ", _ssCount.Select(kv => $"'{kv.Key}' {kv.Value}"))}");
             _ssCount = null;
 
             // The stage: a floor 40 m up (higher if anything stands between it and a low sun).
@@ -198,10 +200,37 @@ namespace GraphicsOverhaulSelfTest
 
         private void SsSet(string field, object value) => _ss.GetType().GetField(field).SetValue(_ss, value);
 
+        /// <summary>Holds player 1's exposure where it is (true) or lets it adapt again (false): the meter's deadband would
+        /// otherwise leave it elsewhere after a level's shadows changed the frame and went back.</summary>
+        private void SsHold(bool on)
+        {
+            var m = ModField("_meter");
+            if (m == null || !_ssCam) return;
+            float? stops = null;
+            if (on)
+            {
+                var t = m.GetType().GetMethod("SayOf").Invoke(m, new object[] { _ssCam });
+                stops = (float)t.GetType().GetField("Item1").GetValue(t);
+            }
+            m.GetType().GetMethod("Force").Invoke(m, new object[] { _ssCam, stops });
+        }
+
+        /// <summary>A mask (or a debug view of it) as a grey PNG beside the shots.</summary>
+        private void SsSaveMask(float[] m, string name)
+        {
+            int w = _ssMaskRt.width, h = _ssMaskRt.height;
+            var t = new Texture2D(w, h, TextureFormat.RGBA32, false);
+            var px = new Color32[w * h];
+            for (int i = 0; i < px.Length; i++) { byte g = (byte)Mathf.Clamp(Mathf.RoundToInt(m[i] * 255f), 0, 255); px[i] = new Color32(g, g, g, 255); }
+            LkSave(t, px, name);
+            UnityEngine.Object.Destroy(t);
+        }
+
         private void SsArm()
         {
             if (_ssArmed || !_ssLight) return;
             foreach (var (e, cb) in _ssCbs) _ssLight.AddCommandBuffer(e, cb);
+            _ssLight.shadowStrength = _ssLight.shadowStrength;   // a light change: the setup's first reads found no buffers run
             _ssArmed = true;
         }
 
@@ -482,7 +511,9 @@ namespace GraphicsOverhaulSelfTest
             // Each state held 4 real seconds first: the auto exposure adapts to the frame on the real clock.
             Texture2D a = null, m = null, b = null, c = null;
             float[] ma = null, mm = null, mb = null;
-            yield return SsLevel("Off"); yield return Wait(4f); yield return SsMask(x => ma = x); yield return Capture(t => a = t);
+            yield return SsLevel("Off"); yield return Wait(4f);
+            SsHold(true);   // from Off's own exposure, for every state below
+            yield return Frames(3); yield return SsMask(x => ma = x); yield return Capture(t => a = t);
             var modeOff = GraphicsSettings.GetShaderMode(BuiltinShaderType.ScreenSpaceShadows);
             var resOff = _ssLight.shadowResolution;
             yield return SsLevel("Medium"); yield return Wait(4f); yield return SsMask(x => mm = x); yield return Capture(t => m = t);
@@ -513,6 +544,7 @@ namespace GraphicsOverhaulSelfTest
             Check("sun identity: with the setting Off the frame is unchanged after a level ran (within the frame's own noise)", ab <= Mathf.Max(2f * bc, 0.0005f), $"{ab:0.00000} against noise {bc:0.00000}");
             Check("sun identity: Medium changes the mask (the shadows are the mod's)", mam > 0.002f, $"{mam:0.0000}");
             foreach (var t in new[] { a, m, b, c }) if (t) UnityEngine.Object.Destroy(t);
+            SsHold(false);
             _ssFloor.SetActive(true);
             Time.timeScale = 1f;
         }
@@ -577,6 +609,29 @@ namespace GraphicsOverhaulSelfTest
                         rms[$"{pose} {k} {q}"] = rip;
                         parts.Add($"{q} ripple {rip:0.0000} (10-90 {wid:0.0} px; the 50% line {r:0.000} px RMS, most {mx:0.00}, {n} crossings)");
                         if (k == 0 && (q == "Off" || q == "Medium" || q == "Ultra")) yield return Shot($"sun-stairs-{pose}-{q}");
+                    }
+                    if (k == 0 && pose == "near")
+                    {
+                        // The filter's parts at the most grazing edge, Medium: without reading wide penumbrae from the next
+                        // cascade, without more taps for them, neither; and the debug views (dumped beside the shots).
+                        yield return SsLevel("Medium");
+                        foreach (var (label, promote, most) in new[] { ("no next cascade", false, 2.5f), ("fixed taps", true, 1f), ("neither", false, 1f) })
+                        {
+                            SsSet("Promote", promote); SsSet("TapsMost", most);
+                            float[] mk = null;
+                            yield return SsMask(x => mk = x);
+                            var (rip, wid, nr) = SsRipple(mk, _ssMaskRt.width, _ssMaskRt.height, (int)sp.x, (int)sp.y);
+                            parts.Add($"Medium {label} ripple {rip:0.0000} (10-90 {wid:0.0} px)");
+                        }
+                        SsSet("Promote", true); SsSet("TapsMost", 2.5f);
+                        foreach (var (dbg, nm) in new[] { (0, "mask"), (3, "cascade"), (4, "blocker"), (5, "radius"), (11, "next") })
+                        {
+                            SsSet("Debug", dbg);
+                            float[] mk = null;
+                            yield return SsMask(x => mk = x);
+                            SsSaveMask(mk, $"sun-stairs-near-Medium-{nm}");
+                        }
+                        SsSet("Debug", 0);
                     }
                     lines.Add(string.Join(", ", parts));
                     Time.timeScale = 1f;
@@ -987,10 +1042,12 @@ namespace GraphicsOverhaulSelfTest
                 foreach (var (q, c) in new[] { ("Off", "Off"), ("Medium", "Medium"), ("Ultra", "Ultra") })
                 {
                     yield return SsLevel(q, c);
-                    yield return Wait(3f);   // the exposure adapts on the real clock
+                    if (q == "Off") { yield return Wait(4f); SsHold(true); }   // Off's exposure for all three: like for like
+                    yield return Frames(4);
                     NeutralLuts();
                     yield return Shot($"sun-view-{name}-{q}");
                 }
+                SsHold(false);
                 Time.timeScale = 1f;
             }
             _ssFloor.SetActive(true);
