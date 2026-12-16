@@ -904,18 +904,24 @@ namespace GraphicsOverhaulSelfTest
             yield return VeilLookChecks(IslandSpots[1].Eye, Cam);
             yield return Pin(view.Eye, view.Look);
 
-            // Frame time per level in the storm (vsync off).
+            // Frame time per level in the storm (vsync off), and the drops' own GPU time (their buffer: the boxes, the veil, the
+            // splashes; the game's particles at Game).
             var times = new Dictionary<string, float>();
+            var gpuMs = new Dictionary<string, string>();
             foreach (var level in new[] { "Game", "Low", "Medium", "High", "Ultra" })
             {
                 q.SetSerializedValue(level);
                 QualitySettings.vSyncCount = 0; Application.targetFrameRate = -1;
                 yield return G13Frame($"precip {level}", ms => times[level] = ms);
                 QualitySettings.vSyncCount = vs0; Application.targetFrameRate = fps0;
+                GpuResult gr = null;
+                yield return GpuProfile($"wx-precip storm {level}", r => gr = r, 90);
+                if (gr != null && gr.Frames > 0) gpuMs[level] = $"{gr.Of("GraphicsOverhaul precipitation"):0.000} ms of {gr.GpuMs:0.00} ms GPU, frame {gr.FrameMs:0.00} ms";
                 Info($"wx-precip {level}: {PrecipText(Cam())}");
                 if (level == "Game" || level == "Ultra") { yield return Wait(0.5f); yield return Shot($"wxp-storm-noon-{level.ToLowerInvariant()}"); }
             }
             Info($"wx-precip frame time in the storm: {string.Join(", ", times.Select(kv => $"{kv.Key} {kv.Value:0.00} ms"))}");
+            Info($"wx-precip the drops' pass in the storm (GPU): {(gpuMs.Count > 0 ? string.Join("; ", gpuMs.Select(kv => $"{kv.Key} {kv.Value}")) : "no D3D11 timer")}");
             if (!winter)
             {
                 q.SetSerializedValue("Medium");
