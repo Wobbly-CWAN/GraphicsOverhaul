@@ -22,8 +22,12 @@
 //     the escaping directions above the horizon).
 //   A probe in a wall (or seeing back faces over a quarter of its sphere) isn't used (the bake's virtual offset comes later).
 // Every frame, the probes are relit from the sky as it is now (no capture: the day and the weather change them with no pop):
-// the sky through the openings and its one bounce off what each probe sees, and the sun's (or the moon's) one bounce, with a
-// shadow map of the same meshes along the light, kept apart so a camera whose sun the game hides drops it. The linear compose
+// the sky through the openings, and the light off what each probe sees: a hit out in the open (the height field says where:
+// a street or a facade through a window, the ground past a tunnel's end) takes the sky as the field sees it there and the
+// sun (or the moon), shadowed by a map of the same meshes along the light where the map reaches; a hit under cover (the
+// room's own walls, a tunnel's tube) takes the room's own light, the probe's from its last frame, so the bounces inside add
+// up over frames, and the sun's patch through a window from the map. The sky's and the light's parts are kept apart so a
+// camera whose sun the game hides drops it. The linear compose
 // reads the 8 probes round each covered pixel (Interior.cginc: DDGI's weights and Chebyshev test, so no light comes through a
 // wall) and adds their light by the covered share, and writes the reflections' per pixel occlusion (the sky's share, and the
 // room's own light along the reflected ray) for DeferredReflections.shader.
@@ -32,8 +36,9 @@
 // in. A sealed room (a portal room, D72) gets none: no probe runs there.
 // A scene that loads round probes already captured has them captured again, in place.
 // Holes (by design for this slice): the lamps' bounce, the sealed rooms' own light and the baked bricks come later; Unity
-// terrains aren't drawn (a downward miss takes the sky model's ground lobe, the terrain's bounce, in its place); what's past
-// the reach counts as open (the bake's V counts only true escapes); the light's map sees only the scenes round the grid.
+// terrains aren't drawn (a downward miss takes the sky model's ground lobe, the terrain's bounce, in its place); a mesh whose
+// bounds stay outside the reach isn't drawn, so a street's far facade can read as sky; the light's map sees only the scenes
+// round the grid; a hit's own light under cover is the probe's, not its own.
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
@@ -56,7 +61,7 @@ namespace GraphicsOverhaul
         // The bake's interior lattice (Bake/BakeFormat.InteriorSpacing: 2 m from the world origin), a box of it round the camera.
         public int DimX = 6, DimY = 3, DimZ = 6;
         public float Spacing = 2f, SpacingY = 2f, LatticeY = 0f;
-        public float Reach = 24f;              // the capture's reach (m): past it counts as open
+        public float Reach = 24f;              // the capture's reach (m): the meshes whose bounds meet it are drawn, whole
         public float Near = 0.05f;
         public float BudgetMs = 0.35f;         // main-thread capture time a frame (the draws recorded and their submission)
         public float IndexBudgetMs = 0.12f;    // the scenes' walk a frame
@@ -69,6 +74,8 @@ namespace GraphicsOverhaul
         public float LeakPower = 1f;           // the distance test's power (DDGI's 3 is too sharp for 8 x 8 bins a face: it failed floors
                                                // and walls seen at a grazing angle, run interior-light-a)
         public float SkyBounce = 1f, SunBounce = 1f;
+        public float RoomLight = 1f;           // under cover a hit takes the room's own light (the probe's, from its last frame): 0 to 1
+        public float AlbedoMax = 0.8f;         // the albedo's cap in the bounce (the room's light, adding up over frames, stays bounded)
         public int SunMapSize = 256;
         public float SunMapDepth = 60f;        // the light's map reaches this far either side of the grid's centre along it (m)
         public float SunMoveDegrees = 0.5f;    // the map is drawn again when the light turns this far
@@ -82,6 +89,8 @@ namespace GraphicsOverhaul
         public double LastUpdateMs { get; private set; }
         public double LastCaptureMs { get; private set; }
         public double LastIndexMs { get; private set; }
+        public double LastExecMs { get; private set; }      // the submission (Graphics.ExecuteCommandBuffer) alone
+        public double LastRelightMs { get; private set; }   // the relight's recording (every grid)
         public int LastDraws { get; private set; }
         public int ProbesCaptured { get; private set; }
         public int FacesDrawn { get; private set; }
@@ -98,6 +107,7 @@ namespace GraphicsOverhaul
         private readonly SkyFeature _sky;
         private readonly LightingFeature _lighting;
         private readonly Func<Camera, bool> _skyVisOn;
+        private readonly Func<CommandBuffer, ComputeShader, int, bool> _bindField;
         private readonly Index _index;
         private readonly Action<WorldKind> _onWorld;
         private readonly CommandBuffer _cb = new CommandBuffer { name = "GraphicsOverhaul interior probes" };
@@ -128,7 +138,7 @@ namespace GraphicsOverhaul
             IdInfoRW = Shader.PropertyToID("_GOIInfoRW"), IdSHRW = Shader.PropertyToID("_GOISHRW"), IdReduce = Shader.PropertyToID("_GOIReduce"),
             IdSkyQ = Shader.PropertyToID("_GOISkyQ"), IdSunDir = Shader.PropertyToID("_GOISunDir"), IdSunX = Shader.PropertyToID("_GOISunX"),
             IdSunC = Shader.PropertyToID("_GOISunC"), IdSunF = Shader.PropertyToID("_GOISunF"), IdSunR = Shader.PropertyToID("_GOISunR"),
-            IdSunU = Shader.PropertyToID("_GOISunU"), IdBounce = Shader.PropertyToID("_GOIBounce"), IdMix = Shader.PropertyToID("_GOIMix"), IdSunMap = Shader.PropertyToID("_GOISunMap"),
+            IdSunU = Shader.PropertyToID("_GOISunU"), IdBounce = Shader.PropertyToID("_GOIBounce"), IdMix = Shader.PropertyToID("_GOIMix"), IdAlbedoMax = Shader.PropertyToID("_GOIAlbedoMax"), IdSunMap = Shader.PropertyToID("_GOISunMap"),
             IdSH = Shader.PropertyToID("_GOISH"), IdMoments = Shader.PropertyToID("_GOIMoments"), IdSlot = Shader.PropertyToID("_GOISlot"),
             IdInfo = Shader.PropertyToID("_GOIInfo"), IdOn = Shader.PropertyToID("_GOIOn"), IdGrid = Shader.PropertyToID("_GOIGrid"),
             IdDims = Shader.PropertyToID("_GOIDims"), IdScale = Shader.PropertyToID("_GOIScale"), IdBoxMin = Shader.PropertyToID("_GOIBoxMin"),
@@ -139,13 +149,16 @@ namespace GraphicsOverhaul
 
         // skyVisOn: whether the height field's visibility is bound for a camera and real round it (SkyVisibility.Covers); the
         // probes take the covered share it gives, and the reflections' per pixel occlusion needs it (else every pixel reads
-        // open and the lighting's indoor cut is the one to keep).
-        public InteriorLight(BaseUnityPlugin mod, ManualLogSource log, SkyFeature sky, LightingFeature lighting, Func<Camera, bool> skyVisOn)
+        // open and the lighting's indoor cut is the one to keep). bindField: the field's read bound for a compute kernel
+        // (SkyVisibility.BindCompute): the relight asks it where each probe's hits are, out in the open or under cover.
+        public InteriorLight(BaseUnityPlugin mod, ManualLogSource log, SkyFeature sky, LightingFeature lighting, Func<Camera, bool> skyVisOn,
+                             Func<CommandBuffer, ComputeShader, int, bool> bindField)
         {
             _log = log;
             _sky = sky;
             _lighting = lighting;
             _skyVisOn = skyVisOn;
+            _bindField = bindField;
             _index = new Index(this);
             _onWorld = k => Clear();
             ModWorld.Loaded += _onWorld;
@@ -310,8 +323,11 @@ namespace GraphicsOverhaul
                 if (t.TryGetComponent<LODGroup>(out var lg))
                 {
                     var lods = lg.GetLODs();
+                    // A renderer in LOD 0 stays, even when a later LOD shares it (a wall kept across the LODs).
+                    var lod0 = lods.Length > 0 ? lods[0].renderers : null;
                     for (int i = 1; i < lods.Length; i++)
-                        foreach (var r in lods[i].renderers) if (r) si.NotLod0.Add(r);
+                        foreach (var r in lods[i].renderers)
+                            if (r && (lod0 == null || Array.IndexOf(lod0, r) < 0)) si.NotLod0.Add(r);
                 }
                 var go = t.gameObject;
                 if (((1 << go.layer) & _o.Mask) != 0 && t.TryGetComponent<MeshRenderer>(out var mr) && !si.NotLod0.Contains(mr)) Add(si, mr);
@@ -503,6 +519,8 @@ namespace GraphicsOverhaul
             public Vector3Int SunBase;
             public int ReadyCount;
             public float SkyK = 1f, SunK = 1f;   // the camera's sky and sun shares at its last frame (the relight's mix)
+            public int RelitFrame = -1;          // the frame of the last relight, and its exposure (the room's light carries over from it)
+            public float RelitKx = 1f;
             public Vector3 ProbePos(Vector3Int c) => new Vector3(c.x * S, c.y * Sy + Y0, c.z * S);
             public int SlotOf(Vector3Int c) => Mod(c.x, Dx) + Dx * (Mod(c.y, Dy) + Dy * Mod(c.z, Dz));
             /// <summary>The outermost probes' corners.</summary>
@@ -605,7 +623,7 @@ namespace GraphicsOverhaul
         {
             _watch.Restart();
             LastDraws = 0;
-            LastCaptureMs = LastIndexMs = 0;
+            LastCaptureMs = LastIndexMs = LastExecMs = LastRelightMs = 0;
             try { Step(); }
             catch (Exception e)
             {
@@ -677,10 +695,13 @@ namespace GraphicsOverhaul
             }
             int draws = LastDraws = _frameDraws;
             _cb.SetRenderTarget(Dummy());   // the light maps unbound before the relight reads them
+            double l0 = _watch.Elapsed.TotalMilliseconds;
             foreach (var v in _vols.Values) Relight(v, now);
             double r0 = _watch.Elapsed.TotalMilliseconds;
+            LastRelightMs = r0 - l0;
             Graphics.ExecuteCommandBuffer(_cb);
             double exec = _watch.Elapsed.TotalMilliseconds - r0;
+            LastExecMs = exec;
             LastCaptureMs = _watch.Elapsed.TotalMilliseconds - c0;
             // What the submission costs, measured, for the next frames' budgets.
             if (draws > 16) _execPerDraw = Math.Max(0.0005, 0.8 * _execPerDraw + 0.2 * Math.Max(0.0, exec - _execFixed) / draws);
@@ -952,7 +973,10 @@ namespace GraphicsOverhaul
             var sh = _lighting.ShLin;
             _kxBase = Mathf.Max(1e-12f, _lighting.Kx);
             for (int i = 0; i < 9; i++) _skyQ[i] = new Vector4(sh[0, i] / Band[i], sh[1, i] / Band[i], sh[2, i] / Band[i], 0f);
-            bool lit = LightNow(out _, out var lx, out bool isSun) && v.SunFront >= 0 && v.SunIsSun == isSun;
+            // The light: on whenever there is one; its map shadows the hits where it reaches (drawn along v.SunF, which trails the
+            // light by up to SunMoveDegrees), the field's open share past it.
+            bool light = LightNow(out var tNow, out var lx, out bool isSun);
+            bool map = light && v.SunFront >= 0 && v.SunIsSun == isSun;
             var cs = _sky.InteriorCompute;
             int k0 = _kRelight;
             _cb.SetComputeBufferParam(cs, k0, IdBinsRO, v.Bins);
@@ -963,16 +987,22 @@ namespace GraphicsOverhaul
             _cb.SetComputeVectorParam(cs, IdGrid, new Vector4(0f, v.Y0, 0f, v.S));
             _cb.SetComputeVectorParam(cs, IdDims, new Vector4(v.Dx, v.Dy, v.Dz, v.Sy));
             var travel = v.SunF;
-            _cb.SetComputeVectorParam(cs, IdSunDir, new Vector4(-travel.x, -travel.y, -travel.z, lit ? 1f : 0f));
-            _cb.SetComputeVectorParam(cs, IdSunX, lit ? (Vector4)lx : Vector4.zero);
+            _cb.SetComputeVectorParam(cs, IdSunDir, new Vector4(-tNow.x, -tNow.y, -tNow.z, map ? 1f : 0f));
+            _cb.SetComputeVectorParam(cs, IdSunX, light ? (Vector4)lx : Vector4.zero);
             _cb.SetComputeVectorParam(cs, IdSunC, new Vector4(v.SunCentre.x, v.SunCentre.y, v.SunCentre.z, v.SunHalf));
             _cb.SetComputeVectorParam(cs, IdSunF, new Vector4(travel.x, travel.y, travel.z, 0.25f));
-            _cb.SetComputeVectorParam(cs, IdSunR, new Vector4(v.SunR.x, v.SunR.y, v.SunR.z, v.Sun[0].width));
+            _cb.SetComputeVectorParam(cs, IdSunR, new Vector4(v.SunR.x, v.SunR.y, v.SunR.z, v.SunFront >= 0 ? v.Sun[v.SunFront].width : 1f));
             _cb.SetComputeVectorParam(cs, IdSunU, (Vector4)v.SunU);
-            _cb.SetComputeVectorParam(cs, IdBounce, new Vector4(SkyBounce, SunBounce, Reach, 0f));
-            _cb.SetComputeVectorParam(cs, IdMix, new Vector4(v.SkyK, v.SunK, 0f, 0f));
-            _cb.SetComputeTextureParam(cs, k0, IdSunMap, v.SunFront >= 0 ? v.Sun[v.SunFront] : NoMap());
+            _cb.SetComputeVectorParam(cs, IdBounce, new Vector4(SkyBounce, SunBounce, Reach, Mathf.Clamp01(RoomLight)));
+            // The room's light carries over from the last frame's sets only when they're this grid's, from the frame before.
+            bool carry = v.RelitFrame == Time.frameCount - 1;
+            _cb.SetComputeVectorParam(cs, IdMix, new Vector4(v.SkyK, v.SunK, carry ? _kxBase / Mathf.Max(1e-12f, v.RelitKx) : 0f, carry ? 1f : 0f));
+            _cb.SetComputeVectorParam(cs, IdAlbedoMax, new Vector4(Mathf.Clamp(AlbedoMax, 0f, 0.95f), 0f, 0f, 0f));
+            _cb.SetComputeTextureParam(cs, k0, IdSunMap, map ? v.Sun[v.SunFront] : NoMap());
+            _bindField(_cb, cs, k0);   // where each hit is: the field's read (off: every hit under cover)
             _cb.DispatchCompute(cs, k0, v.Slots, 1, 1);
+            v.RelitFrame = Time.frameCount;
+            v.RelitKx = _kxBase;
         }
 
         // The target bound while the computes read the atlases and maps (so none of them is still a target).

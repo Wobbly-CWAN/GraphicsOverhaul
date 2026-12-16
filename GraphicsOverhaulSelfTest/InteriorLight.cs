@@ -123,11 +123,44 @@ namespace GraphicsOverhaulSelfTest
             return false;
         }
 
-        private static bool IlBlocked(Vector3 a, Vector3 b)
+        /// <summary>The first hit between two points that the capture would draw too: not glass, not a physics body (a door on
+        /// a hinge, a prop: the capture leaves them out, so a door between a probe and a point isn't a wall to it).</summary>
+        private static bool IlBlocker(Vector3 a, Vector3 b, out RaycastHit hit)
         {
+            hit = default;
             var d = b - a;
             float len = d.magnitude;
-            return len > 1e-3f && IlRay(a, d / len, len, out _);
+            if (len <= 1e-3f) return false;
+            foreach (var h in Physics.RaycastAll(a, d / len, len, ~((1 << 2) | (1 << 5)), QueryTriggerInteraction.Ignore).OrderBy(h => h.distance))
+            {
+                if (IlGlass(h.collider) || h.rigidbody && !h.rigidbody.isKinematic) continue;
+                hit = h;
+                return true;
+            }
+            return false;
+        }
+
+        private static bool IlBlocked(Vector3 a, Vector3 b) => IlBlocker(a, b, out _);
+
+        /// <summary>What a collider is, for a leak's report: its path, layer, body, and the renderer the capture would draw.</summary>
+        private static string IlDescribe(Collider c)
+        {
+            if (!c) return "none";
+            var go = c.gameObject;
+            string path = go.name;
+            for (var t = go.transform.parent; t && path.Length < 120; t = t.parent) path = t.name + "/" + path;
+            var rb = c.attachedRigidbody;
+            var r = c.GetComponent<MeshRenderer>() ?? c.GetComponentInParent<MeshRenderer>() ?? c.GetComponentInChildren<MeshRenderer>();
+            string rs = "no mesh renderer";
+            if (r)
+            {
+                var lg = r.GetComponentInParent<LODGroup>();
+                int lod = -1;
+                if (lg) { var lods = lg.GetLODs(); for (int i = 0; i < lods.Length && lod < 0; i++) if (Array.IndexOf(lods[i].renderers, r) >= 0) lod = i; }
+                rs = $"renderer {r.name} ({LayerMask.LayerToName(r.gameObject.layer)}, {(r.enabled && r.gameObject.activeInHierarchy ? "on" : "off")}" +
+                     $"{(r.isPartOfStaticBatch ? ", static batch" : "")}{(lg ? $", LOD {lod}" : "")}, queues {string.Join("/", r.sharedMaterials.Select(m => m ? m.renderQueue.ToString() : "-"))})";
+            }
+            return $"{path} [{c.GetType().Name}, layer {LayerMask.LayerToName(go.layer)}, {(rb ? (rb.isKinematic ? "kinematic body" : "physics body") : "static")}; {rs}]";
         }
 
         /// <summary>The probes' weight in GO_AmbientPixel (the SSGI's read) over the frame, from the compose's debug view 5 (k x 4
@@ -199,17 +232,24 @@ namespace GraphicsOverhaulSelfTest
             return new Vector3(r * Mathf.Cos(phi), Mathf.Sqrt(1f - u), r * Mathf.Sin(phi));
         }).ToArray();
 
-        /// <summary>How much sky a floor point sees through the openings (physics rays, cosine-weighted, glass skipped): the
-        /// ground truth the window light should follow, whatever the openings are (windows, doors, a skylight, a tunnel's end).</summary>
+        /// <summary>How much of the outdoors a floor point sees through the openings (physics rays, cosine-weighted, glass
+        /// skipped): a ray that meets nothing within 100 m, or whose first hit is under open sky (a street, a facade across it):
+        /// the ground truth the window light should follow, whatever the openings are (windows, doors, a skylight, a tunnel's
+        /// end). Run interior-light-c: the sky alone was 0 at every point of the museum's floor (side windows onto a street).</summary>
         private static float IlSkyView(Vector3 p)
         {
             int open = 0;
-            foreach (var d in IlHemi) if (!IlRay(p + Vector3.up * 0.1f, d, 100f, out _)) open++;
+            foreach (var d in IlHemi)
+            {
+                if (!IlRay(p + Vector3.up * 0.1f, d, 100f, out var h)) { open++; continue; }
+                var q = h.point + h.normal * 0.3f;
+                if (!Physics.Raycast(q, Vector3.up, 200f, ~((1 << 2) | (1 << 5)), QueryTriggerInteraction.Ignore)) open++;
+            }
             return open / (float)IlHemi.Length;
         }
 
-        /// <summary>The probes' light on the floor where it sees the most sky through the openings against the least (thirds by
-        /// the floor's own sky view). bySky: the points, most sky first. Spread: the sky view's range (no split without one).</summary>
+        /// <summary>The probes' light on the floor where it sees the most of the outdoors through the openings against the least
+        /// (thirds by IlSkyView). bySky: the points, most first. Spread: the view's range (no split without one).</summary>
         private (float Near, float Far, int N, float Spread) IlNearFar(Camera cam, string where, List<Vector3> pts, out List<Vector3> bySky)
         {
             bySky = new List<Vector3>(pts);
@@ -218,8 +258,8 @@ namespace GraphicsOverhaulSelfTest
             var rows = pts.Select((p, i) => (P: p, S: IlSkyView(p), L: IlLum(e[i].E * e[i].Cover), Cov: e[i].Cover)).OrderByDescending(x => x.S).ToList();
             int third = rows.Count / 3;
             float near = rows.Take(third).Average(x => x.L), far = rows.Skip(rows.Count - third).Average(x => x.L);
-            Info($"interior-light {where}: the probes' light on the floor (a white card's x at the lighting's own exposure, x coverage) by the floor's own sky view " +
-                 "(physics, cosine-weighted): " + string.Join(" ", rows.Select(x => $"{x.S:0.00}:{x.L:0.000}/{x.Cov:0.00}")));
+            Info($"interior-light {where}: the probes' light on the floor (a white card's x at the lighting's own exposure, x coverage) by the floor's own view " +
+                 "of the outdoors (physics, cosine-weighted: the sky or a hit under it): " + string.Join(" ", rows.Select(x => $"{x.S:0.00}:{x.L:0.000}/{x.Cov:0.00}")));
             bySky = rows.Select(x => x.P).ToList();
             return (near, far, rows.Count, rows[0].S - rows[rows.Count - 1].S);
         }
@@ -228,11 +268,11 @@ namespace GraphicsOverhaulSelfTest
         {
             if (nf.N > 0 && nf.Spread < 0.02f)
             {
-                Info($"interior-light {where}: the floor's sky view is the same everywhere ({nf.Spread:0.000}): no near/far to compare");
+                Info($"interior-light {where}: the floor's view of the outdoors is the same everywhere ({nf.Spread:0.000}): no near/far to compare");
                 return;
             }
-            Check($"interior-light {where}: the floor that sees the most sky through the openings gets more of the probes' light than the floor that sees the least",
-                  nf.N > 0 && nf.Near > nf.Far, $"most-sky third {nf.Near:0.000}, least-sky third {nf.Far:0.000} over {nf.N} points (sky view range {nf.Spread:0.00})");
+            Check($"interior-light {where}: the floor that sees the most of the outdoors through the openings gets more of the probes' light than the floor that sees the least",
+                  nf.N > 0 && nf.Near > nf.Far, $"most-outdoors third {nf.Near:0.000}, least third {nf.Far:0.000} over {nf.N} points (view range {nf.Spread:0.00})");
         }
 
         private IEnumerator InteriorLightTest()
@@ -509,8 +549,16 @@ namespace GraphicsOverhaulSelfTest
                     var corners = IlCall<List<(Vector3 Probe, bool Ready, float Mean, float Weight, Vector3 At)>>("Corners", cam, p, nrm, from);
                     foreach (var c in corners.Where(c => c.Ready))
                     {
-                        bool blocked = IlBlocked(c.Probe, c.At);
-                        if (blocked) { pairs++; if (c.Weight > 0.2f) { leaks++; said.Add($"{side} {c.At:F1} from {c.Probe:F0}: weight {c.Weight:0.00}, mean {c.Mean:0.0} m"); } }
+                        bool blocked = IlBlocker(c.Probe, c.At, out var bh);
+                        if (blocked)
+                        {
+                            pairs++;
+                            if (c.Weight > 0.2f)
+                            {
+                                leaks++;
+                                said.Add($"{side} {c.At:F1} from {c.Probe:F0}: weight {c.Weight:0.00}, mean {c.Mean:0.0} m, the wall {(bh.point - c.Probe).magnitude:0.0} m from the probe: {IlDescribe(bh.collider)}");
+                            }
+                        }
                         else if (c.Weight < 0.5f) lost++;
                     }
                 }
@@ -657,14 +705,20 @@ namespace GraphicsOverhaulSelfTest
             if (eye == null) { Check("interior-light tunnel: a point on its road inside the area", false); yield break; }
             var size = tunnel.GetComponentsInChildren<Collider>().Select(c => c.bounds.size).OrderByDescending(s => s.sqrMagnitude).First();
             var axis = size.z >= size.x ? Vector3.forward : Vector3.right;
-            // Its ends along the axis: the road followed in 5 m steps until no roof is over it.
+            // Its ends along the axis: the road followed in 5 m steps until no roof is over it. A road that stops (a wall, a
+            // drop: run interior-light-c took such a place 0 m along for the end, deep inside) isn't an end.
+            var why = new List<string>();
             (Vector3 Last, float Dist)? End(Vector3 dir)
             {
                 var p = eye.Value - Vector3.up * 1.6f;
                 for (float s = 5f; s <= 400f; s += 5f)
                 {
                     var q = p + dir * 5f;
-                    if (!Physics.Raycast(new Vector3(q.x, p.y + 3f, q.z), Vector3.down, out var r, 10f, roadMask, QueryTriggerInteraction.Ignore)) return (p, s - 5f);
+                    if (!Physics.Raycast(new Vector3(q.x, p.y + 3f, q.z), Vector3.down, out var r, 10f, roadMask, QueryTriggerInteraction.Ignore))
+                    {
+                        why.Add($"the road along {(dir == axis ? "+" : "-")}axis stops {s - 5f:0} m along at {p:F0}, under a roof: not an end");
+                        return null;
+                    }
                     if (!Physics.Raycast(r.point + Vector3.up * 0.5f, Vector3.up, 30f, ~0, QueryTriggerInteraction.Ignore)) return (p, s - 5f);
                     p = r.point;
                 }
@@ -673,6 +727,7 @@ namespace GraphicsOverhaulSelfTest
             var ea = End(axis); var eb = End(-axis);
             Info($"interior-light tunnel: the road at {eye.Value - Vector3.up * 1.6f:F0}; the roof ends {(ea != null ? $"{ea.Value.Dist:0} m along +axis at {ea.Value.Last:F0}" : "beyond 400 m along +axis")}, " +
                  $"{(eb != null ? $"{eb.Value.Dist:0} m along -axis at {eb.Value.Last:F0}" : "beyond 400 m along -axis")}");
+            foreach (var w in why) Info($"interior-light tunnel: {w}");
             if (ea == null && eb == null) { Check("interior-light tunnel: an end of the tunnel found", false); yield break; }
             var end = ea == null ? eb.Value : eb == null ? ea.Value : ea.Value.Dist <= eb.Value.Dist ? ea.Value : eb.Value;
             var outward = ea != null && end.Last == ea.Value.Last ? axis : -axis;
@@ -728,6 +783,11 @@ namespace GraphicsOverhaulSelfTest
             }
             Info("interior-light tunnel: the probes' light by distance in from the end (road facing up / a card facing the end): " +
                  string.Join(" ", samples.Select(s => $"{s.D:0}m:{s.Up:0.000}/{s.Side:0.000}")));
+            // The height field at the same marks (the compose takes the probes by the covered share: a mark the field reads as open
+            // gets the sky's light from the field instead).
+            var fieldAt = SvAt(roadAt.Select(x => (x.P + Vector3.up * 0.05f, Vector3.up)).ToList());
+            Info("interior-light tunnel: the height field on the road at the marks (visibility / open share / tile computed): " +
+                 string.Join(" ", roadAt.Select((x, i) => $"{x.D:0}m:{fieldAt[i].V:0.00}/{fieldAt[i].Open:0.00}/{(fieldAt[i].Found ? "y" : "n")}")));
             Check("interior-light tunnel: the light falls off from the end toward the middle (a card facing the end, 3 m in over twice the deepest's)",
                   samples.Count >= 3 && samples[0].Side > 2f * samples[samples.Count - 1].Side,
                   string.Join(" ", samples.Select(s => $"{s.D:0}m:{s.Side:0.000}")));
@@ -785,7 +845,7 @@ namespace GraphicsOverhaulSelfTest
             }
 
             // A sweep through sunset, frame by frame: the window light steps no more than the sky does, and no probe is captured.
-            int cap0 = IlGet<int>("ProbesCaptured");
+            int cap0 = IlGet<int>("ProbesCaptured"), maps0 = IlGet<int>("SunMapsDrawn");
             FreezeClock();
             // In the light's own units (x / the exposure each was made at): the exposure's own moves aren't steps of the light.
             var series = new List<(float E, float Sky)>();
@@ -796,16 +856,27 @@ namespace GraphicsOverhaulSelfTest
                 float kb = IlGet<float>("KxBase");
                 series.Add((IlLum(Mean()) / Mathf.Max(kb, 1e-30f), SkyUp() / Mathf.Max(Kx(), 1e-30f)));
             }
+            // Steps compared where both are above 2% of their own peak (near none at the end of the sweep, a relative step is the
+            // noise of a tiny number: run interior-light-c's worst steps were 100% on both), after the first frames (the jump
+            // to the sweep's start).
+            float peakE = series.Max(x => x.E), peakSky = series.Max(x => x.Sky);
             float worstE = 0f, worstSky = 0f, worstExcess = 0f;
-            for (int i = 1; i < series.Count; i++)
+            int worstAt = -1, counted = 0;
+            for (int i = 4; i < series.Count; i++)
             {
-                float se = Mathf.Abs(series[i].E - series[i - 1].E) / Mathf.Max(Mathf.Max(series[i].E, series[i - 1].E), 1e-30f);
-                float ss = Mathf.Abs(series[i].Sky - series[i - 1].Sky) / Mathf.Max(Mathf.Max(series[i].Sky, series[i - 1].Sky), 1e-30f);
-                worstE = Mathf.Max(worstE, se); worstSky = Mathf.Max(worstSky, ss); worstExcess = Mathf.Max(worstExcess, se - ss);
+                if (Mathf.Min(series[i].E, series[i - 1].E) < 0.02f * peakE || Mathf.Min(series[i].Sky, series[i - 1].Sky) < 0.02f * peakSky) continue;
+                counted++;
+                float se = Mathf.Abs(series[i].E - series[i - 1].E) / Mathf.Max(series[i].E, series[i - 1].E);
+                float ss = Mathf.Abs(series[i].Sky - series[i - 1].Sky) / Mathf.Max(series[i].Sky, series[i - 1].Sky);
+                worstE = Mathf.Max(worstE, se); worstSky = Mathf.Max(worstSky, ss);
+                if (se - ss > worstExcess) { worstExcess = se - ss; worstAt = i; }
             }
+            string around = worstAt < 0 ? "" : "; round the worst (time, light, sky): " + string.Join(" ", Enumerable.Range(Math.Max(0, worstAt - 3), Math.Min(series.Count, worstAt + 3) - Math.Max(0, worstAt - 3))
+                .Select(i => $"{168f + 18f * i / 240f:0.00}:{series[i].E / Mathf.Max(peakE, 1e-30f):0.0000}/{series[i].Sky / Mathf.Max(peakSky, 1e-30f):0.0000}"));
             Check("interior-light day: through sunset the window light steps no more than the sky between frames (by 5% at most), with no capture",
-                  series.Count > 100 && worstExcess < 0.05f && IlGet<int>("ProbesCaptured") == cap0,
-                  $"{series.Count} frames: the window light's worst step {worstE:P1}, the sky's {worstSky:P1}, the worst excess {worstExcess:P1}; {IlGet<int>("ProbesCaptured") - cap0} probes captured");
+                  counted > 60 && worstExcess < 0.05f && IlGet<int>("ProbesCaptured") == cap0,
+                  $"{series.Count} frames ({counted} above 2% of their peaks): the window light's worst step {worstE:P1}, the sky's {worstSky:P1}, the worst excess {worstExcess:P1}" +
+                  $"{around}; {IlGet<int>("ProbesCaptured") - cap0} probes captured, {IlGet<int>("SunMapsDrawn") - maps0} light maps drawn");
             yield return SetTimeAndWait(90f);
             Unpin();
         }
@@ -822,9 +893,10 @@ namespace GraphicsOverhaulSelfTest
             var cam = IlCam();
             yield return IlSettle(cam, "costs");
             var ms = new List<double>(); var capMs = new List<double>(); var draws = new List<double>();
+            var parts = new List<(double Update, double Index, double Relight, double Exec, int Draws)>();
             IEnumerator Sample(float secs, Func<bool> until, Action<float> step)
             {
-                ms.Clear(); capMs.Clear(); draws.Clear();
+                ms.Clear(); capMs.Clear(); draws.Clear(); parts.Clear();
                 for (float t = 0f; t < secs && (until == null || !until()); t += Time.unscaledDeltaTime)
                 {
                     step?.Invoke(t / secs);
@@ -832,10 +904,14 @@ namespace GraphicsOverhaulSelfTest
                     ms.Add(IlGet<double>("LastUpdateMs"));
                     capMs.Add(IlGet<double>("LastCaptureMs"));
                     draws.Add(IlGet<int>("LastDraws"));
+                    parts.Add((ms[ms.Count - 1], IlGet<double>("LastIndexMs"), IlGet<double>("LastRelightMs"), IlGet<double>("LastExecMs"), IlGet<int>("LastDraws")));
                 }
             }
+            // The worst frames split up (where a spike sits: the scenes' walk, the draws recorded, the relight, the submission).
+            string Worst() => "; the worst frames (ms: all / index / relight / submission, draws): " + string.Join(", ", parts.OrderByDescending(x => x.Update).Take(3)
+                .Select(x => $"{x.Update:0.00} / {x.Index:0.00} / {x.Relight:0.00} / {x.Exec:0.00}, {x.Draws}"));
             yield return Sample(5f, null, null);
-            string still = $"{Stats(ms)}";
+            string still = $"{Stats(ms)}{Worst()}";
             double stillMean = ms.Average(), worst = ms.Max();
             Info($"interior-light costs: main thread, still and settled (the relight only): {still}");
 
@@ -844,7 +920,7 @@ namespace GraphicsOverhaulSelfTest
             float t0 = Time.unscaledTime;
             yield return Sample(90f, () => IlCall<bool>("Settled", cam), null);
             string again = $"{Stats(ms)}; capture {Stats(capMs)}; draws a frame mean {(draws.Count > 0 ? draws.Average() : 0):0}, max {(draws.Count > 0 ? draws.Max() : 0):0}; " +
-                           $"{IlGet<int>("ProbesCaptured") - p0} probes, {IlGet<int>("FacesDrawn") - f0} faces in {Time.unscaledTime - t0:0.0} s";
+                           $"{IlGet<int>("ProbesCaptured") - p0} probes, {IlGet<int>("FacesDrawn") - f0} faces in {Time.unscaledTime - t0:0.0} s{Worst()}";
             double againMean = ms.Count > 0 ? ms.Average() : double.NaN;
             worst = Math.Max(worst, ms.Count > 0 ? ms.Max() : 0);
             Info($"interior-light costs: main thread, every probe captured again: {again}");
@@ -853,7 +929,7 @@ namespace GraphicsOverhaulSelfTest
             var a0 = view.Eye; var dir = (view.Look - view.Eye); dir.y = 0f; dir.Normalize();
             var a1 = a0 + dir * 25f;
             yield return Sample(5f, null, f => { if (_focusGo) _focusGo.transform.SetPositionAndRotation(Vector3.Lerp(a0, a1, f), Quaternion.LookRotation(dir, Vector3.up)); });
-            string moving = $"{Stats(ms)}; capture {Stats(capMs)}";
+            string moving = $"{Stats(ms)}; capture {Stats(capMs)}{Worst()}";
             double moveMean = ms.Average();
             worst = Math.Max(worst, ms.Max());
             Info($"interior-light costs: main thread, moving 25 m through the hall in 5 s: {moving}");

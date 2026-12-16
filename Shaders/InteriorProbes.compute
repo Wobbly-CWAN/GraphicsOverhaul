@@ -1,21 +1,29 @@
 // Graphics Overhaul: the interior probes' reduce and relight (InteriorLight.cs; the design in Interior.cginc).
 // CSReduce, once per probe after its six faces are drawn (one group): each of the 384 bins from its 4 x 4 texels, weighted by
-//   their solid angles: the open share V (nothing opaque drawn: the meshes within the reach are, whole, so a long tunnel's
-//   tube past the reach still closes it; run interior-light-b lit a tunnel's middle as much as its end when a hit past the
-//   reach counted as sky), the hits' mean albedo, normal and distance, and the distance's two moments (a miss counts as the
-//   reach) for the read's leak test; the probe's own counts (open, hit,
-//   back faces: a probe that sees back faces over a quarter of its sphere is inside something and isn't used).
+//   their solid angles: the open share V (nothing opaque drawn, at any distance: the meshes whose bounds meet the reach are
+//   drawn whole, and what they show is geometry, so a long hall's far wall or a tunnel's tube past the reach closes its bins;
+//   run interior-light-b lit a tunnel's middle as much as its end when a hit past the reach counted as sky), the hits' mean
+//   albedo, normal and distance, and the distance's two moments (a miss counts as the reach) for the read's leak test; the
+//   probe's own counts (open, hit, back faces: a probe that sees back faces over a quarter of its sphere is inside something
+//   and isn't used).
 // CSRelight, every frame (one group per slot): the incoming light from the bins, as L2 radiance SH:
-//   sky set: V x the sky's radiance (the lighting's sky SH, deconvolved) + (1 - V) x albedo / pi x the sky's irradiance on the
-//            hit (the probe's own sky irradiance at the hit's normal, a stand-in for what the hit itself receives);
-//   sun set: (1 - V) x albedo / pi x the light's x x max(0, n.l) x its shadow (a map of the same meshes along the light).
-//   One bounce each; the lamps' bounce is the next slice.
+//   sky set: V x the sky's radiance (the lighting's sky SH, deconvolved) + (1 - V) x albedo / pi x the hit's sky light;
+//   sun set: (1 - V) x albedo / pi x the light's x x max(0, n.l) x its shadow, + the hit's share of the room's light.
+//   What lights a hit depends on where it is, from the height field at the hit (SkyVis.cginc, as the compose reads it there):
+//   - out in the open (a street or a facade seen through a window, the ground past a tunnel's end): the sky as the field sees it
+//     there (its visibility x the open sky's irradiance), and the light, shadowed by the light's map where the map reaches,
+//     else lit as far as the field counts it open (run interior-light-c: a hit lit by the probe's own light only left a hall
+//     with four windows onto a sunlit street at 3% of the sky);
+//   - under cover (the room's own walls, a tunnel's tube, a tile not computed): the room's own light, the probe's irradiance
+//     at the hit's normal from its last frame (both sets; the bounces add up over frames, as DDGI's do), and the light's map's
+//     sun patch where it reaches.
 // CSAt (the self-test's): the compose's read at a list of points and normals.
 #pragma kernel CSReduce
 #pragma kernel CSRelight
 #pragma kernel CSAt
-#define GO_I_NO_PIXEL   // the read without the pixel functions (no SkyVis.cginc here)
+#define GO_I_NO_PIXEL   // the read without the pixel functions (the field's read at a hit is the core's, below)
 #include "Interior.cginc"
+#include "SkyVis.cginc"
 
 Texture2D<float4> _GOIAtlasA;   // the faces: albedo (linear), the distance (negative on a back face, 0 nothing hit)
 Texture2D<float4> _GOIAtlasN;   // the hits' normals x 0.5 + 0.5
@@ -32,7 +40,6 @@ groupshared float3 gsA[64][9];
 groupshared float3 gsB[64][9];
 groupshared float4 gsC[64];
 groupshared float gsV[64][9];
-groupshared float3 gsSky[9];
 
 [numthreads(64, 1, 1)]
 void CSReduce(uint3 gtid : SV_GroupThreadID)
@@ -114,8 +121,10 @@ float4 _GOISunC;        // the map's centre (xyz), w its half side (m)
 float4 _GOISunF;        // the light's direction of travel (xyz), w the depth bias (m)
 float4 _GOISunR;        // the map's right (xyz), w its side (texels)
 float4 _GOISunU;        // its up (xyz)
-float4 _GOIBounce;      // x the sky's bounce scale, y the light's, z the reach (m)
-float4 _GOIMix;         // the camera's shares for the mix the read takes: x the sky set's, y the sun set's
+float4 _GOIBounce;      // x the sky's bounce scale, y the light's, z the reach (m), w the room's own light: its share (0 to 1)
+float4 _GOIMix;         // the camera's shares for the mix the read takes: x the sky set's, y the sun set's; z the last frame's
+                        // sets to this frame's exposure (their Kx ratio), w 1 when the last frame's sets are this grid's
+float4 _GOIAlbedoMax;   // x the albedo's cap in the bounce (the room's light adding up over frames stays bounded)
 Texture2D<float> _GOISunMap;   // the distance along the light to the nearest mesh (1e6: none)
 
 float3 SkyRadiance(float3 d)
@@ -126,13 +135,22 @@ float3 SkyRadiance(float3 d)
     return max(0, r);
 }
 
+float3 SkyIrradiance(float3 n)
+{
+    float P[9] = { 1, n.y, n.z, n.x, n.x * n.y, n.y * n.z, 3 * n.z * n.z - 1, n.x * n.z, n.x * n.x - n.y * n.y };
+    float3 e = 0;
+    [unroll] for (int i = 0; i < 9; i++) e += _GOISkyQ[i].rgb * (GO_IA[i] * P[i]);
+    return max(0, e);
+}
+
+// The light's map at a hit: the lit share (0 to 1), or -1 past the map's side (not known there).
 float SunLit(float3 h, float3 n)
 {
-    if (_GOISunDir.w < 0.5) return 1;
+    if (_GOISunDir.w < 0.5) return -1;
     float3 rel = h + n * 0.2 - _GOISunC.xyz;
     float half_ = max(_GOISunC.w, 1e-3), N = _GOISunR.w;
     float sx = dot(rel, _GOISunR.xyz) / half_, sy = dot(rel, _GOISunU.xyz) / half_;
-    if (abs(sx) >= 1 || abs(sy) >= 1) return 1;
+    if (abs(sx) >= 1 || abs(sy) >= 1) return -1;
     float z = dot(rel, _GOISunF.xyz);
     float2 c = float2((sx + 1) * 0.5 * N, (1 - sy) * 0.5 * N);
     float lit = 0;
@@ -144,6 +162,8 @@ float SunLit(float3 h, float3 n)
     return lit / 9;
 }
 
+groupshared float3 gsPrev[18];   // the slot's sky and sun sets from the last frame, as irradiance coefficients (x GO_IA)
+
 [numthreads(64, 1, 1)]
 void CSRelight(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
 {
@@ -154,6 +174,13 @@ void CSRelight(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     float3 probe = _GOIGrid.xyz + sl.xyz * float3(_GOIGrid.w, _GOIDims.w, _GOIGrid.w);
     float3 a[9], s[9];
     [unroll] for (int i1 = 0; i1 < 9; i1++) { a[i1] = 0; s[i1] = 0; }
+    // The room's own light: this slot's sets from the last frame (0 when it wasn't live then), at this frame's exposure.
+    if (t < 18)
+    {
+        float3 prev = _GOISHRW[slot * GO_I_SH + t].rgb * _GOIMix.z;
+        bool ok = _GOIMix.w > 0.5 && all(prev == prev) && all(abs(prev) < 1e6);
+        gsPrev[t] = ok ? prev * GO_IA[t % 9] : 0;
+    }
     // Phase 1: the sky through the openings.
     if (live)
     {
@@ -168,19 +195,12 @@ void CSRelight(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             [unroll] for (int i2 = 0; i2 < 9; i2++) a[i2] += L * Y[i2];
         }
     }
-    [unroll] for (int i3 = 0; i3 < 9; i3++) gsA[t][i3] = a[i3];
-    GroupMemoryBarrierWithGroupSync();
-    if (t < 9)
-    {
-        float3 sum = 0;
-        for (int k1 = 0; k1 < 64; k1++) sum += gsA[k1][t];
-        gsSky[t] = sum;
-    }
-    GroupMemoryBarrierWithGroupSync();
-    // Phase 2: one bounce off what the probe sees, of the sky (its own irradiance at the hit's normal) and of the light.
-    [unroll] for (int i4 = 0; i4 < 9; i4++) a[i4] = 0;
+    GroupMemoryBarrierWithGroupSync();   // gsPrev in
+    // Phase 2: one bounce off what the probe sees: the sky and the light on it where it's out in the open, the room's own
+    // light where it's under cover.
     if (live)
     {
+        float roomK = saturate(_GOIBounce.w);
         for (int b2 = (int)t; b2 < GO_I_BINS; b2 += 64)
         {
             int o = (slot * GO_I_BINS + b2) * 2;
@@ -189,17 +209,23 @@ void CSRelight(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             if (hitShare <= 0) continue;
             float4 bd = _GOIBinDir[b2];
             float3 n = b1.xyz;
+            float3 h = probe + bd.xyz * b1.w;
+            // Where the hit is: the field's visibility and open share there (a tile not computed counts as under cover).
+            float open, found;
+            float vis = GO_SkyVisCore(h, n, 0, open, found);
+            if (found < 0.5) { vis = 0; open = 0; }
             float Yn[9];
             GO_ISHBasis(n, Yn);
-            float3 eSky = 0;
-            [unroll] for (int i5 = 0; i5 < 9; i5++) eSky += gsSky[i5] * (Yn[i5] * GO_IA[i5]);
-            eSky = max(0, eSky);
-            float3 h = probe + bd.xyz * min(b1.w, _GOIBounce.z);
-            // The light's bounce only within the reach (its map's): past it, unknown, and a tunnel's far floor isn't sunlit.
-            float3 eSun = b1.w <= _GOIBounce.z ? _GOISunX.rgb * max(0, dot(n, _GOISunDir.xyz)) : 0;
-            if (any(eSun > 0)) eSun *= SunLit(h, n);
+            float3 eRoom = 0, eRoomSun = 0;
+            [unroll] for (int i5 = 0; i5 < 9; i5++) { eRoom += gsPrev[i5] * Yn[i5]; eRoomSun += gsPrev[9 + i5] * Yn[i5]; }
+            float cover = (1 - open) * roomK;
+            float3 eSky = vis * SkyIrradiance(n) + cover * max(0, eRoom);
+            float lit = SunLit(h, n);
+            if (lit < 0) lit = open;
+            float3 eSun = _GOISunX.rgb * (max(0, dot(n, _GOISunDir.xyz)) * lit) + cover * max(0, eRoomSun);
             float kb = hitShare * bd.w / 3.14159265;
-            float3 Lsky = b0.rgb * eSky * (kb * _GOIBounce.x), Lsun = b0.rgb * eSun * (kb * _GOIBounce.y);
+            float3 alb = min(b0.rgb, _GOIAlbedoMax.x);
+            float3 Lsky = alb * eSky * (kb * _GOIBounce.x), Lsun = alb * eSun * (kb * _GOIBounce.y);
             float Y[9];
             GO_ISHBasis(bd.xyz, Y);
             [unroll] for (int i6 = 0; i6 < 9; i6++) { a[i6] += Lsky * Y[i6]; s[i6] += Lsun * Y[i6]; }
@@ -211,7 +237,7 @@ void CSRelight(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     {
         uint c = t % 9;
         float3 sky = 0, sun = 0;
-        if (t < 9 || t >= 18) { for (int k2 = 0; k2 < 64; k2++) sky += gsA[k2][c]; sky += gsSky[c]; }
+        if (t < 9 || t >= 18) { for (int k2 = 0; k2 < 64; k2++) sky += gsA[k2][c]; }
         if (t >= 9) { for (int k3 = 0; k3 < 64; k3++) sun += gsB[k3][c]; }
         float3 sum = t < 9 ? sky : t < 18 ? sun : sky * _GOIMix.x + sun * _GOIMix.y;
         _GOISHRW[slot * GO_I_SH + t] = live ? float4(sum, 0) : 0;

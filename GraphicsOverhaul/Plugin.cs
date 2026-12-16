@@ -157,7 +157,7 @@ namespace GraphicsOverhaul
             _lighting.SkyVisReady = () => _skyVis.Enabled && _skyVis.Ready;   // the walk-in areas that hide the sun take their sky from it
             // The interior and tunnel probes (step 6): the sky through the openings where the height field gives none, and the
             // sky's reflection occluded per pixel.
-            _interior = new InteriorLight(this, Log, _sky, _lighting, _skyVis.Covers);   // the field bound and the camera's tile computed
+            _interior = new InteriorLight(this, Log, _sky, _lighting, _skyVis.Covers, _skyVis.BindCompute);   // the field bound and the camera's tile computed
             _linear.Interior = _interior;
             _lighting.ReflectionsPerPixel = _interior.OccludesReflections;
             // The ground remembers: water and snow per texel of the field, once a frame for every camera.

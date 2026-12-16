@@ -5,9 +5,10 @@
 // bins (6 faces x 8 x 8): the share of each bin where nothing opaque is hit (the sky through the windows, doors or the
 // tunnel's ends), and what's hit there (its albedo, normal and distance). Every frame the same compute relights each probe
 // from the sky as it is now: the incoming light as spherical harmonics (L2, in the compose's units: a white card facing n
-// under radiance r has x = the integral of r cos), the sky's set (the sky through the openings and its one bounce off what
-// the probe sees) and the sun's (the sun's one bounce, with its own shadow map of the same meshes), kept apart so a camera
-// whose sun the game hides (a road tunnel) drops it.
+// under radiance r has x = the integral of r cos), the sky's set (the sky through the openings, and its light off what the
+// probe sees) and the sun's (the sun's light off it, with its own shadow map of the same meshes), kept apart so a camera
+// whose sun the game hides (a road tunnel) drops it. A hit out in the open (the height field at the hit says so: a street
+// through a window) is lit as outdoors; one under cover takes the room's own light, the probe's from its last frame.
 //
 // The probes sit on the bake's interior lattice (r7-bake.md 1.2, Bake/BakeFormat.cs: 2 m from the world origin, so lattice
 // index = position / 2 and the brick is index / 4), and the reduce also writes the bake's sky-visibility layer V (the

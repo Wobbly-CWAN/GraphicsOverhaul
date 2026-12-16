@@ -64,7 +64,7 @@ namespace GraphicsOverhaul
         private readonly Action<WorldKind> _onWorld;
         private readonly CommandBuffer _cb = new CommandBuffer { name = "GraphicsOverhaul sky visibility" };
         private readonly System.Diagnostics.Stopwatch _watch = new System.Diagnostics.Stopwatch();
-        private RenderTexture _data;
+        private RenderTexture _data, _standIn;
         private Texture2D _index;
         private Color[] _indexPx;
         private bool _indexDirty, _failed, _warned;
@@ -166,6 +166,27 @@ namespace GraphicsOverhaul
             var p = c.transform.position;
             float side = _occ.CoarseTile;
             return _where.ContainsKey((Mathf.FloorToInt(p.x / side), Mathf.FloorToInt(p.z / side)));
+        }
+
+        /// <summary>The field's read (GO_SkyVisCore) bound for a compute kernel, recorded into cb: the interior probes' relight
+        /// asks it whether each probe's hits are out in the open or under cover. Without a field yet the read is off (every
+        /// point open, not found) and stand-ins are bound, so the kernel still runs. True when the field is real.</summary>
+        public bool BindCompute(CommandBuffer cb, ComputeShader cs, int kernel)
+        {
+            bool ok = Enabled && Ready && _data && _index && _where.Count > 0;
+            if (ok && _indexDirty) { _index.SetPixels(_indexPx); _index.Apply(false); _indexDirty = false; }
+            if (!ok && !_standIn)
+            {
+                _standIn = new RenderTexture(new RenderTextureDescriptor(1, 1, GraphicsFormat.R32G32_UInt, 0) { msaaSamples = 1 })
+                { name = "GraphicsOverhaul sky visibility stand-in", hideFlags = HideFlags.HideAndDontSave };
+                _standIn.Create();
+            }
+            cb.SetComputeTextureParam(cs, kernel, IdIndex, ok ? (Texture)_index : Texture2D.blackTexture);
+            cb.SetComputeTextureParam(cs, kernel, IdData, ok ? _data : _standIn);
+            cb.SetComputeVectorParam(cs, IdOn, ok ? new Vector4(1f, 1f, 0f, 0f) : Vector4.zero);
+            cb.SetComputeVectorParam(cs, IdGrid, Grid());
+            cb.SetComputeVectorParam(cs, IdCover, Cover());
+            return ok;
         }
 
         private void OnDrawn(int x, int z, bool fresh) => _drawn[(x, z)] = (_drawn.TryGetValue((x, z), out bool was) && was) || fresh;
@@ -477,6 +498,7 @@ namespace GraphicsOverhaul
             Shader.SetGlobalVector(IdOn, Vector4.zero);
             if (_data) { _data.Release(); UnityEngine.Object.Destroy(_data); }
             if (_index) UnityEngine.Object.Destroy(_index);
+            if (_standIn) { _standIn.Release(); UnityEngine.Object.Destroy(_standIn); }
             _cb.Release();
         }
     }
