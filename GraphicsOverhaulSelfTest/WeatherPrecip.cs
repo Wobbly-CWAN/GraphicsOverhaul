@@ -477,7 +477,7 @@ namespace GraphicsOverhaulSelfTest
                     float[] v = null;
                     yield return BandShares(bands, x => v = x);
                     Info($"wx-precip F2 {(up > 0f ? "10 m up" : "eye height")}: open {run:0} m; {StatsText(Cam())}");
-                    BandCheck(up > 0f ? "from 10 m up" : "at eye height", bands, v, 0.35f);
+                    BandCheck(up > 0f ? "from 10 m up" : "at eye height", bands, v, 0.2f);
                     yield return Shot($"wxp-f2-{(up > 0f ? "up" : "eye")}");
                 }
             }
