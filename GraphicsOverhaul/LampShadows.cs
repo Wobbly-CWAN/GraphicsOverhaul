@@ -285,7 +285,7 @@ namespace GraphicsOverhaul
                 if (kv.Key && kv.Value > 0f)
                 {
                     key = key * 31 + kv.Key.GetInstanceID();
-                    if (_cubes.TryGetValue(kv.Key, out var cb) && cb.Ready) key = key * 31 + cb.Redraws * 7 + cb.Drawn.Count;
+                    if (_cubes.TryGetValue(kv.Key, out var cb) && cb.Ready) key = key * 31 + cb.Version;   // its lists as swapped in
                 }
             if (!_nearCasters.TryGetValue(cam, out var nc) || nc.Key != key)
             {

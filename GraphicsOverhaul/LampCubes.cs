@@ -74,6 +74,7 @@ namespace GraphicsOverhaul
         private sealed class Cube
         {
             public RenderTexture Rt; public int Res, Redraws, Items, Draws, Skinned, Terrains; public Vector3 Pos; public bool Ready, Stale; public float DrawnAt;
+            public int Version;   // one more each time a drawing is swapped in (its lists with it): the live casters' cache key
             public readonly List<Renderer> Hide = new List<Renderer>();     // left out: its fixture, shells, the bodies in motion
             public readonly List<Renderer> Shells = new List<Renderer>();   // of those, what encloses it
             public readonly HashSet<int> DrawnIds = new HashSet<int>();     // the renderers drawn (the self-test's)
@@ -181,6 +182,11 @@ namespace GraphicsOverhaul
         private struct Item { public Renderer R; public int Mask; public Prep P; }
         private sealed class Prep { public MeshFilter Mf; public Mesh Mesh; public int[] Kind, Sub; public Material[] Glass; }   // per material: -1 none, 0 plain, k cut by _cubeCut[k]; its glass
         private readonly HashSet<Material> _glassTmp = new HashSet<Material>();   // the job's glass, the cube's at Finish
+        // The job's left-out renderers, shells and bodies, the cube's at Finish with its texture: while a cube is drawn again
+        // the old drawing stays in use, and its lists with it (the live shadows leave out its light's fixture by them; cleared at
+        // a redraw's start, a jelly lamp's own body cast into its live cube till the redraw ended, its room lit in a pool only).
+        private readonly List<Renderer> _hideNew = new List<Renderer>(), _shellsNew = new List<Renderer>();
+        private readonly List<Held> _bodiesNew = new List<Held>();
         private readonly List<Item> _items = new List<Item>();
         private readonly HashSet<int> _itemIds = new HashSet<int>();
         private readonly HashSet<Renderer> _movingR = new HashSet<Renderer>();
@@ -261,7 +267,7 @@ namespace GraphicsOverhaul
             if (_job.L != null && !JobStillGood())
             {
                 // Dropped half drawn (its light went off, as the game's chunks turn lights off, or moved): the cube keeps its old
-                // picture, but its lists were begun again, so it's drawn again whole when its light is back.
+                // picture and lists, and is drawn again whole when its light is back (it may have moved meanwhile).
                 if (_job.C != null && _job.C.Ready) { _job.C.Stale = true; _job.C.Why = "its drawing was stopped"; }
                 _job = default;
             }
@@ -328,7 +334,7 @@ namespace GraphicsOverhaul
             _job = new Job { L = next, C = cube, P = pos, Reach = ReachOf(next) };
             if (cube.Ready) cube.Redraws++;
             cube.Stale = false;
-            cube.Hide.Clear(); cube.Shells.Clear(); cube.Bodies.Clear();
+            _hideNew.Clear(); _shellsNew.Clear(); _bodiesNew.Clear();
             cube.Skinned = 0;
             _items.Clear(); _itemIds.Clear(); _movingR.Clear(); _bodies.Clear(); _glassTmp.Clear();
             if (_charMask == -1)
@@ -371,11 +377,11 @@ namespace GraphicsOverhaul
                 var rb = col ? col.attachedRigidbody : null;
                 if (!rb || !_bodies.Add(rb)) continue;
                 bool restless = c.Restless.Contains(rb), moving = restless || InMotion(rb);
-                c.Bodies.Add(new Held { B = rb, P = rb.position, R = rb.rotation, Moving = moving, Restless = restless });
+                _bodiesNew.Add(new Held { B = rb, P = rb.position, R = rb.rotation, Moving = moving, Restless = restless });
                 rb.GetComponentsInChildren(_rTmp);
                 foreach (var r in _rTmp)
                 {
-                    if (moving) { if (_movingR.Add(r)) c.Hide.Add(r); continue; }
+                    if (moving) { if (_movingR.Add(r)) _hideNew.Add(r); continue; }
                     if (r is MeshRenderer && r.enabled && !r.forceRenderingOff && r.gameObject.activeInHierarchy && Drawn(r.gameObject.layer)) Consider(r, r.bounds);
                 }
             }
@@ -475,9 +481,8 @@ namespace GraphicsOverhaul
             var p = _job.P;
             float d2 = b.SqrDistance(p);
             if (d2 > _job.Reach * _job.Reach) return;
-            var c = _job.C;
-            if (Fixture(b, p)) { c.Hide.Add(r); return; }
-            if (Shell(b, p, ShellReach)) { c.Hide.Add(r); c.Shells.Add(r); return; }
+            if (Fixture(b, p)) { _hideNew.Add(r); return; }
+            if (Shell(b, p, ShellReach)) { _hideNew.Add(r); _shellsNew.Add(r); return; }
             int mask = FaceMask(b, p);
             if (mask == 0) return;
             var pr = PrepOf(r);
@@ -486,7 +491,7 @@ namespace GraphicsOverhaul
             foreach (int k in pr.Kind) if (k >= 0) { any = true; break; }
             if (!any) return;
             _items.Add(new Item { R = r, Mask = mask, P = pr });
-            c.Items = _items.Count;
+            _job.C.Items = _items.Count;
         }
 
         /// <summary>As lamp-leak's reference (LampLeak.cs LkRefPrep): a mesh under 2 m within 0.3 m of the light is its fixture.</summary>
@@ -607,6 +612,10 @@ namespace GraphicsOverhaul
                 if (it.R && c.DrawnIds.Add(it.R.GetInstanceID())) c.Drawn.Add(it.R);
             c.Glass.Clear();
             c.Glass.UnionWith(_glassTmp);
+            c.Hide.Clear(); c.Hide.AddRange(_hideNew);
+            c.Shells.Clear(); c.Shells.AddRange(_shellsNew);
+            c.Bodies.Clear(); c.Bodies.AddRange(_bodiesNew);
+            c.Version++;
             c.Ready = true;
             c.DrawnAt = Time.unscaledTime;
             _job.L.cookie = c.Rt;
