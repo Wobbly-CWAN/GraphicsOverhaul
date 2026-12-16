@@ -233,7 +233,7 @@ namespace GraphicsOverhaulSelfTest
                 // A point inside it where the game's test finds it, on its road.
                 Vector3? eye = null;
                 // A grid over each trigger's bounds (a long, turned box's centre line can miss it; run sealed-a): points inside the
-                // trigger itself, a ray down to the road under a roof, the eye 1.6 m over it inside the area.
+                // trigger itself, a ray down to the road, the eye 1.6 m over it inside the area.
                 int tried = 0, inside = 0, roads = 0;
                 string boundsSaid = "";
                 foreach (var c in tunnel.GetComponentsInChildren<Collider>().Where(c => c && c.isTrigger && c.enabled))
@@ -249,15 +249,16 @@ namespace GraphicsOverhaulSelfTest
                         if ((c.ClosestPoint(q) - q).sqrMagnitude > 1e-4f) continue;   // outside the trigger itself
                         inside++;
                         if (!Physics.Raycast(q, Vector3.down, out var road, 40f, ~((1 << 2) | (1 << 5)), QueryTriggerInteraction.Ignore)) continue;
-                        if (!Physics.Raycast(road.point + Vector3.up * 0.5f, Vector3.up, 60f, ~((1 << 2) | (1 << 5)), QueryTriggerInteraction.Ignore)) continue;   // a roof over it
+                        // No roof test: the city tunnel runs under the island (its trigger y -20 to -3) and nothing over its road
+                        // collides from below (run sealed-b: 55 points inside, none under a collider); the area test below decides.
                         roads++;
                         var e = road.point + Vector3.up * 1.6f;
                         if (AreaFirstAt(e) == tunnel) { eye = e; break; }
                     }
                     if (eye != null) break;
                 }
-                Info($"sealed tunnel: the search: {tried} grid points, {inside} inside the trigger, {roads} over a roofed road; bounds {boundsSaid}");
-                if (eye == null) Check("sealed tunnel: a point on its road inside the area", false, $"{inside} points inside, {roads} roofed roads");
+                Info($"sealed tunnel: the search: {tried} grid points, {inside} inside the trigger, {roads} over a road; bounds {boundsSaid}");
+                if (eye == null) Check("sealed tunnel: a point on its road inside the area", false, $"{inside} points inside, {roads} roads");
                 else
                 {
                     yield return MoveTo(eye.Value - Vector3.up * 1.4f, ground: false);
