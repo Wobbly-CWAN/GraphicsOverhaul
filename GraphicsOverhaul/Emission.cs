@@ -94,13 +94,13 @@ namespace GraphicsOverhaul
             Add(new Class("lamp", 3500f, "15 W LED x 90 = 1,350 lm from a 20 cm frosted globe, 0.126 m2"));
             Add(new Class("lampdim", 1000f, "5 W LED x 90 = 450 lm from a 20 cm globe"));
             Add(new Class("strip", 3000f, "36 W fluorescent x 80 = 2,900 lm behind a 6 cm x 1.2 m opal cover, 0.3 m2"));
-            Add(new Class("panel", 1000f, "backlit glow panel: 3 W LED x 90 = 270 lm over 0.1 m2"));
+            Add(new Class("panel", 250f, "backlit glow panel, as a lit sign's 100 to 300 (1,000 put the city's two roof globes above the near street lamps, emit-e)"));
             Add(new Class("headlight", 50000f, "55 W halogen x 25 = 1,400 lm, ~1,000 lm out of a 0.02 m2 lens, x3 reflector"));
             Add(new Class("tail", 1000f, "5 W x 12 = 60 lm, a red lens passing a fifth, over 0.01 m2, x3 reflector"));
             Add(new Class("brake", 5000f, "21 W x 12 = 250 lm, a red lens passing a fifth, over 0.01 m2, x3 reflector"));
             Add(new Class("reverse", 20000f, "21 W x 12 = 250 lm through a clear lens (0.8) over 0.01 m2, x3 reflector"));
-            Add(new Class("emergency", 40000f, "10 W red LED x 40 = 400 lm over a 0.01 m2 lens, x3 reflector"));
-            Add(new Class("emergencyblue", 15000f, "10 W blue LED x 15 = 150 lm over a 0.01 m2 lens, x3 reflector"));
+            Add(new Class("emergency", 8000f, "a light bar's red LED module, seen off its beam: about a fifth of the 40,000 on axis (40,000 made a parked one a red blob across a street, emit-e)"));
+            Add(new Class("emergencyblue", 3000f, "the blue module, off its beam: a fifth of 15,000 (blue LEDs give fewer lumens per watt)"));
             Add(new Class("signal", 15000f, "10 W coloured LED x 50 = 500 lm out of a 200 mm lens (0.031 m2), x3 reflector"));
             Add(new Class("indicator", 2000f, "lit button or warning lamp: 0.1 W LED x 50 = 5 lm behind a 3 cm cap, 7e-4 m2"));
             Add(new Class("screen", 250f, "a TV or monitor's white, 250 (panel specs)"));
