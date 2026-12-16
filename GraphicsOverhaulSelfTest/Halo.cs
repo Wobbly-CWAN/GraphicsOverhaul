@@ -331,7 +331,7 @@ namespace GraphicsOverhaulSelfTest
             // Rays from the camera as it rendered through a grid of pixels in the lower 70% of the view; those that hit the floor's
             // collider (up-facing, within 15 cm of the rig's floor) are the floor's seeds.
             const int mask = ~((1 << 2) | (1 << 5));   // not Ignore Raycast, not UI
-            var rays = new List<(int X, int Y, float Zr, bool Floor)>();
+            var hits = new List<(int X, int Y, float Zr, bool Up, float Py)>();
             int step = Mathf.Max(4, h / 60);
             for (int y = step / 2; y < h * 7 / 10; y += step)
                 for (int x = step / 2; x < w; x += step)
@@ -339,10 +339,16 @@ namespace GraphicsOverhaulSelfTest
                     var dir = st.Dir(x, y);
                     if (!Physics.Raycast(st.Pos, dir.normalized, out var hit, 80f, mask, QueryTriggerInteraction.Ignore)) continue;
                     if (hit.rigidbody && !hit.rigidbody.isKinematic) continue;   // a ragdoll's or a prop's: may be posed off its drawing
-                    rays.Add((x, y, Vector3.Dot(hit.point - st.Pos, st.Fwd), hit.normal.y > 0.95f && Mathf.Abs(hit.point.y - floorRay) < 0.15f));
+                    hits.Add((x, y, Vector3.Dot(hit.point - st.Pos, st.Fwd), hit.normal.y > 0.95f, hit.point.y));
                 }
+            // The floor's height: the commonest up-facing hit (5 cm bins) within 1 m of the rig's; the rig's floor is the highest
+            // under a roof near its stand, which can be a rug or a step (halo-c: 59.24 against no hits within 15 cm).
+            float rigFloor = floorRay;
+            var bins = hits.Where(r => r.Up && Mathf.Abs(r.Py - rigFloor) < 1f).GroupBy(r => Mathf.RoundToInt(r.Py * 20f)).OrderByDescending(g => g.Count()).FirstOrDefault();
+            if (bins != null) floorRay = bins.Average(r => r.Py);
+            var rays = hits.Select(r => (r.X, r.Y, r.Zr, Floor: r.Up && Mathf.Abs(r.Py - floorRay) < 0.15f)).ToList();
             int nFloor = rays.Count(r => r.Floor);
-            Info($"halo: {rays.Count} rays hit something, {nFloor} the floor's collider near y {floorRay:0.00}");
+            Info($"halo: {rays.Count} rays hit something, {nFloor} the floor's collider near y {floorRay:0.00} (the rig's {rigFloor:0.00})");
             if (nFloor < 30) { done(null); yield break; }
 
             // Each row order: the floor's plane fitted to the seeds' raw depth, its spread, and the rays' depths against the depth's.
