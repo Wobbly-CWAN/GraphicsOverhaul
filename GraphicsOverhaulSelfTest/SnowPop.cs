@@ -30,6 +30,7 @@ namespace GraphicsOverhaulSelfTest
             public string Name;
             public int Frames, Matched, PopFrames, Pops, ByLevel, ByOpen, ByTextured, ByNone, LumPops;
             public int ReadyOff, AccOff, NoStep, ModeChanges, AccFlips, ReadyFlips, PopsAtFlip, TileFrames, PopsAtTile, ShellLists, PopsAtShell;
+            public int Alternating, InJobTile, Detailed;
             public float WorstShare;
             public string WorstAt = "";
             public readonly StringBuilder Lines = new StringBuilder();
@@ -67,6 +68,7 @@ namespace GraphicsOverhaulSelfTest
                 }
                 if (_popTexA) UnityEngine.Object.Destroy(_popTexA);
                 if (_popTexB) UnityEngine.Object.Destroy(_popTexB);
+                if (_popTexC) UnityEngine.Object.Destroy(_popTexC);
             });
             int clear = Array.FindIndex(all, w => w?.data != null && w.data.fogEndDistance > 1000f && w.data.rainState == WeatherIntensity.None);
             int storm = Array.FindIndex(all, w => w?.data != null && w.data.bIsStorm);
@@ -120,6 +122,9 @@ namespace GraphicsOverhaulSelfTest
             yield return Case("clear, standing", 4f, 0f, 0f, 1.7f, Vector4.zero);
             PopLook("the village");
             PopMaterials();
+            yield return Case("clear, standing, kinds 1", 2f, 0f, 0f, 1.7f, new Vector4(0f, 0f, 1f, 0f));
+            yield return Case("clear, standing, openness 1", 2f, 0f, 0f, 1.7f, new Vector4(0f, 1f, 0f, 0f));
+            yield return Case("clear, standing, kinds and openness 1", 2f, 0f, 0f, 1.7f, new Vector4(0f, 1f, 1f, 0f));
             yield return Case("clear, turning 30 deg/s", 6f, 0f, 30f, 1.7f, Vector4.zero);
             yield return Case("clear, walking 5 m/s", 6f, 5f, 0f, 1.7f, Vector4.zero);
             yield return Case("clear, driving 20 m/s", 6f, 20f, 0f, 4f, Vector4.zero);
@@ -333,7 +338,8 @@ namespace GraphicsOverhaulSelfTest
             $"(worst {r.WorstShare:P3}{r.WorstAt}), {r.Pops} pops: level {r.ByLevel}, openness {r.ByOpen}, textured {r.ByTextured}, none of them {r.ByNone}; " +
             $"{r.LumPops} blocks whose light after the snow jumps 0.15 or more. Memory: off {r.ReadyOff} frames (flips {r.ReadyFlips}), not taken {r.AccOff} " +
             $"(flips {r.AccFlips}), no slot stepped {r.NoStep}; pops in a frame where either flipped {r.PopsAtFlip}. Field: mode changes {r.ModeChanges}, " +
-            $"frames drawing fine tiles {r.TileFrames} (pops there {r.PopsAtTile}). Shells: listings done {r.ShellLists} (pops there {r.PopsAtShell})";
+            $"frames drawing fine tiles {r.TileFrames} (pops there {r.PopsAtTile}). Shells: listings done {r.ShellLists} (pops there {r.PopsAtShell}). " +
+            $"Pops back to two frames before (alternating, same block): {r.Alternating}; in a tile the field is drawing: {r.InJobTile}";
 
         /// <summary>Drives the pinned camera along pose(t) for the seconds, reading the snow's debug blocks every frame and
         /// matching them to the last frame's by world point.</summary>
@@ -382,6 +388,7 @@ namespace GraphicsOverhaulSelfTest
                 if (listed) r.ShellLists++;
                 readyWas = ready; accWas = taken; modeWas = mode; candsWas = cands;
 
+                string jobs = PopJobs(out var jobTiles);
                 int matched = 0, pops = 0, byL = 0, byO = 0, byT = 0, byN = 0, lumPops = 0;
                 if (havePrev)
                     for (int i = 0; i < n; i++)
@@ -397,6 +404,18 @@ namespace GraphicsOverhaulSelfTest
                         pops++;
                         bool l = Mathf.Abs(_popCur[k + 1] - _popPrev[q + 1]) >= 0.3f, o = Mathf.Abs(_popCur[k + 2] - _popPrev[q + 2]) >= 0.3f,
                              t = Mathf.Abs(_popCur[k + 3] - _popPrev[q + 3]) >= 0.3f;
+                        if (_popOldOk && i == j && Mathf.Abs(_popCur[k] - _popOld[k]) < 0.05f) r.Alternating++;
+                        var wp = new Vector3(_popW[3 * i], _popW[3 * i + 1], _popW[3 * i + 2]);
+                        long tile = ((long)Mathf.FloorToInt(wp.x / 32f) << 32) ^ (uint)Mathf.FloorToInt(wp.z / 32f);
+                        if (jobTiles.Contains(tile)) r.InJobTile++;
+                        if (r.Detailed < 24 && r.Lines.Length < 12000)
+                        {
+                            r.Detailed++;
+                            r.Lines.Append($"    block {i % _popW0}, {i / _popW0} at ({wp.x:0.00}, {wp.y:0.00}, {wp.z:0.00}), {(wp - cam.transform.position).magnitude:0.0} m, fine tile " +
+                                           $"({Mathf.FloorToInt(wp.x / 32f)}, {Mathf.FloorToInt(wp.z / 32f)}): snow {_popPrev[q]:0.00}>{_popCur[k]:0.00}, level {_popPrev[q + 1]:0.00}>{_popCur[k + 1]:0.00}, " +
+                                           $"open {_popPrev[q + 2]:0.00}>{_popCur[k + 2]:0.00}, textured {_popPrev[q + 3]:0.00}>{_popCur[k + 3]:0.00}, albedo {_popPrevAlb[j]:0.000}>{_popCurAlb[i]:0.000}" +
+                                           $"{(_popOldOk && i == j ? $", two frames before snow {_popOld[k]:0.00}" : "")}\n");
+                        }
                         if (l) byL++;
                         if (o) byO++;
                         if (t) byT++;
@@ -411,47 +430,93 @@ namespace GraphicsOverhaulSelfTest
                 if (share > r.WorstShare) { r.WorstShare = share; r.WorstAt = $" at frame {f}"; }
                 if ((share >= 0.0005f || flip || modeChange || listed || stepped == 0) && r.Lines.Length < 12000)
                     r.Lines.Append($"  {f}: {matched}, {pops} ({byL}/{byO}/{byT}/{byN}), lum {lumPops}; {(ready ? "ready" : "OFF")}/{stepped}/{(taken ? "taken" : "LEVEL")}, " +
-                                   $"{mode}/{fineDrawn}/{missing}, {shells}/{(listed ? "LISTED" : "-")}\n");
-                // This frame becomes the last.
+                                   $"{mode}/{fineDrawn}/{missing}, {shells}/{(listed ? "LISTED" : "-")}; jobs {jobs}\n");
+                // This frame becomes the last, the last the one before.
+                if (_popOld == null || _popOld.Length != _popPrev.Length) _popOld = new float[_popPrev.Length];
+                Array.Copy(_popPrev, _popOld, _popPrev.Length);
+                _popOldOk = havePrev;
                 (_popCur, _popPrev) = (_popPrev, _popCur);
+                (_popCurAlb, _popPrevAlb) = (_popPrevAlb, _popCurAlb);
                 (_popCurLum, _popPrevLum) = (_popPrevLum, _popCurLum);
                 (_popCellsCur, _popCellsPrev) = (_popCellsPrev, _popCellsCur);
                 havePrev = true;
             }
         }
 
-        private float[] _popCurLum, _popPrevLum;
+        private float[] _popCurLum, _popPrevLum, _popCurAlb, _popPrevAlb, _popOld, _popW;
+        private bool _popOldOk;
+        private int _popW0;
+        private readonly HashSet<long> _popJobTiles = new HashSet<long>();
+
+        /// <summary>The field's jobs now (its private _job pair, by reflection): layer, tile, class, new or in place, progress.
+        /// jobTiles: the fine tiles they cover (a coarse job's 256 m as its 8 x 8 fine tiles).</summary>
+        private string PopJobs(out HashSet<long> jobTiles)
+        {
+            jobTiles = _popJobTiles;
+            jobTiles.Clear();
+            var jf = _popOcc.GetType().GetField("_job", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            if (!(jf?.GetValue(_popOcc) is Array jobs)) return "?";
+            var sb = new StringBuilder();
+            foreach (var j in jobs)
+            {
+                if (j == null) { sb.Append("- "); continue; }
+                var J = j.GetType();
+                var key = J.GetField("Key").GetValue(j);
+                var K = key.GetType();
+                int layer = (int)K.GetField("Layer").GetValue(key), x = (int)K.GetField("X").GetValue(key), z = (int)K.GetField("Z").GetValue(key);
+                int cls = (int)J.GetField("Class").GetValue(j);
+                bool isNew = (bool)J.GetField("New").GetValue(j);
+                int draws = (int)J.GetField("Draws").GetValue(j), slices = (int)J.GetField("Slices").GetValue(j);
+                sb.Append($"{(layer == 0 ? "fine" : "coarse")}({x},{z}) c{cls}{(isNew ? " new" : " in place")} {draws}d/{slices}s ");
+                if (layer == 0) jobTiles.Add(((long)x << 32) ^ (uint)z);
+                else for (int a = 0; a < 8; a++) for (int b = 0; b < 8; b++) jobTiles.Add(((long)(x * 8 + a) << 32) ^ (uint)(z * 8 + b));
+            }
+            return sb.ToString().TrimEnd();
+        }
         private long[] _popKeys;
         private long PopKeyAt(int i) => _popKeys[i];
 
         /// <summary>Reads the two debug targets: per block its terms (and the world y, marking where there's no surface) into
         /// _popCur, its light into _popCurLum, its 0.1 m world cell into _popKeys and _popCellsCur. Returns the blocks.</summary>
+        private Texture2D _popTexC;
         private int PopRead(RenderTexture da, RenderTexture db)
         {
+            var dc = _popSnow.GetType().GetField("DebugC").GetValue(_popSnow) as RenderTexture;
             int w = da.width, h = da.height, n = w * h;
             if (!_popTexA || _popTexA.width != w || _popTexA.height != h)
             {
                 if (_popTexA) UnityEngine.Object.Destroy(_popTexA);
                 if (_popTexB) UnityEngine.Object.Destroy(_popTexB);
+                if (_popTexC) UnityEngine.Object.Destroy(_popTexC);
                 _popTexA = new Texture2D(w, h, TextureFormat.RGBAHalf, false, true);
                 _popTexB = new Texture2D(w, h, TextureFormat.RGBAFloat, false, true);
+                _popTexC = new Texture2D(w, h, TextureFormat.RGBAHalf, false, true);
                 _popCur = new float[5 * n]; _popPrev = new float[5 * n];
                 _popCurLum = new float[n]; _popPrevLum = new float[n];
+                _popCurAlb = new float[n]; _popPrevAlb = new float[n];
+                _popW = new float[3 * n];
                 _popKeys = new long[n];
                 _popCellsPrev.Clear();
+                _popOldOk = false;
             }
+            _popW0 = w;
             var was = RenderTexture.active;
             RenderTexture.active = da;
             _popTexA.ReadPixels(new Rect(0, 0, w, h), 0, 0, false);
             RenderTexture.active = db;
             _popTexB.ReadPixels(new Rect(0, 0, w, h), 0, 0, false);
+            if (dc) { RenderTexture.active = dc; _popTexC.ReadPixels(new Rect(0, 0, w, h), 0, 0, false); }
             RenderTexture.active = was;
             var a = _popTexA.GetRawTextureData<ushort>();
             var b = _popTexB.GetRawTextureData<float>();
+            var cc = _popTexC.GetRawTextureData<ushort>();
+            for (int i = 0; i < n; i++)
+                _popCurAlb[i] = 0.2126f * Mathf.HalfToFloat(cc[4 * i]) + 0.7152f * Mathf.HalfToFloat(cc[4 * i + 1]) + 0.0722f * Mathf.HalfToFloat(cc[4 * i + 2]);
             _popCellsCur.Clear();
             for (int i = 0; i < n; i++)
             {
                 float x = b[4 * i], y = b[4 * i + 1], z = b[4 * i + 2];
+                _popW[3 * i] = x; _popW[3 * i + 1] = y; _popW[3 * i + 2] = z;
                 int k = 5 * i;
                 for (int c = 0; c < 4; c++) _popCur[k + c] = Mathf.HalfToFloat(a[4 * i + c]);
                 _popCur[k + 4] = y;
