@@ -178,8 +178,10 @@ namespace GraphicsOverhaul
                 _lastClock = clock;
                 if (restart) { InitOpen(); dt = 0f; }
                 else Integrate(dt);
-                _por.Update();
                 Step(clock, dt, restart);
+                // After the step: its slots in use this frame go first in the porosity's queue (the step reads the
+                // porosity a frame late, which nothing can see).
+                _por.Update(_fresh);
                 LastUpdateMs = _watch.Elapsed.TotalMilliseconds;
             }
             catch (Exception e)
@@ -486,6 +488,15 @@ namespace GraphicsOverhaul
         {
             FilmOpen = film; PitOpen = pit; SnowOpen = snow;
             foreach (var s in _slots) s.SteppedMs = double.NegativeInfinity;
+        }
+
+        /// <summary>The self-test's: every fine slot's porosity queued for a measure again, so its cost shows in a window.</summary>
+        public int RemeasurePorosity()
+        {
+            int n = 0;
+            for (int i = 0; i < Slots; i++)
+                if (_slots[i].Has) { _por.Request(i, _slots[i].X, _slots[i].Z); n++; }
+            return n;
         }
 
         public void Dispose()
