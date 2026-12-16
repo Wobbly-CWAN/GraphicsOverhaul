@@ -1557,6 +1557,17 @@ namespace GraphicsOverhaul
         }
 
         // The box round a body's renderers in its own space, once. Too small or too big (a building on a body): no box.
+        // A renderer drawn only after the opaque queue (2500) shelters nothing: 1.2's lamp posts carry a transparent light cone
+        // (LampPostLightCone, 10.2 x 8.7 x 10.2 m) that made each post's box a 10 m roof, so no rain or snow fell round a lamp
+        // and the ground under it stayed dry (the weather agent's find, wxprecip-w2d).
+        private readonly List<Material> _shapeMats = new List<Material>();
+        private bool SeeThrough(Renderer r)
+        {
+            r.GetSharedMaterials(_shapeMats);
+            foreach (var m in _shapeMats) if (m && m.renderQueue <= 2500) return false;
+            return true;
+        }
+
         private void Shape(Body b)
         {
             var w2l = b.Tr.worldToLocalMatrix;
@@ -1566,6 +1577,7 @@ namespace GraphicsOverhaul
             {
                 if (!r || r is ParticleSystemRenderer || r is TrailRenderer || r is LineRenderer) continue;
                 if (((1 << r.gameObject.layer) & _charMask) != 0) continue;
+                if (SeeThrough(r)) continue;
                 var lbx = r.localBounds;
                 var m = w2l * r.localToWorldMatrix;
                 for (int i = 0; i < 8; i++)
