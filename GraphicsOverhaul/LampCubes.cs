@@ -39,6 +39,8 @@ namespace GraphicsOverhaul
         // and city views, 75 MB at the cap. At 128 a texel is 20 cm at 13 m, and the read's normal offset of a texel moved a
         // wall's edge some 5 px at 30 m (lamp-leak village-close, the garage's jambs); at 256, 10 cm.
         public static int CubeRes(LampShadowQuality q) => q == LampShadowQuality.Low ? 128 : 256;
+        public int FixedCubeRes = 0;   // the self-test's: over 0, every static cube this size
+        private int CubeResNow => FixedCubeRes > 0 ? FixedCubeRes : CubeRes(_quality.Value);
         public float CubeRadius = 100f;   // lights within this of the camera (on x and z: the game's lit square, LightReach.Edge)
         public int MaxCubes = 96;
         // The static read compares the receiver's plane at each texel (DeferredShading's GOCubeStatic), so it needs no normal
@@ -205,7 +207,7 @@ namespace GraphicsOverhaul
             _cubeAt = cam.transform.position;
             _cubeMask = cam.cullingMask;
             _cubeAtSet = true;
-            Shader.SetGlobalVector(IdLampCube, CubeOn && CubesWanted ? new Vector4(1f, CubeBias, 0f, CubeRes(_quality.Value)) : Vector4.zero);
+            Shader.SetGlobalVector(IdLampCube, CubeOn && CubesWanted ? new Vector4(1f, CubeBias, 0f, CubeResNow) : Vector4.zero);
         }
 
         private static float Cheb(Vector3 a, Vector3 b) => Mathf.Max(Mathf.Abs(a.x - b.x), Mathf.Abs(a.z - b.z));
@@ -226,7 +228,7 @@ namespace GraphicsOverhaul
             _cubeWatch.Restart();
             _stopped = false;
             bool want = CubesWanted && _cubeAtSet;
-            int res = CubeRes(_quality.Value);
+            int res = CubeResNow;
             List<Light> gone = null;
             int ready = 0;
             foreach (var kv in _cubes)

@@ -1638,6 +1638,32 @@ namespace GraphicsOverhaulSelfTest
                 yield return Wait(1f);
                 Info($"lamp-leak cheaper {v.Name} at {ship} (leak {diff.Leak}): {string.Join("; ", rowsC)}");
             }
+            // A view that fails: its leak with the static cubes twice the size (3 MB a cube, not 0.75), so what's left of it at
+            // the shipping size can be put down to the cubes' texels (or not).
+            if (diff.Leak >= LkFail)
+            {
+                var T = _lkLamp.GetType();
+                var rowsR = new List<string> { $"{Shader.GetGlobalVector("_GOLampCube").w:0} (shipping): leak {diff.Leak} ({diff.Strict} strict)" };
+                try
+                {
+                    foreach (int res in new[] { 512 })
+                    {
+                        T.GetField("FixedCubeRes").SetValue(_lkLamp, res);
+                        yield return Frames(3);   // the cubes of the old size dropped
+                        yield return LkCubesWait(cam, lights, $"{v.Name} cubes at {res}");
+                        LkFrame fr = null;
+                        yield return LkContrib(null, lights, r => fr = r);
+                        if (fr == null) { rowsR.Add($"{res}: not read"); continue; }
+                        var dr = LkCompare(fr.C, rf.C, w, h);
+                        rowsR.Add($"{res}: leak {dr.Leak} ({dr.Strict} strict)");
+                        LkOverview($"{tag}-cubes{res}", fr, rf);
+                    }
+                }
+                finally { T.GetField("FixedCubeRes").SetValue(_lkLamp, 0); }
+                yield return Frames(3);
+                yield return LkCubesWait(cam, lights, $"{v.Name} cubes back");
+                Info($"lamp-leak cube size {v.Name} at {ship}: {string.Join("; ", rowsR)}");
+            }
             // The nearest cubes read back against the physics rays, under each of a face's 8 orientations: the one the cube was
             // drawn in agrees most (LkCubeOrient).
             if (v.Name == "village-close" || v.Name == "city")
