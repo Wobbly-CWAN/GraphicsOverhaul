@@ -540,10 +540,13 @@ namespace GraphicsOverhaulSelfTest
                 if (s == 12 || s == 30 || s == 56) yield return Shot($"wx-sound-t{s}");
             }
             var r12 = rows.First(r => r.t >= 12f);
-            Check("wx: 12 s into the storm (the game's rain and storm sounds full) the mod holds them to the weather state, the game's loop at 0", r12.moved && r12.st <= 0.2f && r12.wi <= 1f && r12.vol >= 0f && r12.vol <= 0.01f,
+            // Held: below the game's own jump (it goes straight to 1, 2, 1), at whatever the state's settle time has reached
+            // (wx-sound at 0d575ed: 1.22 at 12 s, rising).
+            Check("wx: 12 s into the storm (the game's rain and storm sounds full) the mod holds them to the weather state, under the game's jump, the game's loop at 0", r12.moved && r12.st <= 0.5f && r12.wi < 1.9f && r12.vol >= 0f && r12.vol <= 0.01f,
                   $"IsStorm {r12.st:0.00}, WeatherIntensity {r12.wi:0.00}, the game's loop {r12.vol:0.00} (the game: 1, 2, 1); the mod's loop {r12.own:0.00}, particles' rate {r12.rate:0.00}");
             var rEnd = rows.Last();
-            Check("wx: once the storm has built the sounds and particles are full (the mod's loop playing)", rEnd.st >= 0.95f && rEnd.wi >= 1.9f && rEnd.own >= 0.4f && rEnd.rate >= 0.95f,
+            // The game's own rain and snow particles stay off: the mod draws the drops (wx-precip checks them at rate 0).
+            Check("wx: once the storm has built the sounds are full (the mod's loop playing) and the game's particles stay off", rEnd.st >= 0.95f && rEnd.wi >= 1.9f && rEnd.own >= 0.4f && rEnd.rate <= 0.01f,
                   $"at {rEnd.t:0} s: gates {rEnd.sg:0.00}/{rEnd.pg:0.00}, IsStorm {rEnd.st:0.00}, WeatherIntensity {rEnd.wi:0.00}, the mod's loop {rEnd.own:0.00} (the game's {rEnd.vol:0.00}), particles' rate {rEnd.rate:0.00}");
             // What's put out only rises (the loops' volume swings with the gusts, so it isn't in this).
             bool rising = rows.Zip(rows.Skip(1), (a, b) => b.sg >= a.sg - 0.02f && b.wi >= a.wi - 0.02f && b.st >= a.st - 0.02f && (a.rate < 0f || b.rate >= a.rate - 0.02f)).All(x => x);

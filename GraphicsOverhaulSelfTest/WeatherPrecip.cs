@@ -381,8 +381,9 @@ namespace GraphicsOverhaulSelfTest
             float target1 = (float)_precip.GetType().GetMethod("TargetOf").Invoke(_precip, new object[] { Cam() });
             var rates = GameParticleRates(Cam());
             Info($"wx-precip light: {PrecipText(Cam())}; the game's systems: {string.Join(", ", rates.Select(r => $"{r.Name} {r.Rate:0.#}"))}");
-            // The amount follows the weather's intensity (0.35 at full light rain; the game ramps its intensity in slowly).
-            Check($"wx-precip: light weather: {kindHere.ToLowerInvariant()} drawn, the amount following the weather (at most 0.35)", s1.Kind == kindHere && s1.Drops > 0 && target1 > 0f && target1 <= 0.351f && Mathf.Abs(s1.Amount - target1) < 0.05f, $"{PrecipText(Cam())}, heading for {target1:0.###}");
+            // The amount follows the weather state's target for light weather (W2a's table: 0.394 for light rain; the old
+            // formula's 0.35 is gone), well under a storm's.
+            Check($"wx-precip: light weather: {kindHere.ToLowerInvariant()} drawn, the amount following the weather state (its target under 0.6)", s1.Kind == kindHere && s1.Drops > 0 && target1 > 0f && target1 < 0.6f && Mathf.Abs(s1.Amount - target1) < 0.05f, $"{PrecipText(Cam())}, heading for {target1:0.###}");
             Check("wx-precip: light weather: the game's rain and snow at rate 0", rates.Count > 0 && rates.All(r => r.Rate < 1e-3f), string.Join(", ", rates.Select(r => $"{r.Name} {r.Rate:0.#}")));
             Check("wx-precip: light weather: a light wind (1.5 to 5 m/s)", s1.Wind > 1.5f && s1.Wind < 5f, $"{s1.Wind:0.##}");
             {
