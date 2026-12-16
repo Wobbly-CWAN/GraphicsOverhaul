@@ -134,10 +134,13 @@ namespace GraphicsOverhaulSelfTest
                 W.GetField("ForceLevel").SetValue(wet, v.Wet ? 1f : -1f);
                 W.GetField("ForceCover").SetValue(wet, v.Wet ? 0.97f : -1f);
 
-                var stand = v.Spot.Stand;
-                if (v.Inside && Physics.Raycast(v.Spot.Eye, Vector3.down, out var floor, 30f, ~0, QueryTriggerInteraction.Ignore)) stand = floor.point;
-                yield return MoveTo(stand, ground: !v.Inside);
-                yield return Pin(v.Spot.Eye, v.Spot.Look);
+                // An interior on its real floor (GoInside: the stand is under the museum's floor, and its rooms load only nearby).
+                if (v.Inside) yield return GoInside(v.Spot);
+                else
+                {
+                    yield return MoveTo(v.Spot.Stand, ground: true);
+                    yield return Pin(v.Spot.Eye, v.Spot.Look);
+                }
                 yield return SetTimeAndWait(v.Time);
                 if (v.Storm) yield return Until(() => PrecipState(Cam()).Amount > 0.5f, 60f);
                 hide.SetValue(_precip, v.Storm);
