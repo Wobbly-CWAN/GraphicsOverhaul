@@ -1,9 +1,9 @@
 // Graphics Overhaul self-test, mode field-cost: the height field's main-thread time (Occlusion.cs) under its budgets. The game is
 // CPU-bound (about 19.7 ms of CPU a frame against 9 ms of GPU), so the field's milliseconds on the main thread and its single
-// frames are what it costs (run gi2a-a: single frames of 5 to 10 ms when a tile was drawn in one go). With the linear, physical
-// lighting at a clear noon:
+// frames are what it costs (run gi2a-a: single frames of 5 to 10 ms when a tile was drawn by a camera in one go; run
+// fieldcost-a: 1 to 2 ms a camera render however little it drew). With the linear, physical lighting at a clear noon:
 //  - who asks for the field, every request by the type that asked (on 1.2 snow lies everywhere, so the fresh snow keeps it);
-//  - every Water-layer renderer has a Water-layer collider over it (a tile with none skips its Water-layer render);
+//  - the renderers the field draws from are listed (its first find and listing, once a world loads);
 //  (a) the coarse tiles alone, still at the village: the fresh snow, the wet ground and the lamp guard off, so the GI alone asks;
 //  (b) the whole field (ForceKeep), still at the village, after it has filled;
 //  (b2) the lamp guard's own request at night (the fine tiles round its lights), the snow and wet ground off again;
@@ -12,8 +12,8 @@
 //      readers coming on with its own tile;
 //  (c) the whole field, flying at 60 m/s for 20 s from east of the village through the city (the chunks along the way held
 //      loaded, so the tiles hold what the game would show).
-// Each: the update's mean and worst, the frames over 1 ms, pieces and tiles drawn a frame (most, mean) and the field's own
-// cost report. The checks are the goals: no frame over about 1 ms (1.2 ms allowed for the timer's noise), the mean under 0.3 ms
+// Each: the update's mean and worst, the frames over 1 ms, slices (a tile's renderers drawn in a go) and tiles drawn a frame
+// (most, mean) and the field's own cost report. The checks are the goals: no frame over about 1 ms (1.2 ms allowed for the timer's noise), the mean under 0.3 ms
 // standing and 0.6 ms flying.
 using System;
 using System.Collections;
@@ -42,7 +42,7 @@ namespace GraphicsOverhaulSelfTest
             public double Worst => Ms.Count > 0 ? Ms.Max() : double.NaN;
             public int Over1 => Ms.Count(m => m > 1.0);
             public string Text =>
-                $"mean {Mean:0.000} ms, worst {Worst:0.00} ms, {Over1} frames over 1 ms, of {Ms.Count}; pieces a frame most {(Pieces.Count > 0 ? Pieces.Max() : 0)} " +
+                $"mean {Mean:0.000} ms, worst {Worst:0.00} ms, {Over1} frames over 1 ms, of {Ms.Count}; slices a frame most {(Pieces.Count > 0 ? Pieces.Max() : 0)} " +
                 $"mean {(Pieces.Count > 0 ? Pieces.Average() : 0):0.00}, tiles a frame most {(Tiles.Count > 0 ? Tiles.Max() : 0)} mean {(Tiles.Count > 0 ? Tiles.Average() : 0):0.000}";
         }
 
@@ -156,30 +156,13 @@ namespace GraphicsOverhaulSelfTest
             if (!cam) yield break;
             Info($"field-cost: who asks for the field at the village, everything as set: {FcKeepers(cam)}; mode {FcCall("ModeOf", cam)}");
 
-            // The Water layer's renderers against its colliders (the field skips a tile's Water-layer render where none is over it).
+            // The renderers the tiles are drawn from: listed once the world loaded.
+            yield return WaitFor(() => FcCall("CostReport").Contains("still listing") == false, 30f);
             {
-                int water = LayerMask.NameToLayer("Water");
-                var rs = UnityEngine.Object.FindObjectsByType<Renderer>(FindObjectsInactive.Exclude, FindObjectsSortMode.None)
-                    .Where(r => r && r.enabled && r.gameObject.layer == water).ToList();
-                int bare = 0, cells = 0, cellsBare = 0;
-                var bareNames = new List<string>();
-                foreach (var r in rs)
-                {
-                    var b = r.bounds;
-                    var tall = new Vector3(b.extents.x + 2f, 6000f, b.extents.z + 2f);
-                    if (!Physics.CheckBox(new Vector3(b.center.x, 0f, b.center.z), tall, Quaternion.identity, 1 << water, QueryTriggerInteraction.Collide))
-                    { bare++; if (bareNames.Count < 8) bareNames.Add($"{r.name} at {b.center}"); continue; }
-                    // Per fine tile (32 m) its bounds cross: a tile there with no collider over it would skip the water.
-                    for (float x = Mathf.Floor(b.min.x / 32f) * 32f; x < b.max.x && cells < 20000; x += 32f)
-                        for (float z = Mathf.Floor(b.min.z / 32f) * 32f; z < b.max.z && cells < 20000; z += 32f)
-                        {
-                            cells++;
-                            if (!Physics.CheckBox(new Vector3(x + 16f, 0f, z + 16f), new Vector3(18f, 6000f, 18f), Quaternion.identity, 1 << water, QueryTriggerInteraction.Collide)) cellsBare++;
-                        }
-                }
-                Check("field-cost: every Water-layer renderer loaded has a Water-layer collider over it (else set WaterByTrigger off)", bare == 0,
-                      $"{rs.Count} renderers, {bare} with none{(bareNames.Count > 0 ? ": " + string.Join(", ", bareNames) : "")}; " +
-                      $"of the 32 m cells their bounds cross, {cellsBare} of {cells} have no collider (bounds are wider than the water)");
+                var rep = FcCall("CostReport");
+                int at = rep.IndexOf("; renderers ", StringComparison.Ordinal);
+                Check("field-cost: the renderers the tiles are drawn from are listed", !rep.Contains("still listing") && !rep.Contains("; renderers 0 listed"),
+                      at >= 0 ? rep.Substring(at + 2) : rep);
             }
 
             // (a) The coarse tiles alone: the weather's readers and the lamp guard off, so only the GI asks (a drying ground

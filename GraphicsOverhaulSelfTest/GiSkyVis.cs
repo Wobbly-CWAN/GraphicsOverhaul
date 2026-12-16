@@ -412,7 +412,7 @@ namespace GraphicsOverhaulSelfTest
             if (!ok) yield break;
             var v = SvAt(new[] { (street.point, street.normal), (roof.point, roof.normal) });
             Check("gi-2a city: the street is darker than the roof (visibility at least 0.05 lower)", v[0].V <= v[1].V - 0.05f,
-                  $"street {v[0].V:0.00} (open share {v[0].Open:0.00}), roof {v[1].V:0.00} (open share {v[1].Open:0.00})");
+                  $"street {v[0].V:0.00} (open share {v[0].Open:0.00}, tile computed {v[0].Found}), roof {v[1].V:0.00} (open share {v[1].Open:0.00}, tile computed {v[1].Found})");
             // A wall by the street, as it rises.
             RaycastHit wall = default; float near = float.MaxValue;
             var from = street.point + Vector3.up * 1.5f;

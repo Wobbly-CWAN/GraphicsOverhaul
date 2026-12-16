@@ -7,6 +7,11 @@
 // 3 compose: the field round a camera as one plain map (the self-test's: the old map's form, height + 20000, 0 nothing; G the
 //   meshes' top the same way; B the snow's share of what lies on the ground there, A whether anything falls there).
 // 4 kinds: a tile's kinds into the kind atlas, from the weather boxes near it, at the tile's top (Occlusion.cginc GO_KindAt).
+// 5 mesh: one renderer's sub-mesh from above into a tile being drawn (Occlusion.cs draws a tile renderer by renderer from a
+//   command buffer, a few a frame: no camera, no cull): its world height + 20000 into R and G, the highest kept.
+// 6 mesh, cut out: the same, cut by the material's own texture and threshold (leaves), as the game draws it.
+// 7 clear: a tile being drawn, emptied (0 nothing drawn).
+// 8 copy: a finished tile from where it was drawn into its slot of the atlas.
 Shader "Hidden/GraphicsOverhaul/OcclusionTools"
 {
     CGINCLUDE
@@ -91,6 +96,36 @@ Shader "Hidden/GraphicsOverhaul/OcclusionTools"
         float2 lies = GO_FallAt(w, true), air = GO_FallAt(w, false);
         return float4(lies.x * lies.y, (1 - lies.x) * lies.y, air.y, 1);
     }
+
+    // ---- meshes, one renderer at a time (no view or projection matrix, as the boxes: world x, z straight to the tile's texels)
+    sampler2D _MainTex, _MainTexture;
+    float4 _MainTex_ST, _MainTexture_ST;
+    float _Cutoff;
+    struct v2m { float4 pos : SV_POSITION; float y : TEXCOORD0; float4 uv : TEXCOORD1; };
+    v2m vertMesh(float4 v : POSITION, float2 uv : TEXCOORD0)
+    {
+        v2m o;
+        float3 wp = mul(unity_ObjectToWorld, float4(v.xyz, 1)).xyz;
+        float2 t = (wp.xz - _GOTileBox.xy) / _GOTileBox.z;
+        #if UNITY_UV_STARTS_AT_TOP
+        t.y = 1 - t.y;
+        #endif
+        o.pos = float4(t * 2 - 1, 0.5, 1);
+        o.y = wp.y;
+        o.uv = float4(TRANSFORM_TEX(uv, _MainTex), TRANSFORM_TEX(uv, _MainTexture));
+        return o;
+    }
+    float4 fragMesh(v2m i) : SV_Target { return float4(i.y + 20000, i.y + 20000, 0, 0); }
+    float4 fragMeshCut(v2m i) : SV_Target
+    {
+        clip(min(tex2D(_MainTex, i.uv.xy).a, tex2D(_MainTexture, i.uv.zw).a) - _Cutoff);   // the lower alpha: whichever it draws with
+        return float4(i.y + 20000, i.y + 20000, 0, 0);
+    }
+
+    // ---- clear and copy
+    sampler2D _GOFieldStage;
+    float4 fragClear(v2s i) : SV_Target { return 0; }
+    float4 fragCopy(v2s i) : SV_Target { return tex2Dlod(_GOFieldStage, float4(i.uv, 0, 0)); }
     ENDCG
 
     SubShader
@@ -151,6 +186,52 @@ Shader "Hidden/GraphicsOverhaul/OcclusionTools"
             CGPROGRAM
             #pragma vertex vertFull
             #pragma fragment fragKind
+            #pragma target 4.5
+            ENDCG
+        }
+        Pass
+        {
+            Name "Mesh"
+            ZTest Always ZWrite Off Cull Off
+            BlendOp Max
+            Blend One One
+            ColorMask RG
+            CGPROGRAM
+            #pragma vertex vertMesh
+            #pragma fragment fragMesh
+            #pragma target 4.5
+            ENDCG
+        }
+        Pass
+        {
+            Name "MeshCut"
+            ZTest Always ZWrite Off Cull Off
+            BlendOp Max
+            Blend One One
+            ColorMask RG
+            CGPROGRAM
+            #pragma vertex vertMesh
+            #pragma fragment fragMeshCut
+            #pragma target 4.5
+            ENDCG
+        }
+        Pass
+        {
+            Name "Clear"
+            ZTest Always ZWrite Off Cull Off
+            CGPROGRAM
+            #pragma vertex vertFull
+            #pragma fragment fragClear
+            #pragma target 4.5
+            ENDCG
+        }
+        Pass
+        {
+            Name "Copy"
+            ZTest Always ZWrite Off Cull Off
+            CGPROGRAM
+            #pragma vertex vertFull
+            #pragma fragment fragCopy
             #pragma target 4.5
             ENDCG
         }

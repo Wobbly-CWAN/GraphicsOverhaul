@@ -3,23 +3,23 @@
 // Square tiles of the highest surface, anchored to the world and shared by every camera, in one atlas:
 //  - fine: FineTile m at 0.25 m a texel, within FineRadius of each camera that needs them;
 //  - coarse: CoarseTile m at 2 m a texel, within CoarseRadius (the far drop boxes, the far wet ground).
-// Each tile: the opaque meshes from above with a replacement shader (both texture names the game uses declared, so leaves cut
-// out right), the Water layer, then every loaded terrain stamped from its own heightmap (the game draws its terrains instanced,
-// which a replacement shader can't follow). Bodies (anything with a rigidbody under 30 m, parked or driving) and characters are
-// left out of it.
-// The game is CPU-bound, so the main thread's time is what this costs. A camera render culls the whole scene and submits every
-// mesh it sees: a coarse tile of the village took 5 to 10 ms in one go (run gi2a-a). So a tile is drawn in n x n pieces, a
-// camera render each over its part of the slot, n the fewest whose measured cost fits PieceTargetMs (not past where the
-// per-piece cull outweighs the draw); a frame runs pieces only while the update stays within FrameBudgetMs. A new tile shows
-// when its last piece is in; a redraw goes over the tile in place.
+// Each tile: the opaque meshes from above (leaves cut out by their own texture), the Water layer, then every loaded terrain
+// stamped from its own heightmap (the game draws its terrains instanced). Bodies (anything with a rigidbody under 30 m, parked
+// or driving) and characters are left out of it.
+// The game is CPU-bound, so the main thread's time is what this costs. A camera's render culls the whole scene whatever it
+// draws: about 1 ms on 1.2 for a few metres of ground, so a tile cut into 64 camera renders cost 120 ms in all and came in
+// over 25 s (run fieldcost-a). So a tile is drawn renderer by renderer from a command buffer, no camera: the renderers are
+// listed once by place (FieldIndex.cs), a frame draws the next ones over its tile into the layer's stage while the update stays
+// within FrameBudgetMs, and the tile goes into its slot (copied in, the kinds filled) when its last renderer is in. A redraw
+// shows only when whole.
 // The order: the tile a camera stands in, then the missing tiles by distance (halved in view, halved again ahead in the
 // direction of travel), fine and coarse in turn, then the tiles a load marked, then the age refresh (the game switches chunk
-// objects on and combines them over seconds after load, and doors and props change). All but a camera's own tile draw from a
-// time bucket (RateMs a frame), the age refresh from a slower one, so the field's mean stays low while flying (a new tile
-// more than half drawn when a camera's own tile turns up finishes first, off the bucket). Turning the camera redraws nothing.
+// objects on over seconds after load, and doors and props change). All but a camera's own tile draw from a time bucket
+// (RateMs a frame), the age refresh from a slower one, so the field's mean stays low while flying (a new tile more than half
+// drawn when a camera's own tile turns up finishes first, off the bucket). Turning the camera redraws nothing.
 // Per camera, a dynamic layer redrawn every frame: every body near it as its oriented box from above (top and bottom; the
-// moving ones again apart). Drops stop on car roofs; the surface passes leave a moving body's own pixels alone; a car driving
-// through leaves the ground under it as it was. Bodies far from every such camera are looked at one frame in FarEvery.
+// moving ones again apart), placed from a job that reads every body's transform off the main thread. Drops stop on car roofs;
+// the surface passes leave a moving body's own pixels alone; a car driving through leaves the ground under it as it was.
 // The readers: Shaders/Occlusion.cginc in the shaders (globals bound per camera before it renders), MapOf and HeightOf here.
 // The GI's sky visibility (SkyVisibility.cs) keeps only the coarse tiles round a camera (KeepCoarse) and computes its own
 // product from each coarse tile as it's drawn (CoarseTileDrawn, CoarseSlot); the readers above stay off for such a camera.
@@ -34,7 +34,10 @@ using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
 using ModdingToolkit;
+using Unity.Collections;
+using Unity.Jobs;
 using UnityEngine;
+using UnityEngine.Jobs;
 using UnityEngine.Rendering;
 using UnityEngine.SceneManagement;
 
@@ -54,24 +57,20 @@ namespace GraphicsOverhaul
         public float CoarseRadius = 512f;
         /// <summary>A drawn tile in range is due for a redraw once it's this old (s), oldest first.</summary>
         public float RefreshFine = 8f, RefreshCoarse = 60f;
-        /// <summary>The level-of-detail bias for a whole tile's render (a piece's is this over n, so its smaller view picks the same
-        /// levels): at the default, small LOD groups drop out of a wide view from above.</summary>
+        /// <summary>The level-of-detail bias a tile's scale is read with (an LOD group's screen height: its size / the tile's
+        /// side x this), as the tile camera's was: small LOD groups drop out of the coarse tiles.</summary>
         public float TileLodBias = 4f;
-        public float BuildHeight = 3000f;
 
         // ---- the main thread's budget
-        /// <summary>The most the update may spend in a frame (ms). A piece starts only if its estimate fits in what's left; a
-        /// frame's first piece of a camera's own tile always runs.</summary>
-        public float FrameBudgetMs = 0.8f;
-        /// <summary>A tile is drawn in n x n pieces (n 1, 2, 4 or 8, at most MaxSplit), the fewest whose estimate fits this (ms).</summary>
-        public float PieceTargetMs = 0.45f;
-        public int MaxSplit = 8;
+        /// <summary>The most the update may spend in a frame (ms): a tile's slice stops drawing when the next renderer's
+        /// estimate would pass it. A camera's own tile gets MinSliceMs a frame whatever the rest took.</summary>
+        public float FrameBudgetMs = 0.8f, MinSliceMs = 0.15f;
         /// <summary>The average time a frame (ms) the tiles other than a camera's own may take: missing and load-marked tiles from
         /// a bucket filled by RateMs a frame (up to BurstMs), the age refresh from one filled by RefreshRateMs (up to RefreshBurstMs).</summary>
-        public float RateMs = 0.4f, BurstMs = 4f, RefreshRateMs = 0.12f, RefreshBurstMs = 1f;
-        /// <summary>Skip a tile's Water-layer render where no Water-layer collider is over it (the game puts a trigger on every
-        /// Water; the self-test field-cost checks every Water-layer renderer has one). False: every tile renders the layer.</summary>
-        public bool WaterByTrigger = true;
+        public float RateMs = 0.3f, BurstMs = 4f, RefreshRateMs = 0.08f, RefreshBurstMs = 1f;
+        /// <summary>The renderers' listing's share of a frame (ms), and more while the first listing is under way and no tile can
+        /// be drawn whole yet (FirstListMs).</summary>
+        public float ListRendMs = 0.1f, FirstListMs = 0.7f;
         /// <summary>When the scene's weather volumes are listed again (s): 2.5 s and 7.5 s after a scene or chunk loads or
         /// unloads (just before its tiles are drawn again, the game switching its objects on over seconds), at most every
         /// WxListEvery; else every WxListIdle.</summary>
@@ -88,7 +87,7 @@ namespace GraphicsOverhaul
         public int FarEvery = 8;
         /// <summary>The body listing's share of a frame (ms): it walks the scene's rigidbodies a slice at a time.</summary>
         public float ListBudgetMs = 0.2f;
-        /// <summary>The self-test's: the renderers the last tile left out (over its pieces).</summary>
+        /// <summary>The self-test's: the body renderers the last tile left out.</summary>
         public int MapSkipped { get; private set; }
         /// <summary>The self-test's: tiles drawn since load, fine and coarse, and the bodies in the last dynamic layer.</summary>
         public int FineDrawn { get; private set; }
@@ -99,7 +98,8 @@ namespace GraphicsOverhaul
         /// <summary>The self-test's: every kept camera has the whole field, whoever asks; and the last update's main-thread time (ms).</summary>
         public bool ForceKeep = false;
         public double LastUpdateMs { get; private set; }
-        /// <summary>The self-test's: the pieces drawn and the tiles finished in the last update; the tiles in range not drawn yet.</summary>
+        /// <summary>The self-test's: the slices drawn (a tile's renderers drawn in a go) and the tiles finished in the last update;
+        /// the tiles in range not drawn yet.</summary>
         public int LastPieces { get; private set; }
         public int LastTiles { get; private set; }
         public int MissingFine { get; private set; }
@@ -185,24 +185,31 @@ namespace GraphicsOverhaul
         /// <summary>The tiles in range not drawn yet, with their order (lower first; a camera's own tile -1).</summary>
         private readonly List<(Key Key, float Score)> _missing = new List<(Key, float)>();
 
-        // ---- a tile being drawn, piece by piece: at most one a layer
+        // ---- a tile being drawn, renderer by renderer into its layer's stage: at most one a layer
         private sealed class Job
         {
             public Key Key;
-            public int Slot, N, Next;   // its slot, n (n x n pieces), the next piece
+            public int Slot;
             public int Class;           // 0 a camera's own tile, 1 missing, 2 marked by a load, 3 the age refresh
-            public bool New;            // into a reserved slot, shown when done; else over the tile in place
+            public bool New;            // into a reserved slot, shown when done; else over the tile in place, when done
             public bool Urgent;         // a camera's own tile waits behind it: it runs off the buckets
             public float WantedAt;      // when its tile was last wanted (a light flickering in and out doesn't restart it)
-            public bool Fresh, Dirtied, Unlisted, Water;
-            public int Skipped;
+            public bool Fresh, Dirtied, Unlisted, Partial, Started;
+            public int Skipped, Draws, Slices, Mask;
+            public readonly FieldIndex.Walk Walk = new FieldIndex.Walk();
         }
         private readonly Job[] _job = new Job[2];
         private float _tokNew, _tokRefresh;
-        private int _stall;
-        // Per layer, what a piece costs: a fixed part (the cull and the rest) and the draw for a whole tile (ms), from the pieces
-        // drawn so far; a piece of a tile cut n x n is estimated at fixed + draw / n^2. Up quickly, down slowly.
-        private readonly float[] _fixedMs = { 0.25f, 0.3f }, _drawMs = { 2f, 8f };
+        // The main thread's time a drawn sub-mesh costs when the buffer runs (us), from the slices so far; the recording is timed
+        // as it goes. Up quickly, down slowly.
+        private float _runUs = 4f, _finishMs = 0.1f;
+        private readonly FieldIndex _rends = new FieldIndex();
+        private readonly RenderTexture[] _stage = new RenderTexture[2];
+        // Per source material: -1 not drawn, 0 the plain pass, k > 0 cut out with _cut[k] (its texture and threshold).
+        private readonly Dictionary<Material, int> _matKind = new Dictionary<Material, int>();
+        private readonly List<Material> _cut = new List<Material> { null };
+        private readonly List<Material> _matTmp = new List<Material>();
+        private readonly HashSet<Renderer> _bodyR = new HashSet<Renderer>();   // the listed bodies' renderers: left out
 
         private enum Mode { None, Coarse, Near, Full }
         private sealed class View
@@ -234,7 +241,26 @@ namespace GraphicsOverhaul
             public Vector3 LastPos;        // where it was when last looked at, and when (the frames' summed delta time)
             public float LastAt;
             public float MovingUntil = -100f;
+            public Matrix4x4 World;        // its box in the world when last looked at
         }
+        // Every listed body's transform read off the main thread, one job a frame while a camera has a dynamic layer: its box in
+        // the world and its position (Transform.position was 1.3 us a body on the main thread: run fieldcost-a's track).
+        private struct BodyJob : IJobParallelForTransform
+        {
+            [ReadOnly] public NativeArray<Matrix4x4> Box;
+            public NativeArray<Matrix4x4> World;
+            public NativeArray<Vector3> Pos;
+            public void Execute(int i, TransformAccess t)
+            {
+                if (!t.isValid) { Pos[i] = new Vector3(float.NaN, 0f, 0f); return; }
+                World[i] = t.localToWorldMatrix * Box[i];
+                Pos[i] = t.position;
+            }
+        }
+        private TransformAccessArray _taa;
+        private NativeArray<Matrix4x4> _jobBox, _jobWorld;
+        private NativeArray<Vector3> _jobPos;
+        private bool _taaStale = true, _jobBroken;
         private List<Body> _bodies = new List<Body>(), _bodiesNext = new List<Body>();
         private readonly Dictionary<Rigidbody, Body> _bodyOf = new Dictionary<Rigidbody, Body>();
         private readonly List<Body> _near = new List<Body>();
@@ -243,11 +269,9 @@ namespace GraphicsOverhaul
         private int _listAt, _trackPhase;
         private bool _bodiesListed;
         private float _simNow;
-        private readonly List<Renderer> _hidden = new List<Renderer>();
         private float _bodiesAt = -100f;
         private int _charMask = -1;
         private int _waterLayer = -2;
-        private Camera _heightCam;
         private Material _tools;
         private readonly Matrix4x4[] _parked = new Matrix4x4[1023], _moving = new Matrix4x4[1023];
         private ComputeBuffer _parkedBuf, _movingBuf;
@@ -265,8 +289,10 @@ namespace GraphicsOverhaul
             IdTerrainPos = Shader.PropertyToID("_GOTerrainPos"), IdTerrainSize = Shader.PropertyToID("_GOTerrainSize"),
             IdTileBox = Shader.PropertyToID("_GOTileBox"), IdComposeBox = Shader.PropertyToID("_GOComposeBox"),
             IdWxBox = Shader.PropertyToID("_GOWxBox"), IdWxInfo = Shader.PropertyToID("_GOWxInfo");
-        private const int PassStamp = 0, PassParked = 1, PassMoving = 2, PassCompose = 3, PassKinds = 4;
-        private static readonly int IdKindAtlas = Shader.PropertyToID("_GOOccKindAtlas"), IdKindSlot = Shader.PropertyToID("_GOKindSlot");
+        private const int PassStamp = 0, PassParked = 1, PassMoving = 2, PassCompose = 3, PassKinds = 4, PassMesh = 5, PassMeshCut = 6,
+            PassClear = 7, PassCopy = 8;
+        private static readonly int IdKindAtlas = Shader.PropertyToID("_GOOccKindAtlas"), IdKindSlot = Shader.PropertyToID("_GOKindSlot"),
+            IdStage = Shader.PropertyToID("_GOFieldStage"), IdCutoff = Shader.PropertyToID("_Cutoff");
 
         public bool Failed => _failed;
 
@@ -280,15 +306,18 @@ namespace GraphicsOverhaul
             // Occlusion.cginc reads, so every shader that asks where the sky reaches gets this camera's answer.
             _bind = ModCameras.OnBeforeRender(mod, "occlusion", Bind, -20);
             // The weather volumes come and go with the scenes (the chunks), so they're listed again after a scene loads or unloads.
-            _onSceneLoaded = (s, m) => WxSoon();
+            // A scene's renderers are listed for the tiles too, and its weather volumes looked for, root by root.
+            _onSceneLoaded = (s, m) => { WxSoon(); WxScene(s); _rends.SceneLoaded(s); };
             _onSceneUnloaded = s => WxSoon();
             SceneManager.sceneLoaded += _onSceneLoaded;
             SceneManager.sceneUnloaded += _onSceneUnloaded;
-            // The tile camera's cull and draw, timed apart (the cost report).
-            Camera.onPreCull += TilePreCull;
-            Camera.onPreRender += TilePreRender;
-            Camera.onPostRender += TilePostRender;
+            _rends.LodBias = TileLodBias;
+            _rends.FineSide = FineTile; _rends.CoarseSide = CoarseTile; _rends.CellSize = FineTile;
+            // A new world: its renderers listed from scratch, every tile drawn again.
+            _onWorld = k => { _rends.Clear(); foreach (var sl in _slots) if (sl.Used) sl.DrawnAt = -1e6f; foreach (var j in _job) if (j != null) j.Dirtied = true; };
+            ModWorld.Loaded += _onWorld;
         }
+        private readonly Action<WorldKind> _onWorld;
 
         // ---------------------------------------------------------------- readers
 
@@ -556,8 +585,63 @@ namespace GraphicsOverhaul
             return false;
         }
 
-        // The game's weather volumes as boxes (a box collider as itself, any other collider as its bounds). Finding them walks
-        // every script in the scene, so it runs only when a load asks (WxSoon) and otherwise every WxListIdle.
+        // The weather volumes found so far, with their colliders (inactive ones too: a load switches its objects on over
+        // seconds), and the loaded scenes' roots still to look through. FindObjectsByType walks every script loaded (5.6 to 8.6 ms
+        // on 1.2, run fieldcost-a), so it runs once, before a world loads; then each scene that loads, a root at a time.
+        private readonly List<(WeatherTrigger T, Collider[] C)> _wxKnown = new List<(WeatherTrigger, Collider[])>();
+        private readonly HashSet<int> _wxIds = new HashSet<int>();
+        private readonly Queue<GameObject> _wxRoots = new Queue<GameObject>();
+        private readonly Stack<Transform> _wxStack = new Stack<Transform>();
+        private readonly List<GameObject> _wxRootTmp = new List<GameObject>();
+        private readonly List<WeatherTrigger> _wxTmp = new List<WeatherTrigger>();
+        private bool _wxFound;
+        /// <summary>The weather volumes' search's share of a frame (ms), a scene root at a time.</summary>
+        public float WxRootsMs = 0.1f;
+
+        private void WxScene(Scene s)
+        {
+            if (!_wxFound || !s.IsValid() || !s.isLoaded) return;
+            _wxRootTmp.Clear();
+            s.GetRootGameObjects(_wxRootTmp);
+            foreach (var r in _wxRootTmp) _wxRoots.Enqueue(r);
+        }
+
+        private bool WxKnow(WeatherTrigger wt)
+        {
+            if (!wt || !_wxIds.Add(wt.GetInstanceID())) return false;
+            _wxKnown.Add((wt, wt.GetComponentsInChildren<Collider>(true)));
+            return true;
+        }
+
+        [MethodImpl(MethodImplOptions.NoInlining)]
+        private void WxSearch(float now)
+        {
+            if (!_wxFound)
+            {
+                _wxFound = true;
+                foreach (var wt in UnityEngine.Object.FindObjectsByType<WeatherTrigger>(FindObjectsInactive.Include, FindObjectsSortMode.None)) WxKnow(wt);
+                _wxAt = -100f;
+                return;
+            }
+            // A scene's objects one at a time (a root's GetComponentsInChildren over a whole chunk is one big frame).
+            bool found = false;
+            double stop = _watch.Elapsed.TotalMilliseconds + WxRootsMs;
+            int n = 0;
+            while (_wxStack.Count > 0 || _wxRoots.Count > 0)
+            {
+                if ((++n & 15) == 0 && _watch.Elapsed.TotalMilliseconds > stop) break;
+                if (_wxStack.Count == 0) { var root = _wxRoots.Dequeue(); if (root) _wxStack.Push(root.transform); continue; }
+                var t = _wxStack.Pop();
+                if (!t) continue;
+                t.GetComponents(_wxTmp);
+                foreach (var wt in _wxTmp) found |= WxKnow(wt);
+                for (int c = t.childCount - 1; c >= 0; c--) _wxStack.Push(t.GetChild(c));
+            }
+            if (found) _wxDue.Add(now);
+        }
+
+        // The game's weather volumes as boxes (a box collider as itself, any other collider as its bounds), from the volumes
+        // found: only when a load asks (WxSoon) and otherwise every WxListIdle.
         private void ListWeather(float now)
         {
             _wxAt = now;
@@ -574,13 +658,15 @@ namespace GraphicsOverhaul
         [MethodImpl(MethodImplOptions.NoInlining)]
         private void ListWeatherGame(Dictionary<string, int> types)
         {
-            foreach (var wt in UnityEngine.Object.FindObjectsByType<WeatherTrigger>(FindObjectsInactive.Exclude, FindObjectsSortMode.None))
+            for (int wi = _wxKnown.Count - 1; wi >= 0; wi--)
+                if (!_wxKnown[wi].T) _wxKnown.RemoveAt(wi);   // its scene unloaded
+            foreach (var (wt, cols) in _wxKnown)
             {
-                if (!wt) continue;
+                if (!wt.gameObject.activeInHierarchy) continue;
                 float kind = Code(wt.GetWeatherRainingType());
-                foreach (var col in wt.GetComponentsInChildren<Collider>())
+                foreach (var col in cols)
                 {
-                    if (!col || !col.enabled) continue;
+                    if (!col || !col.enabled || !col.gameObject.activeInHierarchy) continue;
                     int at0 = _wx.Count;
                     var tn = col.GetType().Name;
                     types[tn] = types.TryGetValue(tn, out int c) ? c + 1 : 1;
@@ -655,13 +741,13 @@ namespace GraphicsOverhaul
             foreach (var kv in _cover) if (!kv.Key) (deadCover ??= new List<Camera>()).Add(kv.Key);
             if (deadCover != null) foreach (var c in deadCover) _cover.Remove(c);
             float now = Time.unscaledTime;
-            if (WxDue(now))
             {
                 long w0 = Stopwatch.GetTimestamp();
-                ListWeather(now);
+                try { WxSearch(now); } catch (Exception e) { _log.LogWarning($"Occlusion: the weather volumes couldn't be searched ({e.Message})"); _wxRoots.Clear(); _wxStack.Clear(); }
+                if (WxDue(now)) ListWeather(now);
                 Add(Part.Weather, w0);
             }
-            if (_failed || !_sky.PrecipHeightShader || !_sky.OcclusionToolsShader) { LastUpdateMs = _watch.Elapsed.TotalMilliseconds; return; }
+            if (_failed || !_sky.OcclusionToolsShader) { LastUpdateMs = _watch.Elapsed.TotalMilliseconds; return; }
             bool any = false;
             int mask = 0;
             _dynBoxes.Clear();
@@ -695,6 +781,10 @@ namespace GraphicsOverhaul
                 try { WatchWorld(); } catch (Exception e) { _log.LogWarning($"Occlusion: chunk loads can't be followed ({e.Message})"); _watchBroken = true; }
                 WatchTerrains(now);
                 long b0 = Stopwatch.GetTimestamp();
+                _rends.Step(_watch, _watch.Elapsed.TotalMilliseconds + (_rends.Ready ? ListRendMs : FirstListMs));
+                if (_rends.TakeAdded(out var area)) Dirty(area);   // a scene's renderers listed: its tiles drawn again
+                Add(Part.Census, b0);
+                b0 = Stopwatch.GetTimestamp();
                 ListStep(now);
                 Add(Part.List, b0);
                 b0 = Stopwatch.GetTimestamp();
@@ -706,7 +796,7 @@ namespace GraphicsOverhaul
                 b0 = Stopwatch.GetTimestamp();
                 Want(now);
                 Add(Part.Want, b0);
-                Schedule(now, mask);
+                Schedule(now, mask & ~_charMask);
                 if (_indexDirty)
                 {
                     b0 = Stopwatch.GetTimestamp();
@@ -882,19 +972,18 @@ namespace GraphicsOverhaul
                 _parkedMpb.SetBuffer(IdBodies, _parkedBuf);
                 _movingMpb.SetBuffer(IdBodies, _movingBuf);
             }
-            if (!_heightCam)
-            {
-                var go = new GameObject("GraphicsOverhaul occlusion tiles") { hideFlags = HideFlags.HideAndDontSave };
-                _heightCam = go.AddComponent<Camera>();
-                _heightCam.enabled = false;
-                _heightCam.orthographic = true;
-                _heightCam.renderingPath = RenderingPath.Forward;
-                _heightCam.allowHDR = false;
-                _heightCam.allowMSAA = false;
-                _heightCam.useOcclusionCulling = false;
-                _heightCam.depthTextureMode = DepthTextureMode.None;
-                _heightCam.opaqueSortMode = OpaqueSortMode.NoDistanceSort;   // the depth test keeps the top: no sort by distance
-            }
+            for (int l = 0; l < 2; l++)
+                if (!_stage[l])
+                {
+                    _stage[l] = new RenderTexture(TileTexels, TileTexels, 0, RenderTextureFormat.RGFloat)
+                    {
+                        name = "GraphicsOverhaul occlusion stage", filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp,
+                        hideFlags = HideFlags.HideAndDontSave,
+                    };
+                    _stage[l].Create();
+                    if (_job[l] != null) _job[l].Started = false;   // its stage is new: drawn again from the start
+                    if (_job[l] != null) _rends.Begin(_job[l].Walk, TileRect(_job[l].Key), l == 1);
+                }
             if (_charMask == -1)
             {
                 _charMask = 0;
@@ -982,46 +1071,35 @@ namespace GraphicsOverhaul
             return -1;
         }
 
-        // ---------------------------------------------------------------- the pieces
+        // ---------------------------------------------------------------- the tiles
 
-        private float Estimate(int layer, int n) => _fixedMs[layer] + _drawMs[layer] / (n * n);
-
-        // The fewest pieces a side whose estimate fits the target, a power of two (128 texels split evenly) up to MaxSplit. Not
-        // past where the draw is a small share of a piece: the rest (the cull, the setup) is paid again by every piece, so more
-        // pieces would only cost more in all.
-        private int Split(int layer)
-        {
-            int max = 1;
-            while (max < 8 && max * 2 <= MaxSplit) max *= 2;
-            int n = 1;
-            while (n < max && Estimate(layer, n) > PieceTargetMs && _drawMs[layer] / (n * n) > 0.25f * _fixedMs[layer]) n *= 2;
-            return n;
-        }
-
-        // Each frame: keep or drop each layer's job, start the best work where there's none, then draw pieces while the frame's
-        // budget and the buckets allow: a camera's own tile first, else fine and coarse in turn.
+        // Each frame: keep or drop each layer's job, start the best work where there's none, then draw slices while the frame's
+        // budget and the buckets allow: a camera's own tile first, else fine and coarse in turn. Nothing until the renderers'
+        // first listing is through (a tile drawn before would miss what isn't listed yet).
         private void Schedule(float now, int mask)
         {
             _tokNew = Mathf.Min(BurstMs, _tokNew + RateMs);
             _tokRefresh = Mathf.Min(RefreshBurstMs, _tokRefresh + RefreshRateMs);
+            if (!_rends.Ready) return;
             Review(0, now, mask);
             Review(1, now, mask);
-            bool coarseFirst = (Time.frameCount & 1) == 1, blocked = false;
-            for (int guard = 0; guard < 256; guard++)
+            bool coarseFirst = (Time.frameCount & 1) == 1;
+            for (int guard = 0; guard < 64; guard++)
             {
                 Job a = _job[0], b = _job[1];
                 bool ra = a != null && Runnable(a), rb = b != null && Runnable(b);
                 Job j = !ra ? (rb ? b : null) : !rb ? a : a.Class != b.Class ? (a.Class < b.Class ? a : b) : coarseFirst ? b : a;
                 if (j == null) break;
-                float est = Estimate(j.Key.Layer, j.N);
-                bool force = LastPieces == 0 && (j.Class == 0 || j.Urgent || _stall >= 20);
-                if (_watch.Elapsed.TotalMilliseconds + est > FrameBudgetMs && !force) { blocked = LastPieces == 0; break; }
-                double spent = Piece(j, now, mask);
+                double at = _watch.Elapsed.TotalMilliseconds, stop = FrameBudgetMs;
+                // A camera's own tile (or the new tile it waits on) draws a little every frame, whatever the rest took.
+                if (LastPieces == 0 && (j.Class == 0 || j.Urgent)) stop = Math.Max(stop, at + MinSliceMs);
+                if (at + 0.02 >= stop) break;
+                double spent = Slice(j, now, stop);
                 if (j.Class == 3) _tokRefresh -= (float)spent; else if (j.Class != 0 && !j.Urgent) _tokNew -= (float)spent;
                 coarseFirst = j.Key.Layer == 0;
                 if (_job[j.Key.Layer] == null) Review(j.Key.Layer, now, mask);   // done: the next tile for that layer
+                else if (_job[j.Key.Layer] == j && _watch.Elapsed.TotalMilliseconds + 0.02 >= stop) break;   // the budget's spent
             }
-            _stall = blocked ? _stall + 1 : 0;
         }
 
         private bool Runnable(Job j) => j.Class == 0 || j.Urgent || (j.Class == 3 ? _tokRefresh : _tokNew) > 0f;
@@ -1054,7 +1132,7 @@ namespace GraphicsOverhaul
             if (cls < 0) return;
             if (j != null)
             {
-                bool better = cls < j.Class && (!j.New || cls == 0 && j.Next * 2 < j.N * j.N);
+                bool better = cls < j.Class && (!j.New || cls == 0 && 2 * j.Walk.Cell < j.Walk.N * j.Walk.N);
                 // A new tile more than half drawn finishes first, off the buckets, when a camera's own tile waits behind it.
                 if (!better) { j.Urgent = cls == 0; return; }
                 Abort(j);
@@ -1110,18 +1188,14 @@ namespace GraphicsOverhaul
             }
             var j = new Job
             {
-                Key = k, Slot = slot, Class = cls, New = isNew, N = Split(layer), Next = 0, WantedAt = now,
+                Key = k, Slot = slot, Class = cls, New = isNew, WantedAt = now, Mask = mask,
                 Fresh = isNew || _slots[slot].DrawnAt < -1e5f, Unlisted = !_bodiesListed,
             };
-            float side = layer == 0 ? FineTile : CoarseTile;
-            j.Water = _waterLayer >= 0 && (mask & (1 << _waterLayer)) != 0
-                      && (!WaterByTrigger || Physics.CheckBox(new Vector3((k.X + 0.5f) * side, 0f, (k.Z + 0.5f) * side),
-                                                              new Vector3(0.5f * side + 2f, 6000f, 0.5f * side + 2f), Quaternion.identity,
-                                                              1 << _waterLayer, QueryTriggerInteraction.Collide));
+            _rends.Begin(j.Walk, TileRect(k), layer == 1);
             _job[layer] = j;
         }
 
-        // A job dropped: a new tile's reserved slot is free again; a redraw stopped part way leaves its newer pieces and stays due.
+        // A job dropped: a new tile's reserved slot is free again; a redraw stopped part way leaves the tile as it was, still due.
         private void Abort(Job j)
         {
             if (_job[j.Key.Layer] == j) _job[j.Key.Layer] = null;
@@ -1169,97 +1243,190 @@ namespace GraphicsOverhaul
             _indexDirty = true;
         }
 
-        // One piece of a job: its part of the tile's meshes from above into its part of the slot, the Water layer, the terrains
-        // stamped and the kinds filled; the tile is finished after its last piece. Returns the piece's time (ms).
-        private double Piece(Job j, float now, int mask)
+        // One slice of a job: the next renderers over its tile into its layer's stage, until the watch would pass stopMs with
+        // the buffer's run (at least one renderer); the stage emptied and the terrains stamped first. The tile goes into its slot
+        // after its last renderer. Returns the slice's time (ms).
+        private double Slice(Job j, float now, double stopMs)
         {
             long p0 = Stopwatch.GetTimestamp();
             var k = j.Key;
-            int layer = k.Layer, n = j.N, pi = j.Next % n, pj = j.Next / n, pt = TileTexels / n;
-            float side = layer == 0 ? FineTile : CoarseTile, ps = side / n;
-            int sx = j.Slot % AtlasTiles, sy = j.Slot / AtlasTiles;
-            float x0 = k.X * side + pi * ps, z0 = k.Z * side + pj * ps;
-            var vp = new Rect(sx * TileTexels + pi * pt, sy * TileTexels + pj * pt, pt, pt);
-            float atlasSide = AtlasTiles * TileTexels;
-
-            var hc = _heightCam;
-            hc.targetTexture = _atlas;
-            hc.rect = new Rect(vp.x / atlasSide, vp.y / atlasSide, pt / atlasSide, pt / atlasSide);
-            hc.aspect = 1f;
-            hc.orthographicSize = 0.5f * ps;
-            var center = new Vector3(x0 + 0.5f * ps, BuildHeight, z0 + 0.5f * ps);
-            hc.transform.SetPositionAndRotation(center, Quaternion.Euler(90f, 0f, 0f));
-            hc.nearClipPlane = 0.5f;
-            hc.farClipPlane = 2f * BuildHeight + 2000f;
-            hc.clearFlags = CameraClearFlags.SolidColor;
-            hc.backgroundColor = Color.clear;   // 0: nothing there (the field stores height + 20000)
-            hc.cullingMask = mask & ~_charMask;
-            float sd = QualitySettings.shadowDistance, lb = QualitySettings.lodBias;
-            long draw0 = _drawTicks;
-            try
+            int layer = k.Layer;
+            float side = layer == 0 ? FineTile : CoarseTile;
+            var box = new Vector4(k.X * side, k.Z * side, side, 0f);
+            _cb.Clear();
+            _cb.SetRenderTarget(_stage[layer]);
+            _cb.SetGlobalVector(IdTileBox, box);
+            if (!j.Started)
             {
-                QualitySettings.shadowDistance = 0f;   // no shadow maps for this render
-                QualitySettings.lodBias = TileLodBias / n;   // the piece's smaller view picks the levels the whole tile's would
-                long h0 = Stopwatch.GetTimestamp();
-                if (MapSkipMovers) j.Skipped += HideBodies(x0, z0, ps);
-                Add(Part.Hide, h0);
-                long r0 = Stopwatch.GetTimestamp();
-                hc.RenderWithShader(_sky.PrecipHeightShader, "RenderType");
-                Add(Part.Render, r0);
-                if (j.Water && _waterLayer >= 0 && (mask & (1 << _waterLayer)) != 0)
-                {
-                    r0 = Stopwatch.GetTimestamp();
-                    hc.clearFlags = CameraClearFlags.Nothing;
-                    hc.cullingMask = 1 << _waterLayer;
-                    hc.RenderWithShader(_sky.PrecipHeightShader, "");
-                    Add(Part.Water, r0);
-                }
+                j.Started = true;
+                j.Partial = !_rends.Ready;
+                _cb.DrawProcedural(Matrix4x4.identity, _tools, PassClear, MeshTopology.Triangles, 3);
+                Stamp(box);
             }
-            finally
+            int draws = 0, looked = 0;
+            bool done = false;
+            // The buffer's run (the draws so far and the next renderer's) and the tile's finish, if this is its last slice, must fit.
+            double runMs = _runUs * 0.001, until = stopMs - _finishMs;
+            while (true)
             {
-                QualitySettings.shadowDistance = sd;
-                QualitySettings.lodBias = lb;
-                hc.targetTexture = null;
-                hc.rect = new Rect(0f, 0f, 1f, 1f);
-                long u0 = Stopwatch.GetTimestamp();
-                foreach (var r in _hidden) if (r) r.forceRenderingOff = false;
-                _hidden.Clear();
-                Add(Part.Hide, u0);
+                if (looked > 0 && _watch.Elapsed.TotalMilliseconds + (draws + 4) * runMs > until) break;
+                var e = _rends.Next(j.Walk);
+                if (e == null) { done = true; break; }
+                looked++;
+                draws += DrawEntry(j, e);
             }
-            long s0 = Stopwatch.GetTimestamp();
-            StampAndKinds(k, side, x0, z0, ps, vp, sx, sy, pi, pj, n);
-            Add(Part.Stamp, s0);
-            j.Next++;
+            long r0 = Stopwatch.GetTimestamp();
+            Add(Part.Record, p0);
+            Graphics.ExecuteCommandBuffer(_cb);
+            _cb.Clear();
+            long r1 = Stopwatch.GetTimestamp();
+            Add(Part.Run, r0);
+            double run = (r1 - r0) * 1000.0 / Stopwatch.Frequency;
+            if (draws >= 8) _runUs = Mathf.Clamp(Ease(_runUs, (float)(run * 1000.0 / draws)), 0.2f, 40f);
+            j.Draws += draws;
+            j.Slices++;
             LastPieces++;
-
-            // What it cost: the draw (from the tile camera's pre-render to its post-render) scales with the piece's area, the
-            // rest (the cull, the camera's own setup, the stamp) doesn't.
+            _drawN[layer] += draws;
+            _lookN[layer] += looked;
+            if (done)
+            {
+                long f0 = Stopwatch.GetTimestamp();
+                Finish(j, now, box);
+                Add(Part.Finish, f0);
+                // (Kept within reason: one slow finish, a first use, mustn't stall the slices for many tiles.)
+                _finishMs = Mathf.Clamp(Ease(_finishMs, (float)((Stopwatch.GetTimestamp() - f0) * 1000.0 / Stopwatch.Frequency)), 0.02f, 0.3f);
+            }
             long p1 = Stopwatch.GetTimestamp();
             double ms = (p1 - p0) * 1000.0 / Stopwatch.Frequency;
-            double draw = (_drawTicks - draw0) * 1000.0 / Stopwatch.Frequency;
-            if (draw <= 0.0 || draw > ms) draw = 0.7 * ms;
-            _fixedMs[layer] = Ease(_fixedMs[layer], (float)(ms - draw));
-            _drawMs[layer] = Ease(_drawMs[layer], (float)(draw * n * n));
             _ticks[(int)Part.Piece] += p1 - p0;
             _pieceN[layer]++;
             _pieceSum[layer] += ms;
             _pieceMax[layer] = Math.Max(_pieceMax[layer], ms);
-            if (j.Next >= n * n)
-            {
-                long f0 = Stopwatch.GetTimestamp();
-                Finish(j, now);
-                Add(Part.Finish, f0);
-            }
             return ms;
+        }
+
+        // One renderer over a job's tile into the buffer, each of its sub-meshes the field draws: left out when it's gone, off,
+        // out of the cameras' layers or a body's; listed again where it is when it moved. Returns the draws.
+        private int DrawEntry(Job j, FieldIndex.Entry e)
+        {
+            var r = e.R;
+            if (!r) { _rends.Drop(e); _rends.Back(j.Walk); return 0; }
+            if ((j.Mask & (1 << e.Layer)) == 0) return 0;
+            if (!r.enabled || r.forceRenderingOff || !r.gameObject.activeInHierarchy) return 0;
+            if (_bodyR.Contains(r)) { j.Skipped++; return 0; }
+            var b = r.bounds;
+            if ((b.center - e.B.center).sqrMagnitude > 1f || (b.extents - e.B.extents).sqrMagnitude > 1f)
+            {
+                _rends.Moved(e, b);
+                _rends.Back(j.Walk);
+                var rc = j.Walk.Rect;
+                if (b.max.x < rc.xMin || b.min.x > rc.xMax || b.max.z < rc.yMin || b.min.z > rc.yMax) return 0;
+            }
+            if (e.Draw == null) Prepare(e);
+            int n = 0;
+            for (int s = 0; s < e.Draw.Length; s++)
+            {
+                int d = e.Draw[s];
+                if (d < 0) continue;
+                _cb.DrawRenderer(r, d == 0 ? _tools : _cut[d], s, d == 0 ? PassMesh : PassMeshCut);
+                n++;
+            }
+            return n;
+        }
+
+        // A renderer's sub-meshes, once: which pass draws each (by its material's RenderType, as the replacement shader picked
+        // them; anything on the Water layer drawn plain, the sea included), none past its mesh's sub-meshes.
+        private void Prepare(FieldIndex.Entry e)
+        {
+            var r = e.R;
+            Mesh mesh = null;
+            if (r is MeshRenderer) { var mf = r.GetComponent<MeshFilter>(); mesh = mf ? mf.sharedMesh : null; }
+            else if (r is SkinnedMeshRenderer smr) mesh = smr.sharedMesh;
+            if (!mesh) { e.Draw = Array.Empty<int>(); return; }
+            r.GetSharedMaterials(_matTmp);
+            int subs = Math.Min(_matTmp.Count, mesh.subMeshCount);
+            e.Draw = new int[subs];
+            bool water = e.Layer == _waterLayer;
+            for (int s = 0; s < subs; s++) e.Draw[s] = water ? (_matTmp[s] ? 0 : -1) : KindOf(_matTmp[s]);
+        }
+
+        private int KindOf(Material m)
+        {
+            if (!m) return -1;
+            if (_matKind.TryGetValue(m, out int k)) return k;
+            string t = m.GetTag("RenderType", true, "");
+            if (t == "Opaque" || t == "TreeOpaque" || t == "TreeBark") k = 0;
+            else if (t == "TransparentCutout" || t == "TreeLeaf" || t == "TreeTransparentCutout")
+            {
+                // The replacement shader read the colour texture by either name the game uses, white when a material has
+                // neither, and the threshold, 0.5 when it has none.
+                var c = new Material(_tools) { name = "GraphicsOverhaul occlusion cut-out", hideFlags = HideFlags.HideAndDontSave };
+                CopyTex(m, c, "_MainTex");
+                CopyTex(m, c, "_MainTexture");
+                c.SetFloat(IdCutoff, m.HasProperty(IdCutoff) ? m.GetFloat(IdCutoff) : 0.5f);
+                k = _cut.Count;
+                _cut.Add(c);
+            }
+            else k = -1;
+            _matKind[m] = k;
+            return k;
+        }
+
+        private static void CopyTex(Material from, Material to, string name)
+        {
+            bool has = from.HasProperty(name);
+            var t = has ? from.GetTexture(name) : null;
+            to.SetTexture(name, t ? t : Texture2D.whiteTexture);
+            if (has) { var sc = from.GetTextureScale(name); var of = from.GetTextureOffset(name); to.SetVector(name + "_ST", new Vector4(sc.x, sc.y, of.x, of.y)); }
+            else to.SetVector(name + "_ST", new Vector4(1f, 1f, 0f, 0f));
+        }
+
+        // Each loaded terrain over a tile from its own heightmap, into the stage the buffer draws to (the highest kept).
+        private void Stamp(Vector4 box)
+        {
+            float x0 = box.x, z0 = box.y, side = box.z;
+            foreach (var tt in _terrains)
+            {
+                var p = tt.P; var sz = tt.Size;
+                if (p.x > x0 + side || p.z > z0 + side || p.x + sz.x < x0 || p.z + sz.z < z0) continue;
+                var t = tt.T;
+                if (!t || !t.isActiveAndEnabled || !tt.Td) continue;
+                var hm = tt.Td.heightmapTexture;
+                if (!hm) continue;
+                _mpb.Clear();
+                _mpb.SetTexture(IdTerrainHeight, hm);
+                _mpb.SetVector(IdTerrainPos, new Vector4(p.x, p.y, p.z, tt.Td.heightmapResolution));
+                _mpb.SetVector(IdTerrainSize, new Vector4(sz.x, sz.y, sz.z, sz.y / (32766f / 65535f)));
+                _mpb.SetVector(IdTileBox, box);
+                _cb.DrawProcedural(Matrix4x4.identity, _tools, PassStamp, MeshTopology.Triangles, 3, 1, _mpb);
+            }
         }
 
         private static float Ease(float was, float now) => was + (now > was ? 0.5f : 0.1f) * (now - was);
 
-        // The tile is in: shown (a new one), its times and counts, and the coarse listeners told.
-        private void Finish(Job j, float now)
+        // The tile is in: copied from its stage into its slot and its kinds filled (what lies and falls there, from the weather
+        // boxes near it, at its new top); shown (a new one), its times and counts, and the coarse listeners told.
+        private void Finish(Job j, float now, Vector4 box)
         {
             var k = j.Key;
-            int si = j.Slot;
+            int si = j.Slot, sx = si % AtlasTiles, sy = si / AtlasTiles;
+            var vp = new Rect(sx * TileTexels, sy * TileTexels, TileTexels, TileTexels);
+            _cb.Clear();
+            _cb.SetRenderTarget(_atlas);
+            _cb.SetViewport(vp);
+            _cb.SetGlobalTexture(IdStage, _stage[k.Layer]);
+            _cb.DrawProcedural(Matrix4x4.identity, _tools, PassCopy, MeshTopology.Triangles, 3);
+            BindWeather(new Vector3(box.x + 0.5f * box.z, 0f, box.y + 0.5f * box.z), _cb);
+            _cb.SetGlobalTexture(IdAtlas, _atlas);
+            _cb.SetRenderTarget(_kinds);
+            _cb.SetViewport(vp);
+            _mpb.Clear();
+            _mpb.SetVector(IdTileBox, box);
+            _mpb.SetVector(IdKindSlot, new Vector4((float)sx / AtlasTiles, (float)sy / AtlasTiles, 1f / AtlasTiles, 0f));
+            _cb.DrawProcedural(Matrix4x4.identity, _tools, PassKinds, MeshTopology.Triangles, 3, 1, _mpb);
+            Graphics.ExecuteCommandBuffer(_cb);
+            _cb.Clear();
+
             var s = _slots[si];
             if (_job[k.Layer] == j) _job[k.Layer] = null;
             if (j.New)
@@ -1277,11 +1444,15 @@ namespace GraphicsOverhaul
                 if (mi >= 0) _missing.RemoveAt(mi);
                 NewDrawn++;
             }
-            // Marked by a load while it was drawn, or drawn before the bodies were first listed (they may be in it): again soon.
-            s.DrawnAt = j.Dirtied || j.Unlisted ? -1e6f : now;
+            // Marked by a load while it was drawn, drawn before the bodies were first listed (they may be in it) or before the
+            // renderers were: again soon.
+            s.DrawnAt = j.Dirtied || j.Unlisted || j.Partial ? -1e6f : now;
             s.WantedAt = now;
             MapSkipped = j.Skipped;
             LastTiles++;
+            _tileN[k.Layer]++;
+            _tileDraws[k.Layer] += j.Draws;
+            _tileSlices[k.Layer] += j.Slices;
             if (k.Layer == 0) FineDrawn++;
             else
             {
@@ -1289,40 +1460,6 @@ namespace GraphicsOverhaul
                 try { CoarseTileDrawn?.Invoke(k.X, k.Z, j.Fresh); }
                 catch (Exception ex) { _log.LogWarning($"Occlusion: a coarse tile's listener failed ({ex.Message})"); }
             }
-        }
-
-        // A piece's terrains stamped (each loaded terrain over it, from its own heightmap), then its kinds (what lies and falls
-        // there) from the weather boxes near the tile, read at the piece's new top: one command buffer.
-        private void StampAndKinds(Key k, float side, float x0, float z0, float ps, Rect vp, int sx, int sy, int pi, int pj, int n)
-        {
-            _cb.Clear();
-            int drawn = 0;
-            foreach (var tt in _terrains)
-            {
-                var p = tt.P; var sz = tt.Size;
-                if (p.x > x0 + ps || p.z > z0 + ps || p.x + sz.x < x0 || p.z + sz.z < z0) continue;
-                var t = tt.T;
-                if (!t || !t.isActiveAndEnabled || !tt.Td) continue;
-                var hm = tt.Td.heightmapTexture;
-                if (!hm) continue;
-                if (drawn++ == 0) { _cb.SetRenderTarget(_atlas); _cb.SetViewport(vp); }
-                _mpb.Clear();
-                _mpb.SetTexture(IdTerrainHeight, hm);
-                _mpb.SetVector(IdTerrainPos, new Vector4(p.x, p.y, p.z, tt.Td.heightmapResolution));
-                _mpb.SetVector(IdTerrainSize, new Vector4(sz.x, sz.y, sz.z, sz.y / (32766f / 65535f)));
-                _mpb.SetVector(IdTileBox, new Vector4(x0, z0, ps, 0f));
-                _cb.DrawProcedural(Matrix4x4.identity, _tools, PassStamp, MeshTopology.Triangles, 3, 1, _mpb);
-            }
-            BindWeather(new Vector3((k.X + 0.5f) * side, 0f, (k.Z + 0.5f) * side), _cb);
-            _cb.SetGlobalTexture(IdAtlas, _atlas);
-            _cb.SetRenderTarget(_kinds);
-            _cb.SetViewport(vp);
-            _mpb.Clear();
-            _mpb.SetVector(IdTileBox, new Vector4(x0, z0, ps, 0f));
-            _mpb.SetVector(IdKindSlot, new Vector4((sx + (float)pi / n) / AtlasTiles, (sy + (float)pj / n) / AtlasTiles, 1f / (AtlasTiles * n), 0f));
-            _cb.DrawProcedural(Matrix4x4.identity, _tools, PassKinds, MeshTopology.Triangles, 3, 1, _mpb);
-            Graphics.ExecuteCommandBuffer(_cb);
-            _cb.Clear();
         }
 
         // ---------------------------------------------------------------- bodies
@@ -1353,6 +1490,7 @@ namespace GraphicsOverhaul
                     b = new Body { Rb = rb, Tr = tr, Renderers = rb.GetComponentsInChildren<Renderer>(), LastPos = tr.position, LastAt = _simNow };
                     Shape(b);
                     _bodyOf[rb] = b;
+                    if (b.HasBox && MapSkipMovers) foreach (var r in b.Renderers) if (r) _bodyR.Add(r);   // the tiles leave it out
                 }
                 else if (_simNow - b.LastAt > 0.5f) { b.LastPos = b.Tr.position; b.LastAt = _simNow; }   // off a while, or far: where it is now
                 if (b.HasBox) _bodiesNext.Add(b);
@@ -1361,11 +1499,13 @@ namespace GraphicsOverhaul
             _bodiesNext.Clear();
             _listing = null;
             _bodiesListed = true;
+            _taaStale = true;
             if (_bodyOf.Count > 2 * _bodies.Count + 500)
             {
                 var dead = new List<Rigidbody>();
                 foreach (var kv in _bodyOf) if (!kv.Key) dead.Add(kv.Key);
                 foreach (var d in dead) _bodyOf.Remove(d);
+                _bodyR.RemoveWhere(r => !r);
             }
         }
 
@@ -1403,28 +1543,71 @@ namespace GraphicsOverhaul
             b.HasBox = true;
         }
 
-        // Where the bodies are, and which move: every frame those within NearMargin of a dynamic layer, one in FarEvery of the
-        // rest each frame (a tile's piece reads those to leave bodies out). The ones near a layer are listed for it.
+        // Where the bodies are, and which move, while a camera has a dynamic layer: every body's transform read by a job, then
+        // every frame those within NearMargin of a layer looked at, one in FarEvery of the rest. The ones near a layer are listed
+        // for it. Without a dynamic layer nothing is tracked (the tiles leave bodies out by their renderers, wherever they are).
         private void Track(float now)
         {
             _simNow += Time.deltaTime;
             _trackPhase = (_trackPhase + 1) % Mathf.Max(1, FarEvery);
             _near.Clear();
+            if (_dynBoxes.Count == 0 || _bodies.Count == 0) return;
+            bool job = !_jobBroken;
+            if (job)
+            {
+                try
+                {
+                    if (_taaStale || !_taa.isCreated) BodiesForJob();
+                    new BodyJob { Box = _jobBox, World = _jobWorld, Pos = _jobPos }.Schedule(_taa).Complete();
+                }
+                catch (Exception e)
+                {
+                    _log.LogWarning($"Occlusion: the bodies' job failed ({e.GetType().Name}: {e.Message}); they're read one by one");
+                    _jobBroken = true;
+                    job = false;
+                    try { FreeJob(); } catch { }
+                }
+            }
             for (int i = 0; i < _bodies.Count; i++)
             {
                 var b = _bodies[i];
                 bool near = NearDyn(b.LastPos, NearMargin);
                 if (!near && i % Mathf.Max(1, FarEvery) != _trackPhase) continue;
-                if (!b.Rb) continue;
-                var pos = b.Tr.position;
+                Vector3 pos;
+                if (job) { pos = _jobPos[i]; if (float.IsNaN(pos.x)) continue; }   // destroyed since it was listed
+                else { if (!b.Rb) continue; pos = b.Tr.position; }
                 // Speed from the transform: on a network client a remote body's velocity reads 0.
                 float dt = Mathf.Max(1e-3f, _simNow - b.LastAt);
                 float speed = (pos - b.LastPos).magnitude / dt;
                 if (speed > MoverSpeed && speed < 200f) b.MovingUntil = now + MovingHold;
                 b.LastPos = pos;
                 b.LastAt = _simNow;
-                if (NearDyn(pos, 0f)) _near.Add(b);
+                if (NearDyn(pos, 0f)) { b.World = job ? _jobWorld[i] : b.Tr.localToWorldMatrix * b.Box; _near.Add(b); }
             }
+        }
+
+        // The job's arrays for the bodies as listed now (every MoverListEvery s).
+        private void BodiesForJob()
+        {
+            FreeJob();
+            _bodies.RemoveAll(b => !b.Rb || !b.Tr);   // gone since the listing
+            int n = _bodies.Count;
+            var trs = new Transform[n];
+            for (int i = 0; i < n; i++) trs[i] = _bodies[i].Tr;
+            _taa = new TransformAccessArray(trs);
+            _jobBox = new NativeArray<Matrix4x4>(n, Allocator.Persistent, NativeArrayOptions.UninitializedMemory);
+            for (int i = 0; i < n; i++) _jobBox[i] = _bodies[i].Box;
+            _jobWorld = new NativeArray<Matrix4x4>(n, Allocator.Persistent);
+            _jobPos = new NativeArray<Vector3>(n, Allocator.Persistent);
+            _taaStale = false;
+        }
+
+        private void FreeJob()
+        {
+            if (_taa.isCreated) _taa.Dispose();
+            if (_jobBox.IsCreated) _jobBox.Dispose();
+            if (_jobWorld.IsCreated) _jobWorld.Dispose();
+            if (_jobPos.IsCreated) _jobPos.Dispose();
         }
 
         // Within a dynamic layer's reach (its half side and 15 m) and margin more, of any camera that has one.
@@ -1433,25 +1616,6 @@ namespace GraphicsOverhaul
             foreach (var d in _dynBoxes)
                 if (Mathf.Abs(p.x - d.x) <= d.z + margin && Mathf.Abs(p.z - d.y) <= d.z + margin) return true;
             return false;
-        }
-
-        // Hides, for a piece's render only, every body's renderers that may reach into it (its box's reach and 2 m round the
-        // piece): first by where the body was last looked at (it can't have gone farther than NearMargin since), then by where it is.
-        private int HideBodies(float x0, float z0, float side)
-        {
-            int skipped = 0;
-            foreach (var b in _bodies)
-            {
-                float m = 2f + b.Reach, far = m + NearMargin;
-                var lp = b.LastPos;
-                if (lp.x < x0 - far || lp.x > x0 + side + far || lp.z < z0 - far || lp.z > z0 + side + far) continue;
-                if (!b.Rb) continue;
-                var p = b.Tr.position;
-                if (p.x < x0 - m || p.x > x0 + side + m || p.z < z0 - m || p.z > z0 + side + m) continue;
-                foreach (var r in b.Renderers)
-                    if (r && r.enabled && !r.forceRenderingOff) { r.forceRenderingOff = true; _hidden.Add(r); skipped++; }
-            }
-            return skipped;
         }
 
         // The camera's dynamic layer: every body within DynSide/2 (and 15 m) as its box from above; the moving ones twice.
@@ -1471,8 +1635,7 @@ namespace GraphicsOverhaul
             {
                 var pos = b.LastPos;   // looked at this frame (Track)
                 if (Mathf.Abs(pos.x - cx) > half + 15f || Mathf.Abs(pos.z - cz) > half + 15f) continue;
-                if (!b.Rb) continue;
-                var m = b.Tr.localToWorldMatrix * b.Box;
+                var m = b.World;
                 if (now < b.MovingUntil) { if (nm < _moving.Length) _moving[nm++] = m; }
                 else if (np < _parked.Length) _parked[np++] = m;
             }
@@ -1498,14 +1661,14 @@ namespace GraphicsOverhaul
 
         // ---------------------------------------------------------------- the cost report (the self-test's)
 
-        private enum Part { Total, Weather, List, Track, Dynamic, Want, Piece, Hide, Render, Water, Stamp, Finish, Index, Count }
+        private enum Part { Total, Weather, Census, List, Track, Dynamic, Want, Piece, Record, Run, Finish, Index, Count }
         private readonly long[] _ticks = new long[(int)Part.Count];
         private readonly double[] _partWorst = new double[(int)Part.Count];
-        private readonly int[] _pieceN = new int[2];
+        private readonly int[] _pieceN = new int[2], _tileN = new int[2];
+        private readonly long[] _drawN = new long[2], _lookN = new long[2], _tileDraws = new long[2], _tileSlices = new long[2];
         private readonly double[] _pieceSum = new double[2], _pieceMax = new double[2];
         private int _costFrames, _costPiecesMax, _costTilesMax;
         private double _costWorst;
-        private long _cullAt, _drawAt, _cullTicks, _drawTicks;
 
         private void Add(Part p, long from)
         {
@@ -1515,47 +1678,32 @@ namespace GraphicsOverhaul
             if (ms > _partWorst[(int)p]) _partWorst[(int)p] = ms;
         }
 
-        // The tile camera's cull (pre-cull to pre-render) and draw (pre-render to post-render), timed apart.
-        private void TilePreCull(Camera c) { if (ReferenceEquals(c, _heightCam)) _cullAt = Stopwatch.GetTimestamp(); }
-        private void TilePreRender(Camera c)
-        {
-            if (!ReferenceEquals(c, _heightCam)) return;
-            long t = Stopwatch.GetTimestamp();
-            if (_cullAt != 0) _cullTicks += t - _cullAt;
-            _drawAt = t;
-        }
-        private void TilePostRender(Camera c)
-        {
-            if (!ReferenceEquals(c, _heightCam) || _drawAt == 0) return;
-            _drawTicks += Stopwatch.GetTimestamp() - _drawAt;
-            _drawAt = 0;
-        }
-
         /// <summary>The self-test's: the cost report starts over.</summary>
         public void ResetCosts()
         {
             Array.Clear(_ticks, 0, _ticks.Length);
             Array.Clear(_partWorst, 0, _partWorst.Length);
-            Array.Clear(_pieceN, 0, 2); Array.Clear(_pieceSum, 0, 2); Array.Clear(_pieceMax, 0, 2);
+            Array.Clear(_pieceN, 0, 2); Array.Clear(_pieceSum, 0, 2); Array.Clear(_pieceMax, 0, 2); Array.Clear(_tileN, 0, 2);
+            Array.Clear(_drawN, 0, 2); Array.Clear(_lookN, 0, 2); Array.Clear(_tileDraws, 0, 2); Array.Clear(_tileSlices, 0, 2);
             _costFrames = _costPiecesMax = _costTilesMax = 0;
             _costWorst = 0;
-            _cullTicks = _drawTicks = 0;
         }
 
-        /// <summary>The self-test's: where the update's time went since ResetCosts (ms a frame, mean and worst), the pieces drawn
-        /// per layer, how tiles are cut now and the bodies.</summary>
+        /// <summary>The self-test's: where the update's time went since ResetCosts (ms a frame, mean and worst), the slices and
+        /// tiles drawn per layer, what a tile took, the renderers listed and the bodies.</summary>
         public string CostReport()
         {
             double f = Math.Max(1, _costFrames), k = 1000.0 / Stopwatch.Frequency;
             string P(Part p) => $"{_ticks[(int)p] * k / f:0.000}/{_partWorst[(int)p]:0.00}";
-            string L(int l) => _pieceN[l] == 0 ? "none" : $"{_pieceN[l]} pieces, mean {_pieceSum[l] / _pieceN[l]:0.000} ms, worst {_pieceMax[l]:0.00} ms";
-            return $"{_costFrames} frames, worst {_costWorst:0.00} ms, most pieces in a frame {_costPiecesMax}, most tiles {_costTilesMax}; " +
-                   $"mean/worst ms: total {P(Part.Total)}, weather list {P(Part.Weather)}, bodies list {P(Part.List)}, track {P(Part.Track)}, " +
-                   $"dynamic {P(Part.Dynamic)}, want {P(Part.Want)}, pieces {P(Part.Piece)} (hide {P(Part.Hide)}, render {P(Part.Render)}: cull " +
-                   $"{_cullTicks * k / f:0.000} + draw {_drawTicks * k / f:0.000} with the water's, water {P(Part.Water)}, stamp and kinds {P(Part.Stamp)}, " +
-                   $"finish {P(Part.Finish)}), index {P(Part.Index)}; fine: {L(0)}, cut {Split(0)}x{Split(0)} (fixed {_fixedMs[0]:0.00} + draw " +
-                   $"{_drawMs[0]:0.00} ms a tile); coarse: {L(1)}, cut {Split(1)}x{Split(1)} (fixed {_fixedMs[1]:0.00} + draw {_drawMs[1]:0.00}); " +
-                   $"bodies {_bodies.Count}, {_near.Count} near a dynamic layer";
+            string L(int l) => (_pieceN[l] == 0 ? "none" : $"{_pieceN[l]} slices, mean {_pieceSum[l] / _pieceN[l]:0.000} ms, worst {_pieceMax[l]:0.00} ms, " +
+                                $"{_drawN[l]} draws of {_lookN[l]} renderers met") +
+                               (_tileN[l] == 0 ? "" : $"; {_tileN[l]} tiles, {(double)_tileDraws[l] / _tileN[l]:0} draws and {(double)_tileSlices[l] / _tileN[l]:0.0} slices a tile");
+            return $"{_costFrames} frames, worst {_costWorst:0.00} ms, most slices in a frame {_costPiecesMax}, most tiles {_costTilesMax}; " +
+                   $"mean/worst ms: total {P(Part.Total)}, weather {P(Part.Weather)}, renderers listed {P(Part.Census)}, bodies list {P(Part.List)}, " +
+                   $"track {P(Part.Track)}, dynamic {P(Part.Dynamic)}, want {P(Part.Want)}, slices {P(Part.Piece)} (record {P(Part.Record)}, run " +
+                   $"{P(Part.Run)}, finish {P(Part.Finish)}), index {P(Part.Index)}; a draw's run {_runUs:0.00} us; fine: {L(0)}; coarse: {L(1)}; " +
+                   $"renderers {_rends.Entries} listed in {_rends.Cells} cells (first find {_rends.FindMs:0.0} ms, {_rends.Found} found{(_rends.Ready ? "" : ", still listing")}), " +
+                   $"{_matKind.Count} materials ({_cut.Count - 1} cut out); bodies {_bodies.Count}, {_near.Count} near a dynamic layer";
         }
 
         public void Dispose()
@@ -1564,13 +1712,9 @@ namespace GraphicsOverhaul
             _bind?.Dispose();
             SceneManager.sceneLoaded -= _onSceneLoaded;
             SceneManager.sceneUnloaded -= _onSceneUnloaded;
-            Camera.onPreCull -= TilePreCull;
-            Camera.onPreRender -= TilePreRender;
-            Camera.onPostRender -= TilePostRender;
+            ModWorld.Loaded -= _onWorld;
             Shader.SetGlobalVector(IdOn, Vector4.zero);
             Shader.SetGlobalVector(IdDynBox, Vector4.zero);
-            foreach (var r in _hidden) if (r) r.forceRenderingOff = false;
-            _hidden.Clear();
             foreach (var v in _views.Values) Free(v);
             _views.Clear();
             if (_atlas) { _atlas.Release(); UnityEngine.Object.Destroy(_atlas); }
@@ -1579,7 +1723,9 @@ namespace GraphicsOverhaul
             if (_index) UnityEngine.Object.Destroy(_index);
             if (_tools) UnityEngine.Object.Destroy(_tools);
             _parkedBuf?.Release(); _movingBuf?.Release();
-            if (_heightCam) UnityEngine.Object.Destroy(_heightCam.gameObject);
+            FreeJob();
+            foreach (var st in _stage) if (st) { st.Release(); UnityEngine.Object.Destroy(st); }
+            foreach (var c in _cut) if (c) UnityEngine.Object.Destroy(c);
             _cb.Release();
         }
     }
