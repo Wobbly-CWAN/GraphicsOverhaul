@@ -905,6 +905,52 @@ namespace GraphicsOverhaulSelfTest
             Info($"lamp-leak cost at {v.Name}: " + string.Join("; ", rows));
         }
 
+        /// <summary>A static cube against the physics scene: each face read back, and for every 4th texel the distance it holds
+        /// against a ray from the light along that texel's direction, under each of the face's 8 orientations (rows and columns
+        /// flipped, transposed), as the D3D cube lays a face out (+X: -z, -y; -X: z, -y; +Y: x, z; -Y: x, -z; +Z: x, -y;
+        /// -Z: -x, -y). The orientation the cube was drawn in agrees with the rays (colliders stand for the meshes, so not all).</summary>
+        private IEnumerator LkCubeOrient(Light l, Action<string> done)
+        {
+            var rt = l ? l.cookie as RenderTexture : null;
+            if (!rt || !rt.IsCreated()) { done("no cube"); yield break; }
+            int n = rt.width;
+            var p = l.transform.position;
+            float reach = l.range * LkPointReach() * 1.05f;
+            var rows = new List<string>();
+            for (int f = 0; f < 6; f++)
+            {
+                var req = AsyncGPUReadback.Request(rt, 0, 0, n, 0, n, f, 1, TextureFormat.RFloat);
+                while (!req.done) yield return null;
+                if (req.hasError) { rows.Add($"face {f}: not read"); continue; }
+                var data = req.GetData<float>().ToArray();
+                var agree = new int[8];
+                int samples = 0;
+                for (int j = 2; j < n; j += 4)
+                    for (int i = 2; i < n; i += 4)
+                    {
+                        float v = data[j * n + i];
+                        float stored = v < 0f ? -1f / v - 1f : float.PositiveInfinity;
+                        samples++;
+                        for (int k = 0; k < 8; k++)
+                        {
+                            float si = (i + 0.5f) / n, tj = (j + 0.5f) / n;
+                            if ((k & 4) != 0) { float t = si; si = tj; tj = t; }
+                            if ((k & 1) != 0) si = 1f - si;
+                            if ((k & 2) != 0) tj = 1f - tj;
+                            float sc = 2f * si - 1f, tc = 2f * tj - 1f;
+                            Vector3 d = f == 0 ? new Vector3(1f, -tc, -sc) : f == 1 ? new Vector3(-1f, -tc, sc) : f == 2 ? new Vector3(sc, 1f, tc)
+                                      : f == 3 ? new Vector3(sc, -1f, -tc) : f == 4 ? new Vector3(sc, -tc, 1f) : new Vector3(-sc, -tc, -1f);
+                            float hit = Physics.Raycast(p, d.normalized, out var h, reach, LkMask, QueryTriggerInteraction.Ignore) ? h.distance : float.PositiveInfinity;
+                            bool far = float.IsInfinity(stored) || stored > reach * 0.95f, farH = float.IsInfinity(hit);
+                            if (far && farH || !far && !farH && Mathf.Abs(stored - hit) < Mathf.Max(0.15f, 0.05f * hit)) agree[k]++;
+                        }
+                    }
+                int best = Enumerable.Range(0, 8).OrderByDescending(k => agree[k]).First();
+                rows.Add($"face {f}: as drawn {agree[0] * 100 / Math.Max(1, samples)}%, best op {best} {agree[best] * 100 / Math.Max(1, samples)}% (ops: 1 columns, 2 rows, 4 transposed; {string.Join("/", agree.Select(a => a * 100 / Math.Max(1, samples)))})");
+            }
+            done($"{n} a face, reach {reach:0.#} m: " + string.Join("; ", rows));
+        }
+
         /// <summary>The probe's median (rgb) over the pixels it wrote (they differ from the base frame).</summary>
         private static bool LkProbeRead(Color[] px, Color[] basePx, out Vector3 v, out int count)
         {
@@ -1143,6 +1189,13 @@ namespace GraphicsOverhaulSelfTest
                  $"{LkGet("LastCount")} lights in all");
             // The static cubes alone (no live shadows), under each way of reading a direction's texel (LampCubes.cs CubeMap),
             // against the same reference: the right reading leaves the least difference both ways.
+            if (v.Name == "village-close" || v.Name == "city")
+                foreach (var l in lights.Where(x => x && LkIsCube(x)).OrderBy(x => (x.transform.position - v.Eye).sqrMagnitude).Take(3).ToList())
+                {
+                    string o = null;
+                    yield return LkCubeOrient(l, x => o = x);
+                    Info($"lamp-leak cube orientation {v.Name} '{WxPath(l.transform)}': {o}");
+                }
             if (v.Name == "village-close" || v.Name == "city")
             {
                 var T = _lkLamp.GetType();
