@@ -13,6 +13,8 @@
 //   light-t10   T10: the interior gate in seven interiors, special scenes loaded as a solo host (LightingT10.cs).
 //   gi-b        run B for the baked GI: motion vectors, the top-down capture, settle times, a probe's G-buffer cube, the
 //               emission-only RT3, the content hash's inputs (GiB.cs). At 1280x720, as the light-* modes.
+//   gi-2a       step 2a's sky visibility from the height field: the house, open ground, a city street, a deck, the costs
+//               (GiSkyVis.cs). At 1280x720.
 // Every change it makes is undone in Restore (and the runner puts the copy's saves back).
 using System;
 using System.Collections;
@@ -119,6 +121,7 @@ namespace GraphicsOverhaulSelfTest
                 case "lamp-leak": yield return Guard("lamp-leak", LampLeak(), 700f); break;
                 case "inside": yield return Guard("inside", Inside(), 600f); break;
                 case "gi-ssgi": yield return Guard("gi-ssgi", GiSsgi(), 900f); break;
+                case "gi-2a": yield return Guard("gi-2a", GiSkyVis(), 900f); break;
                 case "light-dusk": yield return Guard("light-dusk", LightDusk(), 600f); break;
                 case "light-1d": yield return Guard("light-1d", Light1d(), 2400f); break;
                 case "light-1e": yield return Guard("light-1e", Light1e(), 2400f); break;
