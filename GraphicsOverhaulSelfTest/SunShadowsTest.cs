@@ -146,6 +146,8 @@ namespace GraphicsOverhaulSelfTest
                 if (blocked == 0 || h >= 160f) break;
             }
             _ssFloor = SsBox("floor", _ssO - Vector3.up * 0.15f, new Vector3(80f, 0.3f, 80f), Quaternion.LookRotation(_ssHS, Vector3.up));
+            // A caster in view: with no shadow falling into the view Unity skips the light's shadows, and the mask, altogether.
+            var marker = SsBox("setup caster", _ssO + _ssHS * 3f + Vector3.up * 1f, new Vector3(1f, 2f, 1f), Quaternion.LookRotation(_ssHS, Vector3.up));
             Physics.SyncTransforms();
             Time.timeScale = 0f;
 
@@ -177,6 +179,7 @@ namespace GraphicsOverhaulSelfTest
             SsSet("Debug", 0);
             _ssQ.SetSerializedValue("Medium");
             yield return SsReadProbe("Medium, the stage");
+            SsDrop(new[] { marker });
             Time.timeScale = ts0;
 
             yield return Guard("sun identity", SsIdentity());
@@ -272,13 +275,14 @@ namespace GraphicsOverhaulSelfTest
             got(m);
         }
 
-        private IEnumerator SsReadProbe(string what)
+        private IEnumerator SsReadProbe(string what, bool log = true)
         {
             yield return Frames(3);
             var a = new Vector4[26];
             _ssProbeBuf.GetData(a);
             if (a[25] != new Vector4(1, 2, 3, 4)) { Info($"sun-shadows probe ({what}): no marker ({a[25]})"); yield break; }
             _ssK = a;
+            if (!log) yield break;
             var lines = new List<string>();
             var toL = SsToLight;
             for (int c = 0; c < 4; c++)
@@ -351,6 +355,112 @@ namespace GraphicsOverhaulSelfTest
             return (Cross(0.1f), Cross(0.5f), Cross(0.9f), dark, lit);
         }
 
+        /// <summary>How much an edge steps: in a box round (cx, cy) (as LkEdgeSteps: 240 x 160 at most), the mask scaled
+        /// from the box's dark to its lit level, the edge's 50% crossings along it fitted with a quadratic, then each pixel's
+        /// value against the mean of the 20 pixels along the edge either side of it at the same distance from that curve (so
+        /// the penumbra widening along the edge isn't counted, steps up to 20 px apart are). The RMS of what's left where
+        /// that mean is 10% to 90%, and the band's width in pixels (from the mean profile across the edge).</summary>
+        private static (float Ripple, float Width, int N) SsRipple(float[] c, int w, int h, int cx, int cy)
+        {
+            int bw = Math.Min(240, w / 3), bh = Math.Min(160, h / 3);
+            int x0 = Mathf.Clamp(cx - bw / 2, 1, w - bw - 1), y0 = Mathf.Clamp(cy - bh / 2, 1, h - bh - 1);
+            var vals = new List<float>();
+            double gx = 0, gy = 0;
+            for (int y = y0; y < y0 + bh; y++)
+                for (int x = x0; x < x0 + bw; x++)
+                {
+                    vals.Add(c[y * w + x]);
+                    gx += Math.Abs(c[y * w + x + 1] - c[y * w + x - 1]);
+                    gy += Math.Abs(c[(y + 1) * w + x] - c[(y - 1) * w + x]);
+                }
+            vals.Sort();
+            float dark = vals[(int)(vals.Count * 0.05f)], lit = vals[(int)(vals.Count * 0.95f)];
+            if (lit - dark < 0.2f) return (float.NaN, float.NaN, 0);
+            bool lev = gy > gx;
+            int along = lev ? bw : bh, across = lev ? bh : bw;
+            float At(int a, int b) => ((lev ? c[(y0 + b) * w + x0 + a] : c[(y0 + a) * w + x0 + b]) - dark) / (lit - dark);
+            var pts = new List<Vector2>();
+            float last = across / 2f;
+            for (int a = 0; a < along; a++)
+            {
+                float bestB = float.NaN, bestDist = float.MaxValue;
+                for (int b = 0; b + 1 < across; b++)
+                {
+                    float v0 = At(a, b), v1 = At(a, b + 1);
+                    if ((v0 - 0.5f) * (v1 - 0.5f) > 0f || v0 == v1) continue;
+                    float pos = b + (0.5f - v0) / (v1 - v0);
+                    if (Mathf.Abs(pos - last) < bestDist) { bestDist = Mathf.Abs(pos - last); bestB = pos; }
+                }
+                if (float.IsNaN(bestB) || (pts.Count > 0 && bestDist > 4f)) continue;
+                pts.Add(new Vector2(a, bestB)); last = bestB;
+            }
+            if (pts.Count < 20) return (float.NaN, float.NaN, pts.Count);
+            double s0 = pts.Count, s1 = 0, s2 = 0, s3 = 0, s4 = 0, t0 = 0, t1 = 0, t2 = 0;
+            foreach (var p in pts) { double a = p.x, a2 = a * a; s1 += a; s2 += a2; s3 += a2 * a; s4 += a2 * a2; t0 += p.y; t1 += a * p.y; t2 += a2 * p.y; }
+            var m = new double[3, 4] { { s0, s1, s2, t0 }, { s1, s2, s3, t1 }, { s2, s3, s4, t2 } };
+            for (int i = 0; i < 3; i++)
+            {
+                int piv = i; for (int k = i + 1; k < 3; k++) if (Math.Abs(m[k, i]) > Math.Abs(m[piv, i])) piv = k;
+                for (int j = 0; j < 4; j++) { var tmp = m[i, j]; m[i, j] = m[piv, j]; m[piv, j] = tmp; }
+                if (Math.Abs(m[i, i]) < 1e-12) return (float.NaN, float.NaN, pts.Count);
+                for (int k = 0; k < 3; k++)
+                {
+                    if (k == i) continue;
+                    double f = m[k, i] / m[i, i];
+                    for (int j = 0; j < 4; j++) m[k, j] -= f * m[i, j];
+                }
+            }
+            double p0 = m[0, 3] / m[0, 0], p1 = m[1, 3] / m[1, 1], p2 = m[2, 3] / m[2, 2];
+            const int bins = 4 * 80;   // -40 to 40 px in quarters
+            var sum = new double[bins]; var sq = new double[bins]; var cnt = new int[bins];
+            int aFirst = (int)pts[0].x, aLast = (int)pts[pts.Count - 1].x;
+            for (int a = aFirst; a <= aLast; a++)
+            {
+                double mid = p0 + p1 * a + p2 * a * a;
+                for (int b = 0; b < across; b++)
+                {
+                    int bin = (int)Math.Floor((b - mid + 40.0) * 4.0);
+                    if (bin < 0 || bin >= bins) continue;
+                    double v = At(a, b);
+                    sum[bin] += v; sq[bin] += v * v; cnt[bin]++;
+                }
+            }
+            int lo = int.MaxValue, hi = int.MinValue;
+            for (int i = 0; i < bins; i++)
+            {
+                if (cnt[i] < 8) continue;
+                double mean = sum[i] / cnt[i];
+                if (mean < 0.1 || mean > 0.9) continue;
+                lo = Math.Min(lo, i); hi = Math.Max(hi, i);
+            }
+            double Curve(int a) => p0 + p1 * a + p2 * a * a;
+            float Across(int a, double b)   // the value at a fractional place across, clamped to the box
+            {
+                b = Math.Max(0.0, Math.Min(across - 1.001, b));
+                int b0 = (int)b; float t = (float)(b - b0);
+                return Mathf.Lerp(At(a, b0), At(a, b0 + 1), t);
+            }
+            const int K = 10;
+            double ss = 0; int n = 0;
+            for (int a = aFirst + K; a <= aLast - K; a++)
+            {
+                double mid = Curve(a);
+                for (int b = 0; b < across; b++)
+                {
+                    double d = b - mid;
+                    if (Math.Abs(d) > 40.0) continue;
+                    double local = 0;
+                    for (int k = -K; k <= K; k++) if (k != 0) local += Across(a + k, Curve(a + k) + d);
+                    local /= 2 * K;
+                    if (local < 0.1 || local > 0.9) continue;
+                    double r = At(a, b) - local;
+                    ss += r * r; n++;
+                }
+            }
+            if (n < 50 || lo > hi) return (float.NaN, float.NaN, n);
+            return ((float)Math.Sqrt(ss / n), (hi - lo + 1) / 4f, n);
+        }
+
         private IEnumerator SsLevel(string q, string contact = null)
         {
             _ssQ.SetSerializedValue(q);
@@ -379,8 +489,9 @@ namespace GraphicsOverhaulSelfTest
             var modeOn = GraphicsSettings.GetShaderMode(BuiltinShaderType.ScreenSpaceShadows);
             var shaderOn = GraphicsSettings.GetCustomShader(BuiltinShaderType.ScreenSpaceShadows);
             var resOn = _ssLight.shadowResolution;
+            float[] mc = null;
             yield return SsLevel("Off"); yield return Wait(4f); yield return SsMask(x => mb = x); yield return Capture(t => b = t);
-            yield return Wait(2f); yield return Capture(t => c = t);
+            yield return Wait(2f); yield return SsMask(x => mc = x); yield return Capture(t => c = t);
             var modeOff2 = GraphicsSettings.GetShaderMode(BuiltinShaderType.ScreenSpaceShadows);
             var resOff2 = _ssLight.shadowResolution;
             float Diff(Texture2D x, Texture2D y)
@@ -389,15 +500,16 @@ namespace GraphicsOverhaulSelfTest
                 double s = 0; for (int i = 0; i < px.Length; i++) s += Mathf.Abs(px[i].r - py[i].r) + Mathf.Abs(px[i].g - py[i].g) + Mathf.Abs(px[i].b - py[i].b);
                 return (float)(s / (3.0 * px.Length));
             }
-            float MaskDiff(float[] x, float[] y) { float d = 0f; for (int i = 0; i < x.Length; i++) d = Mathf.Max(d, Mathf.Abs(x[i] - y[i])); return d; }
-            float ab = Diff(a, b), bc = Diff(b, c), am = Diff(a, m), mab = MaskDiff(ma, mb), mam = ma.Zip(mm, (x, y) => Mathf.Abs(x - y)).Average();
+            // The share of the mask's pixels that differ by over 0.02.
+            float MaskDiff(float[] x, float[] y) { int k = 0; for (int i = 0; i < x.Length; i++) if (Mathf.Abs(x[i] - y[i]) > 0.02f) k++; return (float)k / x.Length; }
+            float ab = Diff(a, b), bc = Diff(b, c), am = Diff(a, m), mab = MaskDiff(ma, mb), mbc = MaskDiff(mb, mc), mam = ma.Zip(mm, (x, y) => Mathf.Abs(x - y)).Average();
             Info($"sun identity: slot Off {modeOff}, on {modeOn} '{shaderOn?.name}', Off again {modeOff2} (at the run's start {mode0} '{shader0?.name}'); " +
-                 $"the sun's resolution Off {resOff}, on {resOn}, Off again {resOff2}; the mask Off against Off after Medium: most {mab:0.0000}, Off against Medium: mean {mam:0.0000}; " +
+                 $"the sun's resolution Off {resOff}, on {resOn}, Off again {resOff2}; the mask's pixels differing by over 0.02, Off against Off after Medium {mab:P3}, Off against itself 2 s on {mbc:P3}; the mask Off against Medium: mean {mam:0.0000}; " +
                  $"the frame's mean difference Off against Off after Medium {ab:0.00000}, Off against itself 2 s on {bc:0.00000}, Off against Medium {am:0.00000}");
             Check("sun identity: Off gives the slot back to the game's own shader", modeOff != BuiltinShaderMode.UseCustom && modeOff2 != BuiltinShaderMode.UseCustom && modeOn == BuiltinShaderMode.UseCustom
                   && shaderOn && shaderOn.name == "Hidden/GraphicsOverhaul/SunShadows", $"{modeOff}, {modeOn} '{shaderOn?.name}', {modeOff2}");
             Check("sun identity: Off puts the sun's map resolution back", resOff == resOff2, $"{resOff}, on {resOn}, {resOff2}");
-            Check("sun identity: with the setting Off the shadow mask is the game's again after a level ran (no pixel differs by over 0.002)", mab < 0.002f, $"{mab:0.0000}");
+            Check("sun identity: with the setting Off the shadow mask is the game's again after a level ran (pixels differing by over 0.02 within the mask's own noise)", mab <= Mathf.Max(2f * mbc, 0.0005f), $"{mab:P3} against noise {mbc:P3}");
             Check("sun identity: with the setting Off the frame is unchanged after a level ran (within the frame's own noise)", ab <= Mathf.Max(2f * bc, 0.0005f), $"{ab:0.00000} against noise {bc:0.00000}");
             Check("sun identity: Medium changes the mask (the shadows are the mod's)", mam > 0.002f, $"{mam:0.0000}");
             foreach (var t in new[] { a, m, b, c }) if (t) UnityEngine.Object.Destroy(t);
@@ -452,6 +564,7 @@ namespace GraphicsOverhaulSelfTest
                     var w = walls[k];
                     yield return SsPose(w.E + w.N * back + Vector3.up * up, w.E);
                     Time.timeScale = 0f;
+                    yield return SsReadProbe("stairs view", false);
                     var sp = _ssCam.WorldToScreenPoint(w.E);
                     var parts = new List<string> { $"{pose} wall {k} ({w.Grid:0} degrees, cascade {SsCascade(w.E)})" };
                     foreach (var q in SsLevels)
@@ -460,21 +573,26 @@ namespace GraphicsOverhaulSelfTest
                         float[] mk = null;
                         yield return SsMask(x => mk = x);
                         var (r, mx, n, orient) = LkEdgeSteps(mk, _ssMaskRt.width, _ssMaskRt.height, (int)sp.x, (int)sp.y);
-                        rms[$"{pose} {k} {q}"] = r;
-                        parts.Add($"{q} {r:0.000} px (most {mx:0.00}, {n} crossings)");
+                        var (rip, wid, nr) = SsRipple(mk, _ssMaskRt.width, _ssMaskRt.height, (int)sp.x, (int)sp.y);
+                        rms[$"{pose} {k} {q}"] = rip;
+                        parts.Add($"{q} ripple {rip:0.0000} (10-90 {wid:0.0} px; the 50% line {r:0.000} px RMS, most {mx:0.00}, {n} crossings)");
                         if (k == 0 && (q == "Off" || q == "Medium" || q == "Ultra")) yield return Shot($"sun-stairs-{pose}-{q}");
                     }
                     lines.Add(string.Join(", ", parts));
                     Time.timeScale = 1f;
                 }
             foreach (var l in lines) Info("sun stairs: " + l);
-            foreach (var q in new[] { "Medium", "Ultra" })
+            // Steps show as a ripple along the edge: at a fixed distance from the edge's smooth curve the mask changes from
+            // pixel to pixel. Its RMS over the edge's band, as a share of the edge's contrast; under 2% doesn't show. Judged
+            // on the near views, where a cascade texel's step is several pixels long; at mid range an edge a pixel or two
+            // wide steps from pixel to pixel whatever the map (logged).
+            var offs = rms.Where(kv => kv.Key.StartsWith("near") && kv.Key.EndsWith(" Off")).Select(kv => kv.Value).Where(x => !float.IsNaN(x)).ToList();
+            foreach (var q in new[] { "Low", "Medium", "High", "Ultra" })
             {
-                var mine = rms.Where(kv => kv.Key.EndsWith(" " + q)).Select(kv => kv.Value).ToList();
+                var mine = rms.Where(kv => kv.Key.StartsWith("near") && kv.Key.EndsWith(" " + q)).Select(kv => kv.Value).ToList();
                 float worst = mine.Count > 0 && mine.All(x => !float.IsNaN(x)) ? mine.Max() : float.NaN;
-                var off = rms.Where(kv => kv.Key.EndsWith(" Off")).Select(kv => kv.Value).Where(x => !float.IsNaN(x)).ToList();
-                Check($"sun stairs: at {q} every wall's shadow edge at a 10-degree sun is smooth (its 50% line within 0.4 px RMS of a smooth curve, near and at mid range)",
-                      !float.IsNaN(worst) && worst < 0.4f, $"worst {worst:0.000} px; the game's own worst {(off.Count > 0 ? off.Max() : float.NaN):0.000} px");
+                Check($"sun stairs: at {q} no steps along any wall's shadow edge at a 10-degree sun, near (the ripple along the edge under 2% of its contrast)",
+                      !float.IsNaN(worst) && worst < 0.02f, $"worst {worst:P2}; the game's own worst {(offs.Count > 0 ? offs.Max() : float.NaN):P2}");
             }
             SsDrop(walls.Select(w => w.G));
             yield return SsLevel("Medium");

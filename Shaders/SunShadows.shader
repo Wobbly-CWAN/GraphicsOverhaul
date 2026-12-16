@@ -218,29 +218,61 @@ float4 GOCascadeRect(int c, float4x4 M, float uvPerM, float texel)
 
 struct GOShadowOut { float s; float blocker; float radius; };
 
+// A receiver in one cascade: its shadow coordinate (a share of a texel off its surface along its normal, more as the light
+// grazes it), the receiver's plane in the map (depth across it, dz = -(m0 du + m1 dv) / m2, m the normal through the
+// matrix's inverse transpose, its slope held under _GOSunBias.z: world depth over world distance), the bias, the
+// cascade's square in the atlas.
+struct GOReceiver { float3 sc; float2 g; float biasZ; float4 rect; float uvPerM; float zPerM; };
+
+GOReceiver GOReceiverIn(int c, float3 wpos, float3 n, float nl)
+{
+    GOReceiver o;
+    float4x4 M = unity_WorldToShadow[c];
+    float3 r0 = M[0].xyz, r1 = M[1].xyz, r2 = M[2].xyz;
+    o.uvPerM = length(r0); o.zPerM = length(r2);
+    float texel = _ShadowMapTexture_TexelSize.x;
+    float sinL = sqrt(saturate(1 - nl * nl));
+    float3 p = wpos + n * (texel / o.uvPerM * _GOSunBias.x * sinL);
+    o.sc = mul(M, float4(p, 1)).xyz;
+    float m0 = dot(r0, n) / dot(r0, r0), m1 = dot(r1, n) / dot(r1, r1), m2 = dot(r2, n) / dot(r2, r2);
+    m2 = m2 >= 0 ? max(m2, 1e-9) : min(m2, -1e-9);
+    o.g = -float2(m0, m1) / m2;
+    float slope = length(o.g) * o.uvPerM / o.zPerM;
+    if (slope > _GOSunBias.z) o.g *= _GOSunBias.z / slope;
+    o.biasZ = _GOSunBias.y * o.zPerM;
+    o.rect = GOCascadeRect(c, M, o.uvPerM, texel);
+    return o;
+}
+
+// The filter: nf taps over a disc of radUV, weighted a little toward the middle.
+float GOFilter(GOReceiver R, float radUV)
+{
+    float acc = 0, wsum = 0;
+    float nf = _GOSunTaps.y;
+    [loop] for (float j = 0; j < nf; j++)
+    {
+        float2 sp = GOSpiral(j, nf);
+        float2 uv = clamp(R.sc.xy + sp * radUV, R.rect.xy, R.rect.zw);
+        float zr = R.sc.z + dot(R.g, uv - R.sc.xy) + GO_TOWARD * R.biasZ;
+        float w = 1.0 - 0.6 * dot(sp, sp);
+        acc += w * UNITY_SAMPLE_SHADOW(_ShadowMapTexture, float3(uv, zr));
+        wsum += w;
+    }
+    return acc / wsum;
+}
+
 // One cascade's soft read. n: the receiver's normal; nl: n . (toward the light).
 GOShadowOut GOCascadeShadow(int c, float3 wpos, float3 n, float nl)
 {
     GOShadowOut o;
     o.blocker = 0; o.radius = 0;
-    float4x4 M = unity_WorldToShadow[c];
-    float3 r0 = M[0].xyz, r1 = M[1].xyz, r2 = M[2].xyz;
-    float uvPerM = length(r0), zPerM = length(r2);
+    GOReceiver R = GOReceiverIn(c, wpos, n, nl);
+    float3 sc = R.sc;
+    float2 g = R.g;
+    float biasZ = R.biasZ;
+    float4 rect = R.rect;
+    float uvPerM = R.uvPerM, zPerM = R.zPerM;
     float texel = _ShadowMapTexture_TexelSize.x;
-    float texelW = texel / uvPerM;
-    // Off its surface along its normal, by a share of a texel that grows as the light grazes it.
-    float sinL = sqrt(saturate(1 - nl * nl));
-    float3 p = wpos + n * (texelW * _GOSunBias.x * sinL);
-    float3 sc = mul(M, float4(p, 1)).xyz;
-    // The receiver's plane in the map: depth across it, dz = -(m0 du + m1 dv) / m2 (m: the normal through the matrix's
-    // inverse transpose), its slope held under _GOSunBias.z (world depth over world distance).
-    float m0 = dot(r0, n) / dot(r0, r0), m1 = dot(r1, n) / dot(r1, r1), m2 = dot(r2, n) / dot(r2, r2);
-    m2 = m2 >= 0 ? max(m2, 1e-9) : min(m2, -1e-9);
-    float2 g = -float2(m0, m1) / m2;
-    float slope = length(g) * uvPerM / zPerM;
-    if (slope > _GOSunBias.z) g *= _GOSunBias.z / slope;
-    float biasZ = _GOSunBias.y * zPerM;
-    float4 rect = GOCascadeRect(c, M, uvPerM, texel);
     float tanH = _GOSun.y;
     float minUV = _GOSun.z * texel;
     float searchUV = max(minUV, _GOSun.w * tanH * uvPerM);
@@ -264,21 +296,28 @@ GOShadowOut GOCascadeShadow(int c, float3 wpos, float3 n, float nl)
     o.blocker = blkSum / blkN / zPerM;
     if (blkN > total - 0.5) { o.s = 0; return o; }
 
-    // The filter: as wide as the penumbra, the taps weighted a little toward the middle.
-    float radUV = clamp(o.blocker * tanH * uvPerM, minUV, searchUV);
+    // The filter, as wide as the penumbra. Its taps lie about 2 texels apart at most: farther apart, a texel's steps show
+    // through as a ripple along the edge (no TAA here to smooth a rotated pattern). So a penumbra too wide for the taps
+    // is read from the next cascade, whose texels are coarser, where it holds that point (blended over half as wide again).
+    float radM = clamp(o.blocker * tanH, minUV / uvPerM, searchUV / uvPerM);
+    float radUV = radM * uvPerM;
     o.radius = radUV / texel;
-    float acc = 0, wsum = 0;
-    float nf = _GOSunTaps.y;
-    [loop] for (float j = 0; j < nf; j++)
+    float most = 1.1 * sqrt(_GOSunTaps.y);   // texels: 2 sqrt(taps / pi)
+    float up = saturate((o.radius - most) / (0.5 * most));
+    o.s = up < 1 ? GOFilter(R, radUV) : 1;
+#if defined(SHADOWS_SPLIT_SPHERES) && !defined(SHADOWS_SINGLE_CASCADE)
+    int cn = c + 1;
+    float3 dn = wpos - unity_ShadowSplitSpheres[min(cn, 3)].xyz;
+    if (up > 0 && cn < (int)_GOSunTaps.w && dot(dn, dn) < unity_ShadowSplitSqRadii[min(cn, 3)])
     {
-        float2 sp = GOSpiral(j, nf);
-        float2 uv = clamp(sc.xy + sp * radUV, rect.xy, rect.zw);
-        float zr = sc.z + dot(g, uv - sc.xy) + GO_TOWARD * biasZ;
-        float w = 1.0 - 0.6 * dot(sp, sp);
-        acc += w * UNITY_SAMPLE_SHADOW(_ShadowMapTexture, float3(uv, zr));
-        wsum += w;
+        GOReceiver Rn = GOReceiverIn(cn, wpos, n, nl);
+        float sn = GOFilter(Rn, max(radM * Rn.uvPerM, minUV));
+        o.s = up < 1 ? lerp(o.s, sn, up) : sn;
     }
-    o.s = acc / wsum;
+    else if (up >= 1) o.s = GOFilter(R, radUV);
+#else
+    if (up >= 1) o.s = GOFilter(R, radUV);
+#endif
     return o;
 }
 
