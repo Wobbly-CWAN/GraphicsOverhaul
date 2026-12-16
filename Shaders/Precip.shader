@@ -533,6 +533,26 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 float3 base = float3(xz.x, y, xz.y);
                 float4 cc = UnityWorldToClipPos(base + float3(0, 0.05, 0));
                 if (cc.w < 0.1) return NothingS();
+                // Only on something. A body's box top in the dynamic layer reaches past its round shape, a ledge or a fence
+                // with a hedge behind it reads level a texel past its edge: rings and crowns hung in the air there, seen from
+                // the street (wx-splash on 1.2: the ripple alone, 2 cm up, changed 2385 pixels above the eye's plane 3.5 cm
+                // up, up to the frame's top). So on a raised thing (the surface 3 texels off lower by over 10 cm on some side)
+                // the ray to a point 3 cm under the impact must meet the scene by then; seen from below that point is inside
+                // what holds it, the ray meets its side first, and the depth test hides the splash as before. Broad level
+                // surfaces aren't asked: the forward water isn't in the depth texture, and its rings must stay.
+                float t3 = 3 * tx;
+                float low = min(min(SurfaceAt(xz - float2(t3, 0)), SurfaceAt(xz + float2(t3, 0))), min(SurfaceAt(xz - float2(0, t3)), SurfaceAt(xz + float2(0, t3))));
+                if (low < y - 0.1)
+                {
+                    float4 cq = UnityWorldToClipPos(base - float3(0, 0.03, 0));
+                    float4 sq = ComputeScreenPos(cq);
+                    float2 uq = sq.xy / max(1e-6, sq.w);
+                    if (cq.w > 0.1 && all(uq > 0) && all(uq < 1))
+                    {
+                        float sceneQ = LinearEyeDepth(SAMPLE_DEPTH_TEXTURE_LOD(_CameraDepthTexture, float4(uq, 0, 0)));
+                        if (sceneQ > cq.w * 1.03 + 0.1) return NothingS();
+                    }
+                }
                 float fade = saturate((_GOPrecipSplash.z - cc.w) / (0.3 * _GOPrecipSplash.z));
                 if (fade <= 0) return NothingS();
                 uint cid = corner < 3u ? corner : corner == 3u ? 0u : corner == 4u ? 2u : 3u;
