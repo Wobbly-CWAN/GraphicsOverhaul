@@ -95,12 +95,20 @@ namespace GraphicsOverhaulSelfTest
             // LinearRan: a coroutine runs the frame after the render, where LinearOn (this frame) is never true.
             bool LinearOn(Camera c) => c && (bool)_light1d.GetType().GetMethod("LinearRan").Invoke(_light1d, new object[] { c });
 
-            var views = new[]
+            var views = new List<(string Name, Spot Spot, float Time, bool Night)>
             {
                 (Name: "village-noon", Spot: Over("village-close", new Vector3(293, 31, 10), 9f, new Vector3(240, 26, -40)), Time: 90f, Night: false),
                 (Name: "street-noon", Spot: IslandSpots[1], Time: 90f, Night: false),
                 (Name: "street-night", Spot: IslandSpots[1], Time: 250f, Night: true),
             };
+            // A room in the morning (G6: the owner, "maybe an interior scene would work better to demonstrate it"): the house the
+            // interior test finds, looking across it, lit through its windows by the probes and the low sun.
+            {
+                bool hFound = false; Vector3 hAt = Vector3.zero, hLook = Vector3.zero;
+                yield return IlFindHouse(IslandSpots[0], "gi-ssgi", (f, h, l, d, n) => { hFound = f; hAt = h; hLook = l; });
+                if (hFound) views.Add((Name: "house-morning", Spot: new Spot("house", hAt, hAt, hLook, true), Time: 65f, Night: false));
+                else Info("gi-ssgi: no house found for the interior view");
+            }
             // Each level against its own Off: the net bounce at each quality; Medium at the AO's reach (the old behaviour); and
             // Medium split into what it adds and what sky it takes out (Debug 1 and 2), at both reaches.
             var specs = new[]
@@ -225,7 +233,7 @@ namespace GraphicsOverhaulSelfTest
                     // in an open street there's little past 3 m to find (ssgi-f: +0.00122 against +0.00128), so it mustn't lose
                     // more than a tenth.
                     float wantAll = Mathf.Max(0.0001f, 2f * Mathf.Abs(base0.Mean));
-                    bool walls = v.Name == "village-noon";
+                    bool walls = v.Name == "village-noon" || v.Name == "house-morning";   // a room's walls stand 3 to 8 m off too
                     Check(walls ? $"gi-ssgi {v.Name}: the GI's own reach adds more light than the AO's reach over the picture (by twice the noise, 0.0001 at least)"
                                 : $"gi-ssgi {v.Name}: the GI's own reach adds at least 90% of the AO's reach's light over the picture (little lies past 3 m here)",
                         walls ? add.Mean - addShort.Mean >= wantAll : add.Mean >= 0.9f * addShort.Mean,
