@@ -204,7 +204,9 @@ namespace GraphicsOverhaul
         private float _tokNew, _tokRefresh;
         // The main thread's time a drawn sub-mesh costs when the buffer runs (us), from the slices so far; the recording is timed
         // as it goes. Up quickly, down slowly.
-        private float _runUs = 4f, _finishMs = 0.1f;
+        private float _runUs = 4f, _runFixedMs = 0.06f, _finishMs = 0.1f;
+        private int _frameDraws, _dynViews;
+        private float _bodiesMs;   // the bodies' tracking and dynamic layers after the tiles (ms), kept back from the tiles' budget
         private readonly FieldIndex _rends = new FieldIndex();
         private readonly RenderTexture[] _stage = new RenderTexture[2];
         // Per source material: -1 not drawn, 0 the plain pass, k > 0 cut out with _cut[k] (its texture and threshold).
@@ -264,7 +266,8 @@ namespace GraphicsOverhaul
         private TransformAccessArray _taa;
         private NativeArray<Matrix4x4> _jobBox, _jobWorld;
         private NativeArray<Vector3> _jobPos;
-        private bool _taaStale = true, _jobBroken;
+        private bool _taaStale = true, _jobBroken, _jobRunning;
+        private JobHandle _jobHandle;
         private List<Body> _bodies = new List<Body>(), _bodiesNext = new List<Body>();
         private readonly Dictionary<Rigidbody, Body> _bodyOf = new Dictionary<Rigidbody, Body>();
         private readonly List<Body> _near = new List<Body>();
@@ -794,6 +797,8 @@ namespace GraphicsOverhaul
             try
             {
                 Setup();
+                _cb.Clear();   // the frame's draws: the dynamic layers, the tiles' slices and finishes, run once at the end
+                _frameDraws = 0;
                 try { WatchWorld(); } catch (Exception e) { _log.LogWarning($"Occlusion: chunk loads can't be followed ({e.Message})"); _watchBroken = true; }
                 WatchTerrains(now);
                 long b0 = Stopwatch.GetTimestamp();
@@ -804,15 +809,33 @@ namespace GraphicsOverhaul
                 ListStep(now);
                 Add(Part.List, b0);
                 b0 = Stopwatch.GetTimestamp();
-                Track(now);
+                TrackStart();
                 Add(Part.Track, b0);
-                b0 = Stopwatch.GetTimestamp();
-                foreach (var kv in _views) if (kv.Value.Kept && kv.Value.Mode == Mode.Full && kv.Key) DrawDynamic(kv.Key, kv.Value, now);
-                Add(Part.Dynamic, b0);
                 b0 = Stopwatch.GetTimestamp();
                 Want(now);
                 Add(Part.Want, b0);
                 Schedule(now, mask & ~_charMask);
+                // The bodies after the tiles (their job ran meanwhile): the tiles' budget kept their time back.
+                long bt = Stopwatch.GetTimestamp();
+                b0 = bt;
+                Track(now);
+                Add(Part.Track, b0);
+                b0 = Stopwatch.GetTimestamp();
+                _dynViews = 0;
+                foreach (var kv in _views) if (kv.Value.Kept && kv.Value.Mode == Mode.Full && kv.Key) { DrawDynamic(kv.Key, kv.Value, now); _dynViews++; }
+                Add(Part.Dynamic, b0);
+                _bodiesMs = Mathf.Min(0.5f, Ease(_bodiesMs, (float)((Stopwatch.GetTimestamp() - bt) * 1000.0 / Stopwatch.Frequency)));
+                if (_frameDraws > 0)
+                {
+                    b0 = Stopwatch.GetTimestamp();
+                    Graphics.ExecuteCommandBuffer(_cb);
+                    _cb.Clear();
+                    Add(Part.Run, b0);
+                    // What a run costs: a fixed part and a part per draw, each eased from the runs with few draws and many.
+                    float run = (float)((Stopwatch.GetTimestamp() - b0) * 1000.0 / Stopwatch.Frequency);
+                    if (_frameDraws >= 24) _runUs = Mathf.Clamp(Ease(_runUs, 1000f * (run - _runFixedMs) / _frameDraws), 0.2f, 20f);
+                    else _runFixedMs = Mathf.Clamp(Ease(_runFixedMs, run - 0.001f * _runUs * _frameDraws), 0.005f, 0.3f);
+                }
                 if (_indexDirty)
                 {
                     b0 = Stopwatch.GetTimestamp();
@@ -826,6 +849,7 @@ namespace GraphicsOverhaul
             {
                 _log.LogWarning($"Occlusion: the field failed ({e.GetType().Name}: {e.Message}); rain and snow reach everywhere");
                 _failed = true;
+                JobDone();
             }
             LastUpdateMs = _watch.Elapsed.TotalMilliseconds;
             Add(Part.Total, t0);
@@ -1106,11 +1130,12 @@ namespace GraphicsOverhaul
                 bool ra = a != null && Runnable(a), rb = b != null && Runnable(b);
                 Job j = !ra ? (rb ? b : null) : !rb ? a : a.Class != b.Class ? (a.Class < b.Class ? a : b) : coarseFirst ? b : a;
                 if (j == null) break;
-                double at = _watch.Elapsed.TotalMilliseconds, stop = FrameBudgetMs;
+                double at = _watch.Elapsed.TotalMilliseconds, stop = FrameBudgetMs - _bodiesMs;
                 // A camera's own tile (or the new tile it waits on) draws a little every frame, whatever the rest took; the rest
                 // a little once in StarveFrames when the frame's budget was spent before them that long.
-                if (LastPieces == 0 && (j.Class == 0 || j.Urgent || _starved >= StarveFrames)) stop = Math.Max(stop, at + MinSliceMs);
-                if (at + 0.05 >= stop) { if (LastPieces == 0) _starved++; break; }
+                double pending = _runFixedMs + _frameDraws * _runUs * 0.001;   // the frame's buffer's run, still to come
+                if (LastPieces == 0 && (j.Class == 0 || j.Urgent || _starved >= StarveFrames)) stop = Math.Max(stop, at + pending + MinSliceMs);
+                if (at + pending + 0.05 >= stop) { if (LastPieces == 0) _starved++; break; }
                 _starved = 0;
                 double spent = Slice(j, now, stop);
                 if (j.Class == 3) _tokRefresh -= (float)spent; else if (j.Class != 0 && !j.Urgent) _tokNew -= (float)spent;
@@ -1271,7 +1296,6 @@ namespace GraphicsOverhaul
             int layer = k.Layer;
             float side = layer == 0 ? FineTile : CoarseTile;
             var box = new Vector4(k.X * side, k.Z * side, side, 0f);
-            _cb.Clear();
             _cb.SetRenderTarget(_stage[layer]);
             _cb.SetGlobalVector(IdTileBox, box);
             if (!j.Started)
@@ -1283,25 +1307,20 @@ namespace GraphicsOverhaul
             }
             int draws = 0, looked = 0;
             bool done = false;
-            // The buffer's run (the draws so far and the next renderer's) and the tile's finish, if this is its last slice, must fit.
-            double runMs = _runUs * 0.001;
+            // The frame's buffer runs once, at the end of the update: its run (a fixed part and the draws so far, this slice's and
+            // the next renderer's) and the tile's finish, if this is its last slice, must fit.
+            double drawMs = _runUs * 0.001;
             while (true)
             {
-                double until = j.Walk.Last ? stopMs - _finishMs : stopMs;
-                if (looked > 0 && _watch.Elapsed.TotalMilliseconds + (draws + 4) * runMs > until) break;
+                double until = (j.Walk.Last ? stopMs - _finishMs - 2 * drawMs : stopMs) - _runFixedMs;
+                if (looked > 0 && _watch.Elapsed.TotalMilliseconds + (_frameDraws + draws + 4) * drawMs > until) break;
                 var e = _rends.Next(j.Walk);
                 if (e == null) { done = true; break; }
                 looked++;
                 draws += DrawEntry(j, e);
             }
-            long r0 = Stopwatch.GetTimestamp();
             Add(Part.Record, p0);
-            Graphics.ExecuteCommandBuffer(_cb);
-            _cb.Clear();
-            long r1 = Stopwatch.GetTimestamp();
-            Add(Part.Run, r0);
-            double run = (r1 - r0) * 1000.0 / Stopwatch.Frequency;
-            if (draws >= 8) _runUs = Mathf.Clamp(Ease(_runUs, (float)(run * 1000.0 / draws)), 0.2f, 40f);
+            _frameDraws += draws;
             j.Draws += draws;
             j.Slices++;
             LastPieces++;
@@ -1311,12 +1330,13 @@ namespace GraphicsOverhaul
             {
                 long f0 = Stopwatch.GetTimestamp();
                 Finish(j, now, box);
+                _frameDraws += 2;   // the copy and the kinds
                 Add(Part.Finish, f0);
                 // (Kept within reason: one slow finish, a first use, mustn't stall the slices for many tiles.)
-                _finishMs = Mathf.Clamp(Ease(_finishMs, (float)((Stopwatch.GetTimestamp() - f0) * 1000.0 / Stopwatch.Frequency)), 0.02f, 0.3f);
+                _finishMs = Mathf.Clamp(Ease(_finishMs, (float)((Stopwatch.GetTimestamp() - f0) * 1000.0 / Stopwatch.Frequency)), 0.01f, 0.3f);
             }
             long p1 = Stopwatch.GetTimestamp();
-            double ms = (p1 - p0) * 1000.0 / Stopwatch.Frequency;
+            double ms = (p1 - p0) * 1000.0 / Stopwatch.Frequency + draws * drawMs;   // its share of the run too
             _ticks[(int)Part.Piece] += p1 - p0;
             _pieceN[layer]++;
             _pieceSum[layer] += ms;
@@ -1442,7 +1462,6 @@ namespace GraphicsOverhaul
             var k = j.Key;
             int si = j.Slot, sx = si % AtlasTiles, sy = si / AtlasTiles;
             var vp = new Rect(sx * TileTexels, sy * TileTexels, TileTexels, TileTexels);
-            _cb.Clear();
             _cb.SetRenderTarget(_atlas);
             _cb.SetViewport(vp);
             _cb.SetGlobalTexture(IdStage, _stage[k.Layer]);
@@ -1455,8 +1474,6 @@ namespace GraphicsOverhaul
             _mpb.SetVector(IdTileBox, box);
             _mpb.SetVector(IdKindSlot, new Vector4((float)sx / AtlasTiles, (float)sy / AtlasTiles, 1f / AtlasTiles, 0f));
             _cb.DrawProcedural(Matrix4x4.identity, _tools, PassKinds, MeshTopology.Triangles, 3, 1, _mpb);
-            Graphics.ExecuteCommandBuffer(_cb);
-            _cb.Clear();
 
             var s = _slots[si];
             if (_job[k.Layer] == j) _job[k.Layer] = null;
@@ -1584,23 +1601,15 @@ namespace GraphicsOverhaul
             _simNow += Time.deltaTime;
             _trackPhase = (_trackPhase + 1) % Mathf.Max(1, FarEvery);
             _near.Clear();
-            if (_dynBoxes.Count == 0 || _bodies.Count == 0) return;
-            bool job = !_jobBroken;
+            bool job = _jobRunning;
             if (job)
             {
-                try
-                {
-                    if (_taaStale || !_taa.isCreated) BodiesForJob();
-                    new BodyJob { Box = _jobBox, World = _jobWorld, Pos = _jobPos }.ScheduleReadOnly(_taa, 32).Complete();
-                }
-                catch (Exception e)
-                {
-                    _log.LogWarning($"Occlusion: the bodies' job failed ({e.GetType().Name}: {e.Message}); they're read one by one");
-                    _jobBroken = true;
-                    job = false;
-                    try { FreeJob(); } catch { }
-                }
+                long j0 = Stopwatch.GetTimestamp();
+                _jobHandle.Complete();
+                _jobRunning = false;
+                Add(Part.Job, j0);
             }
+            if (_dynBoxes.Count == 0 || _bodies.Count == 0) return;
             for (int i = 0; i < _bodies.Count; i++)
             {
                 var b = _bodies[i];
@@ -1620,7 +1629,36 @@ namespace GraphicsOverhaul
             }
         }
 
-        // The job's arrays for the bodies as listed now (every MoverListEvery s).
+        // The bodies' job, started early in the update (after the list may change) so the workers read the transforms while the
+        // tiles are drawn; Track waits for it.
+        private void TrackStart()
+        {
+            if (_jobBroken || _dynBoxes.Count == 0 || _bodies.Count == 0) return;
+            try
+            {
+                if (_taaStale || !_taa.isCreated) BodiesForJob();
+                if (_bodies.Count == 0) return;
+                _jobHandle = new BodyJob { Box = _jobBox, World = _jobWorld, Pos = _jobPos }.ScheduleReadOnly(_taa, 32);
+                _jobRunning = true;
+                JobHandle.ScheduleBatchedJobs();
+            }
+            catch (Exception e)
+            {
+                _log.LogWarning($"Occlusion: the bodies' job failed ({e.GetType().Name}: {e.Message}); they're read one by one");
+                _jobBroken = true;
+                JobDone();
+                try { FreeJob(); } catch { }
+            }
+        }
+
+        private void JobDone()
+        {
+            if (!_jobRunning) return;
+            _jobRunning = false;
+            try { _jobHandle.Complete(); } catch { }
+        }
+
+        // The job's arrays for the bodies as listed now (every MoverListEvery s, when the list changed).
         private void BodiesForJob()
         {
             FreeJob();
@@ -1638,6 +1676,7 @@ namespace GraphicsOverhaul
 
         private void FreeJob()
         {
+            JobDone();
             if (_taa.isCreated) _taa.Dispose();
             if (_jobBox.IsCreated) _jobBox.Dispose();
             if (_jobWorld.IsCreated) _jobWorld.Dispose();
@@ -1675,15 +1714,13 @@ namespace GraphicsOverhaul
             }
             DynBodies = np + nm;
             var box = new Vector4(cx - half, cz - half, DynSide, 1f);
-            _cb.Clear();
             _cb.SetRenderTarget(v.Dyn);
             _cb.ClearRenderTarget(false, true, new Color(-1e4f, -1e4f, -1e4f, -1e4f));
             _cb.SetGlobalVector(IdDynDraw, box);   // the shader places each box from it (no camera matrices)
             // The data goes in through the buffer itself, so each camera's draw reads its own bodies.
             if (np > 0) { _cb.SetBufferData(_parkedBuf, _parked, 0, 0, np); _cb.DrawProcedural(Matrix4x4.identity, _tools, PassParked, MeshTopology.Triangles, 36, np, _parkedMpb); }
             if (nm > 0) { _cb.SetBufferData(_movingBuf, _moving, 0, 0, nm); _cb.DrawProcedural(Matrix4x4.identity, _tools, PassMoving, MeshTopology.Triangles, 36, nm, _movingMpb); }
-            Graphics.ExecuteCommandBuffer(_cb);
-            _cb.Clear();
+            _frameDraws += 3;   // run with the frame's buffer, at the end of the update
             v.DynBox = box;
             v.DynReady = true;
         }
@@ -1695,7 +1732,7 @@ namespace GraphicsOverhaul
 
         // ---------------------------------------------------------------- the cost report (the self-test's)
 
-        private enum Part { Total, Weather, Census, List, Track, Dynamic, Want, Piece, Record, Run, Finish, Index, Count }
+        private enum Part { Total, Weather, Census, List, Track, Job, Dynamic, Want, Piece, Record, Run, Finish, Index, Count }
         private readonly long[] _ticks = new long[(int)Part.Count];
         private readonly double[] _partWorst = new double[(int)Part.Count];
         private readonly int[] _pieceN = new int[2], _tileN = new int[2];
@@ -1734,8 +1771,8 @@ namespace GraphicsOverhaul
                                (_tileN[l] == 0 ? "" : $"; {_tileN[l]} tiles, {(double)_tileDraws[l] / _tileN[l]:0} draws and {(double)_tileSlices[l] / _tileN[l]:0.0} slices a tile");
             return $"{_costFrames} frames, worst {_costWorst:0.00} ms, most slices in a frame {_costPiecesMax}, most tiles {_costTilesMax}; " +
                    $"mean/worst ms: total {P(Part.Total)}, weather {P(Part.Weather)}, renderers listed {P(Part.Census)}, bodies list {P(Part.List)}, " +
-                   $"track {P(Part.Track)}, dynamic {P(Part.Dynamic)}, want {P(Part.Want)}, slices {P(Part.Piece)} (record {P(Part.Record)}, run " +
-                   $"{P(Part.Run)}, finish {P(Part.Finish)}), index {P(Part.Index)}; a draw's run {_runUs:0.00} us; fine: {L(0)}; coarse: {L(1)}; " +
+                   $"track {P(Part.Track)} (the job's wait {P(Part.Job)}), dynamic {P(Part.Dynamic)} ({_dynViews} layers), want {P(Part.Want)}, slices {P(Part.Piece)} (record {P(Part.Record)}, run " +
+                   $"{P(Part.Run)}, finish {P(Part.Finish)}), index {P(Part.Index)}; the frame's run {_runFixedMs * 1000f:0} us and {_runUs:0.00} us a draw; fine: {L(0)}; coarse: {L(1)}; " +
                    $"renderers {_rends.Entries} listed in {_rends.Cells} cells (first find {_rends.FindMs:0.0} ms, {_rends.Found} found{(_rends.Ready ? "" : ", still listing")}), " +
                    $"{_matKind.Count} materials ({_cut.Count - 1} cut out); bodies {_bodies.Count}, {_near.Count} near a dynamic layer";
         }
