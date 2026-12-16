@@ -1545,6 +1545,23 @@ namespace GraphicsOverhaulSelfTest
                         row = $"{dm.Leak} px brighter ({dm.Strict} with no edge allowance, {dm.Rel} over 1.5 times), {dm.Missing} darker";
                         LkOverview($"{tag}-cubes-only", fm, rf);
                     }
+                    // The read's normal offset (CubeNormalTexels): the receiver moved off its surface that many texels, which
+                    // moves a window's light on the ground at a grazing angle by some three times as much (run m's bands).
+                    float nt0 = (float)T.GetField("CubeNormalTexels").GetValue(_lkLamp);
+                    try
+                    {
+                        foreach (float nt in new[] { 0.5f, 0.25f })
+                        {
+                            T.GetField("CubeNormalTexels").SetValue(_lkLamp, nt);
+                            yield return Frames(3);
+                            LkFrame fo = null;
+                            yield return LkContrib(null, lights, r => fo = r);
+                            if (fo == null) continue;
+                            var dn = LkCompare(fo.C, rf.C, w, h);
+                            row += $"; with the offset {nt} texels: {dn.Leak} px brighter ({dn.Strict} strict), {dn.Missing} darker";
+                        }
+                    }
+                    finally { T.GetField("CubeNormalTexels").SetValue(_lkLamp, nt0); }
                 }
                 finally { T.GetField("LiveOn").SetValue(_lkLamp, true); }
                 yield return Wait(1f);
@@ -1587,6 +1604,7 @@ namespace GraphicsOverhaulSelfTest
                 ("the mod's casters", rf0.With(r => r.Casters = false)),
                 ("the culling masks", rf0.With(r => r.FullMask = false)),
                 ($"the mod's cube sizes at {ship}", rf0.With(r => r.ResScale = 1f)),
+                ($"the mod's cube sizes at {ship}, half the read's offset", rf0.With(r => { r.ResScale = 1f; r.NormalTexels = 0.5f; })),
                 ($"the old fixed size at {ship} (Low, 256)", rf0.With(r => { r.Tier = LightShadowResolution.Low; r.Res = 0; r.ResScale = 0f; })),
                 ("all the mod's shadow settings (its read, near, casters, masks and sizes)", rf0.With(r =>
                     { r.Bias = (float)LkGet("ReadBias"); r.NormalTexels = (float)LkGet("ReadNormalTexels"); r.UNormal = 0f; r.Near = modNear;
