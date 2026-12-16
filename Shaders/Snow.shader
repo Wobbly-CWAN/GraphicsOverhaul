@@ -11,6 +11,7 @@
 //   Passes 3 to 5: RT0, RT1's smoothness, RT2 replaced where flagged (others discarded).
 //   The track map (RGFloat, top-down round the camera: r the groove's depth 0 to 1, g the ground's height + 1000):
 //   pass 6 stamps (capsules, max blend), pass 7 refills (r x a factor) while it snows, pass 8 copies the old map re-centred.
+//   Passes 9 and 10, the self-test's (snow-pop): the cover's terms and the world point per block of pixels.
 Shader "Hidden/GraphicsOverhaul/Snow"
 {
     SubShader
@@ -33,6 +34,8 @@ Shader "Hidden/GraphicsOverhaul/Snow"
         float4 _GOSnowLevel;              // x the fresh cover (0 to 1), y the bumps' strength, z the grooves' strength, w packed snow's albedo factor
         float4 _GOSnowLook;               // rgb fresh snow's albedo (gamma), a its smoothness
         float4 _GOSnowFx;                 // x the swells' and grain's strength, y the share of cells that glint, z a glint's smoothness, w the hollows' blue
+        float4 _GOSnowSwitch;             // the self-test's (snow-pop), 1 leaves a term out: x the textured snow, y the field's openness (1), z its kinds (snow lies), w the ground's memory (the camera's level)
+        float4 _GOSnowDebug;              // the self-test's: x the debug passes' block (pixels)
         // After the owner's snow shader workflow (a broad displacement, a fine one, subsurface scattering, glints on the peaks):
         // in a deferred G-buffer that is metre-wide swells and 3 cm grain in the normal, a little blue in the hollows (the
         // light snow scatters from below, which the G-buffer can't carry), and sparse, very smooth, randomly tilted cells
@@ -86,9 +89,11 @@ Shader "Hidden/GraphicsOverhaul/Snow"
         }
         float3 G(float3 x) { return max(1.055 * pow(max(x, 0), 0.416666667) - 0.055, 0); }
 
-        // The surface after the snow: rgb the new RT0, a flag; n the new normal, s the new smoothness.
-        float4 Surface(int2 p, out float3 nNew, out float sNew)
+        // The surface after the snow: rgb the new RT0, a flag; n the new normal, s the new smoothness; for the self-test, the
+        // cover's terms (dbg: the snow, the level, the openness, the textured snow) and the world point (y -1e5 where none).
+        float4 Surface(int2 p, out float3 nNew, out float sNew, out float4 dbg, out float3 wpos)
         {
+            dbg = 0; wpos = float3(0, -1e5, 0);
             float4 g0 = _GOGBuf0.Load(int3(p, 0));
             float4 g1 = _GOGBuf1.Load(int3(p, 0));
             float3 n = normalize(_GOGBuf2.Load(int3(p, 0)).xyz * 2 - 1);
@@ -101,13 +106,14 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             float vx = (2 * (p.x + 0.5) / _GOSnowClip.z - 1) * _GOSnowRight.w;
             float vy = _GOSnowRow0Up * (1 - 2 * (p.y + 0.5) / _GOSnowClip.w) * _GOSnowUp.w;
             float3 w = _GOSnowCam.xyz + z * (_GOSnowFwd.xyz + vx * _GOSnowRight.xyz + vy * _GOSnowUp.xyz);
+            wpos = w;
 
             float up = smoothstep(0.35, 0.75, n.y);
             if (up <= 0) return float4(g0.rgb, 0);
-            float open = GO_Open(w, n.y) * (1 - GO_OnMover(w));   // where the sky reaches; a moving body keeps its own (W3b)
-            float snowLies = GO_KindAt(w.xz).x;
+            float open = _GOSnowSwitch.y > 0.5 ? 1 : GO_Open(w, n.y) * (1 - GO_OnMover(w));   // where the sky reaches; a moving body keeps its own (W3b)
+            float snowLies = _GOSnowSwitch.z > 0.5 ? 1 : GO_KindAt(w.xz).x;
             // The cover: the ground's memory's (snow's share across the sleet band already in it), else the camera's level.
-            float level = _GOSnowAcc.x > 0.5 && GO_AccReady() ? GO_AccLook(w).snow : _GOSnowLevel.x * snowLies;
+            float level = _GOSnowAcc.x > 0.5 && GO_AccReady() && _GOSnowSwitch.w < 0.5 ? GO_AccLook(w).snow : _GOSnowLevel.x * snowLies;
             float fresh = level * open * up;
             open *= snowLies;   // only where snow lies (the jungle's rain zone keeps none; a sleet band at its edge)
             // Snow already in the textures: bright and nearly grey (RT0 is albedo x 0.78 for the gamma dielectric).
@@ -116,7 +122,9 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             float lum = dot(alb, float3(0.2126, 0.7152, 0.0722));
             float chroma = max(alb.r, max(alb.g, alb.b)) - min(alb.r, min(alb.g, alb.b));
             float textured = up * open * smoothstep(0.6, 0.75, lum) * (1 - smoothstep(0.08, 0.16, chroma));   // open: not a pale floor indoors
+            if (_GOSnowSwitch.x > 0.5) textured = 0;
             float snow = max(fresh, textured);
+            dbg = float4(snow, level, open, textured);
             if (snow < 0.01) return float4(g0.rgb, 0);
 
             // Bumps: the drift noise's slope.
@@ -173,8 +181,8 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             #pragma target 5.0
             float4 frag(v2f i) : SV_Target
             {
-                float3 n; float s;
-                return Surface(int2(i.pos.xy), n, s);
+                float3 n; float s; float4 d; float3 w;
+                return Surface(int2(i.pos.xy), n, s, d, w);
             }
             ENDCG
         }
@@ -188,8 +196,8 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             #pragma target 5.0
             float4 frag(v2f i) : SV_Target
             {
-                float3 n; float s;
-                Surface(int2(i.pos.xy), n, s);
+                float3 n; float s; float4 d; float3 w;
+                Surface(int2(i.pos.xy), n, s, d, w);
                 return float4(n * 0.5 + 0.5, s);
             }
             ENDCG
@@ -343,6 +351,41 @@ Shader "Hidden/GraphicsOverhaul/Snow"
                 float2 uv = (w - _GOSnowOldBox.xy) / _GOSnowOldBox.z;
                 if (any(uv <= 0) || any(uv >= 1)) return float4(0, 0, 0, 0);
                 return tex2Dlod(_GOSnowOld, float4(uv, 0, 0));
+            }
+            ENDCG
+        }
+
+        // 9: the self-test's: the cover's terms at the centre of each block of pixels (the snow, the level, the openness, the
+        // textured snow), from the G-buffer as the masks saw it
+        Pass
+        {
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma target 5.0
+            float4 frag(v2f i) : SV_Target
+            {
+                int b = (int)_GOSnowDebug.x;
+                float3 n; float s; float4 d; float3 w;
+                Surface(int2(i.pos.xy) * b + b / 2, n, s, d, w);
+                return d;
+            }
+            ENDCG
+        }
+
+        // 10: the self-test's: the world point there (y -1e5 where there's none) and the luminance of the RT0 after the snow
+        Pass
+        {
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma target 5.0
+            float4 frag(v2f i) : SV_Target
+            {
+                int b = (int)_GOSnowDebug.x;
+                float3 n; float s; float4 d; float3 w;
+                float4 c = Surface(int2(i.pos.xy) * b + b / 2, n, s, d, w);
+                return float4(w, dot(c.rgb, float3(0.2126, 0.7152, 0.0722)));
             }
             ENDCG
         }

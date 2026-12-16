@@ -66,6 +66,15 @@ namespace GraphicsOverhaul
         public float Row0Up = -1f;
         /// <summary>The self-test's: the cover forced (0 to 1), or -1.</summary>
         public float ForceCover = -1f;
+        /// <summary>The self-test's (snow-pop): 1 leaves a term of the cover out: x the textured snow, y the field's openness, z its
+        /// kinds, w the ground's memory (the camera's level instead). And for DebugCam, per block of DebugBlock pixels: DebugA the
+        /// cover's terms (the snow, the level, the openness, the textured snow), DebugB the world point (y -1e5 where there's
+        /// none) and the luminance after the snow. AccOnLast: whether the last camera drawn took its cover from the memory.</summary>
+        public Vector4 Switch = Vector4.zero;
+        public Camera DebugCam = null;
+        public int DebugBlock = 8;
+        public RenderTexture DebugA, DebugB;
+        public bool AccOnLast => _accOn;
 
         private sealed class View
         {
@@ -104,7 +113,8 @@ namespace GraphicsOverhaul
             IdClip = Shader.PropertyToID("_GOSnowClip"), IdRow0 = Shader.PropertyToID("_GOSnowRow0Up"), IdLevel = Shader.PropertyToID("_GOSnowLevel"), IdAcc = Shader.PropertyToID("_GOSnowAcc"), IdShellAcc = Shader.PropertyToID("_GOShellAcc"),
             IdLook = Shader.PropertyToID("_GOSnowLook"), IdRefill = Shader.PropertyToID("_GOSnowRefill"), IdOld = Shader.PropertyToID("_GOSnowOld"),
             IdOldBox = Shader.PropertyToID("_GOSnowOldBox"), IdStampA = Shader.PropertyToID("_GOStampA"), IdStampB = Shader.PropertyToID("_GOStampB"),
-            IdG0 = Shader.PropertyToID("_GOGBuf0"), IdG1 = Shader.PropertyToID("_GOGBuf1"), IdG2 = Shader.PropertyToID("_GOGBuf2");
+            IdG0 = Shader.PropertyToID("_GOGBuf0"), IdG1 = Shader.PropertyToID("_GOGBuf1"), IdG2 = Shader.PropertyToID("_GOGBuf2"),
+            IdSwitch = Shader.PropertyToID("_GOSnowSwitch"), IdDebug = Shader.PropertyToID("_GOSnowDebug");
         private static readonly int[] IdSH =
         {
             Shader.PropertyToID("_GOSHAr"), Shader.PropertyToID("_GOSHAg"), Shader.PropertyToID("_GOSHAb"),
@@ -472,6 +482,7 @@ namespace GraphicsOverhaul
             cb.SetGlobalVector(IdAcc, new Vector4(_accOn ? 1f : 0f, 0f, 0f, 0f));
             cb.SetGlobalVector(IdLook, new Vector4(SnowAlbedo.r, SnowAlbedo.g, SnowAlbedo.b, SnowSmooth));
             cb.SetGlobalVector(IdFx, new Vector4(DetailStrength, GlintShare, GlintSmooth, HollowBlue));
+            cb.SetGlobalVector(IdSwitch, Switch);
             var sh = RenderSettings.ambientProbe;
             for (int c = 0; c < 3; c++)
             {
@@ -483,6 +494,23 @@ namespace GraphicsOverhaul
             cb.DrawProcedural(Matrix4x4.identity, _mat, 0, MeshTopology.Triangles, 3);
             cb.SetRenderTarget(v.MaskB);
             cb.DrawProcedural(Matrix4x4.identity, _mat, 1, MeshTopology.Triangles, 3);
+            if (cam == DebugCam && DebugBlock > 0)
+            {
+                // The self-test's reads, from the G-buffer as the masks saw it (before passes 3 to 5 replace it).
+                int dw = (w + DebugBlock - 1) / DebugBlock, dh = (h + DebugBlock - 1) / DebugBlock;
+                if (!DebugA || DebugA.width != dw || DebugA.height != dh)
+                {
+                    if (DebugA) { DebugA.Release(); UnityEngine.Object.Destroy(DebugA); }
+                    if (DebugB) { DebugB.Release(); UnityEngine.Object.Destroy(DebugB); }
+                    DebugA = Rt(dw, dh, RenderTextureFormat.ARGBHalf, "GraphicsOverhaul snow debug A");
+                    DebugB = Rt(dw, dh, RenderTextureFormat.ARGBFloat, "GraphicsOverhaul snow debug B");
+                }
+                cb.SetGlobalVector(IdDebug, new Vector4(DebugBlock, 0f, 0f, 0f));
+                cb.SetRenderTarget(DebugA);
+                cb.DrawProcedural(Matrix4x4.identity, _mat, 9, MeshTopology.Triangles, 3);
+                cb.SetRenderTarget(DebugB);
+                cb.DrawProcedural(Matrix4x4.identity, _mat, 10, MeshTopology.Triangles, 3);
+            }
             cb.SetGlobalTexture(IdMaskA, v.MaskA);
             cb.SetGlobalTexture(IdMaskB, v.MaskB);
             cb.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
