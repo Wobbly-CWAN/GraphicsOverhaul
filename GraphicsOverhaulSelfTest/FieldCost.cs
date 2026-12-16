@@ -132,6 +132,7 @@ namespace GraphicsOverhaulSelfTest
             _restore.Add(() =>
             {
                 OccSet("ForceKeep", false);
+                OccSet("ProbeSync", false);
                 guardF.SetValue(lampSh, guardWas);
                 snowOn.SetSerializedValue(snowWas); wetOn.SetSerializedValue(wetWas);
                 LightSet("Physical", false); LightSet("Linear", false); lightOn.SetSerializedValue(lightWas); Force(clouds, null);
@@ -142,6 +143,7 @@ namespace GraphicsOverhaulSelfTest
             Force(clouds, G1Clear);
             LightSet("Linear", true); LightSet("Physical", true);
             guardF.SetValue(lampSh, true);
+            OccSet("ProbeSync", true);   // an empty run before the frame's, timed apart: are the run's spikes the render thread's sync?
             Camera Cam() => ModCameras.All.FirstOrDefault(c => c.LocalPlayerId == 0)?.Camera;
             Info($"field-cost: game {Application.version}, {Screen.width}x{Screen.height}, {QualitySettings.names[QualitySettings.GetQualityLevel()]}");
             yield return SetTimeAndWait(90f);   // noon

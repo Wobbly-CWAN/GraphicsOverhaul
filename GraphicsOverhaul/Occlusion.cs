@@ -71,6 +71,11 @@ namespace GraphicsOverhaul
         /// <summary>Draws in a frame's buffer, at most: its run varies by the renderers (0.8 to 17 us a draw on 1.2, fieldcost-e),
         /// and a run past its estimate made the frames over 1.2 ms.</summary>
         public int MaxDrawsPerFrame = 160;
+        // The self-test's: an empty buffer run just before the frame's, timed apart (field-cost: the run's worst frames, 1.6 to
+        // 2 ms against 0.08 mean, came with few draws and no new meshes; if the empty one takes the spikes, they're the render
+        // thread's sync landing there, not the field's work).
+        public bool ProbeSync = false;
+        private CommandBuffer _syncCb;
         /// <summary>The average time a frame (ms) the tiles other than a camera's own may take: missing and load-marked tiles from
         /// a bucket filled by RateMs a frame (up to BurstMs), the age refresh from one filled by RefreshRateMs (up to RefreshBurstMs).</summary>
         public float RateMs = 0.3f, BurstMs = 4f, RefreshRateMs = 0.08f, RefreshBurstMs = 1f;
@@ -823,6 +828,13 @@ namespace GraphicsOverhaul
                 _bodiesMs = Mathf.Min(0.5f, Ease(_bodiesMs, (float)((Stopwatch.GetTimestamp() - bt) * 1000.0 / Stopwatch.Frequency)));
                 if (_frameDraws > 0)
                 {
+                    if (ProbeSync)
+                    {
+                        if (_syncCb == null) _syncCb = new CommandBuffer { name = "GO field sync probe" };
+                        b0 = Stopwatch.GetTimestamp();
+                        Graphics.ExecuteCommandBuffer(_syncCb);
+                        Add(Part.Sync, b0);
+                    }
                     b0 = Stopwatch.GetTimestamp();
                     Graphics.ExecuteCommandBuffer(_cb);
                     _cb.Clear();
@@ -1743,7 +1755,7 @@ namespace GraphicsOverhaul
 
         // ---------------------------------------------------------------- the cost report (the self-test's)
 
-        private enum Part { Total, Weather, Census, List, Track, Dynamic, Want, Piece, Record, Run, Finish, Index, Count }
+        private enum Part { Total, Weather, Census, List, Track, Dynamic, Want, Piece, Record, Run, Finish, Index, Sync, Count }
         private readonly long[] _ticks = new long[(int)Part.Count];
         private readonly double[] _partWorst = new double[(int)Part.Count];
         private readonly int[] _pieceN = new int[2], _tileN = new int[2];
@@ -1783,7 +1795,7 @@ namespace GraphicsOverhaul
             return $"{_costFrames} frames, worst {_costWorst:0.00} ms, most slices in a frame {_costPiecesMax}, most tiles {_costTilesMax}; " +
                    $"mean/worst ms: total {P(Part.Total)}, weather {P(Part.Weather)}, renderers listed {P(Part.Census)}, bodies list {P(Part.List)}, " +
                    $"track {P(Part.Track)}, dynamic {P(Part.Dynamic)} ({_dynViews} layers), want {P(Part.Want)}, slices {P(Part.Piece)} (record {P(Part.Record)}, run " +
-                   $"{P(Part.Run)}, finish {P(Part.Finish)}), index {P(Part.Index)}; the frame's run {_runFixedMs * 1000f:0} us and {_runUs:0.00} us a draw; fine: {L(0)}; coarse: {L(1)}; " +
+                   $"{P(Part.Run)}, finish {P(Part.Finish)}), index {P(Part.Index)}{(ProbeSync ? $", an empty run before it {P(Part.Sync)}" : "")}; the frame's run {_runFixedMs * 1000f:0} us and {_runUs:0.00} us a draw; fine: {L(0)}; coarse: {L(1)}; " +
                    $"renderers {_rends.Entries} listed in {_rends.Cells} cells (first find {_rends.FindMs:0.0} ms, {_rends.Found} found{(_rends.Ready ? "" : ", still listing")}; {_rends.NewRoots} new roots walked), " +
                    $"{_matKind.Count} materials ({_cut.Count - 1} cut out); bodies {_bodies.Count}, {_nearSet.Count} looked at every frame, {_near.Count} in a dynamic layer's reach";
         }
@@ -1808,6 +1820,7 @@ namespace GraphicsOverhaul
             foreach (var st in _stage) if (st) { st.Release(); UnityEngine.Object.Destroy(st); }
             foreach (var c in _cut) if (c) UnityEngine.Object.Destroy(c);
             _cb.Release();
+            _syncCb?.Release();
         }
     }
 }
