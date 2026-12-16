@@ -1079,7 +1079,7 @@ namespace GraphicsOverhaulSelfTest
             Unpin();
         }
 
-        private const double LkFlightMean = 0.35, LkFlightP99 = 0.6;
+        private const double LkFlightMean = 0.35, LkFlightP99 = 0.6, LkFindMean = 0.05, LkFindP99 = 0.6;
 
         /// <summary>The static cubes' main-thread time a frame (LampCubes.cs, CubeBudgetMs) in flight, every cube dropped at the
         /// start as on arriving: at a driving speed (15 m/s) along the village's and the city's streets, and at 60 m/s from the
@@ -1165,8 +1165,11 @@ namespace GraphicsOverhaulSelfTest
                 double fMean = findF.Count > 0 ? findF.Average() : -1, fP99 = findF.Count > 0 ? findF[Math.Min(findF.Count - 1, (int)(0.99 * findF.Count))] : -1;
                 string findText = findF.Count > 0 ? $"{fMean:0.000} ms a frame on average, 99th percentile {fP99:0.000}, worst {findF[findF.Count - 1]:0.000} over {findF.Count} frames; " +
                                                     $"the lights listed {(int)RT.GetProperty("Lists").GetValue(_lkReach) - lists0} times in {secs:0.0} s" : "no frames";
-                Check($"lamp-leak flight, {leg.Name}: the light reach's finding of lights, mean under 0.05 ms and 99th percentile under 0.3 ms a frame",
-                      findF.Count > 0 && fMean < 0.05 && fP99 < 0.3, findText);
+                // The finder lists every light every 0.25 s (LightReach.cs): one FindObjectsByType a list, 0.15 to 0.27 ms a call on the
+                // laptop (run t), on about one frame in ten, so the 99th percentile is a listing's frame. 0.3 ms was the bar for the
+                // incremental finders tried before it (lamp-leak s: 0.24 to 0.39 ms a frame on average); this one's is its listing.
+                Check($"lamp-leak flight, {leg.Name}: the light reach's finding of lights, mean under {LkFindMean} ms and 99th percentile (a listing's frame) under {LkFindP99} ms",
+                      findF.Count > 0 && fMean < LkFindMean && fP99 < LkFindP99, findText);
                 // The finder's listing alone, timed here (5, the median): every light in the loaded scenes at once.
                 {
                     var sw = new System.Diagnostics.Stopwatch();

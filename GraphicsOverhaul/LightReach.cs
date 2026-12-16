@@ -123,7 +123,7 @@ namespace GraphicsOverhaul
             Lists++;
             foreach (var l in UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Include, FindObjectsSortMode.None))
             {
-                if ((l.type != LightType.Spot && l.type != LightType.Point) || !_known.Add(l)) continue;
+                if (!_known.Add(l) || (l.type != LightType.Spot && l.type != LightType.Point)) continue;   // a known light costs a lookup, no native call
                 _lights.Add(l);
                 // On: drawn unlisted since it came, at about 1/k^2 of itself, so it eases up from there. Off: off since before it
                 // was found, so as after a long pause: it eases in when it comes on (a pooled vehicle's headlights; a chunk's
