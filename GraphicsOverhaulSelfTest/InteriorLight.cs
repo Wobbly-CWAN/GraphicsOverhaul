@@ -636,7 +636,9 @@ namespace GraphicsOverhaulSelfTest
 
         // ---- 3. the house ----
 
-        private IEnumerator IlHouse(Spot village, IlLook outdoors)
+        /// <summary>A house interior near the village (the inside test's roof test), the player standing on its floor, and the
+        /// view into it: its eye, the point looked at, the horizontal direction of the room's longest span and its length.</summary>
+        private IEnumerator IlFindHouse(Spot village, string who, Action<bool, Vector3, Vector3, Vector3, float> done)
         {
             yield return MoveTo(village.Stand);
             yield return Wait(2f);
@@ -654,8 +656,8 @@ namespace GraphicsOverhaulSelfTest
                     if (Physics.CheckSphere(eye, 0.4f, ~0, QueryTriggerInteraction.Ignore)) continue;
                     if (rays.All(d => Physics.Raycast(eye, d, float.PositiveInfinity, mask, QueryTriggerInteraction.Ignore))) { house = eye; found = true; }
                 }
-            Check("interior-light house: a house interior near the village passes the game's roof test", found, found ? $"{house}" : "none within 90 m");
-            if (!found) yield break;
+            Check($"{who} house: a house interior near the village passes the game's roof test", found, found ? $"{house}" : "none within 90 m");
+            if (!found) { done(false, house, house, Vector3.forward, 0f); yield break; }
             // On the floor under the eye, not dropped from eye height: run interior-light-h's drop knocked the player out, and the
             // stars circling its head sat in the house's views (a dynamic thing the field doesn't hold, read open through the wall).
             yield return MoveTo(house - Vector3.up * 1.6f, ground: false);
@@ -667,6 +669,14 @@ namespace GraphicsOverhaulSelfTest
                 if (len > bestLen) { bestLen = len; bestDir = d; }
             }
             Vector3 lookIn = house + bestDir * Mathf.Max(2f, bestLen) + Vector3.down * 0.4f;
+            done(true, house, lookIn, bestDir, bestLen);
+        }
+
+        private IEnumerator IlHouse(Spot village, IlLook outdoors)
+        {
+            bool found = false; Vector3 house = Vector3.zero, lookIn = Vector3.zero;
+            yield return IlFindHouse(village, "interior-light", (f, h, l, d, n) => { found = f; house = h; lookIn = l; });
+            if (!found) yield break;
             IlSet("Enabled", false);
             yield return Pin(house, lookIn);
             yield return Wait(6f);
@@ -779,11 +789,13 @@ namespace GraphicsOverhaulSelfTest
                 Check("interior-light house parts: the compose's views of the field and the probes were read",
                       vis != null && openF != null && cover != null && visFine != null && openFine != null && openJ != null && openJC != null);
                 if (openF == null || cover == null || openFine == null || openJ == null || openJC == null) yield break;
-                // "Wrongly open" is what the probes, where they cover a pixel, call closed: inside a room they decide. Judged on the
-                // coarse field alone (the fine tops off), the probes at least halve its open share there. A surface the probes see
-                // the sky from too (one facing the window, or the street through it) is open, not a leak (run interior-light-h-1.1:
-                // once its stars were set aside, most of what the coarse field called open in the cover was the window and the
-                // post facing it, which the probes kept open as well).
+                // "Wrongly open" is what the probes, where they have a say (coverage over 0.3), call closed: inside a room they
+                // decide. Judged on the coarse field alone (the fine tops off): the judged share is lerp(open, min(open, the
+                // probes'), coverage), so the probes' own over the field's is 1 - (1 - judged / open) / coverage, and under 0.5 they
+                // call it closed. A surface the probes see the sky from too (one facing the window, or the street through it) is
+                // open, not a leak (run interior-light-h-1.1: once its stars were set aside, most of what the coarse field called
+                // open in the cover was the window and the post facing it, which the probes kept open as well). Coverage over 0.8
+                // alone left out the corner and the cupboard (run interior-light-i-1.2: 0 such pixels).
                 int geo = 0, coarseOpen = 0, fineOpen = 0, usedOpen = 0, streetClosedFine = 0, streetClosed = 0, partial = 0, partialFine = 0;
                 int wrong = 0, wrongFine = 0, seenOpen = 0;
                 for (int i = 0; i < openF.Length; i++)
@@ -796,9 +808,10 @@ namespace GraphicsOverhaulSelfTest
                     if (covered && openF[i].r > 0.15f) coarseOpen++;
                     if (covered && openFine[i].r > 0.15f) fineOpen++;
                     if (covered && openJ[i].r > 0.15f) usedOpen++;
-                    if (covered && openF[i].r > 0.15f)
+                    if (cover[i].r > 0.3f && openF[i].r > 0.15f)
                     {
-                        if (openJC[i].r < 0.5f * openF[i].r) { wrong++; if (openFine[i].r > 0.15f) wrongFine++; }
+                        float probesOverField = 1f - (1f - openJC[i].r / openF[i].r) / cover[i].r;
+                        if (probesOverField < 0.5f) { wrong++; if (openFine[i].r > 0.15f) wrongFine++; }
                         else seenOpen++;
                     }
                     if (openF[i].r > 0.9f && openFine[i].r < 0.5f) streetClosedFine++;
@@ -808,12 +821,12 @@ namespace GraphicsOverhaulSelfTest
                 Info($"interior-light house parts: of {geo} geometry pixels, those the probes cover (over 0.8) that read open (over 0.15): the coarse field {Pc(coarseOpen)}, " +
                      $"with the fine tops {Pc(fineOpen)}, with the probes judging as well {Pc(usedOpen)}; part open (0.05 to 0.95): coarse {Pc(partial)}, fine {Pc(partialFine)}; " +
                      $"plainly open by the coarse field (over 0.9) and closed (under 0.5): by the fine tops {Pc(streetClosedFine)}, by both {Pc(streetClosed)}");
-                Info($"interior-light house parts: of the covered pixels the coarse field reads open, the probes call {Pc(wrong)} closed (the coarse field's mistakes; " +
+                Info($"interior-light house parts: of the pixels the coarse field reads open where the probes have a say, the probes call {Pc(wrong)} closed (the coarse field's mistakes; " +
                      $"the fine tops leave {Pc(wrongFine)} of them open) and {Pc(seenOpen)} open as well (they see the sky through an opening)");
                 // A handful of pixels (0.02% of the frame) is noise, not a share to judge.
                 Check("interior-light house parts: the fine tops close most of what the coarse field wrongly calls open in the room (what the probes call closed; a quarter of it at most stays)",
                       wrongFine <= wrong / 4 || wrongFine <= geo / 5000,
-                      $"covered pixels reading open that the probes call closed: coarse {Pc(wrong)}, left open by the fine tops {Pc(wrongFine)}; all covered pixels reading open: coarse {Pc(coarseOpen)}, fine {Pc(fineOpen)}, fine and probes {Pc(usedOpen)}");
+                      $"pixels reading open that the probes call closed: coarse {Pc(wrong)}, left open by the fine tops {Pc(wrongFine)}; all covered (over 0.8) pixels reading open: coarse {Pc(coarseOpen)}, fine {Pc(fineOpen)}, fine and probes {Pc(usedOpen)}");
             }
             finally
             {
@@ -917,8 +930,40 @@ namespace GraphicsOverhaulSelfTest
                 return path;
             }
             float Len(List<Vector3> l) { float a = 0f; for (int i = 1; i < l.Count; i++) a += (l[i] - l[i - 1]).magnitude; return a; }
+            // The tunnel area's chunks (its triggers' bounds and 40 m round them) held loaded while the road is walked: runs h and
+            // i lost the road 143 m along at the +axis mouth, where run g, further along the streaming, found the roof's end.
+            var holders = new List<GameObject>();
+            var wm = UnityEngine.Object.FindObjectOfType<WorldManager>();
+            if (wm != null)
+            {
+                var chunks = new Dictionary<Vector2Int, Vector3>();
+                foreach (var c in trig)
+                {
+                    var b = c.bounds;
+                    for (float x = b.min.x - 40f; x <= b.max.x + 40f; x += 32f)
+                        for (float z = b.min.z - 40f; z <= b.max.z + 40f; z += 32f)
+                        {
+                            var q = new Vector3(x, 0f, z);
+                            var k = WorldManager.WorldToChunkSpace(q);
+                            if (!chunks.ContainsKey(k) && wm.IsChunkValid(k)) chunks[k] = q;
+                        }
+                }
+                foreach (var kv in chunks)
+                {
+                    var go = new GameObject("GraphicsOverhaulSelfTest tunnel chunk hold");
+                    go.transform.position = kv.Value;
+                    go.AddComponent<WorldKeepChunkLoadedLock>();
+                    holders.Add(go);
+                }
+                float t0 = Time.realtimeSinceStartup;
+                int Loaded() => chunks.Keys.Count(k => wm.IsSceneChunkLoaded(k));
+                while (Loaded() < chunks.Count && Time.realtimeSinceStartup - t0 < 30f) yield return null;
+                Info($"interior-light tunnel: {chunks.Count} chunks round its area held, {Loaded()} loaded after {Time.realtimeSinceStartup - t0:0.0} s");
+                yield return Wait(2f);   // their objects switch on
+            }
             var pa = Walk(axis, "+axis", out bool endA, out var outA);
             var pb = Walk(-axis, "-axis", out bool endB, out var outB);
+            foreach (var go in holders) UnityEngine.Object.Destroy(go, 2f);
             float la = Len(pa), lb = Len(pb);
             Info($"interior-light tunnel: the road at {eye.Value - Vector3.up * 1.6f:F0}; " +
                  $"along +axis {(endA ? $"the roof ends {la:0} m along at {pa[pa.Count - 1]:F0}" : $"no end ({la:0} m walked)")}, " +

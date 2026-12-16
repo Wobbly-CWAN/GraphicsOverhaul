@@ -12,7 +12,7 @@
 //     summed as the sky a point 4 m under the cover would see under the edges, then turned back into one distance.
 // The occlusion atlas's coarse tiles are read through a 3 x 3 table of their slots (this tile and its neighbours), set per
 // dispatch, so a step costs one load. A neighbour not drawn reads as no occluder and no edge.
-// CSProbe (the self-test's): the read at a list of points and normals, as the compose would make it.
+// CSProbe (the self-test's): the read at a list of points and normals, as the compose would make it, and the fine top over each.
 #pragma kernel CSMarch
 #pragma kernel CSProbe
 #include "SkyVis.cginc"
@@ -120,5 +120,6 @@ void CSProbe(uint3 id : SV_DispatchThreadID)
     n = dot(n, n) > 1e-6 ? normalize(n) : float3(0, 1, 0);
     float open, found;
     float v = GO_SkyVisCore(_GOSkyProbePos[id.x].xyz, n, 0, open, found);
-    _GOSkyProbeOut[id.x] = float4(lerp(1, v, saturate(_GOSkyVisOn.y)), open, found, 0);
+    // w: the fine top over the point (m above it) where the fine read ran, -3e4 where it didn't, -1e4 with no top drawn.
+    _GOSkyProbeOut[id.x] = float4(lerp(1, v, saturate(_GOSkyVisOn.y)), open, found, GO_SkyDbgFineRan > 0.5 ? GO_SkyDbgFineAbove : -3e4);
 }

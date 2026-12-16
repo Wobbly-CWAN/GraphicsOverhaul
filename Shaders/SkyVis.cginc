@@ -53,6 +53,15 @@ Texture2D<float2> _GOSkyFineAtlas;  // the field's atlas: R the top + 20000 (0 n
 Texture2D<float4> _GOSkyFineIndex;  // its index, 128 x 64 wrapped on the tile grid: x < 64 the fine tiles, (slot x, slot y, tile x, tile z), x < 0 none
 float4 _GOSkyFine;       // x 1 when bound, y a fine texel (m), z a tile's side (texels), w the step between a read's tops that sends it to the fine tops (m)
 float4 _GOSkyFineFade;   // xy the camera's x, z; z where the fine read starts fading out, w where it's gone (m from the camera)
+// How a read rebuilds a building's edge from the texels round it (the tops are sampled at texel centres, so a wall at an angle to
+// the map is a staircase, and a blend of the 2 x 2 answers leaks open a band inside it). x the fine read's filter: 0 the 2 x 2
+// blend, 1 the 2 x 2 edge, 2 the 4 x 4 edge (a cubic B-spline over the answers, then sharpened across the edge to its middle);
+// y the camera-side shift of the fine read (texels: the staircase moved to the wall's far side, hidden by the wall; the cheap
+// path); z the same for the coarse read (its texels); w the edge's sharpness.
+float4 _GOSkyEdge;
+// The self-test's: the read's fine top over the point (m above it; -1e4 none) and whether the fine read ran.
+static float GO_SkyDbgFineAbove = -1e4;
+static float GO_SkyDbgFineRan = 0;
 
 struct GOSkyTexel { float T, H, W, D, A; float2 B; };
 
@@ -141,6 +150,60 @@ float GO_SkyFineOpen(float2 xz, float3 w, float2 grad, float slack, float ramp, 
     return dot(wgt, o);
 }
 
+// The open share from the fine texels round the column xz, the edge rebuilt: each texel answers for itself as a coarse tap does
+// (at the point's height carried along its plane), the answers are interpolated (2 x 2 bilinear, or a 4 x 4 cubic B-spline,
+// which turns a diagonal wall's staircase into a straight line), and where they disagree the result is sharpened toward
+// whichever side of the line through their middle the point is on, so a band inside a wall no longer reads half open. Where
+// the answers agree (an open street, a covered room, a point at the slack's own ramp) it is their common value.
+float GO_SkyFineEdge(float2 xz, float3 w, float2 grad, float slack, float ramp, bool wide, out bool ok)
+{
+    ok = false;
+    float texel = _GOSkyFine.y;
+    float2 loc = xz / texel - 0.5;
+    int2 i0 = (int2)floor(loc);
+    float2 f = loc - (float2)i0;
+    float4 wx, wz;
+    if (wide)
+    {
+        float2 f2 = f * f, f3 = f2 * f;
+        float2 a = (1 - f) * (1 - f) * (1 - f) / 6, b = (3 * f3 - 6 * f2 + 4) / 6, c = (-3 * f3 + 3 * f2 + 3 * f + 1) / 6, d = f3 / 6;
+        wx = float4(a.x, b.x, c.x, d.x); wz = float4(a.y, b.y, c.y, d.y);
+    }
+    else { wx = float4(0, 1 - f.x, f.x, 0); wz = float4(0, 1 - f.y, f.y, 0); }
+    float sum = 0, lo = 1, hi = 0;
+    bool every = true;
+    int from = wide ? -1 : 0, to = wide ? 2 : 1;
+    [loop] for (int j = from; j <= to; j++)
+    {
+        [loop] for (int i = from; i <= to; i++)
+        {
+            int2 t = i0 + int2(i, j);
+            float top;
+            bool got = GO_SkyFineTop(t, top);
+            every = every && got;
+            float2 at = ((float2)t + 0.5) * texel;
+            float y = w.y + dot(grad, at - w.xz);
+            float a = top < -9000 ? 1 : GO_SkyOpenAt(top - y, slack, ramp);
+            float k = wx[i + 1] * wz[j + 1];
+            sum += k * a;
+            if (k > 1e-4) { lo = min(lo, a); hi = max(hi, a); }
+        }
+    }
+    ok = every;
+    float range = hi - lo;
+    float t = saturate((sum - lo) / max(range, 1e-4));
+    return range < 0.2 ? sum : lo + range * saturate((t - 0.5) * _GOSkyEdge.w + 0.5);
+}
+
+float GO_SkyFineRead(float2 xz, float3 w, float2 grad, float slack, float ramp, out bool ok)
+{
+    ok = false;
+    float r;
+    if (_GOSkyEdge.x > 0.5) r = GO_SkyFineEdge(xz, w, grad, slack, ramp, _GOSkyEdge.x > 1.5, ok);
+    else r = GO_SkyFineOpen(xz, w, grad, slack, ramp, ok);
+    return r;
+}
+
 // The visibility at a world point with a unit normal: 1 open to 0 none, 1 past the product. slackAdd widens what counts as on
 // the top (m). open: the share of the 2 x 2 read that counts as open; found: 1 when the point's tile is computed.
 float GO_SkyVisCore(float3 w, float3 n, float slackAdd, out float open, out float found)
@@ -150,6 +213,13 @@ float GO_SkyVisCore(float3 w, float3 n, float slackAdd, out float open, out floa
     float2 m = n.xz;
     float2 xz = w.xz + m * _GOSkyVisGrid.w;   // walls read the column in front of them
     float side = _GOSkyVisGrid.x, texel = _GOSkyVisGrid.y;
+    // The camera-side shift (the cheap path): the read moved toward the camera by a texel or so, never past it, so the
+    // staircase of a wall near the point falls on the wall's far side.
+    float2 toCam = _GOSkyFineFade.xy - w.xz;
+    float camDist = length(toCam);
+    float2 camDir = camDist > 0.05 ? toCam / camDist : 0;
+    float2 fineShift = camDir * min(_GOSkyEdge.y * _GOSkyFine.y, camDist);
+    xz += camDir * min(_GOSkyEdge.z * texel, camDist);
     int2 tile = (int2)floor(xz / side);
     int2 wrap = tile - 64 * (int2)floor((float2)tile / 64.0);
     float4 e = _GOSkyVisIndex.Load(int3(wrap, 0));
@@ -195,13 +265,20 @@ float GO_SkyVisCore(float3 w, float3 n, float slackAdd, out float open, out floa
         if (rise > _GOSkyFine.w && fw > 0)
         {
             bool ok;
-            float of = GO_SkyFineOpen(xz, w, grad, slack, ramp, ok);
+            float2 xzF = w.xz + m * _GOSkyVisGrid.w + fineShift;
+            float of = GO_SkyFineRead(xzF, w, grad, slack, ramp, ok);
             float lean = length(m);
             if (ok && lean > 0.7)
             {
                 bool ok2;
-                float of2 = GO_SkyFineOpen(w.xz + m / lean * 0.5, w, grad, slack, ramp, ok2);
+                float of2 = GO_SkyFineRead(w.xz + m / lean * 0.5 + fineShift, w, grad, slack, ramp, ok2);
                 if (ok2) of = max(of, of2);
+            }
+            GO_SkyDbgFineRan = ok ? 1 : 0;
+            {
+                float topD;
+                int2 tD = (int2)floor(xzF / _GOSkyFine.y);
+                if (GO_SkyFineTop(tD, topD) && topD > -9000) GO_SkyDbgFineAbove = topD - w.y;
             }
             if (ok)
             {
