@@ -23,12 +23,13 @@ namespace GraphicsOverhaul
         /// <summary>Set by the plugin: the bundle's shaders (LampCube).</summary>
         public SkyFeature Sky;
         public bool CubeOn = true;   // the shader reads them (the self-test's switch: the cubes stay drawn either way)
-        // 128 a face at every setting: with its depth buffer 590 KB a cube (160: 94 MB, fine on the kids' 4 GB card; 256 would
-        // be 2.4 MB each). A texel is 16 cm at 10 m, under the walls' and floors' thickness; the lights nearest the camera
-        // have their live shadows besides.
-        public static int CubeRes(LampShadowQuality q) => 128;
+        // Half floats (-1 / (1 + d) to about 1 cm at 20 m) with a 16-bit depth buffer: 128 a face on Low, 0.4 MB a cube (the kids'
+        // 4 GB card); 256 from Medium, 1.6 MB a cube, 50 to 80 MB for the 34 to 51 cubes of the village and city views, 150 MB
+        // at the cap. At 128 a texel is 20 cm at 13 m, and the read's normal offset of a texel moved a wall's edge some 5 px at
+        // 30 m (lamp-leak village-close, the garage's jambs); at 256, 10 cm.
+        public static int CubeRes(LampShadowQuality q) => q == LampShadowQuality.Low ? 128 : 256;
         public float CubeRadius = 100f;   // lights within this of the camera (on x and z: the game's lit square, LightReach.Edge)
-        public int MaxCubes = 160;
+        public int MaxCubes = 96;
         public float CubeBias = 0.03f, CubeNormalTexels = 1f;
         // How the shader reads a direction's texel (DeferredShading.shader GOCubeLookup): 0 as drawn; 1 each face's rows
         // flipped, 2 its columns, 3 both, 4 the top and bottom faces swapped. The self-test's: lamp-leak compares them.
@@ -142,7 +143,7 @@ namespace GraphicsOverhaul
             long t0 = Stopwatch.GetTimestamp();
             if (!c.Rt)
             {
-                c.Rt = new RenderTexture(c.Res, c.Res, 16, RenderTextureFormat.RFloat)
+                c.Rt = new RenderTexture(c.Res, c.Res, 16, RenderTextureFormat.RHalf)
                 {
                     dimension = TextureDimension.Cube, name = CubeName, filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp,
                     useMipMap = false, autoGenerateMips = false, hideFlags = HideFlags.HideAndDontSave
@@ -228,7 +229,15 @@ namespace GraphicsOverhaul
             {
                 if (!r) continue;
                 var b = r.bounds;
-                if (b.SqrDistance(p) < 0.09f && Mathf.Max(b.size.x, Mathf.Max(b.size.y, b.size.z)) < 2f) hide.Add(r);
+                float d2 = b.SqrDistance(p);
+                if (d2 < 0.09f && Mathf.Max(b.size.x, Mathf.Max(b.size.y, b.size.z)) < 2f) { hide.Add(r); continue; }
+                // As the reference (and Unity's casters, LampLeak.cs LkRefPrep): a renderer whose every material draws at the
+                // transparent queue casts nothing, whatever its RenderType (the jelly lamps' shells, tagged Opaque, enclosed their
+                // own light in the cube).
+                if (d2 > reach * reach) continue;
+                bool solid = false;
+                foreach (var m in r.sharedMaterials) if (m && m.renderQueue < 2500) { solid = true; break; }
+                if (!solid) hide.Add(r);
             }
             _bodies.Clear();
             int n = Physics.OverlapSphereNonAlloc(p, reach, _overlap, ~0, QueryTriggerInteraction.Ignore);
