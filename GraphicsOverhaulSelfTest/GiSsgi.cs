@@ -5,9 +5,11 @@
 // mean change on the shaded pixels next to lit ones (the off picture's darkest 40% within 10 pixels of its brightest 15%),
 // that the picture doesn't darken on the whole, and the GI term read back (no NaN or infinity, its mean and peak). Pictures of
 // every level, and the frame time Off against each level on the first view (vsync off). Runs at 1280x720 like the light-*
-// modes. Medium also runs with the AO's reach (MediumShort, the old behaviour): the GI's own longer reach must light the
-// shaded pixels next to lit ones more. Past the AO's reach the bounce replaces the ambient's sky (Ssgi.compute), so a dark
-// wall in front of a bright sky can darken a pixel; the picture's mean mustn't drop by more than 0.01.
+// modes. Each level is compared with an Off picture taken just before it, with snow, wet ground and the meter's say off, so
+// the scene can't drift between them. Medium also runs at the AO's reach (the old behaviour), and split into what it adds and
+// what sky it takes out (Ssgi.cs Debug). Past the AO's reach the bounce replaces the ambient's sky, so the net can darken: the
+// checks are on the mechanism (more reach adds more; at the AO's reach nothing is taken out; at its own reach the far walls'
+// sky is), and the net only mustn't darken the picture's mean by more than 0.01. The strength is the tuning pass's.
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -38,14 +40,20 @@ namespace GraphicsOverhaulSelfTest
             var giQ = ModConfig("Lighting", "ScreenSpaceGI");
             var fLinear = _light1d?.GetType().GetField("Linear");
             var fRadius = gi?.GetType().GetField("Radius");
+            var fDebug = gi?.GetType().GetField("Debug");
+            var meter = ModField("_meter");
+            var fSay = meter?.GetType().GetField("Say");
+            var snowOn = ModConfig("Weather", "FreshSnow"); var wetOn = ModConfig("Weather", "Wetness");
             var fPhys = _light1d?.GetType().GetField("Physical");
             bool loaded = _skyMode != null && clouds != null && _light1d != null && _ao1c != null && gi != null && lightOn != null && aoQ != null
-                          && giQ != null && fLinear != null && fPhys != null && fRadius != null && gi.GetType().GetMethod("RunningOn") != null;
+                          && giQ != null && fLinear != null && fPhys != null && fRadius != null && fDebug != null && fSay != null && snowOn != null && wetOn != null && gi.GetType().GetMethod("RunningOn") != null;
             Check("gi-ssgi: the mod is loaded with its lighting, AO and screen-space GI", loaded);
             if (!loaded) yield break;
 
             bool linWas = (bool)fLinear.GetValue(_light1d), physWas = (bool)fPhys.GetValue(_light1d);
             float radiusWas = (float)fRadius.GetValue(gi);
+            bool sayWas = (bool)fSay.GetValue(meter);
+            string snowWas = snowOn.GetSerializedValue(), wetWas = wetOn.GetSerializedValue();
             string modeWas = _skyMode.GetSerializedValue(), lightWas = lightOn.GetSerializedValue(), aoWas = aoQ.GetSerializedValue(), giWas = giQ.GetSerializedValue();
             int vs0 = QualitySettings.vSyncCount, fps0 = Application.targetFrameRate;
             float ts0 = Time.timeScale;
@@ -53,7 +61,9 @@ namespace GraphicsOverhaulSelfTest
             {
                 Time.timeScale = ts0;
                 QualitySettings.vSyncCount = vs0; Application.targetFrameRate = fps0;
-                fRadius.SetValue(gi, radiusWas);
+                fRadius.SetValue(gi, radiusWas); fDebug.SetValue(gi, 0);
+                fSay.SetValue(meter, sayWas);
+                snowOn.SetSerializedValue(snowWas); wetOn.SetSerializedValue(wetWas);
                 giQ.SetSerializedValue(giWas);
                 LightSet("Physical", physWas); LightSet("Linear", linWas);
                 aoQ.SetSerializedValue(aoWas); lightOn.SetSerializedValue(lightWas); _skyMode.SetSerializedValue(modeWas);
@@ -63,6 +73,10 @@ namespace GraphicsOverhaulSelfTest
             lightOn.SetSerializedValue("true");
             aoQ.SetSerializedValue("Medium");
             giQ.SetSerializedValue("Off");
+            // Held still between pictures: no snow or wet ground building up, and the exposure on the time of day's curve
+            // alone (ssgi-c: snow settling on a pavement moved the exposure, and the picture, between the levels).
+            snowOn.SetSerializedValue("false"); wetOn.SetSerializedValue("false");
+            fSay.SetValue(meter, false);
             yield return ClearWeather();
             Force(clouds, G1Clear);   // no clouds: the sun steady, no cloud shadows crossing between pictures
             LightSet("Linear", true); LightSet("Physical", true);
@@ -77,6 +91,16 @@ namespace GraphicsOverhaulSelfTest
                 (Name: "village-noon", Spot: Over("village-close", new Vector3(293, 31, 10), 9f, new Vector3(240, 26, -40)), Time: 90f, Night: false),
                 (Name: "street-noon", Spot: IslandSpots[1], Time: 90f, Night: false),
                 (Name: "street-night", Spot: IslandSpots[1], Time: 250f, Night: true),
+            };
+            // Each level against its own Off: the net bounce at each quality; Medium at the AO's reach (the old behaviour); and
+            // Medium split into what it adds and what sky it takes out (Debug 1 and 2), at both reaches.
+            var specs = new[]
+            {
+                (Name: "Low", Quality: "Low", Short: false, Debug: 0), (Name: "Medium", Quality: "Medium", Short: false, Debug: 0),
+                (Name: "High", Quality: "High", Short: false, Debug: 0), (Name: "Ultra", Quality: "Ultra", Short: false, Debug: 0),
+                (Name: "MediumShort", Quality: "Medium", Short: true, Debug: 0),
+                (Name: "MediumAdd", Quality: "Medium", Short: false, Debug: 1), (Name: "MediumShortAdd", Quality: "Medium", Short: true, Debug: 1),
+                (Name: "MediumSub", Quality: "Medium", Short: false, Debug: 2), (Name: "MediumShortSub", Quality: "Medium", Short: true, Debug: 2),
             };
             var times = new Dictionary<string, float>();
             int ranOk = 0, ranWant = 0, badTotal = 0, reads = 0;
@@ -93,37 +117,50 @@ namespace GraphicsOverhaulSelfTest
                 if (!LinearOn(cam))
                     Info($"gi-ssgi {v.Name}: the linear lighting isn't on this camera: {_light1d.GetType().GetMethod("LinearWhy")?.Invoke(_light1d, new object[] { cam })}");
                 var lums = new Dictionary<string, float[]>();
+                var offs = new Dictionary<string, float[]>();   // each level's own Off, grabbed just before it (the scene can drift)
                 int texW = 0, texH = 0;
-                foreach (var level in SsgiLevels.Concat(new[] { "MediumShort", "Off2" }))
+                IEnumerator GrabOff(string key)
                 {
-                    fRadius.SetValue(gi, level == "MediumShort" ? -1f : radiusWas);   // below 0: the AO's reach
-                    giQ.SetSerializedValue(level == "Off2" ? "Off" : level == "MediumShort" ? "Medium" : level);
+                    giQ.SetSerializedValue("Off"); fRadius.SetValue(gi, radiusWas); fDebug.SetValue(gi, 0);
+                    yield return Frames(8);
+                    yield return G13Grab();
+                    offs[key] = G13Lum(_g13Grab);
+                    if (_g13Grab) { texW = _g13Grab.width; texH = _g13Grab.height; }
+                }
+                yield return GrabOff("Off");
+                yield return Shot($"ssgi-{v.Name}-off");
+                yield return GrabOff("Off2");
+                foreach (var lv in specs)
+                {
+                    yield return GrabOff(lv.Name);
+                    fRadius.SetValue(gi, lv.Short ? -1f : radiusWas);   // below 0: the AO's reach
+                    fDebug.SetValue(gi, lv.Debug);
+                    giQ.SetSerializedValue(lv.Quality);
                     yield return Frames(48);   // the history's 16 frames three times over
-                    if (level != "Off" && level != "Off2")
+                    if (lv.Debug == 0)
                     {
                         ranWant++;
                         bool run = Running(cam);
                         if (run) ranOk++;
-                        else Info($"gi-ssgi {v.Name} {level}: not running");
+                        else Info($"gi-ssgi {v.Name} {lv.Name}: not running");
                         (int Bad, float Mean, float Max, int N) st = (-1, 0f, 0f, 0);
                         yield return ReadSsgi(gi, cam, r => st = r);
                         if (st.Bad >= 0) { reads++; badTotal += st.Bad; }
-                        Info($"gi-ssgi {v.Name} {level}: the term over {st.N} texels: {st.Bad} not finite, mean luminance {st.Mean:0.0000}, peak {st.Max:0.000}");
+                        Info($"gi-ssgi {v.Name} {lv.Name}: the term over {st.N} texels: {st.Bad} not finite, mean luminance {st.Mean:0.0000}, peak {st.Max:0.000}");
                     }
                     yield return G13Grab();
-                    fRadius.SetValue(gi, radiusWas);
-                    lums[level] = G13Lum(_g13Grab);
-                    if (_g13Grab) { texW = _g13Grab.width; texH = _g13Grab.height; }
-                    if (level != "Off2") yield return Shot($"ssgi-{v.Name}-{level.ToLowerInvariant()}");
+                    lums[lv.Name] = G13Lum(_g13Grab);
+                    yield return Shot($"ssgi-{v.Name}-{lv.Name.ToLowerInvariant()}");
+                    fRadius.SetValue(gi, radiusWas); fDebug.SetValue(gi, 0);
                 }
 
-                // The shaded pixels next to lit ones, from the off picture.
-                var off = lums["Off"];
-                if (off == null || texW == 0) { Check($"gi-ssgi {v.Name}: the pictures read back", false); continue; }
-                var mask = ShadedNearLit(off, texW, texH, 0.40f, 0.85f, 10);
-                (float Share, float Shaded, float Mean, float Darker) Diff(float[] on)
+                // The shaded pixels next to lit ones, from the first off picture.
+                var off0 = offs["Off"];
+                if (off0 == null || texW == 0) { Check($"gi-ssgi {v.Name}: the pictures read back", false); continue; }
+                var mask = ShadedNearLit(off0, texW, texH, 0.40f, 0.85f, 10);
+                (float Share, float Shaded, float Mean, float Darker) Diff(float[] on, float[] off)
                 {
-                    if (on == null || on.Length != off.Length) return (float.NaN, float.NaN, float.NaN, float.NaN);
+                    if (on == null || off == null || on.Length != off.Length || off.Length != mask.Length) return (float.NaN, float.NaN, float.NaN, float.NaN);
                     int changed = 0, darker = 0; double all = 0, shaded = 0; int ns = 0;
                     for (int i = 0; i < off.Length; i++)
                     {
@@ -135,26 +172,33 @@ namespace GraphicsOverhaulSelfTest
                     }
                     return (changed / (float)off.Length, ns > 0 ? (float)(shaded / ns) : float.NaN, (float)(all / off.Length), darker / (float)off.Length);
                 }
-                var base0 = Diff(lums["Off2"]);
-                var res = SsgiLevels.Skip(1).Concat(new[] { "MediumShort" }).ToDictionary(l => l, l => Diff(lums[l]));
-                Info($"gi-ssgi {v.Name}: {mask.Count(m => m)} shaded pixels next to lit ones; Off again: {base0.Share:P1} changed, shaded {base0.Shaded:+0.0000;-0.0000}; " +
+                var base0 = Diff(offs["Off2"], off0);
+                var res = specs.ToDictionary(l => l.Name, l => Diff(lums[l.Name], offs[l.Name]));
+                Info($"gi-ssgi {v.Name}: {mask.Count(m => m)} shaded pixels next to lit ones; Off again: {base0.Share:P1} changed, shaded {base0.Shaded:+0.0000;-0.0000}, all {base0.Mean:+0.0000;-0.0000}; " +
                      string.Join("; ", res.Select(kv => $"{kv.Key}: {kv.Value.Share:P1} changed ({kv.Value.Darker:P1} darker), shaded {kv.Value.Shaded:+0.0000;-0.0000}, all {kv.Value.Mean:+0.0000;-0.0000}")));
+                Check($"gi-ssgi {v.Name}: the scene holds still (Off against Off: under 1% of pixels changed)", base0.Share < 0.01f, $"{base0.Share:P1}");
                 var med = res["Medium"];
                 Check($"gi-ssgi {v.Name}: Medium changes the picture (over 3% of pixels more than Off against itself)", med.Share > base0.Share + 0.03f,
                     $"{base0.Share:P1} to {med.Share:P1}");
-                // The mechanism, not the strength: more light past the noise (twice Off against itself, and +0.001). How strong the
-                // bounce looks is the tuning pass's (the owner: mechanics first); ssgi-a's street at noon gave +0.0029, the
-                // village +0.0106, both against +0.0000 noise.
+                // The mechanism, not the strength (the owner: mechanics first; how strong the bounce looks is the tuning pass's).
+                // Past the noise: twice Off against itself, and 0.001.
                 float want = Mathf.Max(0.001f, 2f * Mathf.Abs(base0.Shaded));
-                Check($"gi-ssgi {v.Name}: Medium brightens the shaded pixels next to lit ones (past twice the noise, +0.001 at least)", med.Shaded > want,
-                    $"{med.Shaded:+0.0000;-0.0000} against {want:0.0000}");
-                Check($"gi-ssgi {v.Name}: no level darkens the picture on the whole (mean change over -0.01)", res.Values.All(r => r.Mean > -0.01f),
-                    string.Join(", ", res.Select(kv => $"{kv.Key} {kv.Value.Mean:+0.0000;-0.0000} ({kv.Value.Darker:P1} of pixels darker)")));
+                var add = res["MediumAdd"]; var addShort = res["MediumShortAdd"];
+                Check($"gi-ssgi {v.Name}: the added light brightens the shaded pixels next to lit ones (past twice the noise, +0.001 at least)", add.Shaded > want,
+                    $"{add.Shaded:+0.0000;-0.0000} against {want:0.0000}");
+                Check($"gi-ssgi {v.Name}: no net level darkens the picture on the whole (mean change over -0.01)",
+                    new[] { "Low", "Medium", "High", "Ultra", "MediumShort" }.All(l => res[l].Mean > -0.01f),
+                    string.Join(", ", new[] { "Low", "Medium", "High", "Ultra", "MediumShort" }.Select(l => $"{l} {res[l].Mean:+0.0000;-0.0000} ({res[l].Darker:P1} of pixels darker)")));
+                var sub = res["MediumSub"]; var subShort = res["MediumShortSub"];
+                // At the AO's reach nothing lies past it, so nothing is taken out; at the GI's own reach the far walls' sky is.
+                Check($"gi-ssgi {v.Name}: at the AO's reach the GI takes out no sky (mean change within 0.001, under 1% of pixels changed)",
+                    Mathf.Abs(subShort.Mean) < 0.001f && subShort.Share < base0.Share + 0.01f, $"{subShort.Mean:+0.0000;-0.0000}, {subShort.Share:P1} changed");
                 if (!v.Night)
                 {
-                    var shortR = res["MediumShort"];
-                    Check($"gi-ssgi {v.Name}: the GI's own reach lights the shaded pixels next to lit ones more than the AO's reach (by twice the noise)",
-                        med.Shaded - shortR.Shaded > want, $"{shortR.Shaded:+0.0000;-0.0000} to {med.Shaded:+0.0000;-0.0000}");
+                    Check($"gi-ssgi {v.Name}: the GI's own reach adds more light than the AO's reach on the shaded pixels next to lit ones (by twice the noise)",
+                        add.Shaded - addShort.Shaded > want, $"{addShort.Shaded:+0.0000;-0.0000} to {add.Shaded:+0.0000;-0.0000}");
+                    Check($"gi-ssgi {v.Name}: at the GI's own reach it takes out the far walls' sky (the picture darkens, past the noise)",
+                        sub.Mean < -Mathf.Max(0.0005f, 2f * Mathf.Abs(base0.Mean)), $"{sub.Mean:+0.0000;-0.0000}, {sub.Share:P1} changed");
                 }
 
                 if (v.Name == "village-noon")

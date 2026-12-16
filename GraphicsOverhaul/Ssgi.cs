@@ -33,6 +33,7 @@ namespace GraphicsOverhaul
         // Tunables. The defaults are Community Shaders' numbers where they carry over (16 frames, a 0.1 rejection), the reach
         // the AO's, the thickness half a metre (the game's props and walls are chunky).
         public float Intensity = 1f;        // the bounce x this (1: as computed)
+        public int Debug = 0;               // the self-test's: 0 the bounce, 1 what it adds only, 2 the sky it takes out only (negated)
         public float Radius = 8f;           // metres: the GI's reach, at least the AO's (its Radius x XeGTAO's 1.457; below 0 the
                                             // AO's). Past the AO's reach the bounce replaces the ambient's sky in the covered
                                             // sectors instead of adding to it (Ssgi.compute), so the two can differ
@@ -78,7 +79,7 @@ namespace GraphicsOverhaul
         private readonly Dictionary<Camera, PerCamera> _cams = new Dictionary<Camera, PerCamera>();
 
         private static readonly int IdDepth = Shader.PropertyToID("_GOSsgiDepth"), IdSizes = Shader.PropertyToID("_GOSsgiSizes"),
-            IdParams = Shader.PropertyToID("_GOSsgiParams"), IdUnpack = Shader.PropertyToID("_GOSsgiUnpack"),
+            IdParams = Shader.PropertyToID("_GOSsgiParams"), IdDebug = Shader.PropertyToID("_GOSsgiDebug"), IdUnpack = Shader.PropertyToID("_GOSsgiUnpack"),
             IdGi = Shader.PropertyToID("_GOSsgiGI"), IdGiB = Shader.PropertyToID("_GOSsgiGIB"), IdPrep = Shader.PropertyToID("_GOSsgiPrep"), IdW2V = Shader.PropertyToID("_GOSsgiWorldToView"),
             IdG0 = Shader.PropertyToID("_GOSsgiG0"), IdG1 = Shader.PropertyToID("_GOSsgiG1"), IdG2 = Shader.PropertyToID("_GOSsgiG2"),
             IdSrc = Shader.PropertyToID("_GOSsgiSrc"), IdTmp = Shader.PropertyToID("_GOSsgiTmp");
@@ -259,6 +260,7 @@ namespace GraphicsOverhaul
             cb.SetGlobalVector(IdSizes, new Vector4(w, h, ww, wh));
             cb.SetGlobalVector(IdParams, new Vector4(Mathf.Max(0f, Intensity) * Mathf.Clamp01(share), _lighting.WhiteLimit, p.Scale, Mathf.Max(0.01f, MaxRadiance)));
             cb.SetGlobalVector(IdUnpack, unpack);
+            cb.SetGlobalFloat(IdDebug, Debug);
             cb.SetGlobalTexture(IdGi, histDst);
             cb.SetGlobalTexture(IdGiB, histBDst);
             cb.SetGlobalTexture(IdPrep, prep);

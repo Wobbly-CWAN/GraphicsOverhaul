@@ -25,6 +25,7 @@ Shader "Hidden/GraphicsOverhaul/Ssgi"
 
         Texture2D<float> _GOSsgiDepth;      // ResolvedDepth (reversed Z: 0 on the background)
         float4 _GOSsgiSizes;                // camera width, height; working width, height
+        float _GOSsgiDebug;                 // the self-test's: 0 the bounce, 1 the added light only, 2 the sky taken out only
         float4 _GOSsgiParams;               // x the bounce's strength (x the outdoor share), y the albedo's white limit (linear),
                                             // z camera pixels per working texel (2 or 1), w the captured light's luminance limit
         float4 _GOSsgiUnpack;               // xy XeGTAO's depth unpack
@@ -142,7 +143,7 @@ Shader "Hidden/GraphicsOverhaul/Ssgi"
                 float vis = GO_SkyVisPixel(p, raw, nWS);
                 float3 skyN = max(0, SkySH(nWS));
                 float3 sub = diffuse * g0.a * vis * min(SkyOver(gib), skyN);
-                float3 o = (add - sub) * _GOSsgiParams.x;
+                float3 o = (_GOSsgiDebug < 0.5 ? add - sub : _GOSsgiDebug < 1.5 ? add : -sub) * _GOSsgiParams.x;
                 o = abs(o) <= 60000 ? o : 0;   // NaN and infinity to 0 (comparisons with NaN are false)
                 return float4(o, 0);
             }
