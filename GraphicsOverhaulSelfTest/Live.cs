@@ -379,6 +379,13 @@ namespace GraphicsOverhaulSelfTest
         private static object LiveMember(object o, string name, out Type type, out Action<object> setter)
         {
             const BindingFlags all = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance | BindingFlags.Static;
+            if (o is IDictionary dict && dict.Contains(name))
+            {
+                // A dictionary's entry by its key (the emission classes: get _emission.Classes.lamphead.Kelvin); read-only itself.
+                var v = dict[name];
+                type = v?.GetType() ?? typeof(object); setter = null;
+                return v;
+            }
             var t = o.GetType();
             var f = t.GetField(name, all);
             if (f != null)

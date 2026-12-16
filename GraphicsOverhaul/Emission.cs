@@ -96,12 +96,12 @@ namespace GraphicsOverhaul
             Add(new Class("fairground", 1500f, "a 25 W fairground bulb x 12 = 300 lm out of a clear 6 cm globe, drawn larger: about 1,500"));
             Add(new Class("button", 250f, "an illuminated push button's lens, a deep colour (owner: buttons too bright, \"a filament that produces the color and the rest is deeper darker\")", deep: true));
             Add(new Class("buttonlens", 2000f, "the game's push-button lens on EmitButton.shader: its core, an LED die seen through the lens, a little white-hot; the rest of the lens 0.03% of it, a deep dark red (tuned live with the owner's filament reference, 2026-12-16)"));
-            Add(new Class("lamphead", 10000f, "street lamp head, a frosted diffuser (28,000 was a bit too bright, 18,000 still too bright and too yellow, owner); warm white 3500 K (2700 K too orange, owner)", kelvin: StreetKelvin));
+            Add(new Class("lamphead", 10000f, "street lamp head, a frosted diffuser (28,000 was a bit too bright, 18,000 still too bright and too yellow, owner); warm white 3500 K (2700 K too orange, owner)", kelvin: Street));
             Add(new Class("lamp", 3500f, "15 W LED x 90 = 1,350 lm from a 20 cm frosted globe, 0.126 m2"));
             Add(new Class("lampdim", 1000f, "5 W LED x 90 = 450 lm from a 20 cm globe"));
             Add(new Class("strip", 3000f, "36 W fluorescent x 80 = 2,900 lm behind a 6 cm x 1.2 m opal cover, 0.3 m2"));
             Add(new Class("panel", 250f, "backlit glow panel, as a lit sign's 100 to 300 (1,000 put the city's two roof globes above the near street lamps, emit-e)"));
-            Add(new Class("headlight", 6000f, "55 W halogen, ~1,000 lm out of a 0.02 m2 lens, seen off its beam: about an eighth of the 50,000 on axis (a moped's at 50,000 was \"too much\", 10,000 still glared, owner); white at the street lamps' 3500 K, not the game's green-yellow tint (owner: \"headlights can be same temp\")", kelvin: StreetKelvin));
+            Add(new Class("headlight", 6000f, "55 W halogen, ~1,000 lm out of a 0.02 m2 lens, seen off its beam: about an eighth of the 50,000 on axis (a moped's at 50,000 was \"too much\", 10,000 still glared, owner); white at the street lamps' 3500 K, not the game's green-yellow tint (owner: \"headlights can be same temp\")", kelvin: Street));
             Add(new Class("tail", 1000f, "5 W x 12 = 60 lm, a red lens passing a fifth, over 0.01 m2, x3 reflector"));
             Add(new Class("brake", 5000f, "21 W x 12 = 250 lm, a red lens passing a fifth, over 0.01 m2, x3 reflector"));
             Add(new Class("reverse", 20000f, "21 W x 12 = 250 lm through a clear lens (0.8) over 0.01 m2, x3 reflector"));
@@ -176,7 +176,7 @@ namespace GraphicsOverhaul
             new Rule("Explosion", "explosion", Kind.Forward, "_TintColor", gain: 2f),   // legacy Alpha Blended (the cannon)
             new Rule("JobAccept", "marker", Kind.Forward, "_EmissionColour"),
             // the fake light cones
-            new Rule("Lamp Post Spotlight", "cone", Kind.Forward, "_Emission", coverage: true, kelvin: StreetKelvin),
+            new Rule("Lamp Post Spotlight", "cone", Kind.Forward, "_Emission", coverage: true, kelvin: Street),
             new Rule("QuizSpotLight", "cone", Kind.Forward, "_Emission", coverage: true),
             new Rule("WindowLightBeam", "cone", Kind.Forward, "_Emission", coverage: true),
             new Rule("Dream Castle Light Cone Night", "cone", Kind.Forward, "_Emission", coverage: true),
@@ -382,7 +382,9 @@ namespace GraphicsOverhaul
 
         /// <summary>The street lamps' colour temperature: their heads, cones and lights (the owner: "shift more towards 2700k", then
         /// "2700k is too orange, like a 3500k").</summary>
-        public const float StreetKelvin = 3500f;
+        // Street: a class's or rule's kelvin that follows StreetKelvin (the lamps, their cones, the headlights), so it can be tuned live.
+        private const float Street = -1f;
+        public float StreetKelvin = 3500f;
         public bool StreetLightsKelvin = true;
 
         /// <summary>A colour temperature as a gamma-space colour, the brightest channel 1 (Tanner Helland's fit to the
@@ -669,7 +671,8 @@ namespace GraphicsOverhaul
                 else
                 {
                     t.Base = t.M.GetColor(t.Id);
-                    float kel = !StreetLightsKelvin ? 0f : t.R.Kelvin > 0f ? t.R.Kelvin : t.C.Kelvin;
+                    float kel = !StreetLightsKelvin ? 0f : t.R.Kelvin != 0f ? t.R.Kelvin : t.C.Kelvin;
+                    if (kel < 0f) kel = StreetKelvin;
                     var hue = t.Base;
                     if (kel > 0f && Mathf.Max(t.Base.r, Mathf.Max(t.Base.g, t.Base.b)) > 1e-6f) { hue = KelvinGamma(kel); hue.a = t.Base.a; }
                     else if (t.C.Deep)
