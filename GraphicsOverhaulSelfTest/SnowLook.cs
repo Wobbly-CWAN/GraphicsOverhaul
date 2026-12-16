@@ -1,7 +1,8 @@
 // Graphics Overhaul self-test, mode snow-look: the owner's four views of the fresh snow (2026-12-16, "i still don't like the
 // snow buildup look"; weather-design.md "Fresh snow (W3)", "The look"), the same every run so a before and an after line up:
 // the village street, a roof edge, a wall's foot and tracks up close. 1.2's snowy island at noon, clear, fresh snow on with
-// the cover forced full; each view with fresh snow on and off (the game's own). Pictures only: the look is the owner's call.
+// the cover forced full; each view with fresh snow on, with its glints off, and off (the game's own). Pictures only: the look
+// is the owner's call.
 using System;
 using System.Collections;
 using System.Linq;
@@ -51,12 +52,19 @@ namespace GraphicsOverhaulSelfTest
             S.GetField("ForceCover").SetValue(snow, 1f);
             yield return Wait(4f);
 
+            var glintF = S.GetField("GlintShare");
+            float glintWas = (float)glintF.GetValue(snow);
+            _restore.Add(() => glintF.SetValue(snow, glintWas));
             IEnumerator View(string name, Vector3 eye, Vector3 look)
             {
                 yield return Pin(eye, look);
                 SetOn(true);
                 yield return Wait(1.5f);
                 yield return Shot("snowlook-" + name);
+                glintF.SetValue(snow, 0f);
+                yield return Wait(0.3f);
+                yield return Shot("snowlook-" + name + "-noglint");
+                glintF.SetValue(snow, glintWas);
                 SetOn(false);
                 yield return Wait(0.5f);
                 yield return Shot("snowlook-" + name + "-off");

@@ -55,10 +55,11 @@ namespace GraphicsOverhaul
         public float CoverSeconds = 120f, MeltSeconds = 900f, FillSeconds = 90f;
         // The look: bumps' and grooves' strength, packed snow's albedo factor, and fresh snow's smoothness and albedo (gamma)
         // until the game's own snow is measured (GameSnow; the albedo is that on 1.2's snow mountain, the G-buffer's median).
-        public float BumpStrength = 0.35f, GrooveStrength = 0.6f, PackedFactor = 0.82f, SnowSmooth = 0.3f;
-        // After the owner's snow shader workflow: the swells' and grain's strength, the share of cells that glint, a glint's
-        // smoothness, the hollows' blue (0 to 1).
-        public float DetailStrength = 1f, GlintShare = 0.08f, GlintSmooth = 0.92f, HollowBlue = 1f;
+        // BumpStrength: the drifts' slope in the normal (0: smooth, the owner's look of 2026-12-16; 0.35 before).
+        public float BumpStrength = 0f, GrooveStrength = 0.6f, PackedFactor = 0.82f, SnowSmooth = 0.3f;
+        // The undulation's strength (metres-wide, faint), the share of cells that glint, a glint's smoothness, the blue in the
+        // undulation's dips (0 to 1).
+        public float DetailStrength = 1f, GlintShare = 0.5f, GlintSmooth = 0.92f, HollowBlue = 1f;
         public Color SnowAlbedo = new Color(0.71f, 0.76f, 0.80f);
         // The track map: its side (m), texel (m), the snap its centre moves by (m); stamps: feet and wheels.
         public float TrackSize = 64f, TrackTexel = 0.125f, TrackSnap = 8f, StampReach = 80f;
@@ -210,7 +211,7 @@ namespace GraphicsOverhaul
             IdLook = Shader.PropertyToID("_GOSnowLook"), IdRefill = Shader.PropertyToID("_GOSnowRefill"), IdOld = Shader.PropertyToID("_GOSnowOld"),
             IdOldBox = Shader.PropertyToID("_GOSnowOldBox"), IdStampA = Shader.PropertyToID("_GOStampA"), IdStampB = Shader.PropertyToID("_GOStampB"),
             IdG0 = Shader.PropertyToID("_GOGBuf0"), IdG1 = Shader.PropertyToID("_GOGBuf1"), IdG2 = Shader.PropertyToID("_GOGBuf2"),
-            IdSwitch = Shader.PropertyToID("_GOSnowSwitch"), IdDebug = Shader.PropertyToID("_GOSnowDebug");
+            IdSwitch = Shader.PropertyToID("_GOSnowSwitch"), IdDebug = Shader.PropertyToID("_GOSnowDebug"), IdSun = Shader.PropertyToID("_GOSnowSun");
         private static readonly int[] IdSH =
         {
             Shader.PropertyToID("_GOSHAr"), Shader.PropertyToID("_GOSHAg"), Shader.PropertyToID("_GOSHAb"),
@@ -583,6 +584,11 @@ namespace GraphicsOverhaul
             cb.SetGlobalVector(IdLook, new Vector4(look.r, look.g, look.b, LookSmooth));
             GameSnowGlobals(cb);
             cb.SetGlobalVector(IdFx, new Vector4(DetailStrength, GlintShare, GlintSmooth, HollowBlue));
+            // The glints face the game's own sun light, the one that draws them.
+            var sun = ModTime.Sun;
+            var toSun = sun ? -sun.transform.forward : Vector3.down;
+            bool sunUp = sun && sun.isActiveAndEnabled && sun.intensity > 0f && toSun.y > 0f;
+            cb.SetGlobalVector(IdSun, new Vector4(toSun.x, toSun.y, toSun.z, sunUp ? 1f : 0f));
             cb.SetGlobalVector(IdSwitch, Switch);
             var sh = RenderSettings.ambientProbe;
             for (int c = 0; c < 3; c++)

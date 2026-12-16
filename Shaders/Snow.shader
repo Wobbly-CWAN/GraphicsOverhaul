@@ -38,7 +38,8 @@ Shader "Hidden/GraphicsOverhaul/Snow"
         sampler2D _GOSnowGameTex;         // the game's own snow (F11): the texture of the terrain layer it labels Snow
         float4 _GOSnowGameMap;            // xy 1 / that layer's tile (m), zw its offset: uv = xz * xy + zw, as the terrain maps it; x 0: none
         float4 _GOSnowGameRes;            // x log2 of the texture's texels per metre (its mip from the footprint)
-        float4 _GOSnowFx;                 // x the swells' and grain's strength, y the share of cells that glint, z a glint's smoothness, w the hollows' blue
+        float4 _GOSnowFx;                 // x the undulation's strength, y the share of cells that hold a crystal, z a glint's smoothness, w the dips' blue
+        float4 _GOSnowSun;                // xyz toward the sun (the game's light), w 1 while it's up
         float4 _GOSnowSwitch;             // the self-test's (snow-pop), 1 leaves a term out: x the textured snow, y the field's openness (1), z its kinds (snow lies), w the ground's memory (the camera's level); x 2 finds the textured snow as before W3
         float4 _GOSnowDebug;              // the self-test's: x the debug passes' block (pixels)
         // After the owner's snow shader workflow (a broad displacement, a fine one, subsurface scattering, glints on the peaks):
@@ -125,7 +126,6 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             GOBumps dr = GO_BumpsZero();
             GO_Octave(dr, w.xz, float2(1.3, 2.1), 0.45, fp, float2(0, 0));
             GO_Octave(dr, w.xz, float2(4.1, 5.3), 0.25, fp, float2(7.7, 7.7));
-            float d0 = saturate(0.5 + dr.h);   // about 0 in the hollows, 1 on the crests
             // The fresh cover: the cover (the level where the sky reaches, on ground facing up) against the snow's own height.
             // It fills the hollows first, and its edge (under an eave, round a parked car) is sharp and as fine as the pixels
             // up close, where the cover itself is 0.25 to 0.5 m texels (the owner: "pixelated" close to the camera); as the
@@ -160,11 +160,13 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             float3 game = GameSnow(w.xz, fp);
             dbg2.z = dot(game, float3(0.2126, 0.7152, 0.0722));
 
-            // Bumps: the drifts' slope, the swells (metres wide) and the grain (3 cm), each octave faded as it shrinks under the
-            // footprint, its slope then a roughness (below) instead of noise.
+            // The shape (the owner, 2026-12-16: "It doesn't look as bumpy and noisy as ours"): snow reads as soft planes shaded
+            // by the light and the AO, so the normal keeps only a faint, wind-shaped undulation metres across (two elongated
+            // octaves, 5 to 12 m, about 4 degrees at most); the drifts' own slope is off by default (BumpStrength 0) and there's
+            // no grain. The drifts still decide where the cover fills first.
             GOBumps bu = GO_BumpsZero();
-            GO_Octave(bu, w.xz, float2(0.45, 0.45), 0.225 * _GOSnowFx.x, fp, float2(3.1, 3.1));
-            GO_Octave(bu, w.xz, float2(33, 33), 0.0045 * _GOSnowFx.x, fp, float2(5.1, 2.3));
+            GO_Octave(bu, w.xz, float2(0.08, 0.13), 0.3 * _GOSnowFx.x, fp, float2(3.1, 3.1));
+            GO_Octave(bu, w.xz, float2(0.2, 0.32), 0.08 * _GOSnowFx.x, fp, float2(5.1, 2.3));
             float2 slope = dr.g * _GOSnowLevel.y + bu.g;
             float slopeVar = dr.var * _GOSnowLevel.y * _GOSnowLevel.y + bu.var;
             float3 bump = float3(-slope.x, 0, -slope.y);
@@ -176,17 +178,33 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             float depth = t0.x * match;
             float3 groove = float3((tx - t0.x) / tw, 0, (tz - t0.x) / tw) * match * _GOSnowLevel.z;   // a groove's walls face inward
             nNew = normalize(n + snow * (bump + groove));
-            // Glints: cells at least 1.5 pixels wide (1.5 cm up close, doubling with distance), a few of them very smooth and
-            // tilted at random, so each catches the sun from its own angle and they twinkle as the view moves.
-            float lod = max(0, ceil(log2(foot * 1.5 / 0.015)));
-            float cs = 0.015 * exp2(lod);
-            float3 gh = Hash33(floor(w / cs) + 17.0);
-            float glint = step(gh.x, _GOSnowFx.y) * snow * (1 - smoothstep(30, 60, z));   // on 1.2's textured snow too
+            // Glints (the owner, 2026-12-16: "The little sparkles only show up at certain camera angles when they hit certain
+            // snow particles and are used more sparingly, not everywhere"): ice crystals in world-anchored 2 cm cells, a share
+            // of the cells holding one, its facet tilted at random up to 30 degrees off the surface. A crystal lights only while
+            // its facet is within about 2 degrees of the half vector between the sun and the eye, so at any view a small
+            // fraction sparkle, and they move on as the camera or the sun moves. Its pixel then faces the half vector and is
+            // very smooth, so the sun's own light (with its shadow) draws the sparkle: none in shade, none at night. Cells under
+            // about 2.5 pixels fade out instead of growing (no shimmer far away). On 1.2's textured snow too.
+            float glint = 0;
+            float3 hv = 0;
+            if (_GOSnowSun.w > 0.5 && dot(n, _GOSnowSun.xyz) > 0.05)
+            {
+                const float cs = 0.02;
+                float3 gh = Hash33(floor(w / cs) + 17.0);
+                hv = normalize(_GOSnowSun.xyz + normalize(_GOSnowCam.xyz - w));
+                float3 t1 = normalize(cross(n, abs(n.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0)));
+                float3 t2 = cross(n, t1);
+                float cosT = 1 - gh.z * (1 - 0.8660254), sinT = sqrt(1 - cosT * cosT), phi = 6.2831853 * gh.y;
+                float3 facet = cosT * n + sinT * (cos(phi) * t1 + sin(phi) * t2);
+                float aligned = smoothstep(0.99905, 0.99966, dot(facet, hv));   // 2.5 to 1.5 degrees
+                float sized = 1 - smoothstep(0.32, 0.42, fp / cs);
+                glint = step(Hash33(floor(w / cs) + 41.0).x, _GOSnowFx.y) * aligned * sized * snow * (1 - smoothstep(30, 60, z));
+            }
             // Fresh cover: toward the game's own snow (F11: one snow material; its texture as the terrain maps it, so where the
             // cover meets the game's snow there's no seam), not over the game's snow itself; packed snow a little darker.
             float3 target = game * omr;
             float3 rgb = lerp(g0.rgb, target, fresh * (1 - textured)) * lerp(1, _GOSnowLevel.w, depth * snow);
-            float hollow = saturate((0.45 - d0) * 2.5) * snow * _GOSnowFx.w;
+            float hollow = 0.5 * saturate(-bu.h / 0.2) * snow * _GOSnowFx.w;   // a faint blue in the undulation's dips
             rgb *= lerp(float3(1, 1, 1), float3(0.86, 0.92, 1.0), hollow);
             sNew = lerp(g1.a, _GOSnowLook.a, fresh * (1 - textured));   // the game's snow's own (F11: its layer's, 0)
             // The faded bumps' slope as roughness (Toksvig: the lobe widens by their variance), on the snow's share.
@@ -194,7 +212,7 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             sNew = 1 - sqrt(sqrt(a2));
             if (glint > 0.5)
             {
-                nNew = normalize(nNew + (gh.yzx * 2 - 1) * 0.35);
+                nNew = hv;
                 sNew = _GOSnowFx.z;
             }
             return float4(rgb, 1);
