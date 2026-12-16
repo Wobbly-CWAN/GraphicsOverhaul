@@ -82,7 +82,7 @@ Shader "Hidden/GraphicsOverhaul/Precip"
     // The wind's eddies: x their reach (m), y their rate (rad/s), z the share that's up and down, w a seed.
     float4 _GOPrecipTurb;
     // Depth of field, as a lens focused on the player: x the focus (m), y the blur circle's diameter in pixels at 1 m in front
-    // (diameter = y |1/z - 1/x|), z the least share of a blurred drop's alpha kept (bright flakes stay visible as soft discs),
+    // (diameter = y (1/z - 1/x), drops nearer than the focus only), z the least share of a blurred drop's alpha kept (bright flakes stay visible as soft discs),
     // w the largest blur (pixels).
     float4 _GOPrecipDof;
     // Snow's flakes: x the size spread (0 all alike), y the share that are clumps, z how much bigger a clump is, w the outline's
@@ -342,7 +342,9 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 float pix = zMid * _GOPrecipScreen.z;
                 float wPix = wW / pix;
                 float wDraw = max(wPix, _GOPrecipSize.y);
-                float coc = _GOPrecipDof.y > 0 ? min(_GOPrecipDof.w, _GOPrecipDof.y * abs(1 / zMid - 1 / _GOPrecipDof.x)) : 0;
+                // Near drops only (owner 2026-12-16: "only simulate depth of field for near flakes, not far flakes because it looks ugly"):
+                // beyond the focus a drop stays sharp, so far flakes don't swell into faint discs.
+                float coc = _GOPrecipDof.y > 0 ? min(_GOPrecipDof.w, _GOPrecipDof.y * max(0, 1 / zMid - 1 / _GOPrecipDof.x)) : 0;
                 float core = 0.5 * wDraw;
                 float softPx = 0.5 + 0.5 * coc;
                 // Its light (its opacity over its own footprint, in pixels) spread over the capsule drawn: at least the least
