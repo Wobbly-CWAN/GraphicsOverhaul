@@ -315,7 +315,8 @@ namespace GraphicsOverhaulSelfTest
                  $"; {bodies.Count} bodies near" + (held.Count > 0 ? ", holding most: " + string.Join(", ", held.OrderByDescending(kv => kv.Value).Take(4).Select(kv =>
                  {
                      var b = bodies.First(x => x.Name == kv.Key);
-                     return $"{kv.Key} ({kv.Value} points; box {b.Hi.x - b.Lo.x:0.0} x {b.Hi.y - b.Lo.y:0.0} x {b.Hi.z - b.Lo.z:0.0} m, top {b.Hi.y:0.0})";
+                     return $"{kv.Key} ({kv.Value} points; box {b.Hi.x - b.Lo.x:0.0} x {b.Hi.y - b.Lo.y:0.0} x {b.Hi.z - b.Lo.z:0.0} m, top {b.Hi.y:0.0}" +
+                            (b.Big.Length > 0 ? $"; over 2 m: {b.Big}" : "") + ")";
                  })) : ""));
         }
 
@@ -329,10 +330,11 @@ namespace GraphicsOverhaulSelfTest
             return ((Vector4)tt.GetField("Item1").GetValue(t), (RenderTexture)tt.GetField("Item2").GetValue(t));
         }
 
-        /// <summary>The bodies near the cameras' dynamic layers, each as its box's world bounds and its name.</summary>
-        private List<(string Name, Vector3 Lo, Vector3 Hi)> BodyBoxes()
+        /// <summary>The bodies near the cameras' dynamic layers, each as its box's world bounds, its name and its renderers
+        /// over 2 m across (what makes a box larger than the body).</summary>
+        private List<(string Name, Vector3 Lo, Vector3 Hi, string Big)> BodyBoxes()
         {
-            var list = new List<(string, Vector3, Vector3)>();
+            var list = new List<(string, Vector3, Vector3, string)>();
             var occ = _precip.GetType().GetField("_occ", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(_precip);
             if (!(occ?.GetType().GetField("_near", BindingFlags.NonPublic | BindingFlags.Instance)?.GetValue(occ) is System.Collections.IList near)) return list;
             foreach (var b in near)
@@ -348,7 +350,10 @@ namespace GraphicsOverhaulSelfTest
                     var q = m.MultiplyPoint3x4(new Vector3((c & 1) == 0 ? -0.5f : 0.5f, (c & 2) == 0 ? -0.5f : 0.5f, (c & 4) == 0 ? -0.5f : 0.5f));
                     lo = Vector3.Min(lo, q); hi = Vector3.Max(hi, q);
                 }
-                list.Add(($"{rb.name}#{list.Count}", lo, hi));
+                var big = (bt.GetField("Renderers").GetValue(b) as Renderer[] ?? new Renderer[0])
+                    .Where(r => r && r.bounds.size.magnitude > 2f)
+                    .Select(r => $"{r.name} ({r.GetType().Name}, {r.bounds.size.x:0.0} x {r.bounds.size.y:0.0} x {r.bounds.size.z:0.0} m)");
+                list.Add(($"{rb.name}#{list.Count}", lo, hi, string.Join(", ", big.Take(4))));
             }
             return list;
         }
