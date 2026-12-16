@@ -71,6 +71,7 @@ namespace GraphicsOverhaulSelfTest
             if (_lkFov0 > 0f) cam.fieldOfView = _lkFov0;
             var sp = cam.WorldToScreenPoint(best);
             var T = _lkLamp.GetType();
+            object phys0 = _light1d.GetType().GetField("PointLampsPhysical").GetValue(_light1d);
             object soft0 = T.GetField("SoftOn").GetValue(_lkLamp), own0 = T.GetField("OwnRead").GetValue(_lkLamp), fixed0 = T.GetField("FixedRes").GetValue(_lkLamp);
             var rows = new List<string>();
             var rms = new Dictionary<string, float>();
@@ -101,11 +102,16 @@ namespace GraphicsOverhaulSelfTest
                     states[name] = shadowed;
                     string state = shadowed ? $"shadowed (strength {rec.Str:0.##})" : "not shadowed";
                     if (f == null) { rows.Add($"{name}: not read"); continue; }
-                    // The shadow term: the light's share over its share unshadowed (no live shadow, cube or guard).
+                    // The shadow term: the light's share over its share unshadowed (no live shadow, cube or guard), on the same
+                    // physical scale: with neither cube nor guard an unshadowed point light takes the game's scale, some 1/70 of it,
+                    // and the ratio sat at 1 down to the penumbra's last percent (the "50% line" was its tail, and on 1.1's darker
+                    // ground the unshadowed share fell under the 0.01 cut: a speckled 0, lampleak-x-1.1 4.4 px).
                     LkFrame u = null;
                     T.GetField("LiveOn").SetValue(_lkLamp, false); T.GetField("CubeOn").SetValue(_lkLamp, false); T.GetField("Guard").SetValue(_lkLamp, false);
+                    LightSet("PointLampsPhysical", true);
                     Time.timeScale = ts0; yield return Wait(0.5f); Time.timeScale = 0f;
                     yield return LkContrib(null, lights, r => u = r);
+                    LightSet("PointLampsPhysical", phys0);
                     T.GetField("LiveOn").SetValue(_lkLamp, true); T.GetField("CubeOn").SetValue(_lkLamp, true); T.GetField("Guard").SetValue(_lkLamp, true);
                     Time.timeScale = ts0; yield return Wait(0.5f); Time.timeScale = 0f;
                     if (u == null || u.C.Length != f.C.Length) { rows.Add($"{name}: {state}; the unshadowed frame not read"); continue; }
@@ -129,6 +135,7 @@ namespace GraphicsOverhaulSelfTest
                 T.GetField("LiveOn").SetValue(_lkLamp, true); T.GetField("CubeOn").SetValue(_lkLamp, true); T.GetField("Guard").SetValue(_lkLamp, true);
                 T.GetField("OwnRead").SetValue(_lkLamp, own0); T.GetField("SoftOn").SetValue(_lkLamp, soft0); T.GetField("FixedRes").SetValue(_lkLamp, fixed0);
                 T.GetField("FixedTaps").SetValue(_lkLamp, 0);
+                LightSet("PointLampsPhysical", phys0);
                 q.SetSerializedValue(ship);
                 Time.timeScale = ts0;
             }
