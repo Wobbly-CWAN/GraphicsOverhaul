@@ -211,6 +211,9 @@ float GOCubeShadowSoft(float3 vec, float3 n, float bias, float texels, float emi
     }
     if (nB < 0.5) return 1;
     float dB = max(0.05, len * (sumB / nB));
+    // Every search tap blocked by something half a metre or more from the light: the filter's disc, no wider than the search's
+    // there, is in the umbra (the filter's taps would all read shadow); half the reads saved on the walls a light stands behind.
+    if (nB > nt + 0.5 && dB >= 0.5) return 0;
     float r = max(minTexels * floorTexel, emitter * (len - dB) / dB);
     float lit = 0;
     [loop] for (int j = 0; j < nt; j++)
