@@ -393,8 +393,11 @@ namespace GraphicsOverhaul
                 if ((b.center - e.B.center).sqrMagnitude > 1f || (b.extents - e.B.extents).sqrMagnitude > 1f) index.Moved(e, b);
                 Consider(r, b);
             }
-            // 2: the faces, each cleared then its renderers drawn, into the spare (begun only with room for a run of the buffer).
-            if (j.Phase == 2 && !Spent(RunMs(8)))
+            // 2: the faces, each cleared then its renderers drawn, into the spare (begun only with room for a run of the buffer,
+            // the room asked at most half the budget: one run that stalls, as the first can while the driver builds the cube
+            // shader, teaches the estimate a whole budget's run, and then no frame had room and no run came to teach it back;
+            // lampleak-p drew no cube after its first 30 draws, a 17.6 ms frame).
+            if (j.Phase == 2 && !Spent(Math.Min(RunMs(8), 0.5 * CubeBudgetMs)))
             {
                 if (!_spare || _spare.width != c.Res)
                 {

@@ -164,7 +164,10 @@ namespace GraphicsOverhaulSelfTest
             }
             Info($"lamp-leak {name}: static cubes on {have} of the {want} lights within {radius:0} m after {Time.unscaledTime - t0:0.0} s; " +
                  $"{T.GetProperty("CubesReady").GetValue(_lkLamp)} cubes in all; {LkCubeCost()}");
+            // Every wait counts: a view measured with its lights' cubes missing measures the guard, not the cubes.
+            if (have < want) _lkCubesShort.Add($"{name} ({have} of {want})");
         }
+        private readonly List<string> _lkCubesShort = new List<string>();
 
         /// <summary>The cubes' drawing so far: cubes, draws, and the main thread's time over the frames that drew.</summary>
         private string LkCubeCost()
@@ -173,8 +176,14 @@ namespace GraphicsOverhaulSelfTest
             int cubes = (int)T.GetProperty("CubesDrawn").GetValue(_lkLamp), frames = (int)T.GetProperty("CubeFrames").GetValue(_lkLamp);
             long draws = (long)T.GetProperty("CubeDrawsTotal").GetValue(_lkLamp);
             double total = (double)T.GetProperty("CubeMsTotal").GetValue(_lkLamp), most = (double)T.GetProperty("CubeMsMax").GetValue(_lkLamp);
+            // The drawing's state: the job's phase (0 bodies, 1 the index, 2 the faces; - none) and the run's learnt estimates.
+            const System.Reflection.BindingFlags NP = System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance;
+            object job = T.GetField("_job", NP)?.GetValue(_lkLamp);
+            var jl = job?.GetType().GetField("L")?.GetValue(job) as Light;
+            string phase = jl ? job.GetType().GetField("Phase").GetValue(job).ToString() : "-";
             return $"{cubes} cubes drawn so far in {draws} draws over {frames} frames, {(frames > 0 ? total / frames : 0):0.000} ms a frame on the main thread on average, " +
-                   $"{most:0.000} at most (budget {T.GetField("CubeBudgetMs").GetValue(_lkLamp)})";
+                   $"{most:0.000} at most (budget {T.GetField("CubeBudgetMs").GetValue(_lkLamp)}); the job's phase {phase}, a run's estimate " +
+                   $"{T.GetField("_runFixedMs", NP)?.GetValue(_lkLamp):0.###} ms and {T.GetField("_runUs", NP)?.GetValue(_lkLamp):0.##} us a draw, trim {T.GetField("_trim", NP)?.GetValue(_lkLamp):0.###}";
         }
         private float LkPointReach() => Mathf.Max(1f, (float)_lkReach.GetType().GetField("PointReach").GetValue(_lkReach));
 
@@ -314,6 +323,8 @@ namespace GraphicsOverhaulSelfTest
             Check("lamp-leak: the owner's sightings (walk01-03) leak as the mod was, at the logged pose or zoomed on the lines (the metric flags them)",
                   owners.Count == 3 && owners.All(o => Math.Max(o.LeakBefore, ownersZ.Where(z => z.Name == o.Name + "-zoom").Select(z => z.LeakBefore).DefaultIfEmpty(-1).Max()) >= LkFail),
                   string.Join(", ", ownersZ.Select(v => $"{v.Name} {v.LeakBefore}")));
+            Check("lamp-leak: every wait for the static cubes ended with every light near carrying its cube", _lkCubesShort.Count == 0,
+                  string.Join(", ", _lkCubesShort));
             Check($"lamp-leak: every view was measured ({views.Count})", measured.Count == views.Count,
                   string.Join(", ", views.Where(v => v.Leak < 0).Select(v => v.Name)));
             Check($"lamp-leak: at {Ship} (shipping) no view leaks {LkFail} pixels or more against the reference (lit {LkThr} over what it lights within {LkShift} px)",
