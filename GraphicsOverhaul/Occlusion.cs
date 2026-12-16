@@ -1621,7 +1621,7 @@ namespace GraphicsOverhaul
                 var b = _nearSet[i];
                 Vector3 pos = default;
                 float gap = float.MaxValue;
-                bool keep = b.Rb && b.Serial == _listSerial;
+                bool keep = b.Rb && b.Serial >= _listSerial;   // a listing under way has marked the ones it reached _listSerial + 1
                 if (keep) { pos = b.Tr.position; gap = DynGap(pos); keep = gap <= NearMargin; }
                 if (!keep)
                 {
