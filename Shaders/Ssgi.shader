@@ -4,7 +4,10 @@
 //   weighted by distance, depth and normal), x the surface's diffuse reflectance decoded as Linear.shader's compose does
 //   (albedo from RT0 / (1 - max RT1), to linear, under the white limit, x (1 - F0)), x the material's occlusion. RT0.a holds
 //   occlusion x the AO term by now (AoCompose pass 1), so the AO is divided back out: the bitmask already found what's
-//   occluded, and the bounce comes from exactly those directions.
+//   occluded, and the bounce comes from exactly those directions. Past the AO's reach the ambient still lit the surface from
+//   the covered sectors, so their sky is taken out (Ssgi.compute's covered share, an L1 projection): the linear sky SH
+//   deconvolved to radiance (L1: x 1.5 on the linear band) over that set, x the height field's visibility x the material's
+//   occlusion x the AO, as the compose lit it, and never more than the compose's whole sky term here. The pass can subtract.
 //   Pass 1, the capture, into the working-size radiance buffer: the camera target's copy averaged over each working texel's
 //   block, background pixels left out (they hold last frame's finished picture), luminance clamped (the bounce feeds back
 //   into this buffer, so a lamp's hot pixels mustn't run away). Premultiplied: alpha is the block's share of geometry, so
@@ -48,6 +51,9 @@ Shader "Hidden/GraphicsOverhaul/Ssgi"
             #pragma target 5.0
 
             Texture2D<float4> _GOSsgiGI;        // working size: the term (rgb), frames accumulated
+            Texture2D<float4> _GOSsgiGIB;       // working size: past the AO's reach, the covered share (x), x world direction (yzw)
+            float4 _GOLinSHAr, _GOLinSHAg, _GOLinSHAb, _GOLinSHBr, _GOLinSHBg, _GOLinSHBb, _GOLinSHC;  // the compose's sky, linear
+            #include "SkyVis.cginc"             // the height field's visibility, as the compose reads it
             Texture2D<float4> _GOSsgiPrep;      // working size: view normal, view depth
             Texture2D<float4> _GOSsgiG0;        // RT0: diffuse colour, occlusion (x the AO term by now)
             Texture2D<float4> _GOSsgiG1;        // RT1: specular colour
@@ -58,6 +64,23 @@ Shader "Hidden/GraphicsOverhaul/Ssgi"
 
             float3 FromSrgb(float3 c) { c = saturate(c); return c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4); }
             float Max3(float3 c) { return max(c.r, max(c.g, c.b)); }
+            float3 SkySH(float3 n)   // the compose's SH (Linear.shader), L2
+            {
+                float4 n4 = float4(n, 1);
+                float3 r = float3(dot(_GOLinSHAr, n4), dot(_GOLinSHAg, n4), dot(_GOLinSHAb, n4));
+                float4 vB = n.xyzz * n.yzzx;
+                r += float3(dot(_GOLinSHBr, vB), dot(_GOLinSHBg, vB), dot(_GOLinSHBb, vB));
+                r += _GOLinSHC.rgb * (n.x * n.x - n.y * n.y);
+                return r;
+            }
+            // The sky's radiance over the covered set b (share, share x direction), from the SH's L0 and L1: a card's light
+            // a0 + a1.n comes from radiance a0 + 1.5 a1.d. a0 is the band-0 term (the packing moved a third of the zz band).
+            float3 SkyOver(float4 b)
+            {
+                float3 a0 = float3(_GOLinSHAr.w, _GOLinSHAg.w, _GOLinSHAb.w) + float3(_GOLinSHBr.z, _GOLinSHBg.z, _GOLinSHBb.z) / 3;
+                float3 l1 = float3(dot(_GOLinSHAr.xyz, b.yzw), dot(_GOLinSHAg.xyz, b.yzw), dot(_GOLinSHAb.xyz, b.yzw));
+                return max(0, a0 * b.x + 1.5 * l1);
+            }
 
             float Ao(int2 p)
             {
@@ -84,6 +107,7 @@ Shader "Hidden/GraphicsOverhaul/Ssgi"
                 int2 t0 = int2(floor(t));
                 float2 f = t - t0;
                 float3 gi = 0;
+                float4 gib = 0, bestGib = 0;
                 float wsum = 0, best = 1e30;
                 float3 bestGi = 0;
                 [unroll] for (int j = 0; j < 4; j++)
@@ -93,13 +117,17 @@ Shader "Hidden/GraphicsOverhaul/Ssgi"
                     float bw = (o.x ? f.x : 1 - f.x) * (o.y ? f.y : 1 - f.y);
                     float4 pk = _GOSsgiPrep.Load(int3(k, 0));
                     float3 g = _GOSsgiGI.Load(int3(k, 0)).rgb;
+                    float4 gb = _GOSsgiGIB.Load(int3(k, 0));
                     float dz = abs(pk.w - z);
-                    if (dz < best) { best = dz; bestGi = g; }
+                    if (dz < best) { best = dz; bestGi = g; bestGib = gb; }
                     float w = bw * exp(-dz / (0.03 * z + 0.05)) * pow(saturate(dot(pk.xyz, n)), 4);
                     gi += g * w;
+                    gib += gb * w;
                     wsum += w;
                 }
-                gi = wsum > 1e-4 ? gi / wsum : (best < 0.1 * z + 0.5 ? bestGi : 0);
+                bool near = best < 0.1 * z + 0.5;
+                gi = wsum > 1e-4 ? gi / wsum : (near ? bestGi : 0);
+                gib = wsum > 1e-4 ? gib / wsum : (near ? bestGib : 0);
 
                 // The surface's diffuse reflectance, as the linear compose decodes it.
                 float4 g0 = _GOSsgiG0.Load(int3(p, 0));
@@ -109,8 +137,14 @@ Shader "Hidden/GraphicsOverhaul/Ssgi"
                 albedo = min(pow(saturate(albedo), 2.2), _GOSsgiParams.y);
                 float3 diffuse = albedo * (1 - Max3(FromSrgb(g1)));
                 float occ = saturate(g0.a / max(Ao(p), 0.05));   // the material's own occlusion (the AO divided back out)
-                float3 add = gi * diffuse * occ * _GOSsgiParams.x;
-                return float4(min(max(add, 0), 60000), 0);   // max() takes NaN to 0
+                float3 add = gi * diffuse * occ;
+                // The sky the compose lit through the covered sectors past the AO's reach (g0.a is occlusion x AO by now).
+                float vis = GO_SkyVisPixel(p, raw, nWS);
+                float3 skyN = max(0, SkySH(nWS));
+                float3 sub = diffuse * g0.a * vis * min(SkyOver(gib), skyN);
+                float3 o = (add - sub) * _GOSsgiParams.x;
+                o = abs(o) <= 60000 ? o : 0;   // NaN and infinity to 0 (comparisons with NaN are false)
+                return float4(o, 0);
             }
             ENDCG
         }

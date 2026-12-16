@@ -33,7 +33,9 @@ namespace GraphicsOverhaul
         // Tunables. The defaults are Community Shaders' numbers where they carry over (16 frames, a 0.1 rejection), the reach
         // the AO's, the thickness half a metre (the game's props and walls are chunky).
         public float Intensity = 1f;        // the bounce x this (1: as computed)
-        public float Radius = -1f;          // metres; below 0 the AO's reach (its Radius x XeGTAO's 1.457), so the two agree
+        public float Radius = 8f;           // metres: the GI's reach, at least the AO's (its Radius x XeGTAO's 1.457; below 0 the
+                                            // AO's). Past the AO's reach the bounce replaces the ambient's sky in the covered
+                                            // sectors instead of adding to it (Ssgi.compute), so the two can differ
         public float Thickness = 0.5f;      // metres behind every surface on screen, for what's hidden behind it
         public float MaxRadiance = 8f;      // the captured light's luminance at most this (a white card at noon is about 2.7)
         public int MaxFrames = 16;          // the history's length
@@ -52,11 +54,11 @@ namespace GraphicsOverhaul
         private static readonly (int Scale, int Slices, int Steps, float MaxScreen)[] Levels =
         {
             (2, 0, 0, 0f),          // Off (unused)
-            (2, 2, 4, 0.15f),       // Low: 16 samples a texel at half resolution, a quarter of Medium's (grainier, leans on the
+            (2, 2, 4, 0.3f),        // Low: 16 samples a texel at half resolution, a quarter of Medium's (grainier, leans on the
                                     // history); for cards between. The Low preset keeps it Off (the GTX 1050 Ti's budget)
-            (2, 4, 8, 0.2f),        // Medium: Community Shaders' default, 64 samples
-            (2, 6, 10, 0.25f),      // High: 120 samples
-            (1, 4, 8, 0.25f),       // Ultra: Medium's at full resolution (four times the texels)
+            (2, 4, 8, 0.4f),        // Medium: Community Shaders' default, 64 samples
+            (2, 6, 10, 0.5f),       // High: 120 samples
+            (1, 4, 8, 0.5f),        // Ultra: Medium's at full resolution (four times the texels)
         };
 
         private sealed class PerCamera
@@ -66,7 +68,8 @@ namespace GraphicsOverhaul
             public CommandBuffer Cb;
             public RenderTexture[] Prep = new RenderTexture[2];
             public RenderTexture[] Hist = new RenderTexture[2];
-            public RenderTexture Gi, Radiance;
+            public RenderTexture[] HistB = new RenderTexture[2];   // the covered share past the AO's reach, its history
+            public RenderTexture Gi, GiB, Radiance;
             public int PrepIdx, HistIdx, Frame, LastFrame = -10;
             public bool HistValid, RadValid, Running;
             public Matrix4x4 PrevWorldToCam;
@@ -76,7 +79,7 @@ namespace GraphicsOverhaul
 
         private static readonly int IdDepth = Shader.PropertyToID("_GOSsgiDepth"), IdSizes = Shader.PropertyToID("_GOSsgiSizes"),
             IdParams = Shader.PropertyToID("_GOSsgiParams"), IdUnpack = Shader.PropertyToID("_GOSsgiUnpack"),
-            IdGi = Shader.PropertyToID("_GOSsgiGI"), IdPrep = Shader.PropertyToID("_GOSsgiPrep"), IdW2V = Shader.PropertyToID("_GOSsgiWorldToView"),
+            IdGi = Shader.PropertyToID("_GOSsgiGI"), IdGiB = Shader.PropertyToID("_GOSsgiGIB"), IdPrep = Shader.PropertyToID("_GOSsgiPrep"), IdW2V = Shader.PropertyToID("_GOSsgiWorldToView"),
             IdG0 = Shader.PropertyToID("_GOSsgiG0"), IdG1 = Shader.PropertyToID("_GOSsgiG1"), IdG2 = Shader.PropertyToID("_GOSsgiG2"),
             IdSrc = Shader.PropertyToID("_GOSsgiSrc"), IdTmp = Shader.PropertyToID("_GOSsgiTmp");
 
@@ -151,6 +154,9 @@ namespace GraphicsOverhaul
             p.Gi = Uav(ww, wh, GraphicsFormat.R16G16B16A16_SFloat, "GO ssgi term");
             p.Hist[0] = Uav(ww, wh, GraphicsFormat.R16G16B16A16_SFloat, "GO ssgi history 0");
             p.Hist[1] = Uav(ww, wh, GraphicsFormat.R16G16B16A16_SFloat, "GO ssgi history 1");
+            p.GiB = Uav(ww, wh, GraphicsFormat.R16G16B16A16_SFloat, "GO ssgi covered");
+            p.HistB[0] = Uav(ww, wh, GraphicsFormat.R16G16B16A16_SFloat, "GO ssgi covered history 0");
+            p.HistB[1] = Uav(ww, wh, GraphicsFormat.R16G16B16A16_SFloat, "GO ssgi covered history 1");
             // Last frame's light: drawn into (not a UAV), sampled bilinear; alpha carries the geometry's share of each block.
             p.Radiance = new RenderTexture(ww, wh, 0, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear)
                 { name = "GO ssgi radiance", filterMode = FilterMode.Bilinear, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.HideAndDontSave };
@@ -185,9 +191,11 @@ namespace GraphicsOverhaul
             var w2v = flip * w2c;
             var reproj = flip * p.PrevWorldToCam * cam.cameraToWorldMatrix * flip;
 
-            float radius = Radius > 0f ? Radius : _ao.Radius * 1.457f;   // XeGTAO's EffectRadius x RadiusMultiplier
+            float aoRadius = _ao.Radius * 1.457f;                      // XeGTAO's EffectRadius x RadiusMultiplier
+            float radius = Radius > 0f ? Mathf.Max(Radius, aoRadius) : aoRadius;
             const float falloffRange = 0.615f;                         // XeGTAO's, as the AO sets it
             float falloffFrom = radius * (1f - falloffRange);
+            float aoFalloffFrom = aoRadius * (1f - falloffRange);
             cb.SetComputeIntParams(cs, "_SsgiFullSize", w, h);
             cb.SetComputeIntParams(cs, "_SsgiSize", ww, wh);
             cb.SetComputeIntParam(cs, "_SsgiScale", p.Scale);
@@ -200,6 +208,9 @@ namespace GraphicsOverhaul
             cb.SetComputeFloatParam(cs, "_SsgiRadius", radius);
             cb.SetComputeFloatParam(cs, "_SsgiFalloffMul", -1f / (falloffRange * radius));
             cb.SetComputeFloatParam(cs, "_SsgiFalloffAdd", falloffFrom / (falloffRange * radius) + 1f);
+            cb.SetComputeFloatParam(cs, "_SsgiAoFalloffMul", -1f / (falloffRange * aoRadius));
+            cb.SetComputeFloatParam(cs, "_SsgiAoFalloffAdd", aoFalloffFrom / (falloffRange * aoRadius) + 1f);
+            cb.SetComputeMatrixParam(cs, "_SsgiViewToWorld", cam.cameraToWorldMatrix * flip);   // directions only (w 0)
             cb.SetComputeFloatParam(cs, "_SsgiThickness", Mathf.Max(0.01f, Thickness));
             cb.SetComputeFloatParam(cs, "_SsgiMaxTexels", Mathf.Max(4f, maxScreen * wh));
             cb.SetComputeIntParam(cs, "_SsgiSlices", slices);
@@ -215,6 +226,8 @@ namespace GraphicsOverhaul
             var prevPrep = p.Prep[1 - p.PrepIdx];
             var histSrc = p.Hist[p.HistIdx];
             var histDst = p.Hist[1 - p.HistIdx];
+            var histBSrc = p.HistB[p.HistIdx];
+            var histBDst = p.HistB[1 - p.HistIdx];
 
             int kPrep = cs.FindKernel("CSPrepare");
             cb.SetComputeTextureParam(cs, kPrep, "g_srcDepth", BuiltinRenderTextureType.ResolvedDepth);
@@ -226,11 +239,15 @@ namespace GraphicsOverhaul
             cb.SetComputeTextureParam(cs, kGi, "g_srcPrep", prep);
             cb.SetComputeTextureParam(cs, kGi, "g_srcRadiance", p.Radiance);
             cb.SetComputeTextureParam(cs, kGi, "g_outGI", p.Gi);
+            cb.SetComputeTextureParam(cs, kGi, "g_outGIB", p.GiB);
             cb.DispatchCompute(cs, kGi, gx, gy, 1);
 
             int kT = cs.FindKernel("CSTemporal");
             cb.SetComputeTextureParam(cs, kT, "g_srcPrep", prep);
             cb.SetComputeTextureParam(cs, kT, "g_srcGI", p.Gi);
+            cb.SetComputeTextureParam(cs, kT, "g_srcGIB", p.GiB);
+            cb.SetComputeTextureParam(cs, kT, "g_srcHistoryB", histBSrc);
+            cb.SetComputeTextureParam(cs, kT, "g_outHistoryB", histBDst);
             cb.SetComputeTextureParam(cs, kT, "g_srcPrevPrep", prevPrep);
             cb.SetComputeTextureParam(cs, kT, "g_srcHistory", histSrc);
             cb.SetComputeTextureParam(cs, kT, "g_outHistory", histDst);
@@ -243,6 +260,7 @@ namespace GraphicsOverhaul
             cb.SetGlobalVector(IdParams, new Vector4(Mathf.Max(0f, Intensity) * Mathf.Clamp01(share), _lighting.WhiteLimit, p.Scale, Mathf.Max(0.01f, MaxRadiance)));
             cb.SetGlobalVector(IdUnpack, unpack);
             cb.SetGlobalTexture(IdGi, histDst);
+            cb.SetGlobalTexture(IdGiB, histBDst);
             cb.SetGlobalTexture(IdPrep, prep);
             cb.SetGlobalTexture(IdG0, BuiltinRenderTextureType.GBuffer0);
             cb.SetGlobalTexture(IdG1, BuiltinRenderTextureType.GBuffer1);
@@ -273,7 +291,7 @@ namespace GraphicsOverhaul
         {
             PassOrder.Remove(p.Cam, CameraEvent.AfterLighting, p.Cb);
             p.Cb?.Release();
-            foreach (var rt in new[] { p.Prep[0], p.Prep[1], p.Gi, p.Hist[0], p.Hist[1], p.Radiance })
+            foreach (var rt in new[] { p.Prep[0], p.Prep[1], p.Gi, p.Hist[0], p.Hist[1], p.GiB, p.HistB[0], p.HistB[1], p.Radiance })
                 if (rt) { rt.Release(); UnityEngine.Object.Destroy(rt); }
         }
 

@@ -3,8 +3,11 @@
 // yards), the street at noon, and the street at night by its lamps. In each, the setting Off (twice, for the frame's own
 // noise) against Low, Medium, High and Ultra, the world held still: whether it runs, how much of the picture changes, the
 // mean change on the shaded pixels next to lit ones (the off picture's darkest 40% within 10 pixels of its brightest 15%),
-// that nothing gets darker, and the GI term read back (no NaN or infinity, its mean and peak). Pictures of every level, and
-// the frame time Off against each level on the first view (vsync off). Runs at 1280x720 like the light-* modes.
+// that the picture doesn't darken on the whole, and the GI term read back (no NaN or infinity, its mean and peak). Pictures of
+// every level, and the frame time Off against each level on the first view (vsync off). Runs at 1280x720 like the light-*
+// modes. Medium also runs with the AO's reach (MediumShort, the old behaviour): the GI's own longer reach must light the
+// shaded pixels next to lit ones more. Past the AO's reach the bounce replaces the ambient's sky (Ssgi.compute), so a dark
+// wall in front of a bright sky can darken a pixel; the picture's mean mustn't drop by more than 0.01.
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -34,13 +37,15 @@ namespace GraphicsOverhaulSelfTest
             var aoQ = ModConfig("Lighting", "AmbientOcclusion");
             var giQ = ModConfig("Lighting", "ScreenSpaceGI");
             var fLinear = _light1d?.GetType().GetField("Linear");
+            var fRadius = gi?.GetType().GetField("Radius");
             var fPhys = _light1d?.GetType().GetField("Physical");
             bool loaded = _skyMode != null && clouds != null && _light1d != null && _ao1c != null && gi != null && lightOn != null && aoQ != null
-                          && giQ != null && fLinear != null && fPhys != null && gi.GetType().GetMethod("RunningOn") != null;
+                          && giQ != null && fLinear != null && fPhys != null && fRadius != null && gi.GetType().GetMethod("RunningOn") != null;
             Check("gi-ssgi: the mod is loaded with its lighting, AO and screen-space GI", loaded);
             if (!loaded) yield break;
 
             bool linWas = (bool)fLinear.GetValue(_light1d), physWas = (bool)fPhys.GetValue(_light1d);
+            float radiusWas = (float)fRadius.GetValue(gi);
             string modeWas = _skyMode.GetSerializedValue(), lightWas = lightOn.GetSerializedValue(), aoWas = aoQ.GetSerializedValue(), giWas = giQ.GetSerializedValue();
             int vs0 = QualitySettings.vSyncCount, fps0 = Application.targetFrameRate;
             float ts0 = Time.timeScale;
@@ -48,6 +53,7 @@ namespace GraphicsOverhaulSelfTest
             {
                 Time.timeScale = ts0;
                 QualitySettings.vSyncCount = vs0; Application.targetFrameRate = fps0;
+                fRadius.SetValue(gi, radiusWas);
                 giQ.SetSerializedValue(giWas);
                 LightSet("Physical", physWas); LightSet("Linear", linWas);
                 aoQ.SetSerializedValue(aoWas); lightOn.SetSerializedValue(lightWas); _skyMode.SetSerializedValue(modeWas);
@@ -88,9 +94,10 @@ namespace GraphicsOverhaulSelfTest
                     Info($"gi-ssgi {v.Name}: the linear lighting isn't on this camera: {_light1d.GetType().GetMethod("LinearWhy")?.Invoke(_light1d, new object[] { cam })}");
                 var lums = new Dictionary<string, float[]>();
                 int texW = 0, texH = 0;
-                foreach (var level in SsgiLevels.Concat(new[] { "Off2" }))
+                foreach (var level in SsgiLevels.Concat(new[] { "MediumShort", "Off2" }))
                 {
-                    giQ.SetSerializedValue(level == "Off2" ? "Off" : level);
+                    fRadius.SetValue(gi, level == "MediumShort" ? -1f : radiusWas);   // below 0: the AO's reach
+                    giQ.SetSerializedValue(level == "Off2" ? "Off" : level == "MediumShort" ? "Medium" : level);
                     yield return Frames(48);   // the history's 16 frames three times over
                     if (level != "Off" && level != "Off2")
                     {
@@ -104,6 +111,7 @@ namespace GraphicsOverhaulSelfTest
                         Info($"gi-ssgi {v.Name} {level}: the term over {st.N} texels: {st.Bad} not finite, mean luminance {st.Mean:0.0000}, peak {st.Max:0.000}");
                     }
                     yield return G13Grab();
+                    fRadius.SetValue(gi, radiusWas);
                     lums[level] = G13Lum(_g13Grab);
                     if (_g13Grab) { texW = _g13Grab.width; texH = _g13Grab.height; }
                     if (level != "Off2") yield return Shot($"ssgi-{v.Name}-{level.ToLowerInvariant()}");
@@ -113,23 +121,24 @@ namespace GraphicsOverhaulSelfTest
                 var off = lums["Off"];
                 if (off == null || texW == 0) { Check($"gi-ssgi {v.Name}: the pictures read back", false); continue; }
                 var mask = ShadedNearLit(off, texW, texH, 0.40f, 0.85f, 10);
-                (float Share, float Shaded, float Mean) Diff(float[] on)
+                (float Share, float Shaded, float Mean, float Darker) Diff(float[] on)
                 {
-                    if (on == null || on.Length != off.Length) return (float.NaN, float.NaN, float.NaN);
-                    int changed = 0; double all = 0, shaded = 0; int ns = 0;
+                    if (on == null || on.Length != off.Length) return (float.NaN, float.NaN, float.NaN, float.NaN);
+                    int changed = 0, darker = 0; double all = 0, shaded = 0; int ns = 0;
                     for (int i = 0; i < off.Length; i++)
                     {
                         float d = on[i] - off[i];
                         if (Mathf.Abs(d) > 2f / 255f) changed++;
+                        if (d < -2f / 255f) darker++;
                         all += d;
                         if (mask[i]) { shaded += d; ns++; }
                     }
-                    return (changed / (float)off.Length, ns > 0 ? (float)(shaded / ns) : float.NaN, (float)(all / off.Length));
+                    return (changed / (float)off.Length, ns > 0 ? (float)(shaded / ns) : float.NaN, (float)(all / off.Length), darker / (float)off.Length);
                 }
                 var base0 = Diff(lums["Off2"]);
-                var res = SsgiLevels.Skip(1).ToDictionary(l => l, l => Diff(lums[l]));
+                var res = SsgiLevels.Skip(1).Concat(new[] { "MediumShort" }).ToDictionary(l => l, l => Diff(lums[l]));
                 Info($"gi-ssgi {v.Name}: {mask.Count(m => m)} shaded pixels next to lit ones; Off again: {base0.Share:P1} changed, shaded {base0.Shaded:+0.0000;-0.0000}; " +
-                     string.Join("; ", res.Select(kv => $"{kv.Key}: {kv.Value.Share:P1} changed, shaded {kv.Value.Shaded:+0.0000;-0.0000}, all {kv.Value.Mean:+0.0000;-0.0000}")));
+                     string.Join("; ", res.Select(kv => $"{kv.Key}: {kv.Value.Share:P1} changed ({kv.Value.Darker:P1} darker), shaded {kv.Value.Shaded:+0.0000;-0.0000}, all {kv.Value.Mean:+0.0000;-0.0000}")));
                 var med = res["Medium"];
                 Check($"gi-ssgi {v.Name}: Medium changes the picture (over 3% of pixels more than Off against itself)", med.Share > base0.Share + 0.03f,
                     $"{base0.Share:P1} to {med.Share:P1}");
@@ -139,8 +148,14 @@ namespace GraphicsOverhaulSelfTest
                 float want = Mathf.Max(0.001f, 2f * Mathf.Abs(base0.Shaded));
                 Check($"gi-ssgi {v.Name}: Medium brightens the shaded pixels next to lit ones (past twice the noise, +0.001 at least)", med.Shaded > want,
                     $"{med.Shaded:+0.0000;-0.0000} against {want:0.0000}");
-                Check($"gi-ssgi {v.Name}: no level darkens the picture (mean change over -0.002)", res.Values.All(r => r.Mean > -0.002f),
-                    string.Join(", ", res.Select(kv => $"{kv.Key} {kv.Value.Mean:+0.0000;-0.0000}")));
+                Check($"gi-ssgi {v.Name}: no level darkens the picture on the whole (mean change over -0.01)", res.Values.All(r => r.Mean > -0.01f),
+                    string.Join(", ", res.Select(kv => $"{kv.Key} {kv.Value.Mean:+0.0000;-0.0000} ({kv.Value.Darker:P1} of pixels darker)")));
+                if (!v.Night)
+                {
+                    var shortR = res["MediumShort"];
+                    Check($"gi-ssgi {v.Name}: the GI's own reach lights the shaded pixels next to lit ones more than the AO's reach (by twice the noise)",
+                        med.Shaded - shortR.Shaded > want, $"{shortR.Shaded:+0.0000;-0.0000} to {med.Shaded:+0.0000;-0.0000}");
+                }
 
                 if (v.Name == "village-noon")
                 {
