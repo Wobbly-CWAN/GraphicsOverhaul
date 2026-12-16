@@ -159,6 +159,7 @@ namespace GraphicsOverhaulSelfTest
                 case "gpu-profile": yield return Guard("gpu-profile", GpuProfileTest(), 900f); break;
                 case "wx-occ": yield return Guard("wx-occ", OcclusionTest(), 900f); break;
                 case "lamp-leak": yield return Guard("lamp-leak", LampLeak(), 2700f); break;
+                case "lamp-cost": yield return Guard("lamp-cost", LampCost(), 1500f); break;
                 case "light-reach": yield return Guard("light-reach", LightReachTest(), 1080f); break;
                 case "light-scenes": yield return Guard("light-scenes world", LightScenesWorld(), 500f); break;
                 case "wx-splash": yield return Guard("wx-splash", WxSplash(), 600f); break;

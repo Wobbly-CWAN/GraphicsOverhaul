@@ -133,7 +133,7 @@ namespace GraphicsOverhaulSelfTest
         private static bool LkIsCube(Light l) => l && l.cookie && l.cookie.name == "GraphicsOverhaul lamp cube";
 
         /// <summary>Waits (40 s at most) until the lights within the cubes' radius of the camera carry their static cubes
-        /// (LampCubes.cs: a face a frame, the nearest light first), and logs it with the faces' cost on the CPU.</summary>
+        /// (LampCubes.cs: a slice a frame within its budget, the nearest light first), and logs it with their cost on the CPU.</summary>
         private IEnumerator LkCubesWait(Camera cam, List<Light> lights, string name, bool settle = true)
         {
             var T = _lkLamp.GetType();
@@ -155,17 +155,26 @@ namespace GraphicsOverhaulSelfTest
                 if (have >= want || Time.unscaledTime - t0 > 40f) break;
                 yield return null;
             }
-            // settle: until no face has been drawn for 10 frames (every light near has its cube), so a measure that follows
+            // settle: until no cube has been drawn for 10 frames (every light near has its cube), so a measure that follows
             // doesn't count the drawing; 60 s at most in all.
             for (int quiet = 0; settle && quiet < 10 && Time.unscaledTime - t0 < 60f; )
             {
                 yield return null;
-                quiet = (int)T.GetProperty("LastCubeFaces").GetValue(_lkLamp) == 0 ? quiet + 1 : 0;
+                quiet = !(bool)T.GetProperty("CubeBusy").GetValue(_lkLamp) ? quiet + 1 : 0;
             }
-            int faces = (int)T.GetProperty("CubeFacesTotal").GetValue(_lkLamp);
-            double total = (double)T.GetProperty("CubeMsTotal").GetValue(_lkLamp), most = (double)T.GetProperty("CubeMsMax").GetValue(_lkLamp);
             Info($"lamp-leak {name}: static cubes on {have} of the {want} lights within {radius:0} m after {Time.unscaledTime - t0:0.0} s; " +
-                 $"{T.GetProperty("CubesReady").GetValue(_lkLamp)} cubes in all; {faces} faces drawn so far, {(faces > 0 ? total / faces : 0):0.00} ms each on the CPU on average, {most:0.00} at most");
+                 $"{T.GetProperty("CubesReady").GetValue(_lkLamp)} cubes in all; {LkCubeCost()}");
+        }
+
+        /// <summary>The cubes' drawing so far: cubes, draws, and the main thread's time over the frames that drew.</summary>
+        private string LkCubeCost()
+        {
+            var T = _lkLamp.GetType();
+            int cubes = (int)T.GetProperty("CubesDrawn").GetValue(_lkLamp), frames = (int)T.GetProperty("CubeFrames").GetValue(_lkLamp);
+            long draws = (long)T.GetProperty("CubeDrawsTotal").GetValue(_lkLamp);
+            double total = (double)T.GetProperty("CubeMsTotal").GetValue(_lkLamp), most = (double)T.GetProperty("CubeMsMax").GetValue(_lkLamp);
+            return $"{cubes} cubes drawn so far in {draws} draws over {frames} frames, {(frames > 0 ? total / frames : 0):0.000} ms a frame on the main thread on average, " +
+                   $"{most:0.000} at most (budget {T.GetField("CubeBudgetMs").GetValue(_lkLamp)})";
         }
         private float LkPointReach() => Mathf.Max(1f, (float)_lkReach.GetType().GetField("PointReach").GetValue(_lkReach));
 
@@ -286,6 +295,9 @@ namespace GraphicsOverhaulSelfTest
             var costV = views.FirstOrDefault(x => x.Name == "walk03-facade");
             if (costV != null) yield return Guard("lamp-leak cost", LkCost(costV, ts0, q, Ship), 300f);
 
+            // ---- the static cubes' main-thread time, flying through the village and the city ----
+            yield return Guard("lamp-leak flight", LkFlight(ts0), 300f);
+
             // ---- the lamps' shadow edges outside, at a grazing angle ----
             yield return Guard("lamp-leak stairs", LkStairs(ts0, q, Ship), 240f);
 
@@ -395,6 +407,10 @@ namespace GraphicsOverhaulSelfTest
         {
             float k = LkPointReach();
             var spheres = lights.Where(l => l).Select(l => (P: l.transform.position, R: l.range * k)).ToList();
+            // A lamp's shell (LampCubes.cs Shell): bounds holding the light with every side near it.
+            var T = _lkLamp.GetType();
+            var shell = (Func<Bounds, Vector3, float, bool>)Delegate.CreateDelegate(typeof(Func<Bounds, Vector3, float, bool>), T.GetMethod("Shell"));
+            float shellReach = (float)T.GetField("ShellReach").GetValue(_lkLamp);
             _lkRefCasters.Clear();
             _lkRefGlass.Clear();
             var glass = new HashSet<Material>();
@@ -408,7 +424,7 @@ namespace GraphicsOverhaulSelfTest
                 {
                     float d2 = b.SqrDistance(s.P);
                     if (d2 <= s.R * s.R) inReach = true;
-                    if (d2 < 0.09f && ext < 2f) fixture = true;
+                    if (d2 < 0.09f && ext < 2f || shell(b, s.P, shellReach)) fixture = true;
                 }
                 if (!inReach) continue;
                 bool opaque = false;
@@ -866,7 +882,7 @@ namespace GraphicsOverhaulSelfTest
         /// <summary>The lamp shadows' cost at one view: the GPU's work (D3D timestamps) and the frame with the lamp shadows off, at
         /// the shipping setting and at Ultra. Unity renders a point light's cube just before its light, so the cubes are in the
         /// lighting's segment (BeforeLighting to AfterLighting).</summary>
-        private IEnumerator LkCost(LkView v, float ts0, BepInEx.Configuration.ConfigEntryBase q, string ship)
+        private IEnumerator LkCost(LkView v, float ts0, BepInEx.Configuration.ConfigEntryBase q, string ship, string[] labels = null, string mode = "lamp-leak")
         {
             Time.timeScale = ts0;
             float want = v.Time >= 0f ? v.Time : LkNight;
@@ -881,28 +897,272 @@ namespace GraphicsOverhaulSelfTest
             GpuResult off = null;
             var T = _lkLamp.GetType();
             bool soft0 = (bool)T.GetField("SoftOn").GetValue(_lkLamp);
-            foreach (var label in new[] { "Off", ship + " without the static cubes", ship + " hard (no soft read)", ship, "Ultra hard (no soft read)", "Ultra", "Off" })
+            labels ??= new[] { "Off", ship + " without the static cubes", ship + " hard (no soft read)", ship, "Ultra hard (no soft read)", "Ultra", "Off" };
+            try
             {
-                string setting = label.Split(' ')[0];
-                q.SetSerializedValue(setting);
-                T.GetField("CubeOn").SetValue(_lkLamp, !label.Contains("without"));
-                T.GetField("SoftOn").SetValue(_lkLamp, soft0 && !label.Contains("hard"));
-                yield return Wait(1f);
-                if (setting != "Off" && cam) yield return LkCubesWait(cam, LkViewLights(cam, v.Eye), $"{v.Name} cost {setting}");
-                GpuResult r = null;
-                yield return GpuProfile($"lamp-leak cost {v.Name} {label}", x => r = x, 120);
-                if (r == null || r.Frames == 0) { rows.Add($"{label}: not read"); continue; }
-                double lit = r.Pass.Where(kv => kv.Key.Contains("BeforeLighting>AfterLighting")).Sum(kv => kv.Value);
-                if (setting == "Off" && off == null) off = r;
-                double offLit = off == null ? 0 : off.Pass.Where(kv => kv.Key.Contains("BeforeLighting>AfterLighting")).Sum(kv => kv.Value);
-                rows.Add($"{label}: {LkGet("LastCount")} lights shadowed, {LkGet("CubesReady")} static cubes, GPU {r.GpuMs:0.00} ms ({(off != null ? r.GpuMs - off.GpuMs : 0):+0.00;-0.00}), " +
-                         $"the lighting {lit:0.00} ms ({lit - offLit:+0.00;-0.00}), frame {r.FrameMs:0.00} ms, {r.Frames} frames");
+                foreach (var label in labels)
+                {
+                    string setting = label.Split(' ')[0];
+                    q.SetSerializedValue(setting);
+                    T.GetField("CubeOn").SetValue(_lkLamp, !label.Contains("without"));
+                    T.GetField("SoftOn").SetValue(_lkLamp, soft0 && !label.Contains("hard"));
+                    // "N taps": the soft read with N taps (LampShadows.cs FixedTaps)
+                    var tw = label.Split(' ');
+                    int taps = 0;
+                    for (int i = 1; i < tw.Length; i++) if (tw[i].StartsWith("tap") && int.TryParse(tw[i - 1], out int t)) taps = t;
+                    T.GetField("FixedTaps").SetValue(_lkLamp, taps);
+                    yield return Wait(1f);
+                    if (setting != "Off" && cam) yield return LkCubesWait(cam, LkViewLights(cam, v.Eye), $"{v.Name} cost {setting}");
+                    GpuResult r = null;
+                    yield return GpuProfile($"{mode} cost {v.Name} {label}", x => r = x, 120);
+                    if (r == null || r.Frames == 0) { rows.Add($"{label}: not read"); continue; }
+                    double lit = r.Pass.Where(kv => kv.Key.Contains("BeforeLighting>AfterLighting")).Sum(kv => kv.Value);
+                    if (setting == "Off" && off == null) off = r;
+                    double offLit = off == null ? 0 : off.Pass.Where(kv => kv.Key.Contains("BeforeLighting>AfterLighting")).Sum(kv => kv.Value);
+                    rows.Add($"{label}: {LkGet("LastCount")} lights shadowed, {LkGet("CubesReady")} static cubes, GPU {r.GpuMs:0.00} ms ({(off != null ? r.GpuMs - off.GpuMs : 0):+0.00;-0.00}), " +
+                             $"the lighting {lit:0.00} ms ({lit - offLit:+0.00;-0.00}), frame {r.FrameMs:0.00} ms, the GPU's headroom {r.HeadroomMs:0.00} ms, {r.Frames} frames");
+                }
+            }
+            finally
+            {
+                T.GetField("FixedTaps").SetValue(_lkLamp, 0);
+                T.GetField("CubeOn").SetValue(_lkLamp, true);
             }
             q.SetSerializedValue(ship);
             T.GetField("CubeOn").SetValue(_lkLamp, true);
             T.GetField("SoftOn").SetValue(_lkLamp, soft0);
             Time.timeScale = ts0;
-            Info($"lamp-leak cost at {v.Name}: " + string.Join("; ", rows));
+            Info($"{mode} cost at {v.Name} ({Screen.width}x{Screen.height}): " + string.Join("; ", rows));
+        }
+
+        /// <summary>Mode lamp-cost: the lamp shadows' GPU cost at the copy's own resolution (the owner's 3440x1440 on realcopy-1;
+        /// lamp-leak runs at 1280x720, and the lighting pass scales with the pixels), at night at the owner's city facade (walk03)
+        /// and house (walk01, the village): off, Medium hard and soft (and with fewer taps), Medium without the static cubes,
+        /// Ultra hard and soft. Each against the GPU's headroom (the game is CPU-bound: GPU work under the headroom costs no frame time).</summary>
+        private IEnumerator LampCost()
+        {
+            _withLook = false;
+            float startTime = ModTime.TimeOfDay;
+            _restore.Insert(0, () => SetTime(startTime));
+            FreezeClock();
+            var clouds = ModField("_clouds");
+            _light1d = ModField("_lighting");
+            _lkLamp = ModField("_lampShadows");
+            _lkReach = ModField("_reach");
+            var lightOn = ModConfig("Lighting", "Enabled");
+            var q = ModConfig("Lighting", "LampShadows");
+            LkQ = q;
+            bool loaded = clouds != null && _light1d != null && _lkLamp != null && _lkReach != null && lightOn != null && q != null;
+            Check("lamp-cost: the mod is loaded with its lighting, the lamp shadows and the reach", loaded);
+            if (!loaded) yield break;
+            string lightWas = lightOn.GetSerializedValue(), qWas = q.GetSerializedValue();
+            float ts0 = Time.timeScale;
+            _restore.Add(() =>
+            {
+                Time.timeScale = ts0;
+                LightSet("Physical", false); LightSet("Linear", false);
+                q.SetSerializedValue(qWas); lightOn.SetSerializedValue(lightWas);
+                Force(clouds, null);
+            });
+            LwStart(false);
+            yield return ClearWeather();
+            lightOn.SetSerializedValue("true");
+            Force(clouds, G1Clear);
+            LightSet("Linear", true); LightSet("Physical", true);
+            q.SetSerializedValue("Medium");
+            yield return SetTimeAndWait(LkNight);
+            Info($"lamp-cost: screen {Screen.width}x{Screen.height}, game quality {QualitySettings.GetQualityLevel()}, the copy's lamp shadows {qWas}");
+            var labels = new[] { "Off", "Medium hard (no soft read)", "Medium 4 taps", "Medium 8 taps", "Medium", "Medium without the static cubes", "Ultra hard (no soft read)", "Ultra", "Off" };
+            foreach (var (name, eye, fwd) in new[]
+            {
+                ("walk03-facade", new Vector3(-195.6f, 39.7f, -172.9f), new Vector3(0.987f, 0.063f, 0.147f)),
+                ("walk01-house", new Vector3(272.0f, 33.3f, 12.3f), new Vector3(-0.641f, 0.392f, -0.660f)),
+            })
+            {
+                var f = fwd.normalized;
+                var flat = new Vector3(f.x, 0f, f.z).normalized;
+                var v = new LkView { Name = name, Kind = "owner", Stand = eye - flat * 1.5f - Vector3.up * 1.5f, Eye = eye, Look = eye + 10f * f, Time = LkNight, Fov = 75f };
+                yield return Guard($"lamp-cost {name}", LkCost(v, ts0, q, "Medium", labels, "lamp-cost"), 600f);
+            }
+            Time.timeScale = ts0;
+            q.SetSerializedValue(qWas);
+            Unpin();
+        }
+
+        private const double LkFlightMean = 0.35, LkFlightP99 = 0.6;
+
+        /// <summary>The static cubes' main-thread time a frame (LampCubes.cs, CubeBudgetMs) in flight, every cube dropped at the
+        /// start as on arriving: at a driving speed (15 m/s) along the village's and the city's streets, and at 60 m/s from the
+        /// village to the city, the chunks along the way held loaded. Per leg: the frames, the mean and the 99th percentile
+        /// over the frames that drew, the worst, the cubes drawn, and the lights within the cubes' radius that have one at the end.</summary>
+        private IEnumerator LkFlight(float ts0)
+        {
+            Time.timeScale = ts0;
+            var T = _lkLamp.GetType();
+            float radius = (float)T.GetField("CubeRadius").GetValue(_lkLamp);
+            var holders = new List<GameObject>();
+            _restore.Add(() => { foreach (var g in holders) if (g) UnityEngine.Object.Destroy(g); holders.Clear(); });
+            var village = IslandSpots[0];
+            var city = IslandSpots.First(x => x.Name == "city");
+            var legs = new[]
+            {
+                (Name: "the village's streets at 15 m/s", Stand: village.Stand, A: new Vector3(370f, 42f, 40f), B: new Vector3(220f, 42f, -30f), Speed: 15f),
+                (Name: "the city's streets at 15 m/s", Stand: city.Stand, A: new Vector3(-160f, 45f, -150f), B: new Vector3(-320f, 45f, -200f), Speed: 15f),
+                (Name: "the village to the city at 60 m/s", Stand: village.Stand, A: new Vector3(330f, 80f, 30f), B: new Vector3(-300f, 80f, -170f), Speed: 60f),
+            };
+            foreach (var leg in legs)
+            {
+                Unpin();
+                yield return MoveTo(leg.Stand);
+                var path = Enumerable.Range(0, 33).Select(i => Vector3.Lerp(leg.A, leg.B, i / 32f)).ToList();
+                yield return FcHoldChunks(path, 50f, holders);
+                var dir = (leg.B - leg.A).normalized;
+                var rot = Quaternion.LookRotation(dir + Vector3.down * 0.15f, Vector3.up);
+                yield return Pin(leg.A, leg.A + rot * Vector3.forward * 10f);
+                yield return Wait(2f);
+                T.GetMethod("FreeAllCubes").Invoke(_lkLamp, null);
+                T.GetMethod("ResetCubeCosts").Invoke(_lkLamp, null);
+                float secs = Vector3.Distance(leg.A, leg.B) / leg.Speed;
+                var ms = new List<double>();
+                var dts = new List<float>();
+                int frames = 0;
+                for (float t = 0f; t < secs; t += Time.unscaledDeltaTime)
+                {
+                    if (_focusGo) _focusGo.transform.SetPositionAndRotation(Vector3.Lerp(leg.A, leg.B, t / secs), rot);
+                    yield return null;
+                    frames++;
+                    dts.Add(Time.unscaledDeltaTime * 1000f);
+                    double m = (double)T.GetProperty("LastCubeMs").GetValue(_lkLamp);
+                    if (m > 0.0 && ((int)T.GetProperty("LastCubeDraws").GetValue(_lkLamp) > 0 || (bool)T.GetProperty("CubeBusy").GetValue(_lkLamp))) ms.Add(m);
+                }
+                var cam = G1Cam();
+                int want = 0, have = 0;
+                if (cam)
+                    foreach (var l in UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Exclude, FindObjectsSortMode.None))
+                    {
+                        if (!l || l.type != LightType.Point || !l.isActiveAndEnabled || l.intensity <= 0f || l.cookie && !LkIsCube(l)) continue;
+                        var d = l.transform.position - cam.transform.position;
+                        if (Mathf.Max(Mathf.Abs(d.x), Mathf.Abs(d.z)) > radius) continue;
+                        want++;
+                        if (LkIsCube(l)) have++;
+                    }
+                ms.Sort();
+                double mean = ms.Count > 0 ? ms.Average() : 0, p99 = ms.Count > 0 ? ms[Math.Min(ms.Count - 1, (int)(0.99 * ms.Count))] : 0, worst = ms.Count > 0 ? ms[ms.Count - 1] : 0;
+                dts.Sort();
+                string text = $"{frames} frames over {secs:0.0} s ({dts[dts.Count / 2]:0.0} ms a frame, median), {ms.Count} drew: {mean:0.000} ms on average, " +
+                              $"99th percentile {p99:0.000}, worst {worst:0.000}, {ms.Count(x => x > 0.5)} over 0.5 ms, {ms.Count(x => x > 1.0)} over 1 ms; {LkCubeCost()}; " +
+                              $"at the end, cubes on {have} of the {want} point lights within {radius:0} m";
+                Info($"lamp-leak flight, {leg.Name}: {text}");
+                Check($"lamp-leak flight, {leg.Name}: the static cubes' main-thread time a frame drawing, mean under {LkFlightMean} ms and 99th percentile under {LkFlightP99} ms",
+                      ms.Count > 0 && mean < LkFlightMean && p99 < LkFlightP99, text);
+            }
+            foreach (var g in holders) if (g) UnityEngine.Object.Destroy(g);
+            holders.Clear();
+            Unpin();
+        }
+
+        private bool _lkRaysJelly;
+
+        /// <summary>Each light with a static cube: its own light in the mod's frame against the reference's, the pixels it lights
+        /// noticeably less (a wedge: something in its cube that the reference's casters don't have) and more (a leak). For a
+        /// sample of each, the physics ray from the pixel to the light, and the cube's own distance that way (read back): the
+        /// first collider between and the mesh there, and the mesh at the cube's nearest surface, each with whether the cube drew
+        /// it (LampCubes.cs CubeWhy).</summary>
+        private IEnumerator LkRays(LkView v, Camera cam, List<Light> lights, LkFrame real, LkFrame rf, LkRef rf0, int w, int h)
+        {
+            var why = _lkLamp.GetType().GetMethod("CubeWhy");
+            var rends = UnityEngine.Object.FindObjectsByType<MeshRenderer>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+            float k = LkPointReach();
+            foreach (var l in lights.Where(x => x && LkIsCube(x)).ToList())
+            {
+                float[] realL = null, refL = null;
+                yield return LkWithout(null, l, r => realL = r);
+                yield return LkWithout(rf0, l, r => refL = r);
+                if (realL == null || refL == null || !l || !LkIsCube(l)) continue;
+                var darker = new List<int>();
+                var brighter = new List<int>();
+                for (int i = 0; i < realL.Length; i++)
+                {
+                    float cr = real.On[i] - realL[i], cf = rf.On[i] - refL[i];
+                    if (cf - cr > LkThr) darker.Add(i);
+                    else if (cr - cf > LkThr) brighter.Add(i);
+                }
+                if (darker.Count < 200 && brighter.Count < 200) continue;
+                var rt = (RenderTexture)l.cookie;
+                int n = rt.width;
+                var faces = new float[6][];
+                for (int f = 0; f < 6; f++)
+                {
+                    var req = AsyncGPUReadback.Request(rt, 0, 0, n, 0, n, f, 1, TextureFormat.RFloat);
+                    while (!req.done) yield return null;
+                    faces[f] = req.hasError ? null : req.GetData<float>().ToArray();
+                }
+                if (!l) continue;
+                var lp = l.transform.position;
+                float reach = l.range * k * 1.05f;
+                var near = rends.Where(r => r && r.bounds.SqrDistance(lp) < reach * reach).ToList();
+                string MeshAt(Vector3 p)
+                {
+                    var r = near.Where(rr => { var b = rr.bounds; b.Expand(0.1f); return b.Contains(p); })
+                                .OrderBy(rr => rr.bounds.size.x * rr.bounds.size.y * rr.bounds.size.z).FirstOrDefault();
+                    return r ? $"'{r.name}' {r.bounds.size.magnitude:0.0} m ({why.Invoke(_lkLamp, new object[] { l, r })})" : "no mesh";
+                }
+                string Top(Dictionary<string, int> d) => string.Join(", ", d.OrderByDescending(x => x.Value).Take(4).Select(x => $"{x.Key} {x.Value}"));
+                string Side(List<int> idx, string what)
+                {
+                    int step = Math.Max(1, idx.Count / 300), rays = 0, clear = 0, blocks = 0, sees = 0;
+                    var physBy = new Dictionary<string, int>();
+                    var cubeBy = new Dictionary<string, int>();
+                    var at = new List<float>();
+                    for (int s = 0; s < idx.Count; s += step)
+                    {
+                        int i = idx[s];
+                        var ray = cam.ScreenPointToRay(new Vector3(i % w + 0.5f, i / w + 0.5f, 0f) * (cam.pixelWidth / (float)w));
+                        if (!Physics.Raycast(ray, out var hit, 400f, LkMask, QueryTriggerInteraction.Ignore)) continue;
+                        rays++;
+                        var p0 = hit.point + hit.normal * 0.03f;
+                        var to = lp - p0;
+                        float dist = to.magnitude;
+                        var hs = Physics.RaycastAll(p0, to / dist, Mathf.Max(0f, dist - 0.3f), LkMask, QueryTriggerInteraction.Ignore);
+                        if (hs.Length == 0) clear++;
+                        else
+                        {
+                            var first = hs.OrderBy(x => x.distance).First();
+                            string nm = $"'{first.collider.name}' (mesh {MeshAt(first.point)})";
+                            physBy[nm] = physBy.TryGetValue(nm, out int c0) ? c0 + 1 : 1;
+                        }
+                        var d = (p0 - lp) / dist;
+                        float stored = LkCubeAt(faces, n, d);
+                        if (stored < dist - 0.1f)
+                        {
+                            blocks++;
+                            at.Add(stored);
+                            string nm = MeshAt(lp + d * stored);
+                            cubeBy[nm] = cubeBy.TryGetValue(nm, out int c1) ? c1 + 1 : 1;
+                        }
+                        else sees++;
+                    }
+                    at.Sort();
+                    return $"{what}: {idx.Count} px, {rays} sampled; physics clear to the light on {clear}, blocked on {rays - clear} (the first collider from the pixel: {Top(physBy)}); " +
+                           $"the cube blocks {blocks}{(at.Count > 0 ? $" at a median {at[at.Count / 2]:0.00} m from the light" : "")} (the mesh there: {Top(cubeBy)}), sees the pixel on {sees}";
+                }
+                Info($"lamp-leak rays {v.Name} '{WxPath(l.transform)}' at {lp}: {Side(darker, "darker than the reference")}; {Side(brighter, "brighter than the reference")}");
+            }
+        }
+
+        /// <summary>The distance a cube read back (6 faces, n a side, -1 / (1 + d)) holds along direction d from its light, as the
+        /// D3D cube lays a face out; infinity where nothing is.</summary>
+        private static float LkCubeAt(float[][] faces, int n, Vector3 d)
+        {
+            float ax = Mathf.Abs(d.x), ay = Mathf.Abs(d.y), az = Mathf.Abs(d.z), sc, tc, ma;
+            int f;
+            if (ax >= ay && ax >= az) { f = d.x > 0 ? 0 : 1; ma = ax; sc = d.x > 0 ? -d.z : d.z; tc = -d.y; }
+            else if (ay >= az) { f = d.y > 0 ? 2 : 3; ma = ay; sc = d.x; tc = d.y > 0 ? d.z : -d.z; }
+            else { f = d.z > 0 ? 4 : 5; ma = az; sc = d.z > 0 ? d.x : -d.x; tc = -d.y; }
+            if (faces[f] == null) return float.PositiveInfinity;
+            int i = Mathf.Clamp((int)((sc / ma + 1f) * 0.5f * n), 0, n - 1), j = Mathf.Clamp((int)((tc / ma + 1f) * 0.5f * n), 0, n - 1);
+            float v = faces[f][j * n + i];
+            return v < 0f ? -1f / v - 1f : float.PositiveInfinity;
         }
 
         /// <summary>A static cube against the physics scene: each face read back, and for every 4th texel the distance it holds
@@ -1198,32 +1458,31 @@ namespace GraphicsOverhaulSelfTest
                 }
             if (v.Name == "village-close" || v.Name == "city")
             {
+                // The static cubes alone (no live shadows) against the same reference.
                 var T = _lkLamp.GetType();
-                int map0 = (int)T.GetField("CubeMap").GetValue(_lkLamp);
-                var maps = new List<string>();
+                string row;
                 try
                 {
                     T.GetField("LiveOn").SetValue(_lkLamp, false);
-                    for (int m = 0; m <= 4; m++)
+                    yield return Wait(1f);   // the live shadows fade out over 0.4 s
+                    LkFrame fm = null;
+                    yield return LkContrib(null, lights, r => fm = r);
+                    if (fm == null) row = "not read";
+                    else
                     {
-                        T.GetField("CubeMap").SetValue(_lkLamp, m);
-                        yield return Wait(1f);   // the live shadows fade out over 0.4 s
-                        LkFrame fm = null;
-                        yield return LkContrib(null, lights, r => fm = r);
-                        if (fm == null) { maps.Add($"{m}: not read"); continue; }
                         var dm = LkCompare(fm.C, rf.C, w, h);
-                        maps.Add($"{m}: {dm.Leak} px brighter ({dm.Rel} over 1.5 times), {dm.Missing} darker");
-                        if (m == map0) LkOverview($"{tag}-cubes-only", fm, rf);
+                        row = $"{dm.Leak} px brighter ({dm.Strict} with no edge allowance, {dm.Rel} over 1.5 times), {dm.Missing} darker";
+                        LkOverview($"{tag}-cubes-only", fm, rf);
                     }
                 }
-                finally
-                {
-                    T.GetField("LiveOn").SetValue(_lkLamp, true);
-                    T.GetField("CubeMap").SetValue(_lkLamp, map0);
-                }
+                finally { T.GetField("LiveOn").SetValue(_lkLamp, true); }
                 yield return Wait(1f);
-                Info($"lamp-leak {v.Name}: the static cubes alone (no live shadows) against the reference, by the cubes' mapping " +
-                     $"(0 as drawn, 1 rows flipped, 2 columns, 3 both, 4 top and bottom swapped; the mod reads {map0}): " + string.Join("; ", maps));
+                Info($"lamp-leak {v.Name}: the static cubes alone (no live shadows) against the reference: {row}");
+            }
+            if (v.Name == "village-close" || v.Name == "city" || v.Name.StartsWith("Jelly") && !_lkRaysJelly)
+            {
+                if (v.Name.StartsWith("Jelly")) _lkRaysJelly = true;
+                yield return LkRays(v, cam, lights, real, rf, rf0, w, h);
             }
             LkOverview($"{tag}-{ship}", real, rf);
             LkCrops($"{tag}-{ship}", real, rf, diff, 4);
