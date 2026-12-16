@@ -52,9 +52,12 @@ namespace GraphicsOverhaul
         // receiver's distance x 0.97 (lamp-leak's probe: _LightProjectionParams.w), so anything up to 3% of its distance behind
         // a wall (15 cm at 5 m: a wall's thickness) counts as lit, and it fades the shadow out at the game's shadow distance
         // (20 m at its Low and Medium). The mod's read: a constant ReadBias and the receiver moved ReadNormalTexels cube texels
-        // along its normal; the casters aren't inset (normal bias 0), which would move the wall's face deeper too.
+        // along its normal; the casters aren't inset (normal bias 0), which would move the wall's face deeper too. Half a texel:
+        // the offset moves a window's light on the ground at a grazing angle by about three times itself (lamp-leak: a whole
+        // texel left 615 to 1883 px of such bands per view against the reference, half 0 to 129), and the soft read compares
+        // each tap against the receiver's own plane, so a half shows no acne where the static read's does (lampleak-q-win).
         public bool OwnRead = true;
-        public float ReadBias = 0.01f, ReadNormalTexels = 1f;
+        public float ReadBias = 0.01f, ReadNormalTexels = 0.5f;
         private static readonly int IdLampShadow = Shader.PropertyToID("_GOLampShadow"), IdLampSoft = Shader.PropertyToID("_GOLampSoft");
         // Soft edges (the owner: "at specific angles, shadows have a lot of stairstepping ... interior light shadows that go
         // outside"): a cube face's texels, projected metres out through a window onto the ground at a grazing angle, show as
