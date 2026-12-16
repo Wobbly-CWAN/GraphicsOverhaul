@@ -1094,8 +1094,8 @@ namespace GraphicsOverhaulSelfTest
 
         // The shell rule's evidence (LampCubes.cs Shell, ShellReach): every mesh whose bounds hold a light with a static cube, over
         // the views, with its bounds' farthest side from the light and whether the cube drew it.
-        private readonly Dictionary<(int R, int L), (string Name, string Light, float Most, float Least, Vector3 Size, string Why)> _lkShells =
-            new Dictionary<(int, int), (string, string, float, float, Vector3, string)>();
+        private readonly Dictionary<(int R, int L), (string Name, string Light, float Most, float Least, Vector3 Size, string Why, bool Own)> _lkShells =
+            new Dictionary<(int, int), (string, string, float, float, Vector3, string, bool)>();
 
         private void LkShellSurvey(List<Light> lights)
         {
@@ -1113,7 +1113,7 @@ namespace GraphicsOverhaulSelfTest
                     float least = Mathf.Min(Mathf.Min(lo.x, lo.y), Mathf.Min(lo.z, Mathf.Min(hi.x, Mathf.Min(hi.y, hi.z))));
                     if (least < -0.05f) continue;
                     float most = Mathf.Max(Mathf.Max(lo.x, lo.y), Mathf.Max(lo.z, Mathf.Max(hi.x, Mathf.Max(hi.y, hi.z))));
-                    _lkShells[(r.GetInstanceID(), l.GetInstanceID())] = (r.name, WxPath(l.transform), most, least, b.size, (string)why.Invoke(_lkLamp, new object[] { l, r }));
+                    _lkShells[(r.GetInstanceID(), l.GetInstanceID())] = (r.name, WxPath(l.transform), most, least, b.size, (string)why.Invoke(_lkLamp, new object[] { l, r }), l.transform.IsChildOf(r.transform));
                 }
             }
         }
@@ -1121,8 +1121,8 @@ namespace GraphicsOverhaulSelfTest
         private void LkShellLog()
         {
             var all = _lkShells.Values.OrderBy(x => x.Most).ToList();
-            string Row((string Name, string Light, float Most, float Least, Vector3 Size, string Why) x) =>
-                $"'{x.Name}' round '{x.Light}': {x.Size.x:0.0}x{x.Size.y:0.0}x{x.Size.z:0.0} m, sides {x.Least:0.00} to {x.Most:0.00} m, {x.Why}";
+            string Row((string Name, string Light, float Most, float Least, Vector3 Size, string Why, bool Own) x) =>
+                $"'{x.Name}' round '{x.Light}'{(x.Own ? " (the light's own prop)" : "")}: {x.Size.x:0.0}x{x.Size.y:0.0}x{x.Size.z:0.0} m, sides {x.Least:0.00} to {x.Most:0.00} m, {x.Why}";
             var shells = all.Where(x => x.Why.Contains("shell")).ToList();
             var drawn = all.Where(x => !x.Why.Contains("shell")).ToList();
             Info($"lamp-leak shells: {all.Count} meshes hold a light with a static cube; left out as shells (every side within the reach) {shells.Count}: " +

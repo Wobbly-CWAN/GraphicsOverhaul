@@ -105,11 +105,10 @@ namespace GraphicsOverhaul
         private bool _keepAdded;
         private static readonly int IdLampHeight = Shader.PropertyToID("_GOLampHeight"), IdLampMap = Shader.PropertyToID("_GOLampMap"),
             IdLampTexel = Shader.PropertyToID("_GOLampMapTexel");
-        private readonly Dictionary<MeshRenderer, ShadowCastingMode> _casterJudged = new Dictionary<MeshRenderer, ShadowCastingMode>();
-        private readonly List<MeshRenderer> _casters = new List<MeshRenderer>();
-        private float _castersListedAt = -100f;
         private readonly List<(Renderer R, ShadowCastingMode Was)> _castSaved = new List<(Renderer, ShadowCastingMode)>();
-        private readonly Dictionary<Camera, (int Key, List<MeshRenderer> Near)> _nearCasters = new Dictionary<Camera, (int, List<MeshRenderer>)>();
+        private readonly Dictionary<Camera, (int Key, List<Renderer> Near)> _nearCasters = new Dictionary<Camera, (int, List<Renderer>)>();
+        private readonly List<Vector3> _lightsTmp = new List<Vector3>();
+        private readonly HashSet<int> _nearSet = new HashSet<int>();
         /// <summary>The self-test's: meshes in the shadowed lights' reach on the last camera, by what they cast (On, Off, TwoSided,
         /// ShadowsOnly), and how many were switched to both sides.</summary>
         public int[] LastCasterModes { get; } = new int[4];
@@ -251,45 +250,40 @@ namespace GraphicsOverhaul
                 if (Mathf.Abs(d.x - p.x) < GuardNear + d.z && Mathf.Abs(d.y - p.z) < GuardNear + d.z) discs.Add(d);
         }
 
-        /// <summary>The meshes within the shadowed lights' reach cast from both sides for this camera (put back in After). The
-        /// list of casters is judged once per renderer; the near set is kept per camera until its lights change.</summary>
+        /// <summary>The meshes within the shadowed lights' reach cast from both sides for this camera (put back in After): those
+        /// each light's static cube drew (LampCubes.cs: its reach, no fixture or shell of its own, no glass, no bodies in motion),
+        /// less any that is a fixture or shell of another shadowed light (a jelly lamp's body cast both sides darkened its own
+        /// light: lamp-leak run m, JellyLight_1's light 38 px in the frame against the reference's 2380). A light with no cube
+        /// yet keeps Unity's casting. Kept per camera until its lights or their cubes change.</summary>
         private void CastBothSides(Camera cam, Dictionary<Light, float> fades)
         {
             for (int i = 0; i < 4; i++) LastCasterModes[i] = 0;
             LastTwoSided = 0;
             if (!TwoSided && !ForceCasters) return;
-            if (Time.unscaledTime - _castersListedAt > 3f)
-            {
-                _castersListedAt = Time.unscaledTime;
-                _casters.Clear();
-                var all = UnityEngine.Object.FindObjectsByType<MeshRenderer>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
-                if (_casterJudged.Count > 2 * all.Length + 1000) _casterJudged.Clear();
-                foreach (var r in all)
-                {
-                    if (!_casterJudged.ContainsKey(r))
-                    {
-                        bool opaque = false;
-                        foreach (var m in r.sharedMaterials) if (m && m.renderQueue < 2450) { opaque = true; break; }
-                        _casterJudged[r] = opaque ? r.shadowCastingMode : (ShadowCastingMode)(-1);
-                    }
-                    if ((int)_casterJudged[r] >= 0 && r.enabled) _casters.Add(r);
-                }
-                _nearCasters.Clear();
-            }
             int key = 17;
-            foreach (var kv in fades) if (kv.Key && kv.Value > 0f) key = key * 31 + kv.Key.GetInstanceID();
+            foreach (var kv in fades)
+                if (kv.Key && kv.Value > 0f)
+                {
+                    key = key * 31 + kv.Key.GetInstanceID();
+                    if (_cubes.TryGetValue(kv.Key, out var cb) && cb.Ready) key = key * 31 + cb.Redraws * 7 + cb.Drawn.Count;
+                }
             if (!_nearCasters.TryGetValue(cam, out var nc) || nc.Key != key)
             {
-                var near = new List<MeshRenderer>();
-                foreach (var r in _casters)
+                _lightsTmp.Clear();
+                foreach (var kv in fades) if (kv.Key && kv.Value > 0f) _lightsTmp.Add(kv.Key.transform.position);
+                var near = nc.Near ?? new List<Renderer>();
+                near.Clear();
+                _nearSet.Clear();
+                foreach (var kv in fades)
                 {
-                    if (!r) continue;
-                    var b = r.bounds;
-                    foreach (var kv in fades)
+                    if (!kv.Key || kv.Value <= 0f || !_cubes.TryGetValue(kv.Key, out var cb) || !cb.Ready) continue;
+                    foreach (var r in cb.Drawn)
                     {
-                        var l = kv.Key;
-                        if (!l || kv.Value <= 0f) continue;
-                        if (b.SqrDistance(l.transform.position) <= l.range * l.range) { near.Add(r); break; }
+                        if (!r || !_nearSet.Add(r.GetInstanceID())) continue;
+                        var b = r.bounds;
+                        bool own = false;
+                        foreach (var lp in _lightsTmp) if (Fixture(b, lp) || Shell(b, lp, ShellReach)) { own = true; break; }
+                        if (!own) near.Add(r);
                     }
                 }
                 _nearCasters[cam] = nc = (key, near);

@@ -69,6 +69,7 @@ namespace GraphicsOverhaul
             public readonly List<Renderer> Hide = new List<Renderer>();     // left out: its fixture, shells, the bodies in motion
             public readonly List<Renderer> Shells = new List<Renderer>();   // of those, what encloses it
             public readonly HashSet<int> DrawnIds = new HashSet<int>();     // the renderers drawn (the self-test's)
+            public readonly List<Renderer> Drawn = new List<Renderer>();     // and themselves: its live shadow's casters (CastBothSides)
             public readonly List<Held> Bodies = new List<Held>();   // the bodies in its reach when drawn: at rest (drawn) or moving (left out)
             public string Why;                                      // the last redraw's cause (the self-test's)
             public readonly HashSet<Rigidbody> Restless = new HashSet<Rigidbody>();   // moved again within 3 s of a redraw: left out for good
@@ -114,6 +115,10 @@ namespace GraphicsOverhaul
         private CommandBuffer _cubeCb;
         private readonly Stopwatch _cubeWatch = new Stopwatch();
         private float _runUs = 2f, _runFixedMs = 0.05f;   // a run of the buffer: a fixed part and a part per draw (ms, us), eased
+        // What the frames the budget stopped ran over it, summed in: taken off the budget, so they average the budget on a slower
+        // machine too (the laptop ran 0.36 ms on average at 0.3, lampleak-m-win; Linux 0.32).
+        private float _trim;
+        private bool _stopped;
         private bool _indexKept, _blendChecked, _blendOk;
 
         private bool CubesWanted => _quality.Value != LampShadowQuality.Off && Sky != null && Sky.LampCubeShader && Occ != null && _blendOk;
@@ -143,6 +148,7 @@ namespace GraphicsOverhaul
             }
             if (Occ != null && !_indexKept) { _indexKept = true; Occ.KeepIndex.Add(IndexWanted); }
             _cubeWatch.Restart();
+            _stopped = false;
             bool want = CubesWanted && _cubeAtSet;
             int res = CubeRes(_quality.Value);
             List<Light> gone = null;
@@ -183,6 +189,7 @@ namespace GraphicsOverhaul
         private void Account()
         {
             LastCubeMs = _cubeWatch.Elapsed.TotalMilliseconds;
+            if (_stopped) _trim = Mathf.Clamp(_trim + 0.1f * (float)(LastCubeMs - CubeBudgetMs), 0f, 0.6f * CubeBudgetMs);
             if (LastCubeDraws == 0 && _job.L == null) return;
             CubeFrames++;
             CubeMsTotal += LastCubeMs;
@@ -252,7 +259,12 @@ namespace GraphicsOverhaul
             return true;
         }
 
-        private bool Spent(double reserveMs) => _cubeWatch.Elapsed.TotalMilliseconds + reserveMs >= CubeBudgetMs;
+        private bool Spent(double reserveMs)
+        {
+            if (_cubeWatch.Elapsed.TotalMilliseconds + reserveMs < CubeBudgetMs - _trim) return false;
+            _stopped = true;
+            return true;
+        }
         private double RunMs(int draws) => draws > 0 ? _runFixedMs + 0.001 * _runUs * draws : 0;
 
         // The job's slices for this frame, within the budget (the buffer's run counted ahead), then the run.
@@ -367,11 +379,7 @@ namespace GraphicsOverhaul
             float d2 = b.SqrDistance(p);
             if (d2 > _job.Reach * _job.Reach) return;
             var c = _job.C;
-            // As lamp-leak's reference (LampLeak.cs LkRefPrep): a mesh under 2 m within 0.3 m of the light is its fixture.
-            if (d2 < 0.09f && Mathf.Max(b.size.x, Mathf.Max(b.size.y, b.size.z)) < 2f) { c.Hide.Add(r); return; }
-            // A shell: the light inside its bounds, every side of them within ShellReach (the jelly lamps' bodies, opaque meshes
-            // over 2 m round their lights, made every cube of theirs dark: lamp-leak run l, the cube agreeing with the physics
-            // rays in 0 to 4% of directions). A house or a room round a light has a wall farther off.
+            if (Fixture(b, p)) { c.Hide.Add(r); return; }
             if (Shell(b, p, ShellReach)) { c.Hide.Add(r); c.Shells.Add(r); return; }
             int mask = FaceMask(b, p);
             if (mask == 0) return;
@@ -384,6 +392,12 @@ namespace GraphicsOverhaul
         }
 
         /// <summary>The bounds hold the light (within 5 cm) and every side of them is within reach of it.</summary>
+        /// <summary>As lamp-leak's reference (LampLeak.cs LkRefPrep): a mesh under 2 m within 0.3 m of the light is its fixture.</summary>
+        public static bool Fixture(Bounds b, Vector3 p) => b.SqrDistance(p) < 0.09f && Mathf.Max(b.size.x, Mathf.Max(b.size.y, b.size.z)) < 2f;
+
+        // A shell: the light inside its bounds, every side of them within ShellReach (the jelly lamps' bodies, opaque meshes over
+        // 2 m round their lights, made every cube of theirs dark: lamp-leak run l, the cube agreeing with the physics rays in 0 to
+        // 4% of directions). A house or a room round a light has a wall farther off.
         public static bool Shell(Bounds b, Vector3 p, float reach)
         {
             Vector3 lo = p - b.min, hi = b.max - p;
@@ -486,7 +500,9 @@ namespace GraphicsOverhaul
             _spare = was;
             c.Pos = _job.P;
             c.DrawnIds.Clear();
-            foreach (var it in _items) if (it.R) c.DrawnIds.Add(it.R.GetInstanceID());
+            c.Drawn.Clear();
+            foreach (var it in _items)
+                if (it.R && c.DrawnIds.Add(it.R.GetInstanceID())) c.Drawn.Add(it.R);
             c.Ready = true;
             c.DrawnAt = Time.unscaledTime;
             _job.L.cookie = c.Rt;
