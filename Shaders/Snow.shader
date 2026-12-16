@@ -143,6 +143,27 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             float2 e2 = min(xz - _GOSnowFilletBox.xy, _GOSnowFilletBox.xy + _GOSnowFilletBox.z - xz);
             return float4(m.r * saturate((min(e2.x, e2.y) - 0.5) / 4) * FilletNear(xz), m.g - 1000, m.b, m.a - 1000);
         }
+        // The fillet map's four texels round a point, each as FilletMap gives it, and their bilinear weights: what depends on a
+        // texel's own ground or top is worked out per texel and then blended. A bilinear ground between a step's and the
+        // street's is a ground that isn't there, and wall points at its height went in and out of a fillet as their sample
+        // moved a centimetre (snowpop-w3g3-win: walls 7 to 19 m off, 1% of the view in a frame driving).
+        void FilletTexels(float2 xz, out float4 t[4], out float wt[4])
+        {
+            float res = _GOSnowFilletBox.z / max(_GOSnowFilletBox.w, 1e-4);
+            float2 c = (xz - _GOSnowFilletBox.xy) / max(_GOSnowFilletBox.w, 1e-4) - 0.5, i = floor(c), f = c - i;
+            float k = FilletNear(xz);
+            [unroll] for (int j = 0; j < 4; j++)
+            {
+                float2 o = float2(j % 2, j / 2);
+                float2 tc = i + o;
+                float2 wp = _GOSnowFilletBox.xy + (tc + 0.5) * _GOSnowFilletBox.w;
+                float2 e2 = min(wp - _GOSnowFilletBox.xy, _GOSnowFilletBox.xy + _GOSnowFilletBox.z - wp);
+                bool inside = _GOSnowFilletBox.z > 0 && all(tc >= 0) && all(tc < res);
+                float4 m = inside ? tex2Dlod(_GOSnowFillet, float4((tc + 0.5) / res, 0, 0)) : float4(0, 0, -1, 0);
+                t[j] = float4(m.r * saturate((min(e2.x, e2.y) - 0.5) / 4) * k, m.g - 1000, m.b, m.a - 1000);
+                wt[j] = lerp(1 - f.x, f.x, o.x) * lerp(1 - f.y, f.y, o.y);
+            }
+        }
 
         // The road map at a point on a surface at height y: (a lane's share, its wheel paths' share), 0 off the lanes, at
         // another height (a roof over the road, a road under a bridge), or over the box's last 2 m.
@@ -208,18 +229,36 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             if (n.y < -0.3 || nl < 0.5 || _GOSnowFilletBox.z <= 0 || _GOSnowTrackLook.z <= 0) return float4(g0.rgb, 0);
             nh /= nl;
             float2 front = w.xz + nh * 0.2;
-            float4 fw = FilletMap(front);
-            float tH = w.y - fw.g;   // the height over the ground in front
-            if (fw.r <= 1e-3 || tH < -0.15 || tH > _GOSnowTrackLook.z) return float4(g0.rgb, 0);
-            float3 gp = float3(front.x, fw.g, front.y);
+            // The four texels in front: the ground there and the fillet's share, per texel (FilletTexels).
+            float4 ft[4]; float fwt[4];
+            FilletTexels(front, ft, fwt);
+            float rIn = 0, gIn = 0, wIn = 0;
+            [unroll] for (int j = 0; j < 4; j++)
+            {
+                float tHj = w.y - ft[j].g;
+                float in_ = ft[j].r > 1e-3 && tHj >= -0.15 && tHj <= _GOSnowTrackLook.z ? fwt[j] : 0;
+                rIn += in_ * ft[j].r; gIn += in_ * ft[j].g; wIn += in_;
+            }
+            if (rIn <= 1e-4) return float4(g0.rgb, 0);
+            float gMean = gIn / wIn;
+            float3 gp = float3(front.x, gMean, front.y);
             float lies = _GOSnowSwitch.z > 0.5 ? 1 : GO_KindAt(front).x;
             float level = _GOSnowAcc.x > 0.5 && GO_AccReady() && _GOSnowSwitch.w < 0.5 ? GO_AccLook(gp).snow : _GOSnowLevel.x * lies;
-            float open = _GOSnowSwitch.y > 0.5 ? 1 : max(GO_Open(gp, 1), saturate(fw.r * 3));
-            float H = _GOSnowTrackLook.z * level * fw.r * open * lies;
+            float open = _GOSnowSwitch.y > 0.5 ? 1 : max(GO_Open(gp, 1), saturate(rIn / wIn * 3));
+            float hk = _GOSnowTrackLook.z * level * open * lies;   // a fillet's height per unit of share
             float foot = z * 2 * _GOSnowUp.w / _GOSnowClip.w;
-            // Taken by how much snow the fillet holds (H over 2 cm), so a wall's foot below the ground in front, buried by any
-            // fillet, doesn't flip on or off as the fillet's share crosses a line (snowpop-w3g2-win: walls 4 to 22 m off).
-            float buried = saturate((H - tH) / max(0.03, 2 * foot) + 0.5) * saturate((tH + 0.15) / 0.05) * saturate(H / 0.02);
+            // Each texel's own: buried below its fillet's top, taken by how much snow it holds (H over 2 cm), so a wall's foot
+            // below the ground in front doesn't flip on or off as a share crosses a line (snowpop-w3g2-win).
+            float buried = 0, H = 0;
+            [unroll] for (int j2 = 0; j2 < 4; j2++)
+            {
+                float tHj = w.y - ft[j2].g, Hj = hk * ft[j2].r;
+                if (ft[j2].r <= 1e-3 || tHj < -0.15 || tHj > _GOSnowTrackLook.z) continue;
+                buried += fwt[j2] * saturate((Hj - tHj) / max(0.03, 2 * foot) + 0.5) * saturate((tHj + 0.15) / 0.05) * saturate(Hj / 0.02);
+                H += fwt[j2] * Hj;
+            }
+            H /= wIn;
+            float tH = w.y - gMean;   // the height over the ground in front
             if (buried < 0.01) return float4(g0.rgb, 0);
             float sl = 2 * H * sqrt(saturate(tH / max(H, 1e-3))) / max(0.1, _GOSnowFilletPar.y);
             nNew = normalize(lerp(n, normalize(float3(nh.x * sl, 1, nh.y * sl)), buried));
@@ -255,16 +294,25 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             // follow the pixel's normal, which shifts frame to frame as the terrain's LOD and the normal maps' mips change
             // (snow-pop on 1.1: every pop left at half cover walking had the normal's y move 0.015 or more on a slope halfway
             // up the ramp); elsewhere by the pixel's normal.
-            float4 fm = FilletMap(w.xz);
-            float onTop = fm.b >= 0 ? (1 - saturate((abs(w.y - fm.a) - 0.2) / 0.2)) * saturate((n.y - 0.2) / 0.15) * FilletNear(w.xz) : 0;
-            float up = smoothstep(0.35, 0.75, lerp(n.y, fm.b, onTop));
+            // Per texel (FilletTexels): on this texel's top, its slope; on the ground beside its step, its fillet.
+            float4 ft[4]; float fwt[4];
+            FilletTexels(w.xz, ft, fwt);
+            float onTop = 0, nyTop = 0, hF = 0, onGround = 0;
+            [unroll] for (int j = 0; j < 4; j++)
+            {
+                float ot = ft[j].b >= 0 ? 1 - saturate((abs(w.y - ft[j].a) - 0.2) / 0.2) : 0;
+                float og = 1 - saturate((abs(w.y - ft[j].g) - 0.3) / 0.3);
+                onTop += fwt[j] * ot; nyTop += fwt[j] * ot * ft[j].b;
+                hF += fwt[j] * ft[j].r * og; onGround += fwt[j] * og;
+            }
+            nyTop = onTop > 1e-4 ? nyTop / onTop : n.y;
+            onTop *= saturate((n.y - 0.2) / 0.15) * FilletNear(w.xz);
+            float up = smoothstep(0.35, 0.75, lerp(n.y, nyTop, onTop));
             if (up <= 0) return WallFillet(n, w, z, g0, g1, nNew, sNew, dbg, dbg2);
             float open = _GOSnowSwitch.y > 0.5 ? 1 : GO_Open(w, n.y) * (1 - GO_OnMover(w));   // where the sky reaches; a moving body keeps its own (W3b)
             // Buildup in corners (the owner, 2026-12-16): a fillet against a step of the field's top (a wall, an object's foot),
             // on the ground beside it. Snow reaches the step's foot there (where the field's texel reads covered) and fills
             // before the open ground; its slope rounds the normal (below).
-            float onGround = 1 - saturate((abs(w.y - fm.g) - 0.3) / 0.3);
-            float hF = fm.r * onGround;
             float2 gF = 0;
             if (hF > 1e-4)
             {
