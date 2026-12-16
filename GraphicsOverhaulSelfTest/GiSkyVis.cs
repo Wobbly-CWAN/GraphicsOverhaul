@@ -13,8 +13,9 @@
 //  5. old and new shots at each place (the exposure held, so the change shows), the adapted ones in the house, and the
 //     visibility itself as grey (gi2a-*-vis.png);
 //  6. GPU time: the compose's buffer with and without it (GpuProfile), and one tile's march (D3D11 stamps round it);
-//  7. the main thread: the height field's update (only the coarse tiles kept, clear weather) and this one's, still, flying
-//     and with every coarse tile redrawn; the weather's readers stay off while only the GI keeps the field.
+//  7. the main thread: the height field's update, whoever asks for it (where snow lies, as on 1.2, the fresh snow keeps the
+//     whole field), and this one's, still, flying and with every coarse tile redrawn; the weather's readers stay off while only
+//     the GI keeps the field, unless the weather's own readers ask (named).
 // The numbers come from the product itself (SkyVisibility.At runs the compose's read at points and normals); the grey
 // pictures are the compose's own output with the debug view on.
 using System;
@@ -561,8 +562,13 @@ namespace GraphicsOverhaulSelfTest
             yield return SvWaitReady(village.Stand, "costs");
             yield return Wait(2f);   // the field lets its fine tiles go
             var cam = Cam();
-            Check("gi-2a costs: the weather's readers stay off while only the GI keeps the field (clear weather, the lamp guard off)", !SvReadersOn(cam),
-                  SvReadersOn(cam) ? "on: something else keeps the full field (a drying wetness?)" : "off");
+            // Snow lies everywhere on 1.2 (Christmas), so the fresh snow keeps the whole field there in clear weather (run gi2a-b):
+            // the readers are on then, and that's right. They're on wrongly only if something other than the weather asks.
+            string keepers = (string)_svOcc.GetType().GetMethod("KeepersOf").Invoke(_svOcc, new object[] { cam });
+            var wrong = keepers.Split(new[] { ", " }, StringSplitOptions.RemoveEmptyEntries)
+                .Where(k => k.EndsWith(" full") && !new[] { "SnowFeature", "WetnessFeature", "PrecipFeature", "AccumulationFeature" }.Any(k.StartsWith)).ToList();
+            Check("gi-2a costs: the weather's readers stay off while only the GI keeps the field, unless the weather's own readers ask (clear weather, the lamp guard off)",
+                  !SvReadersOn(cam) || wrong.Count == 0, $"readers {(SvReadersOn(cam) ? "on" : "off")}; asking: {keepers}");
 
             // 6. The compose's buffer (GTAO and the linear compose) with the visibility on and off.
             const string pass = "GraphicsOverhaul GTAO";
@@ -643,9 +649,10 @@ namespace GraphicsOverhaulSelfTest
             }
             string Counts() => $"{(int)_svOcc.GetType().GetProperty("CoarseDrawn").GetValue(_svOcc) - draws0} coarse tiles drawn, {SvGet<int>("Computed") - comp0} marches";
 
+            _svOcc.GetType().GetMethod("ResetCosts").Invoke(_svOcc, null);
             yield return Sample(10f, null);
             string still = $"field {Stats(occMs)}; sky visibility {Stats(svMs)}; {Counts()}";
-            double occStill = occMs.Average(), svStillWorst = svMs.Max();
+            double occStill = occMs.Average(), svStillWorst = svMs.Max(), occWorst = occMs.Max();
             Info($"gi-2a costs: main thread, still at the village: {still}");
 
             // Flying the pinned camera from the village to the city at about 45 m/s, 80 m up: new coarse tiles all the way.
@@ -661,6 +668,7 @@ namespace GraphicsOverhaulSelfTest
             });
             string moving = $"field {Stats(occMs)}; sky visibility {Stats(svMs)}; {Counts()}";
             double svMoveMean = svMs.Average(), svMoveWorst = svMs.Max(), occMoveMean = occMs.Average();
+            occWorst = Math.Max(occWorst, occMs.Max());
             Info($"gi-2a costs: main thread, flying {Vector3.Distance(a0, a1):0} m in {flySecs:0.0} s: {moving}");
 
             // Every coarse tile redrawn (as after a big load): each draw queues its neighbours' marches.
@@ -668,10 +676,13 @@ namespace GraphicsOverhaulSelfTest
             _svOcc.GetType().GetMethod("RedrawCoarse").Invoke(_svOcc, null);
             yield return Sample(10f, null);
             string churn = $"field {Stats(occMs)}; sky visibility {Stats(svMs)}; {Counts()}";
+            occWorst = Math.Max(occWorst, occMs.Max());
             Info($"gi-2a costs: main thread, every coarse tile redrawn at the city: {churn}");
+            Info($"gi-2a costs: where the field's time went over the three: {_svOcc.GetType().GetMethod("CostReport").Invoke(_svOcc, null)}");
 
-            Check("gi-2a costs: the capture's main-thread time (the field, coarse tiles only: mean under 0.5 ms still, under 2 ms flying)",
-                  occStill < 0.5 && occMoveMean < 2.0, $"still: {still}; flying: {moving}; redrawn: {churn}");
+            // The field's budgets (Occlusion.cs: tiles drawn in pieces, FrameBudgetMs a frame): whoever asks (the snow on 1.2).
+            Check("gi-2a costs: the field's main-thread time, whoever asks (mean under 0.3 ms still, under 0.6 ms flying; no frame over 1.2 ms)",
+                  occStill < 0.3 && occMoveMean < 0.6 && occWorst <= 1.2, $"asking: {keepers}; still: {still}; flying: {moving}; redrawn: {churn}");
             Check("gi-2a costs: the sky visibility's own main-thread time (mean under 0.3 ms, worst under 3 ms)",
                   svMoveMean < 0.3 && Math.Max(svMoveWorst, svStillWorst) < 3.0, $"still worst {svStillWorst:0.00} ms; flying mean {svMoveMean:0.00} ms, worst {svMoveWorst:0.00} ms");
         }
