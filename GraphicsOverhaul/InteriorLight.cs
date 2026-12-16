@@ -89,7 +89,7 @@ namespace GraphicsOverhaul
         public int ScenesIndexed => _index.Indexed;
         public int RenderersIndexed => _index.Count;
 
-        private const int Face = 32, BinCount = 384, ShPerSlot = 18;
+        private const int Face = 32, BinCount = 384, ShPerSlot = 27;
         private static readonly Vector3[] FF = { Vector3.right, Vector3.left, Vector3.up, Vector3.down, Vector3.forward, Vector3.back };
         private static readonly Vector3[] FR = { Vector3.back, Vector3.forward, Vector3.right, Vector3.right, Vector3.right, Vector3.left };
         private static readonly Vector3[] FU = { Vector3.up, Vector3.up, Vector3.back, Vector3.forward, Vector3.up, Vector3.up };
@@ -128,7 +128,7 @@ namespace GraphicsOverhaul
             IdInfoRW = Shader.PropertyToID("_GOIInfoRW"), IdSHRW = Shader.PropertyToID("_GOISHRW"), IdReduce = Shader.PropertyToID("_GOIReduce"),
             IdSkyQ = Shader.PropertyToID("_GOISkyQ"), IdSunDir = Shader.PropertyToID("_GOISunDir"), IdSunX = Shader.PropertyToID("_GOISunX"),
             IdSunC = Shader.PropertyToID("_GOISunC"), IdSunF = Shader.PropertyToID("_GOISunF"), IdSunR = Shader.PropertyToID("_GOISunR"),
-            IdSunU = Shader.PropertyToID("_GOISunU"), IdBounce = Shader.PropertyToID("_GOIBounce"), IdSunMap = Shader.PropertyToID("_GOISunMap"),
+            IdSunU = Shader.PropertyToID("_GOISunU"), IdBounce = Shader.PropertyToID("_GOIBounce"), IdMix = Shader.PropertyToID("_GOIMix"), IdSunMap = Shader.PropertyToID("_GOISunMap"),
             IdSH = Shader.PropertyToID("_GOISH"), IdMoments = Shader.PropertyToID("_GOIMoments"), IdSlot = Shader.PropertyToID("_GOISlot"),
             IdInfo = Shader.PropertyToID("_GOIInfo"), IdOn = Shader.PropertyToID("_GOIOn"), IdGrid = Shader.PropertyToID("_GOIGrid"),
             IdDims = Shader.PropertyToID("_GOIDims"), IdScale = Shader.PropertyToID("_GOIScale"), IdBoxMin = Shader.PropertyToID("_GOIBoxMin"),
@@ -150,6 +150,7 @@ namespace GraphicsOverhaul
             _onWorld = k => Clear();
             ModWorld.Loaded += _onWorld;
             SceneManager.sceneUnloaded += OnUnloaded;
+            SceneManager.sceneLoaded += OnLoaded;
             ModConsole.Add(mod, "interior", Usage, Command);
         }
 
@@ -457,6 +458,8 @@ namespace GraphicsOverhaul
         }
 
         private void OnUnloaded(Scene s) => _index.Unloaded(s);
+        private void OnLoaded(Scene s, LoadSceneMode m) => _loads++;
+        private int _loads;
 
         // ================================================================ the grids
 
@@ -472,7 +475,9 @@ namespace GraphicsOverhaul
             public float WantedAt, ScenesAt = -100f;
             public bool ScenesReady;
             public readonly List<Scene> Scenes = new List<Scene>();
-            public readonly HashSet<int> Seen = new HashSet<int>();   // the scenes' handles the probes were captured with (forgotten on a far move)
+            public readonly HashSet<int> Seen = new HashSet<int>();
+            public int LoadsSeen = -1;   // the scene loads counted when the scenes round it were last found
+            public bool ScenesDue;       // the grid moved since   // the scenes' handles the probes were captured with (forgotten on a far move)
             public Vector3Int[] Coord;
             public SlotState[] State;
             public bool[] Stale;   // ready, and to be captured again (its old light stays until the new reduce replaces it)
@@ -497,6 +502,7 @@ namespace GraphicsOverhaul
             public bool SunIsSun, SunJobIsSun;
             public Vector3Int SunBase;
             public int ReadyCount;
+            public float SkyK = 1f, SunK = 1f;   // the camera's sky and sun shares at its last frame (the relight's mix)
             public Vector3 ProbePos(Vector3Int c) => new Vector3(c.x * S, c.y * Sy + Y0, c.z * S);
             public int SlotOf(Vector3Int c) => Mod(c.x, Dx) + Dx * (Mod(c.y, Dy) + Dy * Mod(c.z, Dz));
             /// <summary>The outermost probes' corners.</summary>
@@ -646,7 +652,8 @@ namespace GraphicsOverhaul
             foreach (var v in _vols.Values)
             {
                 if (!v.Wanted) continue;
-                if (now - v.ScenesAt > 10f) FindScenes(v, now);
+                // Again when the grid moved, or a scene loaded since (not on a timer: the physics query is the slow part).
+                if (v.ScenesAt < 0f || (v.ScenesDue || v.LoadsSeen != _loads) && now - v.ScenesAt > 1f) FindScenes(v, now);
                 bool ready = true;
                 foreach (var s in v.Scenes) ready &= _index.Want(s);
                 v.ScenesReady = ready;
@@ -654,9 +661,9 @@ namespace GraphicsOverhaul
             _index.Step(_watch, t0 + IndexBudgetMs);
             LastIndexMs = _watch.Elapsed.TotalMilliseconds - t0;
 
-            // The captures, within the budget; then every grid relit.
+            // The captures, within the budget (counted from the scenes' query and the index above); then every grid relit.
             _cb.Clear();
-            double c0 = _watch.Elapsed.TotalMilliseconds;
+            double c0 = t0;
             _frameDraws = 0;
             foreach (var v in _vols.Values)
             {
@@ -702,12 +709,14 @@ namespace GraphicsOverhaul
                 v.SlotData[s] = new Vector4(k.x, k.y, k.z, 0f);
             }
             if (far) { v.ScenesAt = -100f; v.SunFront = -1; v.SunJob = false; v.Seen.Clear(); }
-            else if (now - v.ScenesAt > 1f) v.ScenesAt = -100f;   // the grid moved: the scenes round it again
+            else v.ScenesDue = true;   // the grid moved: the scenes round it again (at most once a second)
         }
 
         private void FindScenes(Volume v, float now)
         {
             v.ScenesAt = now;
+            v.LoadsSeen = _loads;
+            v.ScenesDue = false;
             var lo = v.BoxMin - Vector3.one * Reach; var hi = v.BoxMax + Vector3.one * Reach;
             // The static layers only: a passing car's or a prop's scene isn't a reason to capture again.
             int n = Physics.OverlapBoxNonAlloc(0.5f * (lo + hi), 0.5f * (hi - lo), _overlap, Quaternion.identity, SolidMask, QueryTriggerInteraction.Ignore);
@@ -961,6 +970,7 @@ namespace GraphicsOverhaul
             _cb.SetComputeVectorParam(cs, IdSunR, new Vector4(v.SunR.x, v.SunR.y, v.SunR.z, v.Sun[0].width));
             _cb.SetComputeVectorParam(cs, IdSunU, (Vector4)v.SunU);
             _cb.SetComputeVectorParam(cs, IdBounce, new Vector4(SkyBounce, SunBounce, Reach, 0f));
+            _cb.SetComputeVectorParam(cs, IdMix, new Vector4(v.SkyK, v.SunK, 0f, 0f));
             _cb.SetComputeTextureParam(cs, k0, IdSunMap, v.SunFront >= 0 ? v.Sun[v.SunFront] : NoMap());
             _cb.DispatchCompute(cs, k0, v.Slots, 1, 1);
         }
@@ -1037,7 +1047,9 @@ namespace GraphicsOverhaul
                 cb.SetGlobalBuffer(IdInfo, v.Info);
                 cb.SetGlobalVector(IdGrid, new Vector4(0f, v.Y0, 0f, v.S));
                 cb.SetGlobalVector(IdDims, new Vector4(v.Dx, v.Dy, v.Dz, v.Sy));
-                cb.SetGlobalVector(IdScale, new Vector4(ratio * skyK, ratio * sunK, NormalBias * v.S, ViewBias * v.S));
+                // The shares go into the next relight's mix (they move slowly: a fade into a tunnel); the ratio is this frame's.
+                v.SkyK = skyK; v.SunK = sunK;
+                cb.SetGlobalVector(IdScale, new Vector4(ratio, 0f, NormalBias * v.S, ViewBias * v.S));
                 var lo = v.BoxMin; var hi = v.BoxMax;
                 cb.SetGlobalVector(IdBoxMin, new Vector4(lo.x, lo.y, lo.z, BoxFade));
                 cb.SetGlobalVector(IdBoxMax, new Vector4(hi.x, hi.y, hi.z, 0f));
@@ -1088,8 +1100,8 @@ namespace GraphicsOverhaul
         /// <summary>Every probe of the camera's grid captured again, in place (the capture's whole cost, with no pop).</summary>
         public void Again(Camera cam) { if (cam && _vols.TryGetValue(cam, out var v)) Requeue(v); }
 
-        /// <summary>The compose's read at points with normals, seen from eye, at the lighting's own exposure (the sky and sun
-        /// sets whole): per point (E rgb, coverage) and (the reflection's room light rgb, 0). leak: the Chebyshev test. Waits for
+        /// <summary>The compose's read at points with normals, seen from eye, at the lighting's own exposure (the camera's mix
+        /// of the sky and sun sets, as the compose reads it): per point (E rgb, coverage) and (the reflection's room light rgb, 0). leak: the Chebyshev test. Waits for
         /// the GPU.</summary>
         public Vector4[] At(Camera cam, Vector3[] points, Vector3[] normals, Vector3 eye, bool leak = true)
         {
@@ -1133,7 +1145,7 @@ namespace GraphicsOverhaul
         }
 
         /// <summary>The ready probe nearest a point: its position, its bins (768: per bin (albedo rgb, open share) and (normal,
-        /// the hits' mean distance)), its info (valid, open share, hit share, back faces) and its 18 SH coefficients. Waits for
+        /// the hits' mean distance)), its info (valid, open share, hit share, back faces) and its 27 SH coefficients (sky set, sun set, the camera's mix). Waits for
         /// the GPU. False without one.</summary>
         public bool Probe(Camera cam, Vector3 near, out Vector3 at, out Vector4[] bins, out Vector4 info, out Vector4[] sh)
         {
@@ -1268,6 +1280,7 @@ namespace GraphicsOverhaul
         {
             ModWorld.Loaded -= _onWorld;
             SceneManager.sceneUnloaded -= OnUnloaded;
+            SceneManager.sceneLoaded -= OnLoaded;
             foreach (var v in _vols.Values) Release(v);
             _vols.Clear();
             foreach (var rt in _spec.Values) if (rt) { rt.Release(); UnityEngine.Object.Destroy(rt); }

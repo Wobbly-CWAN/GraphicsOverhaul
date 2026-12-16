@@ -12,7 +12,8 @@
 //       window light on, and the window light with the reflections occluded per pixel; one table;
 //     - before (probes off) and after, the exposure free: the frame's saturation (over 60% of halo-b's hall), the exposure
 //       (under its 3-stop indoor cap), the floor's and wall's colour against outdoors;
-//     - the floor near the windows brighter than far from them (the product's read at floor points, CSAt);
+//     - the floor that sees more sky through the openings brighter than the floor that sees less (the product's read at
+//       floor points, CSAt, against physics rays);
 //     - the capture against physics rays from the nearest probe (which bins see something, and how far), and the probes' state;
 //     - leaks: across a wall with open sky outside, a probe on one side gives the other side no weight;
 //     - the white star flakes round the player in sealed-d's shot: the particle systems near the player, listed (report only);
@@ -191,54 +192,47 @@ namespace GraphicsOverhaulSelfTest
 
         /// <summary>The openings round c: see-through renderers (windows, glass doors) within reach, from the floor up 10 m.
         /// Without any, the directions the nearest probe sees open, where a ray along them first meets something (or 8 m out).</summary>
-        private List<Bounds> IlOpenings(Camera cam, Vector3 c, float floorY, float reach, out string how)
+        // Cosine-weighted directions over the upper hemisphere (a golden-angle spiral).
+        private static readonly Vector3[] IlHemi = Enumerable.Range(0, 64).Select(i =>
         {
-            var list = new List<Bounds>();
-            foreach (var r in UnityEngine.Object.FindObjectsOfType<MeshRenderer>())
-            {
-                if (!r || !r.enabled || !r.gameObject.activeInHierarchy) continue;
-                var b = r.bounds;
-                if ((b.center - c).sqrMagnitude > reach * reach || b.center.y < floorY + 0.3f || b.center.y > floorY + 10f || b.size.magnitude < 0.5f) continue;
-                // A window or a glass door: upright and thin across (a glass roof or a display case isn't one; run interior-light-a's
-                // museum had floor points inside such a renderer's bounds, every one 0 m from an opening).
-                if (b.size.y < 0.5f || Mathf.Min(b.size.x, b.size.z) > 0.6f || Mathf.Max(b.size.x, b.size.z) > 8f) continue;
-                var mats = r.sharedMaterials;
-                if (mats.Length == 0 || !mats.Any(m => m && (m.renderQueue > 2500 || m.GetTag("RenderType", false, "") == "Transparent"))) continue;
-                list.Add(b);
-            }
-            how = $"{list.Count} see-through window-shaped renderers within {reach:0} m";
-            if (list.Count > 0) return list;
-            var args = new object[] { cam, c, null, null, null, null };
-            if (!(bool)_il.GetType().GetMethod("Probe").Invoke(_il, args)) { how += ", and no probe"; return list; }
-            var at = (Vector3)args[2]; var bins = (Vector4[])args[3];
-            var dirs = (Vector4[])_il.GetType().GetMethod("BinDirections").Invoke(null, null);
-            for (int b = 0; b < dirs.Length; b++)
-            {
-                if (bins[2 * b].w < 0.6f) continue;
-                var d = (Vector3)dirs[b];
-                if (Mathf.Abs(d.y) > 0.6f) continue;   // the openings in the walls, not over the roof
-                var p = Physics.Raycast(at, d, out var h, 24f, ~((1 << 2) | (1 << 5)), QueryTriggerInteraction.Ignore) ? h.point : at + d * 8f;
-                list.Add(new Bounds(p, Vector3.one * 0.5f));
-            }
-            how += $"; {list.Count} open directions of the probe at {at} instead";
-            return list;
+            float u = (i + 0.5f) / 64f, phi = i * 2.39996323f, r = Mathf.Sqrt(u);
+            return new Vector3(r * Mathf.Cos(phi), Mathf.Sqrt(1f - u), r * Mathf.Sin(phi));
+        }).ToArray();
+
+        /// <summary>How much sky a floor point sees through the openings (physics rays, cosine-weighted, glass skipped): the
+        /// ground truth the window light should follow, whatever the openings are (windows, doors, a skylight, a tunnel's end).</summary>
+        private static float IlSkyView(Vector3 p)
+        {
+            int open = 0;
+            foreach (var d in IlHemi) if (!IlRay(p + Vector3.up * 0.1f, d, 100f, out _)) open++;
+            return open / (float)IlHemi.Length;
         }
 
-        /// <summary>The probes' light on the floor near the openings against far from them (thirds by distance to the nearest).</summary>
-        private (float Near, float Far, int N) IlNearFar(Camera cam, string where, Vector3 c, float floorY, List<Vector3> pts, List<Bounds> open)
+        /// <summary>The probes' light on the floor where it sees the most sky through the openings against the least (thirds by
+        /// the floor's own sky view). bySky: the points, most sky first. Spread: the sky view's range (no split without one).</summary>
+        private (float Near, float Far, int N, float Spread) IlNearFar(Camera cam, string where, List<Vector3> pts, out List<Vector3> bySky)
         {
-            if (pts.Count < 6 || open.Count == 0) { Info($"interior-light {where}: {pts.Count} floor points, {open.Count} openings: no near/far split"); return (float.NaN, float.NaN, 0); }
+            bySky = new List<Vector3>(pts);
+            if (pts.Count < 6) { Info($"interior-light {where}: {pts.Count} floor points: no split"); return (float.NaN, float.NaN, 0, 0f); }
             var e = IlAt(cam, pts, pts.Select(_ => Vector3.up).ToList(), cam.transform.position);
-            var rows = pts.Select((p, i) =>
-            {
-                float d = open.Min(b => { var q = b.ClosestPoint(p); q.y = p.y; return Vector3.Distance(q, p); });
-                return (D: d, L: IlLum(e[i].E * e[i].Cover), Cov: e[i].Cover);
-            }).OrderBy(x => x.D).ToList();
+            var rows = pts.Select((p, i) => (P: p, S: IlSkyView(p), L: IlLum(e[i].E * e[i].Cover), Cov: e[i].Cover)).OrderByDescending(x => x.S).ToList();
             int third = rows.Count / 3;
             float near = rows.Take(third).Average(x => x.L), far = rows.Skip(rows.Count - third).Average(x => x.L);
-            Info($"interior-light {where}: the probes' light on the floor (a white card's x at the lighting's own exposure, x coverage) by distance to the nearest opening: " +
-                 string.Join(" ", rows.Select(x => $"{x.D:0.0}m:{x.L:0.000}/{x.Cov:0.00}")));
-            return (near, far, rows.Count);
+            Info($"interior-light {where}: the probes' light on the floor (a white card's x at the lighting's own exposure, x coverage) by the floor's own sky view " +
+                 "(physics, cosine-weighted): " + string.Join(" ", rows.Select(x => $"{x.S:0.00}:{x.L:0.000}/{x.Cov:0.00}")));
+            bySky = rows.Select(x => x.P).ToList();
+            return (near, far, rows.Count, rows[0].S - rows[rows.Count - 1].S);
+        }
+
+        private void IlNearFarCheck(string where, (float Near, float Far, int N, float Spread) nf)
+        {
+            if (nf.N > 0 && nf.Spread < 0.02f)
+            {
+                Info($"interior-light {where}: the floor's sky view is the same everywhere ({nf.Spread:0.000}): no near/far to compare");
+                return;
+            }
+            Check($"interior-light {where}: the floor that sees the most sky through the openings gets more of the probes' light than the floor that sees the least",
+                  nf.N > 0 && nf.Near > nf.Far, $"most-sky third {nf.Near:0.000}, least-sky third {nf.Far:0.000} over {nf.N} points (sky view range {nf.Spread:0.00})");
         }
 
         private IEnumerator InteriorLightTest()
@@ -427,7 +421,7 @@ namespace GraphicsOverhaulSelfTest
                 {
                     var d = (Vector3)dirs[b];
                     bool phys = IlRay(at, d, 24f, out var h);
-                    bool cap = bins[2 * b].w < 0.5f;
+                    bool cap = bins[2 * b].w < 0.5f && bins[2 * b + 1].w <= 24f;   // a hit past the reach closes the bin too, but isn't one within it
                     n++;
                     if (phys == cap) agree++;
                     if (phys && cap) dd.Add(Mathf.Abs(h.distance - bins[2 * b + 1].w));
@@ -456,19 +450,12 @@ namespace GraphicsOverhaulSelfTest
             }
             else Check("interior-light museum: a probe is ready near the eye", false, IlCall<string>("StateOf", cam));
 
-            // Near the windows against far from them.
+            // Near the openings against far from them: by the floor's own view of the sky through them (the museum's light comes
+            // mostly from above, not its four windows: run interior-light-b).
             var floor = IlFloor(view.Stand, floorY, 14f, 1.5f);
-            var open = IlOpenings(cam, view.Stand, floorY, 35f, out string how);
-            Info($"interior-light museum: openings: {how}");
-            var nf = IlNearFar(cam, "museum", view.Stand, floorY, floor, open);
-            Check("interior-light museum: the floor near the windows gets more of the probes' light than far from them", nf.N > 0 && nf.Near > nf.Far,
-                  $"near third {nf.Near:0.000}, far third {nf.Far:0.000} over {nf.N} points");
-            if (nf.N > 0)
-            {
-                var sorted = floor.OrderBy(p => open.Min(b => { var q = b.ClosestPoint(p); q.y = p.y; return Vector3.Distance(q, p); })).Take(Math.Max(3, floor.Count / 3));
-                nearOut.AddRange(sorted);
-            }
-            else nearOut.AddRange(floor.Take(12));
+            var nf = IlNearFar(cam, "museum", floor, out var bySky);
+            IlNearFarCheck("museum", nf);
+            nearOut.AddRange(bySky.Take(Math.Max(3, floor.Count / 3)));
 
             // Leaks: walls with open sky outside, a point either side.
             yield return IlLeaks(cam, view.Eye, "museum");
@@ -476,7 +463,7 @@ namespace GraphicsOverhaulSelfTest
 
         private IEnumerator IlLeaks(Camera cam, Vector3 eye, string where)
         {
-            int pairs = 0, leaks = 0, lost = 0, walls = 0, openWalls = 0;
+            int pairs = 0, leaks = 0, lost = 0, walls = 0, openWalls = 0, openSides = 0, openLeaks = 0;
             var said = new List<string>();
             // The walls round the eye (at its height and 1 m lower), those with open sky outside first (a leak there would show
             // most); with none of those, any outer wall (eaves or a neighbour over the outside: run interior-light-a found none).
@@ -503,8 +490,22 @@ namespace GraphicsOverhaulSelfTest
                 // Each side seen from its own side (the read moves the point toward the eye: an eye across the wall would move
                 // it into the wall, which no camera does).
                 var eyeOut = pout + back.normal * 2f + Vector3.up;
-                foreach (var (p, nrm, from, side) in new[] { (pin, h.normal, eye, "in"), (pout, back.normal, eyeOut, "out") })
+                // A side under open sky takes no probe light in the compose whatever the probes say (it's weighted by 1 - open):
+                // there the leak is what the compose would add (the read's coverage x 1 - open); a covered side gets the strict
+                // per-probe test (no probe across the wall over 0.2).
+                var svs = SvAt(new[] { (pin, h.normal), (pout, back.normal) });
+                var eIn = IlAt(cam, new[] { pin }, new[] { h.normal }, eye, true);
+                var eOutOn = IlAt(cam, new[] { pout }, new[] { back.normal }, eyeOut, true);
+                foreach (var (p, nrm, from, side, k) in new[] { (pin, h.normal, eye, "in", 0), (pout, back.normal, eyeOut, "out", 1) })
                 {
+                    float openK = svs.Length > k ? svs[k].Open : 0f;
+                    if (openK > 0.9f)
+                    {
+                        float cov = (k == 0 ? eIn[0].Cover : eOutOn[0].Cover) * (1f - openK);
+                        openSides++;
+                        if (cov > 0.05f) { openLeaks++; said.Add($"{side} {p:F1} under open sky (open {openK:0.00}): the compose's probe weight {cov:0.000}"); }
+                        continue;
+                    }
                     var corners = IlCall<List<(Vector3 Probe, bool Ready, float Mean, float Weight, Vector3 At)>>("Corners", cam, p, nrm, from);
                     foreach (var c in corners.Where(c => c.Ready))
                     {
@@ -520,9 +521,10 @@ namespace GraphicsOverhaulSelfTest
                 Info($"interior-light {where} leaks: wall at {h.point:F1} ({(back.point - h.point).magnitude:0.00} m thick): inside {IlLum(e[0].E):0.000}/{e[0].Cover:0.00} " +
                      $"(no distance test {IlLum(eOff[0].E):0.000}/{eOff[0].Cover:0.00}), outside {IlLum(eo[0].E):0.000}/{eo[0].Cover:0.00} (no test {IlLum(eoOff[0].E):0.000}/{eoOff[0].Cover:0.00})");
             }
-            Check($"interior-light {where} leaks: no probe on one side of a wall (open sky outside where there is one) gives the other side weight over 0.2",
-                  walls > 0 && pairs > 0 && leaks == 0,
-                  $"{walls} walls ({openWalls} with open sky outside, of {found.Count} found), {pairs} probe-point pairs a wall blocks, {leaks} leaking{(said.Count > 0 ? ": " + string.Join("; ", said.Take(6)) : "")}; {lost} unblocked pairs under weight 0.5 (light lost, not leaked)");
+            Check($"interior-light {where} leaks: no probe on one side of a wall gives a covered point on the other weight over 0.2, and a point under open sky " +
+                  "gets no probe light in the compose (weight under 0.05)",
+                  walls > 0 && pairs + openSides > 0 && leaks == 0 && openLeaks == 0,
+                  $"{walls} walls ({openWalls} with open sky outside, of {found.Count} found), {openSides} sides under open sky ({openLeaks} lit), {pairs} probe-point pairs a wall blocks, {leaks} leaking{(said.Count > 0 ? ": " + string.Join("; ", said.Take(6)) : "")}; {lost} unblocked pairs under weight 0.5 (light lost, not leaked)");
             yield break;
         }
 
@@ -608,11 +610,8 @@ namespace GraphicsOverhaulSelfTest
             Check("interior-light house: the exposure lifts less than its 3-stop indoor cap", stopsAfter < 2.9f, $"{stopsBefore:+0.00;-0.00} before, {stopsAfter:+0.00;-0.00} after");
             float floorY = house.y - 1.6f;
             var floorPts = IlFloor(house, floorY, 8f, 1f);
-            var open = IlOpenings(cam, house, floorY, 15f, out string how);
-            Info($"interior-light house: openings: {how}");
-            var nf = IlNearFar(cam, "house", house, floorY, floorPts, open);
-            Check("interior-light house: the floor near the windows gets more of the probes' light than far from them", nf.N > 0 && nf.Near > nf.Far,
-                  $"near third {nf.Near:0.000}, far third {nf.Far:0.000} over {nf.N} points");
+            var nf = IlNearFar(cam, "house", floorPts, out _);
+            IlNearFarCheck("house", nf);
             yield return IlLeaks(cam, house, "house");
         }
 

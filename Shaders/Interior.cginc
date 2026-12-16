@@ -25,7 +25,7 @@
 #define GO_INTERIOR_INCLUDED
 
 #define GO_I_BINS 384
-#define GO_I_SH 18
+#define GO_I_SH 27
 
 // The faces: forward, right, up. A face's texel row 0 is its up edge (NDC y +1, D3D's top row).
 static const float3 GO_IF[6] = { float3(1, 0, 0), float3(-1, 0, 0), float3(0, 1, 0), float3(0, -1, 0), float3(0, 0, 1), float3(0, 0, -1) };
@@ -60,14 +60,15 @@ static const float GO_IA[9] = { 3.14159265, 2.0943951, 2.0943951, 2.0943951, 0.7
 
 #ifndef GO_I_NO_READ
 
-StructuredBuffer<float4> _GOISH;        // per slot 18: the sky set's 9 coefficients (rgb), then the sun set's: radiance, projected
+StructuredBuffer<float4> _GOISH;        // per slot 27: the sky set's 9 coefficients (rgb), the sun set's, then the camera's mix (the
+                                        // sky set x its sky share + the sun set x its sun share, as of its last frame): radiance
 StructuredBuffer<float2> _GOIMoments;   // per slot 384: the bin's mean distance and mean square (a miss counts as the reach)
 StructuredBuffer<float4> _GOISlot;      // per slot: its lattice point (x, y, z) and its fade-in (0 not ready, 1 ready)
 StructuredBuffer<float4> _GOIInfo;      // per slot: valid (1: not inside a wall), the open share, the hit share, the backface share
 float4 _GOIOn;       // x 1 when bound, y the strength, z debug, w 1: the reflections' texture is bound
 float4 _GOIGrid;     // xyz lattice point 0 in the world, w the spacing across (m)
 float4 _GOIDims;     // xyz the grid's size in probes (slots wrap on it), w the spacing up (m)
-float4 _GOIScale;    // x the sky set's scale (the camera's exposure ratio and sky share), y the sun set's, z the normal bias, w the view bias (m)
+float4 _GOIScale;    // x the mix's scale (the camera's exposure ratio), y unused, z the normal bias, w the view bias (m)
 float4 _GOIBoxMin;   // xyz the outermost probes' low corner, w how far past them the read reaches, fading out (m)
 float4 _GOIBoxMax;   // xyz their high corner
 float4 _GOIRefl;     // x the reflections' strength, y 1: the leak test on, z the coverage that counts as whole, w the leak test's power
@@ -150,9 +151,10 @@ float GO_InteriorRad(float3 w, float3 n, float3 toEye, out float3 rad[9])
         wt = max(wt, 1e-6);
         if (wt < 0.2) wt *= wt * wt / 0.04;   // DDGI: tiny weights crushed, so the blend leans on the probes that see it
         wt *= trilinear * sl.w;
-        // The sky set and the sun set at the camera's scales.
-        int so = slot * GO_I_SH;
-        [unroll] for (int j = 0; j < 9; j++) rad[j] += wt * (_GOISH[so + j].rgb * _GOIScale.x + _GOISH[so + 9 + j].rgb * _GOIScale.y);
+        if (wt < 1e-7) continue;   // crushed away: its coefficients aren't worth the reads
+        // The camera's mix of the sky set and the sun set (9 reads, not 18: the read's main cost).
+        int so = slot * GO_I_SH + 18;
+        [unroll] for (int j = 0; j < 9; j++) rad[j] += wt * _GOISH[so + j].rgb;
         wsum += wt;
     }
     if (wsum <= 1e-10)
@@ -160,7 +162,7 @@ float GO_InteriorRad(float3 w, float3 n, float3 toEye, out float3 rad[9])
         [unroll] for (int i1 = 0; i1 < 9; i1++) rad[i1] = 0;
         return 0;
     }
-    float inv = 1 / wsum;
+    float inv = _GOIScale.x / wsum;
     [unroll] for (int i2 = 0; i2 < 9; i2++) rad[i2] *= inv;
     return boxW * saturate(cover / max(_GOIRefl.z, 1e-3));
 }

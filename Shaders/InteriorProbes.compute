@@ -1,7 +1,9 @@
 // Graphics Overhaul: the interior probes' reduce and relight (InteriorLight.cs; the design in Interior.cginc).
 // CSReduce, once per probe after its six faces are drawn (one group): each of the 384 bins from its 4 x 4 texels, weighted by
-//   their solid angles: the open share V (nothing opaque within the reach), the hits' mean albedo, normal and distance, and
-//   the distance's two moments (a miss counts as the reach) for the read's leak test; the probe's own counts (open, hit,
+//   their solid angles: the open share V (nothing opaque drawn: the meshes within the reach are, whole, so a long tunnel's
+//   tube past the reach still closes it; run interior-light-b lit a tunnel's middle as much as its end when a hit past the
+//   reach counted as sky), the hits' mean albedo, normal and distance, and the distance's two moments (a miss counts as the
+//   reach) for the read's leak test; the probe's own counts (open, hit,
 //   back faces: a probe that sees back faces over a quarter of its sphere is inside something and isn't used).
 // CSRelight, every frame (one group per slot): the incoming light from the bins, as L2 radiance SH:
 //   sky set: V x the sky's radiance (the lighting's sky SH, deconvolved) + (1 - V) x albedo / pi x the sky's irradiance on the
@@ -59,7 +61,7 @@ void CSReduce(uint3 gtid : SV_GroupThreadID)
             float4 a = _GOIAtlasA.Load(int3(org + q, 0));
             float d = abs(a.a);
             tot += dw;
-            if (d <= 1e-4 || d > far_ || !(d == d))
+            if (d <= 1e-4 || !(d == d))
             {
                 miss += dw; m1 += dw * far_; m2 += dw * far_ * far_;
                 float3 dir = GO_IFaceDir((int)f, x, y);
@@ -113,6 +115,7 @@ float4 _GOISunF;        // the light's direction of travel (xyz), w the depth bi
 float4 _GOISunR;        // the map's right (xyz), w its side (texels)
 float4 _GOISunU;        // its up (xyz)
 float4 _GOIBounce;      // x the sky's bounce scale, y the light's, z the reach (m)
+float4 _GOIMix;         // the camera's shares for the mix the read takes: x the sky set's, y the sun set's
 Texture2D<float> _GOISunMap;   // the distance along the light to the nearest mesh (1e6: none)
 
 float3 SkyRadiance(float3 d)
@@ -192,7 +195,8 @@ void CSRelight(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
             [unroll] for (int i5 = 0; i5 < 9; i5++) eSky += gsSky[i5] * (Yn[i5] * GO_IA[i5]);
             eSky = max(0, eSky);
             float3 h = probe + bd.xyz * min(b1.w, _GOIBounce.z);
-            float3 eSun = _GOISunX.rgb * max(0, dot(n, _GOISunDir.xyz));
+            // The light's bounce only within the reach (its map's): past it, unknown, and a tunnel's far floor isn't sunlit.
+            float3 eSun = b1.w <= _GOIBounce.z ? _GOISunX.rgb * max(0, dot(n, _GOISunDir.xyz)) : 0;
             if (any(eSun > 0)) eSun *= SunLit(h, n);
             float kb = hitShare * bd.w / 3.14159265;
             float3 Lsky = b0.rgb * eSky * (kb * _GOIBounce.x), Lsun = b0.rgb * eSun * (kb * _GOIBounce.y);
@@ -203,12 +207,13 @@ void CSRelight(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
     }
     [unroll] for (int i7 = 0; i7 < 9; i7++) { gsA[t][i7] = a[i7]; gsB[t][i7] = s[i7]; }
     GroupMemoryBarrierWithGroupSync();
-    if (t < 18)
+    if (t < 27)
     {
         uint c = t % 9;
-        float3 sum = 0;
-        if (t < 9) { for (int k2 = 0; k2 < 64; k2++) sum += gsA[k2][c]; sum += gsSky[c]; }
-        else { for (int k3 = 0; k3 < 64; k3++) sum += gsB[k3][c]; }
+        float3 sky = 0, sun = 0;
+        if (t < 9 || t >= 18) { for (int k2 = 0; k2 < 64; k2++) sky += gsA[k2][c]; sky += gsSky[c]; }
+        if (t >= 9) { for (int k3 = 0; k3 < 64; k3++) sun += gsB[k3][c]; }
+        float3 sum = t < 9 ? sky : t < 18 ? sun : sky * _GOIMix.x + sun * _GOIMix.y;
         _GOISHRW[slot * GO_I_SH + t] = live ? float4(sum, 0) : 0;
     }
 }
