@@ -1022,6 +1022,9 @@ namespace GraphicsOverhaulSelfTest
                 yield return Wait(2f);
                 T.GetMethod("FreeAllCubes").Invoke(_lkLamp, null);
                 T.GetMethod("ResetCubeCosts").Invoke(_lkLamp, null);
+                var RT = _lkReach.GetType();
+                double find0 = (double)RT.GetProperty("FindMsTotal").GetValue(_lkReach);
+                int findN0 = (int)RT.GetProperty("FindFrames").GetValue(_lkReach);
                 float secs = Vector3.Distance(leg.A, leg.B) / leg.Speed;
                 var ms = new List<double>();
                 var dts = new List<float>();
@@ -1052,7 +1055,10 @@ namespace GraphicsOverhaulSelfTest
                 string text = $"{frames} frames over {secs:0.0} s ({dts[dts.Count / 2]:0.0} ms a frame, median), {ms.Count} drew: {mean:0.000} ms on average, " +
                               $"99th percentile {p99:0.000}, worst {worst:0.000}, {ms.Count(x => x > 0.5)} over 0.5 ms, {ms.Count(x => x > 1.0)} over 1 ms; {LkCubeCost()}; " +
                               $"at the end, cubes on {have} of the {want} point lights within {radius:0} m";
-                Info($"lamp-leak flight, {leg.Name}: {text}");
+                int findN = (int)RT.GetProperty("FindFrames").GetValue(_lkReach) - findN0;
+                double findMs = (double)RT.GetProperty("FindMsTotal").GetValue(_lkReach) - find0;
+                Info($"lamp-leak flight, {leg.Name}: {text}; the light reach's finding of lights (LightReach.cs List and Scan) {(findN > 0 ? findMs / findN : 0):0.000} ms a frame on average " +
+                     $"over {findN} frames, {RT.GetProperty("FindMsMax").GetValue(_lkReach):0.000} at most since the start");
                 Check($"lamp-leak flight, {leg.Name}: the static cubes' main-thread time a frame drawing, mean under {LkFlightMean} ms and 99th percentile under {LkFlightP99} ms",
                       ms.Count > 0 && mean < LkFlightMean && p99 < LkFlightP99, text);
             }

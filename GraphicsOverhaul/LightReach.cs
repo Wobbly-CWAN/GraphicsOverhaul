@@ -49,6 +49,11 @@ namespace GraphicsOverhaul
         private static readonly int IdReach = Shader.PropertyToID("_GOLightReach");
         /// <summary>The self-test's: the lights stretched for the last camera.</summary>
         public int LastCount { get; private set; }
+        /// <summary>The self-test's: the main thread's time listing and scanning the lights, summed, and the frames (ms).</summary>
+        public double FindMsTotal { get; private set; }
+        public double FindMsMax { get; private set; }
+        public int FindFrames { get; private set; }
+        private readonly System.Diagnostics.Stopwatch _findWatch = new System.Diagnostics.Stopwatch();
         /// <summary>The point and spot lights found in the scene, inactive ones too (check isActiveAndEnabled before use).</summary>
         public IReadOnlyList<Light> Lights => _lights;
 
@@ -123,8 +128,16 @@ namespace GraphicsOverhaul
             float edge = Edge();
             Shader.SetGlobalVector(IdReach, on ? new Vector4(SpotReach, PointReach, EdgeFade > 0f ? edge : 0f, edge * (1f - EdgeFade)) : new Vector4(1, 1, 0, 0));
             if (!on) return;
+            bool fresh = _scannedFrame != Time.frameCount;
+            _findWatch.Restart();
             List();
             Scan();
+            if (fresh)
+            {
+                double ms = _findWatch.Elapsed.TotalMilliseconds;
+                FindMsTotal += ms; FindFrames++;
+                if (ms > FindMsMax) FindMsMax = ms;
+            }
             float now = Time.unscaledTime;
             foreach (var l in _lights)
             {
