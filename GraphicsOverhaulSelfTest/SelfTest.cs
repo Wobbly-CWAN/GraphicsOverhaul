@@ -17,6 +17,12 @@
 //               (GiSkyVis.cs). At 1280x720.
 //   sealed      D72's sealed rooms: through the bank's door, the room lit by its own lights with no sky, the exposure adapted;
 //               the old rule, night, the gamma path, back out; the road tunnel and the museum not sealed (Sealed.cs).
+//   lamp-leak   light escaping buildings at night: fixed and scouted views, each variant's leaked pixels, and the cause in the
+//               leakiest view (depth cubes, casting modes, normals, our settings) (LampLeak.cs, LampLeakCause.cs).
+//   light-reach the lamps' falloff past the game's range, and lights popping in on a flight through town (LightReachTest.cs).
+//   light-scenes the lighting in the arcade lobby, an arcade game, the village and Space (LightScenes.cs; its own Run).
+//   wx-splash   the rain's impacts rising off the ground and their secondary droplets (WeatherSplash.cs).
+//   wx-gust     the rain or snow loop's volume following the drops' gusting wind (WeatherGust.cs).
 // Every change it makes is undone in Restore (and the runner puts the copy's saves back).
 using System;
 using System.Collections;
@@ -128,7 +134,11 @@ namespace GraphicsOverhaulSelfTest
                 case "ao-t": yield return Guard("ao-t", AoT(), 600f); break;
                 case "gpu-profile": yield return Guard("gpu-profile", GpuProfileTest(), 900f); break;
                 case "wx-occ": yield return Guard("wx-occ", OcclusionTest(), 900f); break;
-                case "lamp-leak": yield return Guard("lamp-leak", LampLeak(), 700f); break;
+                case "lamp-leak": yield return Guard("lamp-leak", LampLeak(), 1200f); break;
+                case "light-reach": yield return Guard("light-reach", LightReachTest(), 900f); break;
+                case "light-scenes": yield return Guard("light-scenes world", LightScenesWorld(), 700f); break;
+                case "wx-splash": yield return Guard("wx-splash", WxSplash(), 600f); break;
+                case "wx-gust": yield return Guard("wx-gust", WxGust(), 400f); break;
                 case "inside": yield return Guard("inside", Inside(), 600f); break;
                 case "sealed": yield return Guard("sealed", SealedTest(), 900f); break;
                 case "gi-ssgi": yield return Guard("gi-ssgi", GiSsgi(), 900f); break;
