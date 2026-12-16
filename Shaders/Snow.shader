@@ -99,11 +99,15 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             float4 a = TrackTap(map, res, h0), b = TrackTap(map, res, float2(h1.x, h0.y));
             float4 cc = TrackTap(map, res, float2(h0.x, h1.y)), d = TrackTap(map, res, h1);
             float4 val = g0.y * (g0.x * a + g1.x * b) + g1.y * (g0.x * cc + g1.x * d);
+            v = float3(val.r, val.g - 1000, val.b);
+            dD = 0; dR = 0;
+            // The value's taps weigh every texel the slopes read (a texel whose value weight is 0 has a slope weight of 0), and
+            // depth and rim are never negative: none in the value, none in the slopes. Most of the snow has no track: 4 taps.
+            [branch] if (val.r + val.b <= 0) return;
             float4 sx = g0.y * (e0.x * TrackTap(map, res, float2(k0.x, h0.y)) + e1.x * TrackTap(map, res, float2(k1.x, h0.y)))
                       + g1.y * (e0.x * TrackTap(map, res, float2(k0.x, h1.y)) + e1.x * TrackTap(map, res, float2(k1.x, h1.y)));
             float4 sz = g0.x * (e0.y * TrackTap(map, res, float2(h0.x, k0.y)) + e1.y * TrackTap(map, res, float2(h0.x, k1.y)))
                       + g1.x * (e0.y * TrackTap(map, res, float2(h1.x, k0.y)) + e1.y * TrackTap(map, res, float2(h1.x, k1.y)));
-            v = float3(val.r, val.g - 1000, val.b);
             dD = float2(sx.r, sz.r) / box.w;
             dR = float2(sx.b, sz.b) / box.w;
         }

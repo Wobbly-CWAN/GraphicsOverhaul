@@ -161,7 +161,7 @@ namespace GraphicsOverhaulSelfTest
                 else Skip("snow-look: a wall near the street", "none within 40 m");
                 // Two bins by a wall up close (snowlook-a6-win's wall view): their lids' small sloped faces, where the slabs'
                 // rounded sides stood out as teeth.
-                yield return View("bins", new Vector3(308.29f, 32.15f, 9.97f), new Vector3(307.66f, 30.70f, 13.62f));
+                yield return View("bins", new Vector3(302.08f, 32.11f, 22.35f), new Vector3(305.73f, 30.66f, 22.97f));
             }
             yield return Guard("snow-look wall", Wall(), 60f);
 
