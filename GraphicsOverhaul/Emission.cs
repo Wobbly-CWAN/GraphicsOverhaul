@@ -223,6 +223,15 @@ namespace GraphicsOverhaul
         private static readonly int IdEmitK = Shader.PropertyToID("_GOEmitK"), IdCd = Shader.PropertyToID("_GOCd");
         private float _scanAt = -100f;
         private bool _scanSoon = true, _swapped;
+        // The component passes (lamp posts, light bars, buttons) walk every object in memory, 7 to 9 ms each on the laptop (emit-l-win):
+        // they run on the first scan, after a scene loads, when the material pass met a material it hadn't seen, and every
+        // FullEvery-th scan as a backstop. Otherwise a scan is the material pass and the flames only.
+        private bool _full = true;
+        private int _sinceFull;
+        public int FullEvery = 8;
+        private readonly HashSet<Material> _seen = new HashSet<Material>();
+        public int FullScans { get; private set; }
+        public int LightScans { get; private set; }
         public float RescanSeconds = 15f;
 
         /// <summary>The switch (the console's and the self-test's): off, every material keeps the window anchor.</summary>
@@ -252,7 +261,7 @@ namespace GraphicsOverhaul
             // After the lighting (-10: Kx), the light reach (-6) and the lamp shadows (-5); before the bloom (0) sets the tail.
             _before = ModCameras.OnBeforeRender(mod, "emission classes", Before, -4);
             _after = ModCameras.OnAfterRender(mod, "emission classes", After, -4);
-            _onLoaded = (s, m) => _scanSoon = true;
+            _onLoaded = (s, m) => { _scanSoon = true; _full = true; };
             SceneManager.sceneLoaded += _onLoaded;
             ModConsole.Add(mod, "emission", Usage, Command);
         }
@@ -314,12 +323,15 @@ namespace GraphicsOverhaul
                     _known.RemoveWhere(m => !m);
                     _mats = Resources.FindObjectsOfTypeAll<Material>();
                     _matAt = 0;
+                    _seen.RemoveWhere(m => !m);
+                    if (++_sinceFull >= FullEvery) _full = true;
                     _phase = 1;
                     break;
                 case 1:
                     while (_matAt < _mats.Length)
                     {
                         var m = _mats[_matAt++];
+                        if (m && _seen.Add(m)) _full = true;
                         if (m && !_known.Contains(m))
                         {
                             string n = m.name;
@@ -329,7 +341,12 @@ namespace GraphicsOverhaul
                         }
                         if ((_matAt & 63) == 0 && (Time.realtimeSinceStartup - t0) * 1000f > ScanBudgetMs) break;
                     }
-                    if (_matAt >= _mats.Length) { _mats = null; _phase = 2; }
+                    if (_matAt >= _mats.Length)
+                    {
+                        _mats = null;
+                        if (_full) { _phase = 2; _full = false; _sinceFull = 0; FullScans++; }
+                        else { _phase = 5; LightScans++; }
+                    }
                     break;
                 case 2: TrackLampPosts(); _phase = 3; break;
                 case 3: TrackEmergency(); _phase = 4; break;

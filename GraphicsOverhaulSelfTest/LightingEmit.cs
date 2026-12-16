@@ -211,21 +211,30 @@ namespace GraphicsOverhaulSelfTest
             QualitySettings.vSyncCount = vs0; Application.targetFrameRate = fr0;
             Info($"emit frame time: Off {ms["Off"]:0.00} ms, Low {ms["Low"]:0.00} (+{ms["Low"] - ms["Off"]:0.00}), High {ms["High"]:0.00} (+{ms["High"] - ms["Off"]:0.00})");
             Check("light-emit: the lens bloom (High) costs under 2 ms a frame at 1280x720", ms["High"] - ms["Off"] < 2f, $"+{ms["High"] - ms["Off"]:0.00} ms");
-            // The material scan (every RescanSeconds and on each scene load) is spread over frames: its worst frame.
-            float scanMs = 0f;
+            // The material scan (every RescanSeconds) is spread over frames. Its component passes (lamp posts, light bars, buttons)
+            // run only on a scene load, a material it hadn't seen, or every FullEvery-th scan: the steady scan is the check, a full
+            // scan's worst frame is logged.
+            float scanMs = 0f, fullMs = 0f;
             var scanning = _emit.GetType().GetProperty("Scanning");
-            for (int i = 0; i < 3; i++)
+            var soon = _emit.GetType().GetField("_scanSoon", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            var fullF = _emit.GetType().GetField("_full", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            for (int i = 0; i < 4; i++)
             {
                 for (int k = 0; k < 600 && (bool)scanning.GetValue(_emit); k++) yield return null;
-                _emit.GetType().GetField("_scanSoon", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).SetValue(_emit, true);
+                bool forceFull = i == 3;
+                if (forceFull) fullF.SetValue(_emit, true);
+                int fulls = (int)_emit.GetType().GetProperty("FullScans").GetValue(_emit);
+                soon.SetValue(_emit, true);
                 yield return null;
                 int frames = 0;
                 for (; frames < 600 && (bool)scanning.GetValue(_emit); frames++) yield return null;
-                scanMs = Mathf.Max(scanMs, (float)_emit.GetType().GetProperty("LastScanMs").GetValue(_emit));
-                Info($"emit: scan {i + 1} over {frames + 1} frames, worst {(float)_emit.GetType().GetProperty("LastScanMs").GetValue(_emit):0.00} ms ({_emit.GetType().GetProperty("ScanPhases").GetValue(_emit)})");
+                bool wasFull = (int)_emit.GetType().GetProperty("FullScans").GetValue(_emit) > fulls;
+                float sms = (float)_emit.GetType().GetProperty("LastScanMs").GetValue(_emit);
+                if (wasFull) fullMs = Mathf.Max(fullMs, sms); else scanMs = Mathf.Max(scanMs, sms);
+                Info($"emit: scan {i + 1} ({(wasFull ? "full" : "materials and flames")}) over {frames + 1} frames, worst {sms:0.00} ms ({_emit.GetType().GetProperty("ScanPhases").GetValue(_emit)})");
             }
-            Info($"emit: the material scan's worst frame {scanMs:0.00} ms (worst of 3)");
-            Check("light-emit: the material scan takes under 2 ms in any one frame", scanMs < 2f, $"{scanMs:0.00} ms");
+            Info($"emit: the steady scan's worst frame {scanMs:0.00} ms; a full scan's {fullMs:0.00} ms");
+            Check("light-emit: the steady material scan takes under 1 ms in any one frame", scanMs < 1f, $"{scanMs:0.00} ms");
 
             // Physical off: nothing the classes do shows (the flames back on the game's material, the lens bloom off).
             LightSet("Physical", false);
