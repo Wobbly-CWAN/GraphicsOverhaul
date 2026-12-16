@@ -15,6 +15,8 @@
 //               emission-only RT3, the content hash's inputs (GiB.cs). At 1280x720, as the light-* modes.
 //   gi-2a       step 2a's sky visibility from the height field: the house, open ground, a city street, a deck, the costs
 //               (GiSkyVis.cs). At 1280x720.
+//   sealed      D72's sealed rooms: through the bank's door, the room lit by its own lights with no sky, the exposure adapted;
+//               the old rule, night, the gamma path, back out; the road tunnel and the museum not sealed (Sealed.cs).
 // Every change it makes is undone in Restore (and the runner puts the copy's saves back).
 using System;
 using System.Collections;
@@ -128,6 +130,7 @@ namespace GraphicsOverhaulSelfTest
                 case "wx-occ": yield return Guard("wx-occ", OcclusionTest(), 900f); break;
                 case "lamp-leak": yield return Guard("lamp-leak", LampLeak(), 700f); break;
                 case "inside": yield return Guard("inside", Inside(), 600f); break;
+                case "sealed": yield return Guard("sealed", SealedTest(), 900f); break;
                 case "gi-ssgi": yield return Guard("gi-ssgi", GiSsgi(), 900f); break;
                 case "gi-2a": yield return Guard("gi-2a", GiSkyVis(), 900f); break;
                 case "light-dusk": yield return Guard("light-dusk", LightDusk(), 600f); break;

@@ -5,7 +5,8 @@
 // rays 31 degrees up, all hitting Building or Road), then, at night and at noon with the physical model, holds the camera
 // outside, inside, outside, logging every quarter second the lighting's outdoor share (1: its own light), how far inside it
 // is, and the exposure meter's stops. Then the loaded ambient areas whose rule hides the sun (found, not named) against the
-// museum (it keeps the sun).
+// museum (it keeps the sun): under D72 the lighting stays the mod's in each, sealed (no sky) where the area is a portal room
+// and not where it's walked into (mode sealed goes through the bank's door).
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -145,9 +146,17 @@ namespace GraphicsOverhaulSelfTest
                 yield return Pin(eye, eye + Vector3.forward * 5f);
                 yield return Wait(5f);
                 float o = Outdoor();
-                Info($"inside sealed {name} at {eye}: outdoor share {o:0.00}, inside {InsideShare():0.00}, stops {Stops():+0.00;-0.00}");
+                float seal = (float)_light1d.GetType().GetMethod("SealedOf").Invoke(_light1d, new object[] { Cam() });
+                var t = AreaFirstAt(eye);
+                string cls = t ? (string)_light1d.GetType().GetMethod("ClassifyArea").Invoke(_light1d, new object[] { t }) : "none";
+                bool portal = cls.Contains("portal room");
+                Info($"inside sealed {name} at {eye}: outdoor share {o:0.00}, sealed {seal:0.00}, inside {InsideShare():0.00}, stops {Stops():+0.00;-0.00}; {cls}");
                 yield return Shot($"in-sealed-{name}");
-                Check($"inside: the sealed {name} (the game hides the sun) hands the light to the game", o < 0.01f, $"{o:0.00}");
+                if (cls.Contains("its own sun"))
+                    Check($"inside: {name} (it hides the island's sun for one of its own) is handed to the game", o < 0.01f, $"{o:0.00}");
+                else
+                    Check($"inside: {name} (the game hides the sun) keeps the mod's lighting, {(portal ? "sealed (a portal room)" : "not sealed (walked into)")}",
+                          o > 0.99f && (portal ? seal > 0.99f : seal < 0.01f), $"outdoor {o:0.00}, sealed {seal:0.00}");
                 Unpin();
             }
         }
