@@ -84,9 +84,7 @@ namespace GraphicsOverhaul
             if (Precip != null && !_keepAdded)
             {
                 _keepAdded = true;
-                // LinearRan: this runs in Update, before any render sets this frame's LinearFrame. Not in a sealed room: the guard
-                // stands down there (below).
-                Precip.KeepMaps.Add(k => Guard && _lighting.Physical && _lighting.LinearRan(k) && _lighting.SealedOf(k) < 0.5f);
+                Precip.KeepNear.Add(GuardKeep);
             }
             // In a sealed room (a portal room, D72) every point light is physical (Lighting.PointScaleNow) and the guard stands
             // down: it keeps an indoor light's light under its own roof so none leaks outdoors, and a portal room has no outdoors.
@@ -160,6 +158,36 @@ namespace GraphicsOverhaul
             }
             LastCount = n;
             CastBothSides(cam, fades);
+        }
+
+        // The guard's request to the height field (OcclusionFeature.KeepNear). The guard reads the field only at a point light and
+        // at the pixels it lights (DeferredShading.shader GOLampGuard), so it asks for the fine tiles within each light's reach
+        // (its range stretched as LightReach stretches it), not the whole field round the camera. LinearRan: this runs in
+        // Update, before any render sets this frame's LinearFrame. Not in a sealed room: the guard stands down there (Before).
+        public float GuardReach = 2f;    // LightReach.PointReach: a point light lights out to this times its range
+        public float GuardNear = 120f;   // a cheap first cut: lights farther than this (to their reach's edge) aren't passed on (the
+                                         // field keeps fine tiles only within its fine radius anyway; past it the guard reads coarse)
+        private readonly List<Vector3> _guardDiscs = new List<Vector3>();
+        private float _guardDiscsAt = -100f;
+
+        private void GuardKeep(Camera k, List<Vector3> discs)
+        {
+            if (!Guard || !k || !_lighting.Physical || !_lighting.LinearRan(k) || _lighting.SealedOf(k) >= 0.5f) return;
+            // The lights' discs (x, z, reach), from the list Before keeps, again every quarter second.
+            if (Time.unscaledTime - _guardDiscsAt > 0.25f)
+            {
+                _guardDiscsAt = Time.unscaledTime;
+                _guardDiscs.Clear();
+                foreach (var l in _points)
+                {
+                    if (!l || !l.isActiveAndEnabled || l.intensity <= 0f) continue;
+                    var lp = l.transform.position;
+                    _guardDiscs.Add(new Vector3(lp.x, lp.z, l.range * GuardReach + 1f));
+                }
+            }
+            var p = k.transform.position;
+            foreach (var d in _guardDiscs)
+                if (Mathf.Abs(d.x - p.x) < GuardNear + d.z && Mathf.Abs(d.y - p.z) < GuardNear + d.z) discs.Add(d);
         }
 
         /// <summary>The meshes within the shadowed lights' reach cast from both sides for this camera (put back in After). The

@@ -3,21 +3,32 @@
 // Square tiles of the highest surface, anchored to the world and shared by every camera, in one atlas:
 //  - fine: FineTile m at 0.25 m a texel, within FineRadius of each camera that needs them;
 //  - coarse: CoarseTile m at 2 m a texel, within CoarseRadius (the far drop boxes, the far wet ground).
-// A tile is drawn once when it comes into range, nearest first, a few a frame at most; then redrawn now and then, oldest first
-// (the game switches chunk objects on and combines them over seconds after load, and doors and props change). Turning the
-// camera redraws nothing. Each tile: the opaque meshes from above with a replacement shader (both texture names the game uses
-// declared, so leaves cut out right), the Water layer, then every loaded terrain stamped from its own heightmap (the game draws
-// its terrains instanced, which a replacement shader can't follow). Bodies (anything with a rigidbody under 30 m, parked or
-// driving) and characters are left out of it.
+// Each tile: the opaque meshes from above with a replacement shader (both texture names the game uses declared, so leaves cut
+// out right), the Water layer, then every loaded terrain stamped from its own heightmap (the game draws its terrains instanced,
+// which a replacement shader can't follow). Bodies (anything with a rigidbody under 30 m, parked or driving) and characters are
+// left out of it.
+// The game is CPU-bound, so the main thread's time is what this costs. A camera render culls the whole scene and submits every
+// mesh it sees: a coarse tile of the village took 5 to 10 ms in one go (run gi2a-a). So a tile is drawn in n x n pieces, a
+// camera render each over its part of the slot, n the fewest whose measured cost fits PieceTargetMs (not past where the
+// per-piece cull outweighs the draw); a frame runs pieces only while the update stays within FrameBudgetMs. A new tile shows
+// when its last piece is in; a redraw goes over the tile in place.
+// The order: the tile a camera stands in, then the missing tiles by distance (halved in view, halved again ahead in the
+// direction of travel), fine and coarse in turn, then the tiles a load marked, then the age refresh (the game switches chunk
+// objects on and combines them over seconds after load, and doors and props change). All but a camera's own tile draw from a
+// time bucket (RateMs a frame), the age refresh from a slower one, so the field's mean stays low while flying (a new tile
+// more than half drawn when a camera's own tile turns up finishes first, off the bucket). Turning the camera redraws nothing.
 // Per camera, a dynamic layer redrawn every frame: every body near it as its oriented box from above (top and bottom; the
 // moving ones again apart). Drops stop on car roofs; the surface passes leave a moving body's own pixels alone; a car driving
-// through leaves the ground under it as it was.
+// through leaves the ground under it as it was. Bodies far from every such camera are looked at one frame in FarEvery.
 // The readers: Shaders/Occlusion.cginc in the shaders (globals bound per camera before it renders), MapOf and HeightOf here.
 // The GI's sky visibility (SkyVisibility.cs) keeps only the coarse tiles round a camera (KeepCoarse) and computes its own
 // product from each coarse tile as it's drawn (CoarseTileDrawn, CoarseSlot); the readers above stay off for such a camera.
+// The lamp guard (LampShadows.cs) asks only for the fine tiles round the point lights near a camera (KeepNear): those, the
+// camera's own fine tile and the coarse tiles, no dynamic layer.
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Runtime.CompilerServices;
 using BepInEx;
 using BepInEx.Configuration;
@@ -25,6 +36,7 @@ using BepInEx.Logging;
 using ModdingToolkit;
 using UnityEngine;
 using UnityEngine.Rendering;
+using UnityEngine.SceneManagement;
 
 namespace GraphicsOverhaul
 {
@@ -40,21 +52,43 @@ namespace GraphicsOverhaul
         /// <summary>Per level (Low to Ultra): how far round each camera the fine tiles reach (m).</summary>
         public float[] FineRadius = { 32f, 48f, 64f, 64f };
         public float CoarseRadius = 512f;
-        /// <summary>At most this many fine tiles drawn a frame, and a coarse one every CoarseEvery s.</summary>
-        public int FinePerFrame = 1;
-        public float CoarseEvery = 0.25f;
-        /// <summary>A drawn tile in range is redrawn once it's this old (s), oldest first, one a frame at most.</summary>
+        /// <summary>A drawn tile in range is due for a redraw once it's this old (s), oldest first.</summary>
         public float RefreshFine = 8f, RefreshCoarse = 60f;
-        /// <summary>The level-of-detail bias for tile renders: at the default, small LOD groups drop out of a wide view from above.</summary>
+        /// <summary>The level-of-detail bias for a whole tile's render (a piece's is this over n, so its smaller view picks the same
+        /// levels): at the default, small LOD groups drop out of a wide view from above.</summary>
         public float TileLodBias = 4f;
         public float BuildHeight = 3000f;
+
+        // ---- the main thread's budget
+        /// <summary>The most the update may spend in a frame (ms). A piece starts only if its estimate fits in what's left; a
+        /// frame's first piece of a camera's own tile always runs.</summary>
+        public float FrameBudgetMs = 0.8f;
+        /// <summary>A tile is drawn in n x n pieces (n 1, 2, 4 or 8, at most MaxSplit), the fewest whose estimate fits this (ms).</summary>
+        public float PieceTargetMs = 0.45f;
+        public int MaxSplit = 8;
+        /// <summary>The average time a frame (ms) the tiles other than a camera's own may take: missing and load-marked tiles from
+        /// a bucket filled by RateMs a frame (up to BurstMs), the age refresh from one filled by RefreshRateMs (up to RefreshBurstMs).</summary>
+        public float RateMs = 0.4f, BurstMs = 4f, RefreshRateMs = 0.12f, RefreshBurstMs = 1f;
+        /// <summary>Skip a tile's Water-layer render where no Water-layer collider is over it (the game puts a trigger on every
+        /// Water; the self-test field-cost checks every Water-layer renderer has one). False: every tile renders the layer.</summary>
+        public bool WaterByTrigger = true;
+        /// <summary>When the scene's weather volumes are listed again (s): 2.5 s and 7.5 s after a scene or chunk loads or
+        /// unloads (just before its tiles are drawn again, the game switching its objects on over seconds), at most every
+        /// WxListEvery; else every WxListIdle.</summary>
+        public float WxListIdle = 30f;
 
         // ---- bodies
         /// <summary>Leave bodies out of the static top (they go in the dynamic layer). False: they're drawn in, the old way.</summary>
         public bool MapSkipMovers = true;
         public float BodyMaxSize = 30f, BodyMinSize = 0.3f, MoverSpeed = 0.5f, MovingHold = 1f, MoverListEvery = 3f;
         public float DynSide = 64f;
-        /// <summary>The self-test's: the renderers the last tile render left out.</summary>
+        /// <summary>Bodies farther than NearMargin past every dynamic layer are looked at one frame in FarEvery (a body would need
+        /// over 150 m/s to cross it unseen at 30 frames a second).</summary>
+        public float NearMargin = 45f;
+        public int FarEvery = 8;
+        /// <summary>The body listing's share of a frame (ms): it walks the scene's rigidbodies a slice at a time.</summary>
+        public float ListBudgetMs = 0.2f;
+        /// <summary>The self-test's: the renderers the last tile left out (over its pieces).</summary>
         public int MapSkipped { get; private set; }
         /// <summary>The self-test's: tiles drawn since load, fine and coarse, and the bodies in the last dynamic layer.</summary>
         public int FineDrawn { get; private set; }
@@ -62,14 +96,26 @@ namespace GraphicsOverhaul
         /// <summary>Tiles drawn because they were missing (came into range), not refreshed for their age.</summary>
         public int NewDrawn { get; private set; }
         public int DynBodies { get; private set; }
-        /// <summary>The self-test's: every kept camera has the field, whoever asks; and the last update's main-thread time (ms).</summary>
+        /// <summary>The self-test's: every kept camera has the whole field, whoever asks; and the last update's main-thread time (ms).</summary>
         public bool ForceKeep = false;
         public double LastUpdateMs { get; private set; }
-        private readonly System.Diagnostics.Stopwatch _watch = new System.Diagnostics.Stopwatch();
+        /// <summary>The self-test's: the pieces drawn and the tiles finished in the last update; the tiles in range not drawn yet.</summary>
+        public int LastPieces { get; private set; }
+        public int LastTiles { get; private set; }
+        public int MissingFine { get; private set; }
+        public int MissingCoarse { get; private set; }
+        /// <summary>The self-test's: the fine and coarse tiles in range of the kept cameras (drawn or not) at the last update.</summary>
+        public int WantedFine { get; private set; }
+        public int WantedCoarse { get; private set; }
+        private readonly Stopwatch _watch = new Stopwatch();
 
-        /// <summary>Who needs a camera's field kept current (the drops while something falls, the wetness while it dries, the
-        /// snow while it lies, the lamp guard); any of them asking is enough.</summary>
+        /// <summary>Who needs a camera's whole field kept current (the drops while something falls, the wetness while it dries,
+        /// the snow while it lies, the ground's memory); any of them asking is enough.</summary>
         public readonly List<Func<Camera, bool>> KeepMaps = new List<Func<Camera, bool>>();
+        /// <summary>Who needs the fine tiles only round some points (the lamp guard): each adds discs (x, z, radius) for a
+        /// camera. Such a camera gets those fine tiles, its own, the coarse tiles and no dynamic layer, unless KeepMaps keeps it;
+        /// MapOf answers for it once its own tile is drawn.</summary>
+        public readonly List<Action<Camera, List<Vector3>>> KeepNear = new List<Action<Camera, List<Vector3>>>();
         /// <summary>Who needs only the coarse tiles round a camera (the GI's sky visibility): they're drawn and refreshed as for
         /// the others, with no fine tiles and no dynamic layer, and the readers stay off for that camera unless KeepMaps keeps it.</summary>
         public readonly List<Func<Camera, bool>> KeepCoarse = new List<Func<Camera, bool>>();
@@ -89,7 +135,7 @@ namespace GraphicsOverhaul
             return true;
         }
 
-        /// <summary>The self-test's: every drawn coarse tile is due for a redraw now (one at a time, every CoarseEvery).</summary>
+        /// <summary>The self-test's: every drawn coarse tile is due for a redraw now (as after a load).</summary>
         public void RedrawCoarse()
         {
             foreach (var s in _slots) if (s.Used && s.Key.Layer == 1) s.DrawnAt = -1e6f;
@@ -100,14 +146,18 @@ namespace GraphicsOverhaul
         public Func<Vector3, Precip> KindAt;
 
         // ---- what falls where: the game's weather volumes as boxes for the shaders (Occlusion.cginc GO_FallAt)
-        public float WxListEvery = 5f, SleetBand = 20f, WxReach = 800f;
+        public float WxListEvery = 2f, SleetBand = 20f, WxReach = 800f;
         public const int WxMax = 64;
         private struct WxBox { public Vector3 C, A0, A1, A2, H; public float Kind, Vol; }
         private readonly List<WxBox> _wx = new List<WxBox>();
         private float _wxAt = -100f;
+        private readonly List<float> _wxDue = new List<float> { 0f };   // when a load wants the volumes listed again
         private readonly Vector4[] _wxArr = new Vector4[WxMax * 4];
         private readonly float[] _wxDist = new float[WxMax];
         private readonly int[] _wxPick = new int[WxMax];
+        private Comparer<int> _byVolume;
+        private readonly UnityEngine.Events.UnityAction<Scene, LoadSceneMode> _onSceneLoaded;
+        private readonly UnityEngine.Events.UnityAction<Scene> _onSceneUnloaded;
         /// <summary>The self-test's: the weather volumes found and their colliders' kinds ("BoxCollider 12, MeshCollider 1").</summary>
         public int WxBoxes => _wx.Count;
         public string WxTypes { get; private set; } = "";
@@ -123,6 +173,7 @@ namespace GraphicsOverhaul
         {
             public Key Key;
             public bool Used;
+            public bool Reserved;   // a new tile is being drawn into it, piece by piece (not shown yet)
             public float DrawnAt, WantedAt;
         }
         private readonly Slot[] _slots = new Slot[AtlasTiles * AtlasTiles];
@@ -131,30 +182,67 @@ namespace GraphicsOverhaul
         private Texture2D _index;
         private Color[] _indexPx;
         private bool _indexDirty;
-        private float _coarseAt = -100f;
-        private readonly List<(Key Key, float Dist)> _missing = new List<(Key, float)>();
+        /// <summary>The tiles in range not drawn yet, with their order (lower first; a camera's own tile -1).</summary>
+        private readonly List<(Key Key, float Score)> _missing = new List<(Key, float)>();
 
+        // ---- a tile being drawn, piece by piece: at most one a layer
+        private sealed class Job
+        {
+            public Key Key;
+            public int Slot, N, Next;   // its slot, n (n x n pieces), the next piece
+            public int Class;           // 0 a camera's own tile, 1 missing, 2 marked by a load, 3 the age refresh
+            public bool New;            // into a reserved slot, shown when done; else over the tile in place
+            public bool Urgent;         // a camera's own tile waits behind it: it runs off the buckets
+            public float WantedAt;      // when its tile was last wanted (a light flickering in and out doesn't restart it)
+            public bool Fresh, Dirtied, Unlisted, Water;
+            public int Skipped;
+        }
+        private readonly Job[] _job = new Job[2];
+        private float _tokNew, _tokRefresh;
+        private int _stall;
+        // Per layer, what a piece costs: a fixed part (the cull and the rest) and the draw for a whole tile (ms), from the pieces
+        // drawn so far; a piece of a tile cut n x n is estimated at fixed + draw / n^2. Up quickly, down slowly.
+        private readonly float[] _fixedMs = { 0.25f, 0.3f }, _drawMs = { 2f, 8f };
+
+        private enum Mode { None, Coarse, Near, Full }
         private sealed class View
         {
             public bool Kept;
             public bool CoarseOnly;   // kept for the coarse tiles alone (KeepCoarse)
+            public Mode Mode;
+            public readonly List<Vector3> Discs = new List<Vector3>();   // KeepNear's (x, z, radius)
+            public Vector3 Pos;
+            public Vector2 Fwd, Vel;   // the view's direction and the camera's velocity, on the ground (x, z)
+            public float ViewCos = -2f, SeenAt = -1f;
+            public Vector2 DynC;       // the dynamic layer's centre (snapped to its texels)
             public RenderTexture Dyn;
             public Vector4 DynBox;
             public bool DynReady;
         }
         private readonly Dictionary<Camera, View> _views = new Dictionary<Camera, View>();
+        private readonly List<Vector3> _discTmp = new List<Vector3>();
 
         private sealed class Body
         {
             public Rigidbody Rb;
+            public Transform Tr;
             public Renderer[] Renderers;
             public Vector3 Center, Size;   // the box in the body's own space
+            public Matrix4x4 Box;          // the unit cube to it
+            public float Reach;            // how far its box reaches from its position (m)
             public bool HasBox;
-            public Vector3 LastPos;
+            public Vector3 LastPos;        // where it was when last looked at, and when (the frames' summed delta time)
+            public float LastAt;
             public float MovingUntil = -100f;
         }
-        private readonly List<Body> _bodies = new List<Body>();
+        private List<Body> _bodies = new List<Body>(), _bodiesNext = new List<Body>();
         private readonly Dictionary<Rigidbody, Body> _bodyOf = new Dictionary<Rigidbody, Body>();
+        private readonly List<Body> _near = new List<Body>();
+        private readonly List<Vector3> _dynBoxes = new List<Vector3>();   // per camera with a dynamic layer: its centre (x, z), reach
+        private Rigidbody[] _listing;
+        private int _listAt, _trackPhase;
+        private bool _bodiesListed;
+        private float _simNow;
         private readonly List<Renderer> _hidden = new List<Renderer>();
         private float _bodiesAt = -100f;
         private int _charMask = -1;
@@ -191,6 +279,15 @@ namespace GraphicsOverhaul
             // Before every other pass records (they're all later than -20): the camera's field into the globals
             // Occlusion.cginc reads, so every shader that asks where the sky reaches gets this camera's answer.
             _bind = ModCameras.OnBeforeRender(mod, "occlusion", Bind, -20);
+            // The weather volumes come and go with the scenes (the chunks), so they're listed again after a scene loads or unloads.
+            _onSceneLoaded = (s, m) => WxSoon();
+            _onSceneUnloaded = s => WxSoon();
+            SceneManager.sceneLoaded += _onSceneLoaded;
+            SceneManager.sceneUnloaded += _onSceneUnloaded;
+            // The tile camera's cull and draw, timed apart (the cost report).
+            Camera.onPreCull += TilePreCull;
+            Camera.onPreRender += TilePreRender;
+            Camera.onPostRender += TilePostRender;
         }
 
         // ---------------------------------------------------------------- readers
@@ -211,14 +308,47 @@ namespace GraphicsOverhaul
         private Key Fine(Vector3 p) => new Key { Layer = 0, X = Mathf.FloorToInt(p.x / FineTile), Z = Mathf.FloorToInt(p.z / FineTile) };
         private bool Has(Key k) => _where.ContainsKey(k);
 
+        /// <summary>The self-test's: how the field is kept for a camera ("full", "near 12 discs", "coarse", "none").</summary>
+        public string ModeOf(Camera c) =>
+            c && _views.TryGetValue(c, out var v) && v.Kept
+                ? v.Mode == Mode.Near ? $"near {v.Discs.Count} discs" : v.Mode.ToString().ToLowerInvariant()
+                : "none";
+
+        /// <summary>The self-test's: everyone asking for a camera's field now, by the type that asked ("SnowFeature full,
+        /// LampShadows near 9 discs, SkyVisibility coarse"); every request is asked, not only the first that keeps.</summary>
+        public string KeepersOf(Camera c)
+        {
+            if (!c) return "no camera";
+            var parts = new List<string>();
+            if (ForceKeep) parts.Add("ForceKeep full");
+            foreach (var k in KeepMaps) if (k(c)) parts.Add($"{Asker(k)} full");
+            foreach (var k in KeepNear)
+            {
+                _discTmp.Clear();
+                k(c, _discTmp);
+                if (_discTmp.Count > 0) parts.Add($"{Asker(k)} near {_discTmp.Count} discs");
+            }
+            foreach (var k in KeepCoarse) if (k(c)) parts.Add($"{Asker(k)} coarse");
+            return parts.Count == 0 ? "nobody" : string.Join(", ", parts);
+        }
+
+        // The type a request came from (a lambda's closure is nested in it).
+        private static string Asker(Delegate d)
+        {
+            var t = d.Method.DeclaringType;
+            while (t != null && t.IsNested && t.Name.StartsWith("<")) t = t.DeclaringType;
+            if (t == null && d.Target != null) t = d.Target.GetType();
+            return t?.Name ?? "?";
+        }
+
         private RenderTexture _compose;
-        /// <summary>The field round a camera as one plain map (the self-test's): a 128 m square at 0.25 m, R the top + 20000, G
-        /// the meshes' top + 20000, 0 nothing; B the snow's share of what lies on the ground, A whether anything does; its box
-        /// (x, z of the low corner, side, 1), zero when there's no field.</summary>
         /// <summary>The self-test's: a camera's dynamic layer and its box.</summary>
         public (Vector4 Box, RenderTexture Map) DynOf(Camera c) =>
             c && _views.TryGetValue(c, out var v) && v.DynReady ? (v.DynBox, v.Dyn) : (Vector4.zero, null);
 
+        /// <summary>The field round a camera as one plain map (the self-test's): a 128 m square at 0.25 m, R the top + 20000, G
+        /// the meshes' top + 20000, 0 nothing; B the snow's share of what lies on the ground, A whether anything does; its box
+        /// (x, z of the low corner, side, 1), zero when there's no field.</summary>
         public (Vector4 Box, RenderTexture Map) HeightOf(Camera c)
         {
             if (!On(c) || !_tools) return (Vector4.zero, null);
@@ -246,7 +376,7 @@ namespace GraphicsOverhaul
         public RenderTexture KindAtlas => _kinds;
         public Texture2D Index => _index;
         /// <summary>Slot i's tile (layer 0 fine, 1 coarse), when a camera last wanted it and when it was last drawn (both
-        /// Time.unscaledTime); false while the slot is free.</summary>
+        /// Time.unscaledTime); false while the slot is free (or a new tile is still being drawn into it).</summary>
         public bool SlotOf(int i, out int layer, out int x, out int z, out float wantedAt, out float drawnAt)
         {
             var s = _slots[i];
@@ -258,7 +388,7 @@ namespace GraphicsOverhaul
         {
             into.Clear();
             foreach (var b in _bodies)
-                if (b.Rb && near(b.Rb.position)) into.Add((b.Rb, b.Rb.transform.localToWorldMatrix * Matrix4x4.TRS(b.Center, Quaternion.identity, b.Size)));
+                if (b.Rb && near(b.Rb.position)) into.Add((b.Rb, b.Tr.localToWorldMatrix * b.Box));
         }
 
         // ---- the camera's own cover: in an interior (the game's ambient areas), in a tunnel (its TunnelTrigger volumes, which
@@ -267,6 +397,7 @@ namespace GraphicsOverhaul
         public float CoverSeconds = 1f, CoverReach = 120f;
         private sealed class Cover { public float Value, Raw, At = -1f; public bool Tunnel, Interior, Overhead; public GameplayCameraTunnel Tun; public bool Looked; }
         private readonly Dictionary<Camera, Cover> _cover = new Dictionary<Camera, Cover>();
+        private readonly RaycastHit[] _coverHits = new RaycastHit[64];
 
         /// <summary>How covered the camera is, 0 open sky to 1 covered (eased).</summary>
         public float CoverOf(Camera c) => c && _cover.TryGetValue(c, out var v) ? v.Value : 0f;
@@ -287,9 +418,12 @@ namespace GraphicsOverhaul
             v.Tunnel = InTunnel(cam, v);
             int mask = cam.cullingMask & ~(_charMask == -1 ? 0 : _charMask);
             v.Overhead = false;
-            var hits = Physics.RaycastAll(cam.transform.position, Vector3.up, CoverReach, mask, QueryTriggerInteraction.Ignore);
-            foreach (var h in hits)
-                if (!h.rigidbody || h.rigidbody.isKinematic) { v.Overhead = true; break; }
+            int n = Physics.RaycastNonAlloc(cam.transform.position, Vector3.up, _coverHits, CoverReach, mask, QueryTriggerInteraction.Ignore);
+            for (int i = 0; i < n; i++)
+            {
+                var rb = _coverHits[i].rigidbody;
+                if (!rb || rb.isKinematic) { v.Overhead = true; break; }
+            }
             v.Raw = v.Interior || v.Tunnel || v.Overhead ? 1f : 0f;
             v.Value = Mathf.MoveTowards(v.Value, v.Raw, dt / Mathf.Max(0.01f, CoverSeconds));
         }
@@ -357,7 +491,8 @@ namespace GraphicsOverhaul
             }
             // Largest first: GO_FallAt blends in list order, the later on top, so where volumes overlap the smallest wins (a rain
             // zone inside a snow zone gives rain), the same rule as WeatherFeature.AtGame.
-            Array.Sort(_wxPick, 0, n, Comparer<int>.Create((x, y) => _wx[y].Vol.CompareTo(_wx[x].Vol)));
+            _byVolume ??= Comparer<int>.Create((x, y) => _wx[y].Vol.CompareTo(_wx[x].Vol));
+            Array.Sort(_wxPick, 0, n, _byVolume);
             for (int at = 0; at < n; at++)
             {
                 var b = _wx[_wxPick[at]];
@@ -406,10 +541,27 @@ namespace GraphicsOverhaul
         private static float DefaultKind() =>
             UnitySingleton<WeatherSystem>.InstanceExists ? Code(UnitySingleton<WeatherSystem>.Instance.GetDefaultRainingType()) : 0f;
 
-        // Every WxListEvery s: the game's weather volumes as boxes (a box collider as itself, any other collider as its bounds).
+        // A scene or chunk came or went: its volumes listed again before its tiles are drawn again (OnChunk: 3 s and 8 s).
+        private void WxSoon()
+        {
+            float now = Time.unscaledTime;
+            if (_wxDue.Count < 64) { _wxDue.Add(now + 2.5f); _wxDue.Add(now + 7.5f); }
+        }
+
+        private bool WxDue(float now)
+        {
+            if (now - _wxAt > WxListIdle) return true;
+            if (now - _wxAt < WxListEvery) return false;
+            foreach (var t in _wxDue) if (t <= now) return true;
+            return false;
+        }
+
+        // The game's weather volumes as boxes (a box collider as itself, any other collider as its bounds). Finding them walks
+        // every script in the scene, so it runs only when a load asks (WxSoon) and otherwise every WxListIdle.
         private void ListWeather(float now)
         {
             _wxAt = now;
+            for (int i = _wxDue.Count - 1; i >= 0; i--) if (_wxDue[i] <= now) _wxDue.RemoveAt(i);
             _wx.Clear();
             var types = new Dictionary<string, int>();
             try { ListWeatherGame(types); }
@@ -489,9 +641,13 @@ namespace GraphicsOverhaul
 
         // ---------------------------------------------------------------- every frame
 
-        /// <summary>Every frame, outside any camera's render: the tiles each kept camera needs, then its dynamic layer.</summary>
+        /// <summary>Every frame, outside any camera's render: the tiles each kept camera needs, a few pieces at a time, then the
+        /// dynamic layers.</summary>
         public void Update()
         {
+            _watch.Restart();
+            long t0 = Stopwatch.GetTimestamp();
+            LastPieces = LastTiles = 0;
             List<Camera> gone = null;
             foreach (var kv in _views) if (!kv.Key) (gone ??= new List<Camera>()).Add(kv.Key);
             if (gone != null) foreach (var c in gone) { Free(_views[c]); _views.Remove(c); }
@@ -499,42 +655,105 @@ namespace GraphicsOverhaul
             foreach (var kv in _cover) if (!kv.Key) (deadCover ??= new List<Camera>()).Add(kv.Key);
             if (deadCover != null) foreach (var c in deadCover) _cover.Remove(c);
             float now = Time.unscaledTime;
-            if (now - _wxAt > WxListEvery) ListWeather(now);
-            if (_failed || !_sky.PrecipHeightShader || !_sky.OcclusionToolsShader) return;
+            if (WxDue(now))
+            {
+                long w0 = Stopwatch.GetTimestamp();
+                ListWeather(now);
+                Add(Part.Weather, w0);
+            }
+            if (_failed || !_sky.PrecipHeightShader || !_sky.OcclusionToolsShader) { LastUpdateMs = _watch.Elapsed.TotalMilliseconds; return; }
             bool any = false;
             int mask = 0;
+            _dynBoxes.Clear();
             foreach (var mc in ModCameras.All)
             {
                 var cam = mc.Camera;
                 if (!cam) continue;
                 bool keep = ForceKeep, coarse = false;
                 if (!keep) foreach (var k in KeepMaps) if (k(cam)) { keep = true; break; }
-                if (!keep) foreach (var k in KeepCoarse) if (k(cam)) { coarse = true; break; }
-                if (!_views.TryGetValue(cam, out var v)) { if (!keep && !coarse) continue; _views[cam] = v = new View(); }
-                v.Kept = keep || coarse;
-                v.CoarseOnly = !keep && coarse;
-                if (!v.Kept) continue;
+                _discTmp.Clear();
+                if (!keep) foreach (var k in KeepNear) k(cam, _discTmp);
+                bool near = !keep && _discTmp.Count > 0;
+                if (!keep && !near) foreach (var k in KeepCoarse) if (k(cam)) { coarse = true; break; }
+                if (!_views.TryGetValue(cam, out var v)) { if (!keep && !near && !coarse) continue; _views[cam] = v = new View(); }
+                v.Mode = keep ? Mode.Full : near ? Mode.Near : coarse ? Mode.Coarse : Mode.None;
+                v.Kept = v.Mode != Mode.None;
+                v.CoarseOnly = v.Mode == Mode.Coarse;
+                v.Discs.Clear();
+                if (near) v.Discs.AddRange(_discTmp);
+                if (v.Mode != Mode.Full) v.DynReady = false;   // no layer for it now: a stale one mustn't be bound
+                if (!v.Kept) { v.SeenAt = -1f; continue; }
                 any = true;
                 mask |= cam.cullingMask;
+                Look(cam, v, now);
+                if (v.Mode == Mode.Full) _dynBoxes.Add(new Vector3(v.DynC.x, v.DynC.y, 0.5f * DynSide + 15f));
             }
-            if (!any) { LastUpdateMs = 0; return; }
-            _watch.Restart();
+            if (!any) { LastUpdateMs = _watch.Elapsed.TotalMilliseconds; return; }
             try
             {
                 Setup();
-                try { WatchWorld(now); } catch (Exception e) { _log.LogWarning($"Occlusion: chunk and terrain loads can't be followed ({e.Message})"); _watchBroken = true; }
-                if (now - _bodiesAt > MoverListEvery) ListBodies(now);
+                try { WatchWorld(); } catch (Exception e) { _log.LogWarning($"Occlusion: chunk loads can't be followed ({e.Message})"); _watchBroken = true; }
+                WatchTerrains(now);
+                long b0 = Stopwatch.GetTimestamp();
+                ListStep(now);
+                Add(Part.List, b0);
+                b0 = Stopwatch.GetTimestamp();
+                Track(now);
+                Add(Part.Track, b0);
+                b0 = Stopwatch.GetTimestamp();
+                foreach (var kv in _views) if (kv.Value.Kept && kv.Value.Mode == Mode.Full && kv.Key) DrawDynamic(kv.Key, kv.Value, now);
+                Add(Part.Dynamic, b0);
+                b0 = Stopwatch.GetTimestamp();
                 Want(now);
-                DrawTiles(now, mask);
-                if (_indexDirty) { _index.SetPixels(_indexPx); _index.Apply(false); _indexDirty = false; }
-                foreach (var kv in _views) if (kv.Value.Kept && !kv.Value.CoarseOnly && kv.Key) DrawDynamic(kv.Key, kv.Value, now);
-                LastUpdateMs = _watch.Elapsed.TotalMilliseconds;
+                Add(Part.Want, b0);
+                Schedule(now, mask);
+                if (_indexDirty)
+                {
+                    b0 = Stopwatch.GetTimestamp();
+                    _index.SetPixelData(_indexPx, 0);
+                    _index.Apply(false);
+                    _indexDirty = false;
+                    Add(Part.Index, b0);
+                }
             }
             catch (Exception e)
             {
                 _log.LogWarning($"Occlusion: the field failed ({e.GetType().Name}: {e.Message}); rain and snow reach everywhere");
                 _failed = true;
             }
+            LastUpdateMs = _watch.Elapsed.TotalMilliseconds;
+            Add(Part.Total, t0);
+            _costFrames++;
+            _costPiecesMax = Math.Max(_costPiecesMax, LastPieces);
+            _costTilesMax = Math.Max(_costTilesMax, LastTiles);
+            _costWorst = Math.Max(_costWorst, LastUpdateMs);
+        }
+
+        // A kept camera's place, the view's direction and the camera's velocity on the ground (a jump over 400 m/s is a teleport).
+        private void Look(Camera cam, View v, float now)
+        {
+            var t = cam.transform;
+            var p = t.position;
+            float dt = now - v.SeenAt;
+            if (v.SeenAt >= 0f && dt > 1e-4f && dt < 0.5f)
+            {
+                var step = new Vector2(p.x - v.Pos.x, p.z - v.Pos.z) / dt;
+                v.Vel = step.magnitude > 400f ? Vector2.zero : Vector2.Lerp(v.Vel, step, 0.3f);
+            }
+            else v.Vel = Vector2.zero;
+            v.SeenAt = now;
+            v.Pos = p;
+            var f = t.forward;
+            var f2 = new Vector2(f.x, f.z);
+            if (f2.sqrMagnitude < 0.01f) { v.Fwd = Vector2.zero; v.ViewCos = -2f; }   // straight down: every way is in view
+            else
+            {
+                v.Fwd = f2.normalized;
+                float half = Mathf.Atan(Mathf.Tan(0.5f * cam.fieldOfView * Mathf.Deg2Rad) * Mathf.Max(0.1f, cam.aspect));
+                v.ViewCos = Mathf.Cos(Mathf.Min(1.55f, half + 0.26f));   // the view's half width, and 15 degrees more
+            }
+            float texel = FineTile / TileTexels;
+            v.DynC = new Vector2(Mathf.Round(p.x / texel) * texel, Mathf.Round(p.z / texel) * texel);
         }
 
         // ---- tiles redrawn when the world under them loads: a chunk scene (100 m; its objects switch on and get combined over
@@ -545,11 +764,13 @@ namespace GraphicsOverhaul
         private int _terrainSig;
         private float _terrainAt = -100f;
         private bool _watchBroken;
+        private struct TerrainTile { public Terrain T; public TerrainData Td; public Vector3 P, Size; }
+        private readonly List<TerrainTile> _terrains = new List<TerrainTile>();
         /// <summary>The self-test's: tiles marked for a redraw by loads.</summary>
         public int DirtyMarked { get; private set; }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
-        private void WatchWorld(float now)
+        private void WatchWorld()
         {
             if (_watchBroken) return;
             var wm = UnitySingleton<WorldManager>.InstanceExists ? UnitySingleton<WorldManager>.Instance : null;
@@ -560,20 +781,34 @@ namespace GraphicsOverhaul
                 if (wm) wm.onSceneChunkLoaded += _onChunk;
                 _wm = wm;
             }
+        }
+
+        // The loaded terrains (for the stamp), listed again when the set changes: their tiles are drawn again then too.
+        private void WatchTerrains(float now)
+        {
             if (now - _terrainAt > 0.5f)
             {
                 _terrainAt = now;
                 var ts = Terrain.activeTerrains;
+                // Which terrains, where and with which data (the game may move a terrain and give it new data as it streams).
                 int sig = 17;
-                foreach (var t in ts) if (t) sig = sig * 31 + t.GetInstanceID();
+                foreach (var t in ts)
+                    if (t)
+                    {
+                        var td = t.terrainData;
+                        sig = (sig * 31 + t.GetInstanceID()) * 31 + (td ? td.GetInstanceID() : 0);
+                        sig = sig * 31 + t.GetPosition().GetHashCode();
+                    }
                 if (sig != _terrainSig)
                 {
                     _terrainSig = sig;
+                    _terrains.Clear();
                     foreach (var t in ts)
                         if (t && t.terrainData)
                         {
                             var p = t.GetPosition(); var sz = t.terrainData.size;
                             _dirty.Add((new Rect(p.x, p.z, sz.x, sz.z), now));
+                            _terrains.Add(new TerrainTile { T = t, Td = t.terrainData, P = p, Size = sz });
                         }
                 }
             }
@@ -589,17 +824,25 @@ namespace GraphicsOverhaul
             float now = Time.unscaledTime;
             var r = new Rect(c.x * 100f, c.y * 100f, 100f, 100f);
             _dirty.Add((r, now)); _dirty.Add((r, now + 3f)); _dirty.Add((r, now + 8f));
+            WxSoon();   // its weather volumes too, before those redraws
         }
 
-        // Every drawn tile over the rect is due now (the refresh draws the oldest first, one a frame).
+        private Rect TileRect(Key k)
+        {
+            float side = k.Layer == 0 ? FineTile : CoarseTile;
+            return new Rect(k.X * side, k.Z * side, side, side);
+        }
+
+        // Every drawn tile over the rect is due now (drawn again after the missing ones); a tile being drawn over it is drawn
+        // again after.
         private void Dirty(Rect r)
         {
             foreach (var s in _slots)
             {
                 if (s == null || !s.Used) continue;
-                float side = s.Key.Layer == 0 ? FineTile : CoarseTile;
-                if (new Rect(s.Key.X * side, s.Key.Z * side, side, side).Overlaps(r)) { s.DrawnAt = -1e6f; DirtyMarked++; }
+                if (TileRect(s.Key).Overlaps(r)) { s.DrawnAt = -1e6f; DirtyMarked++; }
             }
+            foreach (var j in _job) if (j != null && TileRect(j.Key).Overlaps(r)) j.Dirtied = true;
         }
 
         private void Setup()
@@ -619,8 +862,9 @@ namespace GraphicsOverhaul
                     hideFlags = HideFlags.HideAndDontSave,
                 };
                 _kinds.Create();
-                foreach (var s in _slots) s.Used = false;
+                foreach (var s in _slots) { s.Used = false; s.Reserved = false; }
                 _where.Clear();
+                _job[0] = _job[1] = null;
             }
             if (!_index)
             {
@@ -649,6 +893,7 @@ namespace GraphicsOverhaul
                 _heightCam.allowMSAA = false;
                 _heightCam.useOcclusionCulling = false;
                 _heightCam.depthTextureMode = DepthTextureMode.None;
+                _heightCam.opaqueSortMode = OpaqueSortMode.NoDistanceSort;   // the depth test keeps the top: no sort by distance
             }
             if (_charMask == -1)
             {
@@ -658,89 +903,247 @@ namespace GraphicsOverhaul
             if (_waterLayer == -2) _waterLayer = LayerMask.NameToLayer("Water");
         }
 
-        // Marks every tile in range of a kept camera as wanted now, and lists the ones not drawn yet with their distance.
+        // Marks every tile in range of a kept camera as wanted now, and lists the ones not drawn yet with their order.
         private void Want(float now)
         {
             _missing.Clear();
+            _wantFine = _wantCoarse = 0;
             float fineR = FineRadius[Mathf.Clamp((int)_quality.Value - 1, 0, FineRadius.Length - 1)];
             foreach (var kv in _views)
             {
-                if (!kv.Value.Kept || !kv.Key) continue;
-                var p = kv.Key.transform.position;
-                if (!kv.Value.CoarseOnly) WantLayer(0, FineTile, fineR, p, now);
-                WantLayer(1, CoarseTile, CoarseRadius, p, now);
+                var v = kv.Value;
+                if (!v.Kept || !kv.Key) continue;
+                if (v.Mode == Mode.Full) WantLayer(0, FineTile, fineR, v, now, null);
+                else if (v.Mode == Mode.Near) WantLayer(0, FineTile, fineR, v, now, v.Discs);
+                WantLayer(1, CoarseTile, CoarseRadius, v, now, null);
             }
+            int mf = 0, mc = 0;
+            foreach (var m in _missing) if (m.Key.Layer == 0) mf++; else mc++;
+            MissingFine = mf; MissingCoarse = mc;
+            WantedFine = _wantFine; WantedCoarse = _wantCoarse;
         }
+        private int _wantFine, _wantCoarse;
 
-        private void WantLayer(int layer, float side, float radius, Vector3 p, float now)
+        // The tiles of a layer within radius of the camera (only those touching a disc, and its own, when discs are given).
+        private void WantLayer(int layer, float side, float radius, View v, float now, List<Vector3> discs)
         {
+            var p = v.Pos;
             int x0 = Mathf.FloorToInt((p.x - radius) / side), x1 = Mathf.FloorToInt((p.x + radius) / side);
             int z0 = Mathf.FloorToInt((p.z - radius) / side), z1 = Mathf.FloorToInt((p.z + radius) / side);
             for (int x = x0; x <= x1; x++)
                 for (int z = z0; z <= z1; z++)
                 {
-                    var k = new Key { Layer = layer, X = x, Z = z };
                     float cx = (x + 0.5f) * side, cz = (z + 0.5f) * side;
                     float d = Mathf.Max(0f, Mathf.Max(Mathf.Abs(cx - p.x), Mathf.Abs(cz - p.z)) - 0.5f * side);   // to the tile's edge
-                    if (_where.TryGetValue(k, out int si)) _slots[si].WantedAt = now;
-                    else
-                    {
-                        int found = -1;
-                        for (int i = 0; i < _missing.Count; i++) if (_missing[i].Key.Equals(k)) { found = i; break; }
-                        if (found < 0) _missing.Add((k, d));
-                        else if (d < _missing[found].Dist) _missing[found] = (k, d);
-                    }
+                    if (discs != null && d > 0f && !Touches(discs, x * side, z * side, side)) continue;
+                    if (layer == 0) _wantFine++; else _wantCoarse++;
+                    var k = new Key { Layer = layer, X = x, Z = z };
+                    if (_where.TryGetValue(k, out int si)) { _slots[si].WantedAt = now; continue; }
+                    float score = Score(v, cx, cz, d);
+                    int found = FindMissing(k);
+                    if (found < 0) _missing.Add((k, score));
+                    else if (score < _missing[found].Score) _missing[found] = (k, score);
                 }
         }
 
-        private void DrawTiles(float now, int mask)
+        private static bool Touches(List<Vector3> discs, float x0, float z0, float side)
         {
-            int fine = 0;
-            bool coarseFree = now - _coarseAt >= CoarseEvery;
-            if (_missing.Count > 0)
+            foreach (var c in discs)
             {
-                _missing.Sort((a, b) => a.Dist.CompareTo(b.Dist));
-                foreach (var m in _missing)
-                {
-                    if (m.Key.Layer == 0 ? fine >= FinePerFrame : !coarseFree) continue;
-                    int si = Allocate(now);
-                    if (si < 0) break;
-                    DrawTile(m.Key, si, now, mask);
-                    NewDrawn++;
-                    if (m.Key.Layer == 0) fine++; else { coarseFree = false; _coarseAt = now; }
-                }
+                float dx = Mathf.Max(0f, Mathf.Max(x0 - c.x, c.x - (x0 + side))), dz = Mathf.Max(0f, Mathf.Max(z0 - c.y, c.y - (z0 + side)));
+                if (dx * dx + dz * dz <= c.z * c.z) return true;
             }
-            if (fine > 0) return;
-            // Nothing new: the oldest wanted tile past its age, one a frame.
-            int best = -1; float bestAge = 0f;
+            return false;
+        }
+
+        // A missing tile's order (lower first): -1 the tile the camera is over; else its distance, halved in view and halved again
+        // ahead in the direction of travel (doubled behind it).
+        private static float Score(View v, float cx, float cz, float d)
+        {
+            if (d <= 0f) return -1f;
+            float dx = cx - v.Pos.x, dz = cz - v.Pos.z, len = Mathf.Sqrt(dx * dx + dz * dz);
+            if (len < 1e-3f) return d;
+            dx /= len; dz /= len;
+            float s = d;
+            if (dx * v.Fwd.x + dz * v.Fwd.y > v.ViewCos) s *= 0.5f;
+            float sp = v.Vel.magnitude;
+            if (sp > 3f)
+            {
+                float a = (dx * v.Vel.x + dz * v.Vel.y) / sp;
+                if (a > 0.5f) s *= 0.5f;
+                else if (a < -0.3f) s *= 2f;
+            }
+            return s;
+        }
+
+        private int FindMissing(Key k)
+        {
+            for (int i = 0; i < _missing.Count; i++) if (_missing[i].Key.Equals(k)) return i;
+            return -1;
+        }
+
+        // ---------------------------------------------------------------- the pieces
+
+        private float Estimate(int layer, int n) => _fixedMs[layer] + _drawMs[layer] / (n * n);
+
+        // The fewest pieces a side whose estimate fits the target, a power of two (128 texels split evenly) up to MaxSplit. Not
+        // past where the draw is a small share of a piece: the rest (the cull, the setup) is paid again by every piece, so more
+        // pieces would only cost more in all.
+        private int Split(int layer)
+        {
+            int max = 1;
+            while (max < 8 && max * 2 <= MaxSplit) max *= 2;
+            int n = 1;
+            while (n < max && Estimate(layer, n) > PieceTargetMs && _drawMs[layer] / (n * n) > 0.25f * _fixedMs[layer]) n *= 2;
+            return n;
+        }
+
+        // Each frame: keep or drop each layer's job, start the best work where there's none, then draw pieces while the frame's
+        // budget and the buckets allow: a camera's own tile first, else fine and coarse in turn.
+        private void Schedule(float now, int mask)
+        {
+            _tokNew = Mathf.Min(BurstMs, _tokNew + RateMs);
+            _tokRefresh = Mathf.Min(RefreshBurstMs, _tokRefresh + RefreshRateMs);
+            Review(0, now, mask);
+            Review(1, now, mask);
+            bool coarseFirst = (Time.frameCount & 1) == 1, blocked = false;
+            for (int guard = 0; guard < 256; guard++)
+            {
+                Job a = _job[0], b = _job[1];
+                bool ra = a != null && Runnable(a), rb = b != null && Runnable(b);
+                Job j = !ra ? (rb ? b : null) : !rb ? a : a.Class != b.Class ? (a.Class < b.Class ? a : b) : coarseFirst ? b : a;
+                if (j == null) break;
+                float est = Estimate(j.Key.Layer, j.N);
+                bool force = LastPieces == 0 && (j.Class == 0 || j.Urgent || _stall >= 20);
+                if (_watch.Elapsed.TotalMilliseconds + est > FrameBudgetMs && !force) { blocked = LastPieces == 0; break; }
+                double spent = Piece(j, now, mask);
+                if (j.Class == 3) _tokRefresh -= (float)spent; else if (j.Class != 0 && !j.Urgent) _tokNew -= (float)spent;
+                coarseFirst = j.Key.Layer == 0;
+                if (_job[j.Key.Layer] == null) Review(j.Key.Layer, now, mask);   // done: the next tile for that layer
+            }
+            _stall = blocked ? _stall + 1 : 0;
+        }
+
+        private bool Runnable(Job j) => j.Class == 0 || j.Urgent || (j.Class == 3 ? _tokRefresh : _tokNew) > 0f;
+
+        // The layer's job: dropped when its tile isn't wanted any more, dropped for better work (a redraw for a missing tile, a
+        // missing tile not half done for a camera's own), and a new one started when there's none.
+        private void Review(int layer, float now, int mask)
+        {
+            var j = _job[layer];
+            if (j != null)
+            {
+                // Dropped once its tile has gone unwanted for a second (not on the first frame: a lamp's disc may come back).
+                if (j.New)
+                {
+                    int mi = FindMissing(j.Key);
+                    if (mi >= 0) { j.WantedAt = now; j.Class = _missing[mi].Score < 0f ? 0 : 1; }
+                    else if (now - j.WantedAt > 1f) { Abort(j); j = null; }
+                    else j.Class = Math.Max(j.Class, 1);
+                }
+                else
+                {
+                    var s = _slots[j.Slot];
+                    if (!s.Used || !s.Key.Equals(j.Key)) { Abort(j); j = null; }
+                    else if (s.WantedAt >= now) j.WantedAt = now;
+                    else if (now - j.WantedAt > 1f) { Abort(j); j = null; }
+                }
+                if (j != null) j.Urgent = false;
+            }
+            int cls = Best(layer, now, j, out var key, out int slot);
+            if (cls < 0) return;
+            if (j != null)
+            {
+                bool better = cls < j.Class && (!j.New || cls == 0 && j.Next * 2 < j.N * j.N);
+                // A new tile more than half drawn finishes first, off the buckets, when a camera's own tile waits behind it.
+                if (!better) { j.Urgent = cls == 0; return; }
+                Abort(j);
+            }
+            Begin(layer, key, cls, slot, now, mask);
+        }
+
+        // The best work for a layer now: a missing tile (0 a camera's own, 1 the rest, by score), a tile a load marked (2, the
+        // nearest a camera) or the oldest tile past its age (3); -1 none. The current job's own tile isn't counted.
+        private int Best(int layer, float now, Job cur, out Key key, out int slot)
+        {
+            key = default; slot = -1;
+            int bi = -1; float bs = float.MaxValue;
+            for (int i = 0; i < _missing.Count; i++)
+            {
+                var m = _missing[i];
+                if (m.Key.Layer != layer || (cur != null && cur.New && m.Key.Equals(cur.Key))) continue;
+                if (m.Score < bs) { bs = m.Score; bi = i; }
+            }
+            if (bi >= 0) { key = _missing[bi].Key; return bs < 0f ? 0 : 1; }
+            int skip = cur != null && !cur.New ? cur.Slot : -1;
+            float side = layer == 0 ? FineTile : CoarseTile;
+            int dirty = -1; float dirtyD = float.MaxValue;
+            int old = -1; float oldAge = 1f;
             for (int i = 0; i < _slots.Length; i++)
             {
                 var s = _slots[i];
-                if (!s.Used || s.WantedAt < now) continue;
-                if (s.Key.Layer == 1 && !coarseFree) continue;
-                float age = (now - s.DrawnAt) / (s.Key.Layer == 0 ? RefreshFine : RefreshCoarse);
-                if (age > 1f && age > bestAge) { bestAge = age; best = i; }
+                if (!s.Used || s.Key.Layer != layer || s.WantedAt < now || i == skip) continue;
+                if (s.DrawnAt < -1e5f)
+                {
+                    float cx = (s.Key.X + 0.5f) * side, cz = (s.Key.Z + 0.5f) * side, d = float.MaxValue;
+                    foreach (var v in _views.Values)
+                        if (v.Kept) d = Mathf.Min(d, Mathf.Max(Mathf.Abs(cx - v.Pos.x), Mathf.Abs(cz - v.Pos.z)));
+                    if (d < dirtyD) { dirtyD = d; dirty = i; }
+                    continue;
+                }
+                float age = (now - s.DrawnAt) / (layer == 0 ? RefreshFine : RefreshCoarse);
+                if (age > oldAge) { oldAge = age; old = i; }
             }
-            if (best >= 0)
-            {
-                DrawTile(_slots[best].Key, best, now, mask);
-                if (_slots[best].Key.Layer == 1) _coarseAt = now;
-            }
+            if (dirty >= 0) { slot = dirty; key = _slots[dirty].Key; return 2; }
+            if (old >= 0) { slot = old; key = _slots[old].Key; return 3; }
+            return -1;
         }
 
-        // A free slot, else the one wanted longest ago (never one wanted this frame).
+        private void Begin(int layer, Key k, int cls, int slot, float now, int mask)
+        {
+            bool isNew = cls <= 1;
+            if (isNew)
+            {
+                slot = Allocate(now);
+                if (slot < 0) return;   // the atlas is full of tiles wanted now
+                _slots[slot].Reserved = true;
+            }
+            var j = new Job
+            {
+                Key = k, Slot = slot, Class = cls, New = isNew, N = Split(layer), Next = 0, WantedAt = now,
+                Fresh = isNew || _slots[slot].DrawnAt < -1e5f, Unlisted = !_bodiesListed,
+            };
+            float side = layer == 0 ? FineTile : CoarseTile;
+            j.Water = _waterLayer >= 0 && (mask & (1 << _waterLayer)) != 0
+                      && (!WaterByTrigger || Physics.CheckBox(new Vector3((k.X + 0.5f) * side, 0f, (k.Z + 0.5f) * side),
+                                                              new Vector3(0.5f * side + 2f, 6000f, 0.5f * side + 2f), Quaternion.identity,
+                                                              1 << _waterLayer, QueryTriggerInteraction.Collide));
+            _job[layer] = j;
+        }
+
+        // A job dropped: a new tile's reserved slot is free again; a redraw stopped part way leaves its newer pieces and stays due.
+        private void Abort(Job j)
+        {
+            if (_job[j.Key.Layer] == j) _job[j.Key.Layer] = null;
+            if (j.New) _slots[j.Slot].Reserved = false;
+        }
+
+        // A free slot, else the one wanted longest ago (never one wanted this frame, nor one a new tile is being drawn into).
         private int Allocate(float now)
         {
             int lru = -1; float oldest = float.MaxValue;
             for (int i = 0; i < _slots.Length; i++)
             {
                 var s = _slots[i];
+                if (s.Reserved) continue;
                 if (!s.Used) return i;
-                if (s.WantedAt < now && s.WantedAt < oldest) { oldest = s.WantedAt; lru = i; }
+                if (s.WantedAt < now && s.WantedAt < oldest && !IsJobSlot(i)) { oldest = s.WantedAt; lru = i; }
             }
             if (lru >= 0) Forget(lru);
             return lru;
         }
+
+        private bool IsJobSlot(int si) => _job[0] != null && _job[0].Slot == si || _job[1] != null && _job[1].Slot == si;
 
         private void Forget(int si)
         {
@@ -766,22 +1169,25 @@ namespace GraphicsOverhaul
             _indexDirty = true;
         }
 
-        // The tile's meshes from above into its slot, the Water layer, then the terrains stamped.
-        private void DrawTile(Key k, int si, float now, int mask)
+        // One piece of a job: its part of the tile's meshes from above into its part of the slot, the Water layer, the terrains
+        // stamped and the kinds filled; the tile is finished after its last piece. Returns the piece's time (ms).
+        private double Piece(Job j, float now, int mask)
         {
-            // Another tile on the same wrapped index entry (64 tiles away) loses its place: forget it first.
-            var e = _indexPx[IndexOf(k)];
-            if (e.r >= 0f && (e.b != k.X || e.a != k.Z)
-                && _where.TryGetValue(new Key { Layer = k.Layer, X = (int)e.b, Z = (int)e.a }, out int other) && other != si) Forget(other);
+            long p0 = Stopwatch.GetTimestamp();
+            var k = j.Key;
+            int layer = k.Layer, n = j.N, pi = j.Next % n, pj = j.Next / n, pt = TileTexels / n;
+            float side = layer == 0 ? FineTile : CoarseTile, ps = side / n;
+            int sx = j.Slot % AtlasTiles, sy = j.Slot / AtlasTiles;
+            float x0 = k.X * side + pi * ps, z0 = k.Z * side + pj * ps;
+            var vp = new Rect(sx * TileTexels + pi * pt, sy * TileTexels + pj * pt, pt, pt);
+            float atlasSide = AtlasTiles * TileTexels;
 
-            float side = k.Layer == 0 ? FineTile : CoarseTile;
-            int sx = si % AtlasTiles, sy = si / AtlasTiles;
             var hc = _heightCam;
             hc.targetTexture = _atlas;
-            hc.rect = new Rect((float)sx / AtlasTiles, (float)sy / AtlasTiles, 1f / AtlasTiles, 1f / AtlasTiles);
+            hc.rect = new Rect(vp.x / atlasSide, vp.y / atlasSide, pt / atlasSide, pt / atlasSide);
             hc.aspect = 1f;
-            hc.orthographicSize = 0.5f * side;
-            var center = new Vector3((k.X + 0.5f) * side, BuildHeight, (k.Z + 0.5f) * side);
+            hc.orthographicSize = 0.5f * ps;
+            var center = new Vector3(x0 + 0.5f * ps, BuildHeight, z0 + 0.5f * ps);
             hc.transform.SetPositionAndRotation(center, Quaternion.Euler(90f, 0f, 0f));
             hc.nearClipPlane = 0.5f;
             hc.farClipPlane = 2f * BuildHeight + 2000f;
@@ -789,18 +1195,24 @@ namespace GraphicsOverhaul
             hc.backgroundColor = Color.clear;   // 0: nothing there (the field stores height + 20000)
             hc.cullingMask = mask & ~_charMask;
             float sd = QualitySettings.shadowDistance, lb = QualitySettings.lodBias;
-            QualitySettings.shadowDistance = 0f;   // no shadow maps for this render
-            QualitySettings.lodBias = TileLodBias;
-            var bounds = new Bounds(new Vector3(center.x, 0f, center.z), new Vector3(side + 4f, 1e5f, side + 4f));
+            long draw0 = _drawTicks;
             try
             {
-                if (MapSkipMovers) HideBodies(bounds);
+                QualitySettings.shadowDistance = 0f;   // no shadow maps for this render
+                QualitySettings.lodBias = TileLodBias / n;   // the piece's smaller view picks the levels the whole tile's would
+                long h0 = Stopwatch.GetTimestamp();
+                if (MapSkipMovers) j.Skipped += HideBodies(x0, z0, ps);
+                Add(Part.Hide, h0);
+                long r0 = Stopwatch.GetTimestamp();
                 hc.RenderWithShader(_sky.PrecipHeightShader, "RenderType");
-                if (_waterLayer >= 0 && (mask & (1 << _waterLayer)) != 0)
+                Add(Part.Render, r0);
+                if (j.Water && _waterLayer >= 0 && (mask & (1 << _waterLayer)) != 0)
                 {
+                    r0 = Stopwatch.GetTimestamp();
                     hc.clearFlags = CameraClearFlags.Nothing;
                     hc.cullingMask = 1 << _waterLayer;
                     hc.RenderWithShader(_sky.PrecipHeightShader, "");
+                    Add(Part.Water, r0);
                 }
             }
             finally
@@ -809,91 +1221,146 @@ namespace GraphicsOverhaul
                 QualitySettings.lodBias = lb;
                 hc.targetTexture = null;
                 hc.rect = new Rect(0f, 0f, 1f, 1f);
+                long u0 = Stopwatch.GetTimestamp();
                 foreach (var r in _hidden) if (r) r.forceRenderingOff = false;
                 _hidden.Clear();
+                Add(Part.Hide, u0);
             }
-            StampTerrains(k, side, sx, sy);
-            FillKinds(k, side, sx, sy);
+            long s0 = Stopwatch.GetTimestamp();
+            StampAndKinds(k, side, x0, z0, ps, vp, sx, sy, pi, pj, n);
+            Add(Part.Stamp, s0);
+            j.Next++;
+            LastPieces++;
 
+            // What it cost: the draw (from the tile camera's pre-render to its post-render) scales with the piece's area, the
+            // rest (the cull, the camera's own setup, the stamp) doesn't.
+            long p1 = Stopwatch.GetTimestamp();
+            double ms = (p1 - p0) * 1000.0 / Stopwatch.Frequency;
+            double draw = (_drawTicks - draw0) * 1000.0 / Stopwatch.Frequency;
+            if (draw <= 0.0 || draw > ms) draw = 0.7 * ms;
+            _fixedMs[layer] = Ease(_fixedMs[layer], (float)(ms - draw));
+            _drawMs[layer] = Ease(_drawMs[layer], (float)(draw * n * n));
+            _ticks[(int)Part.Piece] += p1 - p0;
+            _pieceN[layer]++;
+            _pieceSum[layer] += ms;
+            _pieceMax[layer] = Math.Max(_pieceMax[layer], ms);
+            if (j.Next >= n * n)
+            {
+                long f0 = Stopwatch.GetTimestamp();
+                Finish(j, now);
+                Add(Part.Finish, f0);
+            }
+            return ms;
+        }
+
+        private static float Ease(float was, float now) => was + (now > was ? 0.5f : 0.1f) * (now - was);
+
+        // The tile is in: shown (a new one), its times and counts, and the coarse listeners told.
+        private void Finish(Job j, float now)
+        {
+            var k = j.Key;
+            int si = j.Slot;
             var s = _slots[si];
-            bool fresh = !(s.Used && s.Key.Equals(k)) || s.DrawnAt < -1e5f;
-            if (s.Used && !s.Key.Equals(k)) Forget(si);
-            s.Key = k; s.Used = true; s.DrawnAt = now; s.WantedAt = now;
-            _where[k] = si;
-            SetIndex(k, sx, sy);
+            if (_job[k.Layer] == j) _job[k.Layer] = null;
+            if (j.New)
+            {
+                s.Reserved = false;
+                // Another tile on the same wrapped index entry (64 tiles away) loses its place.
+                var e = _indexPx[IndexOf(k)];
+                if (e.r >= 0f && (e.b != k.X || e.a != k.Z)
+                    && _where.TryGetValue(new Key { Layer = k.Layer, X = (int)e.b, Z = (int)e.a }, out int other) && other != si) Forget(other);
+                if (s.Used && !s.Key.Equals(k)) Forget(si);
+                s.Key = k; s.Used = true;
+                _where[k] = si;
+                SetIndex(k, si % AtlasTiles, si / AtlasTiles);
+                int mi = FindMissing(k);
+                if (mi >= 0) _missing.RemoveAt(mi);
+                NewDrawn++;
+            }
+            // Marked by a load while it was drawn, or drawn before the bodies were first listed (they may be in it): again soon.
+            s.DrawnAt = j.Dirtied || j.Unlisted ? -1e6f : now;
+            s.WantedAt = now;
+            MapSkipped = j.Skipped;
+            LastTiles++;
             if (k.Layer == 0) FineDrawn++;
             else
             {
                 CoarseDrawn++;
-                try { CoarseTileDrawn?.Invoke(k.X, k.Z, fresh); }
+                try { CoarseTileDrawn?.Invoke(k.X, k.Z, j.Fresh); }
                 catch (Exception ex) { _log.LogWarning($"Occlusion: a coarse tile's listener failed ({ex.Message})"); }
             }
         }
 
-        // A tile's kinds (what lies and falls there) from the weather boxes near it, read at the tile's top.
-        private void FillKinds(Key k, float side, int sx, int sy)
+        // A piece's terrains stamped (each loaded terrain over it, from its own heightmap), then its kinds (what lies and falls
+        // there) from the weather boxes near the tile, read at the piece's new top: one command buffer.
+        private void StampAndKinds(Key k, float side, float x0, float z0, float ps, Rect vp, int sx, int sy, int pi, int pj, int n)
         {
-            float x0 = k.X * side, z0 = k.Z * side;
             _cb.Clear();
-            BindWeather(new Vector3(x0 + 0.5f * side, 0f, z0 + 0.5f * side), _cb);
+            int drawn = 0;
+            foreach (var tt in _terrains)
+            {
+                var p = tt.P; var sz = tt.Size;
+                if (p.x > x0 + ps || p.z > z0 + ps || p.x + sz.x < x0 || p.z + sz.z < z0) continue;
+                var t = tt.T;
+                if (!t || !t.isActiveAndEnabled || !tt.Td) continue;
+                var hm = tt.Td.heightmapTexture;
+                if (!hm) continue;
+                if (drawn++ == 0) { _cb.SetRenderTarget(_atlas); _cb.SetViewport(vp); }
+                _mpb.Clear();
+                _mpb.SetTexture(IdTerrainHeight, hm);
+                _mpb.SetVector(IdTerrainPos, new Vector4(p.x, p.y, p.z, tt.Td.heightmapResolution));
+                _mpb.SetVector(IdTerrainSize, new Vector4(sz.x, sz.y, sz.z, sz.y / (32766f / 65535f)));
+                _mpb.SetVector(IdTileBox, new Vector4(x0, z0, ps, 0f));
+                _cb.DrawProcedural(Matrix4x4.identity, _tools, PassStamp, MeshTopology.Triangles, 3, 1, _mpb);
+            }
+            BindWeather(new Vector3((k.X + 0.5f) * side, 0f, (k.Z + 0.5f) * side), _cb);
             _cb.SetGlobalTexture(IdAtlas, _atlas);
             _cb.SetRenderTarget(_kinds);
-            _cb.SetViewport(new Rect(sx * TileTexels, sy * TileTexels, TileTexels, TileTexels));
+            _cb.SetViewport(vp);
             _mpb.Clear();
-            _mpb.SetVector(IdTileBox, new Vector4(x0, z0, side, 0f));
-            _mpb.SetVector(IdKindSlot, new Vector4((float)sx / AtlasTiles, (float)sy / AtlasTiles, 1f / AtlasTiles, 0f));
+            _mpb.SetVector(IdTileBox, new Vector4(x0, z0, ps, 0f));
+            _mpb.SetVector(IdKindSlot, new Vector4((sx + (float)pi / n) / AtlasTiles, (sy + (float)pj / n) / AtlasTiles, 1f / (AtlasTiles * n), 0f));
             _cb.DrawProcedural(Matrix4x4.identity, _tools, PassKinds, MeshTopology.Triangles, 3, 1, _mpb);
             Graphics.ExecuteCommandBuffer(_cb);
             _cb.Clear();
         }
 
-        private void StampTerrains(Key k, float side, int sx, int sy)
-        {
-            var terrains = Terrain.activeTerrains;
-            if (terrains == null || terrains.Length == 0) return;
-            float x0 = k.X * side, z0 = k.Z * side;
-            _cb.Clear();
-            _cb.SetRenderTarget(_atlas);
-            _cb.SetViewport(new Rect(sx * TileTexels, sy * TileTexels, TileTexels, TileTexels));
-            int n = 0;
-            foreach (var t in terrains)
-            {
-                if (!t || !t.isActiveAndEnabled || !t.terrainData) continue;
-                var td = t.terrainData;
-                var hm = td.heightmapTexture;
-                if (!hm) continue;
-                var p = t.GetPosition();
-                var sz = td.size;
-                if (p.x > x0 + side || p.z > z0 + side || p.x + sz.x < x0 || p.z + sz.z < z0) continue;
-                _mpb.Clear();
-                _mpb.SetTexture(IdTerrainHeight, hm);
-                _mpb.SetVector(IdTerrainPos, new Vector4(p.x, p.y, p.z, td.heightmapResolution));
-                _mpb.SetVector(IdTerrainSize, new Vector4(sz.x, sz.y, sz.z, sz.y / (32766f / 65535f)));
-                _mpb.SetVector(IdTileBox, new Vector4(x0, z0, side, 0f));
-                _cb.DrawProcedural(Matrix4x4.identity, _tools, PassStamp, MeshTopology.Triangles, 3, 1, _mpb);
-                n++;
-            }
-            if (n > 0) Graphics.ExecuteCommandBuffer(_cb);
-            _cb.Clear();
-        }
-
         // ---------------------------------------------------------------- bodies
 
-        private void ListBodies(float now)
+        // The scene's rigidbodies, every MoverListEvery s, a slice a frame (ListBudgetMs): a new one gets its box once.
+        private void ListStep(float now)
         {
-            _bodiesAt = now;
-            _bodies.Clear();
-            foreach (var rb in UnityEngine.Object.FindObjectsByType<Rigidbody>(FindObjectsInactive.Exclude, FindObjectsSortMode.None))
+            if (_listing == null)
             {
+                if (now - _bodiesAt <= MoverListEvery) return;
+                _bodiesAt = now;
+                _listing = UnityEngine.Object.FindObjectsByType<Rigidbody>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+                _listAt = 0;
+                _bodiesNext.Clear();
+                return;   // the find was this frame's share; the list is gone through from the next
+            }
+            double stop = _watch.Elapsed.TotalMilliseconds + ListBudgetMs;
+            int done = 0;
+            while (_listAt < _listing.Length)
+            {
+                if (done >= 32 && (done & 15) == 0 && _watch.Elapsed.TotalMilliseconds > stop) return;
+                var rb = _listing[_listAt++];
+                done++;
                 if (!rb || ((1 << rb.gameObject.layer) & _charMask) != 0) continue;
                 if (!_bodyOf.TryGetValue(rb, out var b))
                 {
-                    b = new Body { Rb = rb, Renderers = rb.GetComponentsInChildren<Renderer>(), LastPos = rb.transform.position };
+                    var tr = rb.transform;
+                    b = new Body { Rb = rb, Tr = tr, Renderers = rb.GetComponentsInChildren<Renderer>(), LastPos = tr.position, LastAt = _simNow };
                     Shape(b);
                     _bodyOf[rb] = b;
                 }
-                if (b.HasBox) _bodies.Add(b);
+                else if (_simNow - b.LastAt > 0.5f) { b.LastPos = b.Tr.position; b.LastAt = _simNow; }   // off a while, or far: where it is now
+                if (b.HasBox) _bodiesNext.Add(b);
             }
+            (_bodies, _bodiesNext) = (_bodiesNext, _bodies);
+            _bodiesNext.Clear();
+            _listing = null;
+            _bodiesListed = true;
             if (_bodyOf.Count > 2 * _bodies.Count + 500)
             {
                 var dead = new List<Rigidbody>();
@@ -905,7 +1372,7 @@ namespace GraphicsOverhaul
         // The box round a body's renderers in its own space, once. Too small or too big (a building on a body): no box.
         private void Shape(Body b)
         {
-            var w2l = b.Rb.transform.worldToLocalMatrix;
+            var w2l = b.Tr.worldToLocalMatrix;
             Vector3 lo = Vector3.positiveInfinity, hi = Vector3.negativeInfinity;
             bool any = false;
             foreach (var r in b.Renderers)
@@ -925,29 +1392,69 @@ namespace GraphicsOverhaul
             if (!any) return;
             var size = hi - lo;
             float big = Mathf.Max(size.x, Mathf.Max(size.y, size.z));
-            var scale = b.Rb.transform.lossyScale;
-            big *= Mathf.Max(Mathf.Abs(scale.x), Mathf.Max(Mathf.Abs(scale.y), Mathf.Abs(scale.z)));
+            var scale = b.Tr.lossyScale;
+            float sc = Mathf.Max(Mathf.Abs(scale.x), Mathf.Max(Mathf.Abs(scale.y), Mathf.Abs(scale.z)));
+            big *= sc;
             if (big > BodyMaxSize || big < BodyMinSize) return;
             b.Center = 0.5f * (lo + hi);
             b.Size = size;
+            b.Box = Matrix4x4.TRS(b.Center, Quaternion.identity, b.Size);
+            b.Reach = (b.Center.magnitude + 0.5f * size.magnitude) * sc;
             b.HasBox = true;
         }
 
-        // Hides, for a tile's render only, every body's renderers near it.
-        private void HideBodies(Bounds tile)
+        // Where the bodies are, and which move: every frame those within NearMargin of a dynamic layer, one in FarEvery of the
+        // rest each frame (a tile's piece reads those to leave bodies out). The ones near a layer are listed for it.
+        private void Track(float now)
         {
-            MapSkipped = 0;
-            foreach (var b in _bodies)
+            _simNow += Time.deltaTime;
+            _trackPhase = (_trackPhase + 1) % Mathf.Max(1, FarEvery);
+            _near.Clear();
+            for (int i = 0; i < _bodies.Count; i++)
             {
+                var b = _bodies[i];
+                bool near = NearDyn(b.LastPos, NearMargin);
+                if (!near && i % Mathf.Max(1, FarEvery) != _trackPhase) continue;
                 if (!b.Rb) continue;
-                var p = b.Rb.transform.position;
-                if (!tile.Contains(new Vector3(p.x, 0f, p.z))) continue;
-                foreach (var r in b.Renderers)
-                    if (r && r.enabled && !r.forceRenderingOff) { r.forceRenderingOff = true; _hidden.Add(r); MapSkipped++; }
+                var pos = b.Tr.position;
+                // Speed from the transform: on a network client a remote body's velocity reads 0.
+                float dt = Mathf.Max(1e-3f, _simNow - b.LastAt);
+                float speed = (pos - b.LastPos).magnitude / dt;
+                if (speed > MoverSpeed && speed < 200f) b.MovingUntil = now + MovingHold;
+                b.LastPos = pos;
+                b.LastAt = _simNow;
+                if (NearDyn(pos, 0f)) _near.Add(b);
             }
         }
 
-        // The camera's dynamic layer: every body within DynSide/2 as its box from above; the moving ones twice.
+        // Within a dynamic layer's reach (its half side and 15 m) and margin more, of any camera that has one.
+        private bool NearDyn(Vector3 p, float margin)
+        {
+            foreach (var d in _dynBoxes)
+                if (Mathf.Abs(p.x - d.x) <= d.z + margin && Mathf.Abs(p.z - d.y) <= d.z + margin) return true;
+            return false;
+        }
+
+        // Hides, for a piece's render only, every body's renderers that may reach into it (its box's reach and 2 m round the
+        // piece): first by where the body was last looked at (it can't have gone farther than NearMargin since), then by where it is.
+        private int HideBodies(float x0, float z0, float side)
+        {
+            int skipped = 0;
+            foreach (var b in _bodies)
+            {
+                float m = 2f + b.Reach, far = m + NearMargin;
+                var lp = b.LastPos;
+                if (lp.x < x0 - far || lp.x > x0 + side + far || lp.z < z0 - far || lp.z > z0 + side + far) continue;
+                if (!b.Rb) continue;
+                var p = b.Tr.position;
+                if (p.x < x0 - m || p.x > x0 + side + m || p.z < z0 - m || p.z > z0 + side + m) continue;
+                foreach (var r in b.Renderers)
+                    if (r && r.enabled && !r.forceRenderingOff) { r.forceRenderingOff = true; _hidden.Add(r); skipped++; }
+            }
+            return skipped;
+        }
+
+        // The camera's dynamic layer: every body within DynSide/2 (and 15 m) as its box from above; the moving ones twice.
         private void DrawDynamic(Camera cam, View v, float now)
         {
             if (!v.Dyn)
@@ -957,22 +1464,15 @@ namespace GraphicsOverhaul
                 { name = "GraphicsOverhaul occlusion bodies", filterMode = FilterMode.Point, wrapMode = TextureWrapMode.Clamp, hideFlags = HideFlags.HideAndDontSave };
                 v.Dyn.Create();
             }
-            float texel = FineTile / TileTexels, half = 0.5f * DynSide;
-            var p = cam.transform.position;
-            float cx = Mathf.Round(p.x / texel) * texel, cz = Mathf.Round(p.z / texel) * texel;
+            float half = 0.5f * DynSide;
+            float cx = v.DynC.x, cz = v.DynC.y;
             int np = 0, nm = 0;
-            float dt = Mathf.Max(1e-3f, Time.deltaTime);
-            foreach (var b in _bodies)
+            foreach (var b in _near)
             {
-                if (!b.Rb) continue;
-                var tr = b.Rb.transform;
-                var pos = tr.position;
-                // Speed from the transform: on a network client a remote body's velocity reads 0.
-                float speed = (pos - b.LastPos).magnitude / dt;
-                b.LastPos = pos;
-                if (speed > MoverSpeed && speed < 200f) b.MovingUntil = now + MovingHold;
+                var pos = b.LastPos;   // looked at this frame (Track)
                 if (Mathf.Abs(pos.x - cx) > half + 15f || Mathf.Abs(pos.z - cz) > half + 15f) continue;
-                var m = tr.localToWorldMatrix * Matrix4x4.TRS(b.Center, Quaternion.identity, b.Size);
+                if (!b.Rb) continue;
+                var m = b.Tr.localToWorldMatrix * b.Box;
                 if (now < b.MovingUntil) { if (nm < _moving.Length) _moving[nm++] = m; }
                 else if (np < _parked.Length) _parked[np++] = m;
             }
@@ -996,12 +1496,81 @@ namespace GraphicsOverhaul
             if (v.Dyn) { v.Dyn.Release(); UnityEngine.Object.Destroy(v.Dyn); }
         }
 
+        // ---------------------------------------------------------------- the cost report (the self-test's)
+
+        private enum Part { Total, Weather, List, Track, Dynamic, Want, Piece, Hide, Render, Water, Stamp, Finish, Index, Count }
+        private readonly long[] _ticks = new long[(int)Part.Count];
+        private readonly double[] _partWorst = new double[(int)Part.Count];
+        private readonly int[] _pieceN = new int[2];
+        private readonly double[] _pieceSum = new double[2], _pieceMax = new double[2];
+        private int _costFrames, _costPiecesMax, _costTilesMax;
+        private double _costWorst;
+        private long _cullAt, _drawAt, _cullTicks, _drawTicks;
+
+        private void Add(Part p, long from)
+        {
+            long d = Stopwatch.GetTimestamp() - from;
+            _ticks[(int)p] += d;
+            double ms = d * 1000.0 / Stopwatch.Frequency;
+            if (ms > _partWorst[(int)p]) _partWorst[(int)p] = ms;
+        }
+
+        // The tile camera's cull (pre-cull to pre-render) and draw (pre-render to post-render), timed apart.
+        private void TilePreCull(Camera c) { if (ReferenceEquals(c, _heightCam)) _cullAt = Stopwatch.GetTimestamp(); }
+        private void TilePreRender(Camera c)
+        {
+            if (!ReferenceEquals(c, _heightCam)) return;
+            long t = Stopwatch.GetTimestamp();
+            if (_cullAt != 0) _cullTicks += t - _cullAt;
+            _drawAt = t;
+        }
+        private void TilePostRender(Camera c)
+        {
+            if (!ReferenceEquals(c, _heightCam) || _drawAt == 0) return;
+            _drawTicks += Stopwatch.GetTimestamp() - _drawAt;
+            _drawAt = 0;
+        }
+
+        /// <summary>The self-test's: the cost report starts over.</summary>
+        public void ResetCosts()
+        {
+            Array.Clear(_ticks, 0, _ticks.Length);
+            Array.Clear(_partWorst, 0, _partWorst.Length);
+            Array.Clear(_pieceN, 0, 2); Array.Clear(_pieceSum, 0, 2); Array.Clear(_pieceMax, 0, 2);
+            _costFrames = _costPiecesMax = _costTilesMax = 0;
+            _costWorst = 0;
+            _cullTicks = _drawTicks = 0;
+        }
+
+        /// <summary>The self-test's: where the update's time went since ResetCosts (ms a frame, mean and worst), the pieces drawn
+        /// per layer, how tiles are cut now and the bodies.</summary>
+        public string CostReport()
+        {
+            double f = Math.Max(1, _costFrames), k = 1000.0 / Stopwatch.Frequency;
+            string P(Part p) => $"{_ticks[(int)p] * k / f:0.000}/{_partWorst[(int)p]:0.00}";
+            string L(int l) => _pieceN[l] == 0 ? "none" : $"{_pieceN[l]} pieces, mean {_pieceSum[l] / _pieceN[l]:0.000} ms, worst {_pieceMax[l]:0.00} ms";
+            return $"{_costFrames} frames, worst {_costWorst:0.00} ms, most pieces in a frame {_costPiecesMax}, most tiles {_costTilesMax}; " +
+                   $"mean/worst ms: total {P(Part.Total)}, weather list {P(Part.Weather)}, bodies list {P(Part.List)}, track {P(Part.Track)}, " +
+                   $"dynamic {P(Part.Dynamic)}, want {P(Part.Want)}, pieces {P(Part.Piece)} (hide {P(Part.Hide)}, render {P(Part.Render)}: cull " +
+                   $"{_cullTicks * k / f:0.000} + draw {_drawTicks * k / f:0.000} with the water's, water {P(Part.Water)}, stamp and kinds {P(Part.Stamp)}, " +
+                   $"finish {P(Part.Finish)}), index {P(Part.Index)}; fine: {L(0)}, cut {Split(0)}x{Split(0)} (fixed {_fixedMs[0]:0.00} + draw " +
+                   $"{_drawMs[0]:0.00} ms a tile); coarse: {L(1)}, cut {Split(1)}x{Split(1)} (fixed {_fixedMs[1]:0.00} + draw {_drawMs[1]:0.00}); " +
+                   $"bodies {_bodies.Count}, {_near.Count} near a dynamic layer";
+        }
+
         public void Dispose()
         {
             try { Unwatch(); } catch { }
             _bind?.Dispose();
+            SceneManager.sceneLoaded -= _onSceneLoaded;
+            SceneManager.sceneUnloaded -= _onSceneUnloaded;
+            Camera.onPreCull -= TilePreCull;
+            Camera.onPreRender -= TilePreRender;
+            Camera.onPostRender -= TilePostRender;
             Shader.SetGlobalVector(IdOn, Vector4.zero);
             Shader.SetGlobalVector(IdDynBox, Vector4.zero);
+            foreach (var r in _hidden) if (r) r.forceRenderingOff = false;
+            _hidden.Clear();
             foreach (var v in _views.Values) Free(v);
             _views.Clear();
             if (_atlas) { _atlas.Release(); UnityEngine.Object.Destroy(_atlas); }

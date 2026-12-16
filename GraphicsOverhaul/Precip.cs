@@ -284,6 +284,8 @@ namespace GraphicsOverhaul
         /// <summary>Who needs a camera's height map kept current even with nothing falling (the wetness while it dries, the
         /// snow while it lies); any of them asking is enough.</summary>
         public List<Func<Camera, bool>> KeepMaps => _occ.KeepMaps;
+        /// <summary>Who needs the fine tiles only round some points (the lamp guard): OcclusionFeature.KeepNear.</summary>
+        public List<Action<Camera, List<Vector3>>> KeepNear => _occ.KeepNear;
 
         /// <summary>A camera's height map and its box (x, z of the low corner, size, 1), if it has one.</summary>
         internal bool MapOf(Camera c, out Texture map, out Vector4 box) => _occ.MapOf(c, out map, out box);

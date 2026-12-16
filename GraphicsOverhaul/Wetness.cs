@@ -128,7 +128,7 @@ namespace GraphicsOverhaul
             // the AO's (-5), and after the snow's (-7, added later but run in order): it binds the snow's mask, which the snow
             // may recreate on a resize while it records, so the snow has to have recorded this frame first.
             _before = ModCameras.OnBeforeRender(mod, "wetness", Before, -6);
-            _keep = c => LevelOf(c) > 0.001f || ForceLevel > 0f;   // the map stays current while it dries (the ground's memory keeps its own)
+            _keep = c => _on.Value && (LevelOf(c) > 0.001f || ForceLevel > 0f);   // the map stays current while it dries (the ground's memory keeps its own); turned off, it draws nothing (Before)
             _precip?.KeepMaps.Add(_keep);
         }
 
