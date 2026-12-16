@@ -276,33 +276,65 @@ namespace GraphicsOverhaul
         public void Update()
         {
             bool want = Enabled && _lighting.PhysicalNow && _sky.EmitParticleShader;
-            if (_scanSoon || Time.unscaledTime - _scanAt > RescanSeconds) Scan(want);
-            else if (want && !_swapped) Scan(true);
+            if (_phase < 0 && (_scanSoon || Time.unscaledTime - _scanAt > RescanSeconds || want && !_swapped))
+            {
+                _phase = 0;
+                _scanSoon = false;
+                _scanAt = Time.unscaledTime;
+                _scanWorst = 0f;
+            }
+            if (_phase >= 0) ScanStep(want);
             if (!want && _swapped) RestoreFlames();
         }
 
+        // The scan, a step a frame (emit-i-win: the whole of it in one frame was 17 ms, every RescanSeconds): the materials'
+        // list, then the names a budget a frame, then the lamp posts, the light bars, the buttons and the flames, a frame each.
+        private int _phase = -1, _matAt;
+        private Material[] _mats;
+        private float _scanWorst;
+        public float ScanBudgetMs = 1f;
+        /// <summary>True while a scan is under way (the self-test's: it waits for the next to finish).</summary>
+        public bool Scanning => _phase >= 0;
+
         /// <summary>Finds the loaded materials the rules name (copies a script made, "X (Instance)", included), the lamp posts'
         /// lit material, and the flames' renderers (prefabs too, so a fire spawned later is already on the flame shader).</summary>
-        private void Scan(bool swapFlames)
+        private void ScanStep(bool swapFlames)
         {
             float t0 = Time.realtimeSinceStartup;
-            _scanSoon = false;
-            _scanAt = Time.unscaledTime;
-            _tracked.RemoveAll(t => !t.M);
-            _known.RemoveWhere(m => !m);
-            foreach (var m in Resources.FindObjectsOfTypeAll<Material>())
+            switch (_phase)
             {
-                if (!m || _known.Contains(m)) continue;
-                string n = m.name;
-                int inst = n.IndexOf(" (Instance)", StringComparison.Ordinal);
-                if (inst >= 0) n = n.Substring(0, inst);
-                if (_byName.TryGetValue(n, out var rules)) Track(m, rules);
+                case 0:
+                    _tracked.RemoveAll(t => !t.M);
+                    _known.RemoveWhere(m => !m);
+                    _mats = Resources.FindObjectsOfTypeAll<Material>();
+                    _matAt = 0;
+                    _phase = 1;
+                    break;
+                case 1:
+                    while (_matAt < _mats.Length)
+                    {
+                        var m = _mats[_matAt++];
+                        if (m && !_known.Contains(m))
+                        {
+                            string n = m.name;
+                            int inst = n.IndexOf(" (Instance)", StringComparison.Ordinal);
+                            if (inst >= 0) n = n.Substring(0, inst);
+                            if (_byName.TryGetValue(n, out var rules)) Track(m, rules);
+                        }
+                        if ((_matAt & 63) == 0 && (Time.realtimeSinceStartup - t0) * 1000f > ScanBudgetMs) break;
+                    }
+                    if (_matAt >= _mats.Length) { _mats = null; _phase = 2; }
+                    break;
+                case 2: TrackLampPosts(); _phase = 3; break;
+                case 3: TrackEmergency(); _phase = 4; break;
+                case 4: TrackButtons(); _phase = 5; break;
+                default:
+                    if (swapFlames) SwapFlames();
+                    _phase = -1;
+                    break;
             }
-            TrackLampPosts();
-            TrackEmergency();
-            TrackButtons();
-            if (swapFlames) SwapFlames();
-            LastScanMs = (Time.realtimeSinceStartup - t0) * 1000f;
+            _scanWorst = Mathf.Max(_scanWorst, (Time.realtimeSinceStartup - t0) * 1000f);
+            if (_phase < 0) LastScanMs = _scanWorst;
         }
 
         private void Track(Material m, List<Rule> rules)

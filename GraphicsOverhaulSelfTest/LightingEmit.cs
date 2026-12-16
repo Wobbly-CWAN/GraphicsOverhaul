@@ -190,8 +190,14 @@ namespace GraphicsOverhaulSelfTest
                 Check($"light-emit: walk04 {r.Class} far brighter than the street (x 50 or more)", r.X > 50f * ground1, $"{r.X / Mathf.Max(1e-6f, ground1):G3}x");
                 Check($"light-emit: walk04 {r.Class} glows (its ring gains 2/255 or more on screen)", r.Delta >= 2f / 255f, $"+{r.Delta * 255f:0.0}/255");
             }
+            var census1 = EmCensus();
             foreach (var want in new[] { "string", "fairground" })
-                if (!r1.Any(r => r.Class == want)) Check($"light-emit: walk04 shows the {want} class (the Christmas strings and the ferris wheel / stars)", false, "not found by muting");
+                if (!r1.Any(r => r.Class == want))
+                {
+                    // A build with none of the class's materials loaded (1.1 has no Christmas strings) can't show it.
+                    if (!census1.TryGetValue(want, out var cn) || cn == 0) Skip($"light-emit: walk04 shows the {want} class", "none of its materials loaded in this build");
+                    else Check($"light-emit: walk04 shows the {want} class (the Christmas strings and the ferris wheel / stars)", false, "not found by muting");
+                }
 
             // Frame time: the bloom Off, Low and High (vsync off).
             QualitySettings.vSyncCount = 0; Application.targetFrameRate = -1;
@@ -205,16 +211,21 @@ namespace GraphicsOverhaulSelfTest
             QualitySettings.vSyncCount = vs0; Application.targetFrameRate = fr0;
             Info($"emit frame time: Off {ms["Off"]:0.00} ms, Low {ms["Low"]:0.00} (+{ms["Low"] - ms["Off"]:0.00}), High {ms["High"]:0.00} (+{ms["High"] - ms["Off"]:0.00})");
             Check("light-emit: the lens bloom (High) costs under 2 ms a frame at 1280x720", ms["High"] - ms["Off"] < 2f, $"+{ms["High"] - ms["Off"]:0.00} ms");
-            // The material scan (every RescanSeconds and on each scene load) is one main-thread frame's work.
+            // The material scan (every RescanSeconds and on each scene load) is spread over frames: its worst frame.
             float scanMs = 0f;
+            var scanning = _emit.GetType().GetProperty("Scanning");
             for (int i = 0; i < 3; i++)
             {
+                for (int k = 0; k < 600 && (bool)scanning.GetValue(_emit); k++) yield return null;
                 _emit.GetType().GetField("_scanSoon", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic).SetValue(_emit, true);
-                yield return null; yield return null;
+                yield return null;
+                int frames = 0;
+                for (; frames < 600 && (bool)scanning.GetValue(_emit); frames++) yield return null;
                 scanMs = Mathf.Max(scanMs, (float)_emit.GetType().GetProperty("LastScanMs").GetValue(_emit));
+                Info($"emit: scan {i + 1} over {frames + 1} frames, worst {(float)_emit.GetType().GetProperty("LastScanMs").GetValue(_emit):0.00} ms");
             }
-            Info($"emit: the material scan takes {scanMs:0.00} ms (worst of 3)");
-            Check("light-emit: the material scan takes under 2 ms of one frame", scanMs < 2f, $"{scanMs:0.00} ms");
+            Info($"emit: the material scan's worst frame {scanMs:0.00} ms (worst of 3)");
+            Check("light-emit: the material scan takes under 2 ms in any one frame", scanMs < 2f, $"{scanMs:0.00} ms");
 
             // Physical off: nothing the classes do shows (the flames back on the game's material, the lens bloom off).
             LightSet("Physical", false);
@@ -346,14 +357,15 @@ namespace GraphicsOverhaulSelfTest
             else Skip("light-emit: a fire at night", "no fire loaded to clone");
 
             // (3b) A pressable button at night (the owner: "literally buttons. Like the garage open/close buttons"): the nearest
-            // TouchButtonSet's lens to the village, seen from 1.2 m on its open side.
+            // lens to the village (the mesh "Button" with the material "Button": garages, vehicles, machines; lighting/buttons.md),
+            // seen from up to 1.2 m in front of its face (the lens faces its object -z).
             {
-                var fBr = typeof(TouchButtonSet).GetField("buttonRenderer", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
                 MeshRenderer br = null; float bd = float.MaxValue;
-                foreach (var b in UnityEngine.Object.FindObjectsOfType<TouchButtonSet>())
+                foreach (var r in UnityEngine.Object.FindObjectsOfType<MeshRenderer>())
                 {
-                    var r = fBr?.GetValue(b) as MeshRenderer;
-                    if (!r || !r.enabled || !r.gameObject.activeInHierarchy) continue;
+                    if (!r || !r.enabled || !r.gameObject.activeInHierarchy || !r.sharedMaterial) continue;
+                    string mn = r.sharedMaterial.name;
+                    if (mn != "Button" && !mn.StartsWith("Button (Instance)", StringComparison.Ordinal)) continue;
                     float d = (r.bounds.center - village.Stand).sqrMagnitude;
                     if (d < bd) { bd = d; br = r; }
                 }
@@ -362,13 +374,13 @@ namespace GraphicsOverhaulSelfTest
                 {
                     var c = br.bounds.center;
                     Vector3 face = Vector3.forward; float open = -1f;
-                    foreach (var dir in new[] { br.transform.forward, -br.transform.forward, br.transform.right, -br.transform.right, br.transform.up, -br.transform.up })
+                    foreach (var dir in new[] { -br.transform.forward, br.transform.forward, br.transform.right, -br.transform.right, br.transform.up, -br.transform.up })
                     {
                         var h = new Vector3(dir.x, 0f, dir.z);
                         if (h.sqrMagnitude < 0.25f) continue;
                         h.Normalize();
                         float o = Physics.Raycast(c + h * 0.15f, h, out var bh, 3f, ~((1 << 2) | (1 << 5)), QueryTriggerInteraction.Ignore) ? bh.distance : 3f;
-                        if (o > open) { open = o; face = h; }
+                        if (o > open + 0.3f || open < 0f) { open = o; face = h; }   // the face's own side unless another is far more open
                     }
                     var beye = c + face * Mathf.Clamp(open - 0.1f, 0.5f, 1.2f) + Vector3.up * 0.15f;
                     Info($"emit button-night: '{br.name}' under '{(br.transform.parent ? br.transform.parent.name : "-")}' at {c}, {bd:0} m2 from the village, material '{(br.sharedMaterial ? br.sharedMaterial.name : "-")}', open {open:0.0} m; button materials {btnMats}");
@@ -393,7 +405,7 @@ namespace GraphicsOverhaulSelfTest
                     }
                     Time.timeScale = ts0;
                 }
-                else Skip("light-emit: a button at night", $"no TouchButtonSet with a lens loaded (button materials {btnMats})");
+                else Skip("light-emit: a button at night", $"no button lens loaded (button materials {btnMats})");
             }
 
             // (4) The village at noon: lit diffuse surfaces (snow on 1.2, sunlit walls) gain no visible glow.
