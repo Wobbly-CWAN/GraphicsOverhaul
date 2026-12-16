@@ -113,8 +113,12 @@ namespace GraphicsOverhaulSelfTest
                     for (int i = 0; i < term.Length; i++) term[i] = u.C[i] > 0.01f ? Mathf.Clamp01(f.C[i] / u.C[i]) : 0f;
                     var sf = new LkFrame { Px = f.Px, C = term, W = f.W, H = f.H };
                     var (r0, mx, n, orient) = LkEdgeSteps(term, f.W, f.H, (int)(sp.x * f.W / cam.pixelWidth), (int)(sp.y * f.H / cam.pixelHeight));
+                    // The penumbra's dark end too (15%): where the static cube blocks all its taps the live read is skipped, dark,
+                    // so a cut there would step along the static cube's texels.
+                    var (r15, mx15, n15, _) = LkEdgeSteps(term, f.W, f.H, (int)(sp.x * f.W / cam.pixelWidth), (int)(sp.y * f.H / cam.pixelHeight), 0.15f);
                     rms[name] = r0;
-                    rows.Add($"{name}: {state}; the edge's steps RMS {r0:0.###} px, most {mx:0.##} px over {n} crossings ({orient})");
+                    rows.Add($"{name}: {state}; the edge's steps RMS {r0:0.###} px, most {mx:0.##} px over {n} crossings ({orient}); " +
+                             $"its 15% line {r15:0.###} px, most {mx15:0.##} over {n15}");
                     LkStairsCrop(sf, (int)(sp.x * f.W / cam.pixelWidth), (int)(sp.y * f.H / cam.pixelHeight), $"lkstairs-{name.Split(' ')[0]}-{quality}{(taps > 0 ? $"-{taps}taps" : "")}");
                 }
             }
@@ -159,7 +163,7 @@ namespace GraphicsOverhaulSelfTest
         /// <summary>An edge's steps: in a box round (cx, cy), the 50% crossings of the lit level along the edge (per column for a
         /// mostly level edge, per row for an upright one), each the one nearest the last, a quadratic fitted through them, and the
         /// RMS and most of what's left.</summary>
-        private static (float Rms, float Max, int N, string Orient) LkEdgeSteps(float[] c, int w, int h, int cx, int cy)
+        private static (float Rms, float Max, int N, string Orient) LkEdgeSteps(float[] c, int w, int h, int cx, int cy, float frac = 0.5f)
         {
             int bw = Math.Min(240, w / 3), bh = Math.Min(160, h / 3);
             int x0 = Mathf.Clamp(cx - bw / 2, 1, w - bw - 1), y0 = Mathf.Clamp(cy - bh / 2, 1, h - bh - 1);
@@ -173,7 +177,7 @@ namespace GraphicsOverhaulSelfTest
                     gy += Math.Abs(c[(y + 1) * w + x] - c[(y - 1) * w + x]);
                 }
             vals.Sort();
-            float lit = vals[(int)(vals.Count * 0.9f)], level = 0.5f * lit;
+            float lit = vals[(int)(vals.Count * 0.9f)], level = frac * lit;
             if (lit < 0.02f) return (float.NaN, float.NaN, 0, "no light in the box");
             bool level_ = gy > gx;   // the brightness changes up and down: a level edge, crossings per column
             int along = level_ ? bw : bh, across = level_ ? bh : bw;
