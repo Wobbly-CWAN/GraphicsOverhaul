@@ -383,11 +383,13 @@ namespace GraphicsOverhaulSelfTest
                     if (fb != null)
                     {
                         var rb = results["button-night"] = new List<EmitClassResult>();
-                        yield return EmitClasses("button-night", fb, new[] { "button", "indicator", "bulb", "panel", "lamphead", "lamp", "window" }, rb);
-                        var btn = rb.FirstOrDefault(r => r.Class == "button");
+                        yield return EmitClasses("button-night", fb, new[] { "buttonlens", "button", "indicator", "bulb", "panel", "lamphead", "lamp", "window" }, rb);
+                        int lenses = (int)_emit.GetType().GetProperty("Lenses").GetValue(_emit);
+                        Info($"emit button-night: {lenses} lens materials on EmitButton.shader");
+                        var btn = rb.FirstOrDefault(r => r.Class == "buttonlens") ?? rb.FirstOrDefault(r => r.Class == "button");
                         Check("light-emit: button-night shows the button class (the garage and machine buttons)", btn != null, btn == null ? "not found by muting" : $"{btn.Px} px");
                         if (btn != null)
-                            Check("light-emit: button-night, the lens shows its class's light, a lit button and not a lamp (p98 within a factor of 2.5)", btn.X > btn.Want / 2.5f && btn.X < btn.Want * 2.5f, $"x {btn.X:G4}, want {btn.Want:G4}");
+                            Check($"light-emit: button-night, the lens ({btn?.Class}) shows its class's light, a lit button and not a lamp (p98 within a factor of 2.5)", btn.X > btn.Want / 2.5f && btn.X < btn.Want * 2.5f, $"x {btn.X:G4}, want {btn.Want:G4}");
                     }
                     Time.timeScale = ts0;
                 }

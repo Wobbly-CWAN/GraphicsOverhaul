@@ -95,6 +95,7 @@ namespace GraphicsOverhaul
             Add(new Class("bulb", 80f, "a 3 W LED festoon bulb x 80 = 240 lm... drawn ~0.3 m across, frosted: about 80"));
             Add(new Class("fairground", 1500f, "a 25 W fairground bulb x 12 = 300 lm out of a clear 6 cm globe, drawn larger: about 1,500"));
             Add(new Class("button", 250f, "an illuminated push button's lens, a deep colour (owner: buttons too bright, \"a filament that produces the color and the rest is deeper darker\")", deep: true));
+            Add(new Class("buttonlens", 2000f, "the game's push-button lens on EmitButton.shader: its core, an LED die seen through the lens; the rest of the lens 6% of it, in its own colour"));
             Add(new Class("lamphead", 10000f, "street lamp head, a frosted diffuser (28,000 was a bit too bright, 18,000 still too bright and too yellow, owner); warm white 2700 K", kelvin: StreetKelvin));
             Add(new Class("lamp", 3500f, "15 W LED x 90 = 1,350 lm from a 20 cm frosted globe, 0.126 m2"));
             Add(new Class("lampdim", 1000f, "5 W LED x 90 = 450 lm from a 20 cm globe"));
@@ -423,6 +424,42 @@ namespace GraphicsOverhaul
                 t.C = button;
                 ButtonMaterials++;
             }
+            SwapLenses();
+        }
+
+        // The lens material "Button" (Standard, on the lens mesh "Button": lighting/buttons.md) onto EmitButton.shader: a core
+        // and a deeper lens on the physical model, the game's look elsewhere. The material is shared by every button.
+        private readonly Dictionary<Material, Shader> _lensShader = new Dictionary<Material, Shader>();
+        public bool ButtonLenses = true;
+        public int Lenses => _lensShader.Count;
+        private void SwapLenses()
+        {
+            var shader = _sky.EmitButtonShader;
+            if (!ButtonLenses || !shader || !Classes.TryGetValue("buttonlens", out var lens)) return;
+            foreach (var t in _tracked)
+            {
+                if (!t.M || t.Applied || t.IsFloat || t.R.Kind != Kind.Colour) continue;
+                var m = t.M;
+                string n = m.name;
+                int inst = n.IndexOf(" (Instance)", StringComparison.Ordinal);
+                if (inst >= 0) n = n.Substring(0, inst);
+                if (n != "Button") continue;
+                if (!_lensShader.ContainsKey(m))
+                {
+                    if (!m.shader || m.shader.name != "Standard") continue;
+                    _lensShader[m] = m.shader;
+                    int q = m.renderQueue;
+                    m.shader = shader;
+                    m.renderQueue = q;
+                }
+                t.C = lens;
+            }
+        }
+
+        private void RestoreLenses()
+        {
+            foreach (var kv in _lensShader) if (kv.Key && kv.Value) { int q = kv.Key.renderQueue; kv.Key.shader = kv.Value; kv.Key.renderQueue = q; }
+            _lensShader.Clear();
         }
 
         private void SwapFlames()
@@ -694,6 +731,7 @@ namespace GraphicsOverhaul
         {
             After(null);
             RestoreFlames();
+            RestoreLenses();
             foreach (var f in _flameMats.Values) if (f.Ours) UnityEngine.Object.Destroy(f.Ours);
             _flameMats.Clear();
             SceneManager.sceneLoaded -= _onLoaded;
