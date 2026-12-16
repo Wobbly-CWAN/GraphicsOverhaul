@@ -65,11 +65,11 @@ StructuredBuffer<float4> _GOISH;        // per slot 27: the sky set's 9 coeffici
                                         // sky set x its sky share + the sun set x its sun share, as of its last frame): radiance
 StructuredBuffer<float2> _GOIMoments;   // per slot 384: the bin's mean distance and mean square (a miss counts as the reach)
 StructuredBuffer<float4> _GOISlot;      // per slot: its lattice point (x, y, z) and its fade-in (0 not ready, 1 ready)
-StructuredBuffer<float4> _GOIInfo;      // per slot: valid (1: not inside a wall), the open share, the hit share, the backface share
+StructuredBuffer<float4> _GOIInfo;      // per slot: valid (1: not inside a wall), the open share, the open share overhead, the backface share
 float4 _GOIOn;       // x 1 when bound, y the strength, z debug, w 1: the reflections' texture is bound
 float4 _GOIGrid;     // xyz lattice point 0 in the world, w the spacing across (m)
 float4 _GOIDims;     // xyz the grid's size in probes (slots wrap on it), w the spacing up (m)
-float4 _GOIScale;    // x the mix's scale (the camera's exposure ratio), y unused, z the normal bias, w the view bias (m)
+float4 _GOIScale;    // x the mix's scale (the camera's exposure ratio), y 1: the probes judge what's open where they cover a point, z the normal bias, w the view bias (m)
 float4 _GOIBoxMin;   // xyz the outermost probes' low corner, w how far past them the read reaches, fading out (m)
 float4 _GOIBoxMax;   // xyz their high corner
 float4 _GOIRefl;     // x the reflections' strength, y 1: the leak test on, z the coverage that counts as whole, w the leak test's power
@@ -98,10 +98,12 @@ float2 GO_IMoments(int slot, float3 d)
 /// the sun set at the camera's scales). Returns how much the probes cover the point (0 to 1): 0 where no probe is ready,
 /// where every probe round it is behind a wall, or far past the grid. Past the outermost probes the nearest ones are used
 /// (the lookup clamped to the grid, the distance test from the point itself), so a hall longer than the grid keeps the light
-/// of its end that the probes see.
-float GO_InteriorRad(float3 w, float3 n, float3 toEye, out float3 rad[9])
+/// of its end that the probes see. openP: how open the probes round the point are overhead, blended as their light is (1 where
+/// none counts).
+float GO_InteriorRad(float3 w, float3 n, float3 toEye, out float3 rad[9], out float openP)
 {
     [unroll] for (int i0 = 0; i0 < 9; i0++) rad[i0] = 0;
+    openP = 1;
     if (_GOIOn.x < 0.5) return 0;
     float3 o = max(_GOIBoxMin.xyz - w, w - _GOIBoxMax.xyz);
     float past = max(0, max(o.x, max(o.y, o.z)));   // how far past the outermost probes
@@ -113,7 +115,7 @@ float GO_InteriorRad(float3 w, float3 n, float3 toEye, out float3 rad[9])
     int3 c0 = (int3)floor(g);
     float3 f = g - (float3)c0;
     int3 dims = (int3)_GOIDims.xyz;
-    float wsum = 0, cover = 0;
+    float wsum = 0, cover = 0, op = 0;
     [loop] for (int k = 0; k < 8; k++)
     {
         int3 off = int3(k & 1, (k >> 1) & 1, k >> 2);
@@ -124,7 +126,8 @@ float GO_InteriorRad(float3 w, float3 n, float3 toEye, out float3 rad[9])
         int slot = (int)(m.x + (uint)dims.x * (m.y + (uint)dims.y * m.z));
         float4 sl = _GOISlot[slot];
         if (any(abs(sl.xyz - (float3)c) > 0.5) || sl.w <= 0) continue;
-        if (_GOIInfo[slot].x < 0.5) continue;
+        float4 info = _GOIInfo[slot];
+        if (info.x < 0.5) continue;
         float3 pp = _GOIGrid.xyz + (float3)c * S;
         float3 tri = lerp(1 - f, f, (float3)off);
         float trilinear = tri.x * tri.y * tri.z;
@@ -156,6 +159,7 @@ float GO_InteriorRad(float3 w, float3 n, float3 toEye, out float3 rad[9])
         // The camera's mix of the sky set and the sun set (9 reads, not 18: the read's main cost).
         int so = slot * GO_I_SH + 18;
         [unroll] for (int j = 0; j < 9; j++) rad[j] += wt * _GOISH[so + j].rgb;
+        op += wt * info.z;
         wsum += wt;
     }
     if (wsum <= 1e-10)
@@ -165,8 +169,11 @@ float GO_InteriorRad(float3 w, float3 n, float3 toEye, out float3 rad[9])
     }
     float inv = _GOIScale.x / wsum;
     [unroll] for (int i2 = 0; i2 < 9; i2++) rad[i2] *= inv;
+    openP = saturate(op / wsum);
     return boxW * saturate(cover / max(_GOIRefl.z, 1e-3));
 }
+
+float GO_InteriorRad(float3 w, float3 n, float3 toEye, out float3 rad[9]) { float o; return GO_InteriorRad(w, n, toEye, rad, o); }
 
 /// A white card facing n under the radiance rad: its irradiance, in x (the compose's sky term).
 float3 GO_IIrradiance(float3 rad[9], float3 n)
@@ -237,20 +244,37 @@ float3 GO_AmbientEval(GO_AmbientSH s, float3 n)
 #ifndef GO_I_NO_PIXEL
 #include "SkyVis.cginc"   // a pixel's world position and the sky's open share there (guarded: a pass that has it is fine)
 
-/// The probes' part of the compose's ambient at a pixel (p as SV_Position gives it, raw its depth, n its unit world normal,
-/// open the sky's open share there as GO_SkyVisPixel gives it): returns the weight the compose adds their light with, on top
-/// of vis x the sky's SH: their coverage x the covered share (1 - open) x the strength; 0 where they aren't bound or the
-/// point is open. rad: their radiance there (GO_InteriorRad); w the pixel's world position and toEye the unit vector from it
-/// to the camera (set only when the weight can be above 0).
-float GO_InteriorPixel(int2 p, float raw, float3 n, float open, out float3 rad[9], out float3 w, out float3 toEye)
+/// The probes' part of the compose's ambient at a pixel (p as SV_Position gives it, raw its depth, n its unit world normal;
+/// vis and open the height field's visibility and open share there as GO_SkyVisPixel gives them): returns the weight the
+/// compose adds their light with, on top of vis x the sky's SH: their coverage x the covered share (1 - open) x the strength;
+/// 0 where they aren't bound or the point is open. rad: their radiance there (GO_InteriorRad); w the pixel's world position
+/// and toEye the unit vector from it to the camera (set only when the probes are bound).
+/// Where the probes cover the point (_GOIScale.y on), they judge what's open, not the field: open becomes the probes' own
+/// overhead open share, blended in by their coverage, and vis is scaled down with it (the field's sky goes where the probes
+/// say the point is under cover). The field's 2 m texels straddle a room's walls: a ceiling or wall next to a window wall
+/// read part of the open ground outside (the house's white ceiling corner and sky-coloured wall strip, owner 2026-12-16), and
+/// a road tunnel under a river read the water as open sky. A point the probes can't see (outside, past a wall) keeps the
+/// field's answer.
+float GO_InteriorPixel(int2 p, float raw, float3 n, inout float vis, inout float open, out float3 rad[9], out float3 w, out float3 toEye)
 {
     [unroll] for (int i = 0; i < 9; i++) rad[i] = 0;
     w = 0;
     toEye = float3(0, 1, 0);
-    if (_GOIOn.x < 0.5 || _GOSkyVisOn.x < 0.5 || open >= 0.999) return 0;
+    if (_GOIOn.x < 0.5 || _GOSkyVisOn.x < 0.5) return 0;
+    bool judge = _GOIScale.y > 0.5;
+    if (!judge && open >= 0.999) return 0;
     w = GO_SkyVisWorld(p, raw);
     toEye = normalize(_GOSkyVisCam.xyz - w);
-    return GO_InteriorRad(w, n, toEye, rad) * (1 - open) * saturate(_GOIOn.y);
+    float openP;
+    float c = GO_InteriorRad(w, n, toEye, rad, openP);
+    if (judge && c > 0)
+    {
+        float k = c * saturate(_GOIOn.y);
+        float open2 = lerp(open, min(open, openP), k);
+        vis *= open > 1e-4 ? open2 / open : 1;
+        open = open2;
+    }
+    return c * (1 - open) * saturate(_GOIOn.y);
 }
 
 /// For a pass after the compose that needs the ambient the compose gave a pixel (the SSGI, to take it out where it puts its
@@ -264,7 +288,7 @@ float GO_AmbientPixel(int2 p, float raw, float3 n, out float vis, out GO_Ambient
     float open;
     vis = GO_SkyVisPixel(p, raw, n, open);
     float3 rad[9], w, toEye;
-    float k = GO_InteriorPixel(p, raw, n, open, rad, w, toEye);
+    float k = GO_InteriorPixel(p, raw, n, vis, open, rad, w, toEye);
     sh = GO_IPack(rad);
     return k;
 }

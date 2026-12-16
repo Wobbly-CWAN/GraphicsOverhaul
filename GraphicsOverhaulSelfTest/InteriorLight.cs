@@ -324,7 +324,8 @@ namespace GraphicsOverhaulSelfTest
             {
                 LightSet("Physical", false); LightSet("Linear", false); LightSet("LinearReflections", true); LightSet("SunScale", sunScaleWas);
                 lightOn.SetSerializedValue(lightWas); Force(clouds, null);
-                if (_il != null) { IlSet("Enabled", true); IlSet("SpecOcclusion", true); IlSet("Strength", 1f); IlSet("DebugView", 0); }
+                if (_il != null) { IlSet("Enabled", true); IlSet("SpecOcclusion", true); IlSet("Strength", 1f); IlSet("DebugView", 0); IlSet("ProbesJudgeOpen", true); }
+                if (_sv != null) SvSet("DebugView", 0);
                 var c = IlCam();
                 if (c && SvMeter() != null) SvHold(c, null);
             });
@@ -688,7 +689,103 @@ namespace GraphicsOverhaulSelfTest
             var nf = IlNearFar(cam, "house", floorPts, out _);
             IlNearFarCheck("house", nf);
             IlExposureNote(cam, "house", floorPts, stopsBefore, stopsAfter);
+            yield return Guard("interior-light house parts", IlHouseParts(cam, house, stopsAfter), 90f);
             yield return IlLeaks(cam, house, "house");
+        }
+
+        /// <summary>The compose's raw output at BeforeReflections under a debug view (before the reflections and the lights add
+        /// to it), saved as a grey PNG (magenta where the compose didn't write: the sky).</summary>
+        private IEnumerator IlRawView(Camera cam, string name, Action on, Action off, Action<Color[]> done)
+        {
+            on();
+            yield return Frames(4);
+            Color[] px = null;
+            yield return G3Grab(cam, CameraEvent.BeforeReflections, r => px = r);
+            off();
+            if (px == null) { Info($"interior-light house parts: the {name} view wasn't read"); done(null); yield break; }
+            int w = cam.pixelWidth, h = cam.pixelHeight;
+            var c32 = new Color32[px.Length];
+            for (int i = 0; i < px.Length; i++)
+            {
+                var c = px[i];
+                byte b = (byte)Mathf.Clamp(Mathf.RoundToInt(c.r * 255f), 0, 255);
+                c32[i] = c.r < -0.5f ? new Color32(255, 0, 255, 255) : new Color32(b, b, b, 255);
+            }
+            SavePng($"il-house-view-{name}", w, h, c32);
+            done(px);
+        }
+
+        /// <summary>The house corner (owner, 2026-12-16: "is that spill from outside?": a white triangle on the ceiling and a
+        /// sky-coloured strip down the wall where a side wall meets the window wall). The same view taken apart, the exposure
+        /// held at the all-on value: shots with everything on, then the reflections, the lamps and the sun off in turn; the
+        /// compose's raw views of the height field's visibility and open share and of the probes' coverage; then the probes
+        /// judging the open share (the experimental ProbesJudgeOpen) and the open share it used. Counts: pixels the probes
+        /// cover (over 0.8) that the field calls open (over 0.15); the same with the probes judging; and pixels the field calls
+        /// plainly open (over 0.9: the street through the window) that the probes would close (under 0.5).</summary>
+        private IEnumerator IlHouseParts(Camera cam, Vector3 eye, float stops)
+        {
+            SvHold(cam, stops);
+            bool judgeWas = (bool)IlField("ProbesJudgeOpen");
+            float sunWas = (float)_light1d.GetType().GetField("SunScale").GetValue(_light1d);
+            var lamps = UnityEngine.Object.FindObjectsOfType<Light>()
+                .Where(l => l && l.enabled && (l.type == LightType.Point || l.type == LightType.Spot) && (l.transform.position - eye).sqrMagnitude < 20f * 20f).ToList();
+            try
+            {
+                var rp = UnityEngine.Object.FindObjectsOfType<ReflectionProbe>().Where(r => r && r.isActiveAndEnabled && (r.transform.position - eye).sqrMagnitude < 40f * 40f).ToList();
+                Info($"interior-light house parts: the view from {eye}; reflection probes within 40 m: " + (rp.Count == 0 ? "none" :
+                     string.Join(", ", rp.Select(r => $"{r.name} ({r.mode}, box {r.bounds.size.x:0.0} x {r.bounds.size.y:0.0} x {r.bounds.size.z:0.0} at {r.bounds.center:F1}, importance {r.importance}, " +
+                                                     $"box projection {r.boxProjection}, the eye inside {r.bounds.Contains(eye)})"))) +
+                     $"; point and spot lights within 20 m: {lamps.Count}");
+                IlSet("ProbesJudgeOpen", false);
+                yield return Wait(0.6f);
+                IEnumerator Take(string name, Action on, Action off)
+                {
+                    on?.Invoke();
+                    yield return Wait(0.6f);
+                    yield return Shot("il-house-" + name);
+                    off?.Invoke();
+                }
+                yield return Take("all-on", null, null);
+                yield return Take("reflections-off", () => LightSet("LinearReflections", false), () => LightSet("LinearReflections", true));
+                yield return Take("lamps-off", () => lamps.ForEach(l => l.enabled = false), () => lamps.ForEach(l => { if (l) l.enabled = true; }));
+                yield return Take("sun-off", () => LightSet("SunScale", 0f), () => LightSet("SunScale", sunWas));
+                yield return Take("reflections-lamps-sun-off", () => { LightSet("LinearReflections", false); LightSet("SunScale", 0f); lamps.ForEach(l => l.enabled = false); },
+                                  () => { LightSet("LinearReflections", true); LightSet("SunScale", sunWas); lamps.ForEach(l => { if (l) l.enabled = true; }); });
+                Color[] vis = null, openF = null, cover = null, openJ = null;
+                yield return IlRawView(cam, "field-visibility", () => SvSet("DebugView", 1), () => SvSet("DebugView", 0), r => vis = r);
+                yield return IlRawView(cam, "field-open", () => SvSet("DebugView", 2), () => SvSet("DebugView", 0), r => openF = r);
+                yield return IlRawView(cam, "probe-coverage", () => IlSet("DebugView", 2), () => IlSet("DebugView", 0), r => cover = r);
+                IlSet("ProbesJudgeOpen", true);
+                yield return Wait(0.6f);
+                yield return Take("probes-judge", null, null);
+                yield return IlRawView(cam, "open-probes-judge", () => SvSet("DebugView", 3), () => SvSet("DebugView", 0), r => openJ = r);
+                Check("interior-light house parts: the compose's views of the field and the probes were read", vis != null && openF != null && cover != null && openJ != null);
+                if (openF == null || cover == null || openJ == null) yield break;
+                int geo = 0, fieldOpenCovered = 0, judgedOpenCovered = 0, streetClosed = 0, fieldPartial = 0;
+                double fieldOpenSum = 0;
+                for (int i = 0; i < openF.Length; i++)
+                {
+                    if (openF[i].r < -0.5f) continue;   // the sky
+                    geo++;
+                    bool covered = cover[i].r > 0.8f;
+                    if (openF[i].r > 0.05f && openF[i].r < 0.95f) fieldPartial++;
+                    if (covered && openF[i].r > 0.15f) { fieldOpenCovered++; fieldOpenSum += openF[i].r; }
+                    if (covered && openJ[i].r > 0.15f) judgedOpenCovered++;
+                    if (openF[i].r > 0.9f && openJ[i].r < 0.5f) streetClosed++;
+                }
+                Info($"interior-light house parts: of {geo} geometry pixels, the field calls {fieldOpenCovered} ({100.0 * fieldOpenCovered / Math.Max(1, geo):0.00}%) open (over 0.15, mean " +
+                     $"{fieldOpenSum / Math.Max(1, fieldOpenCovered):0.00}) where the probes cover them (over 0.8), and {fieldPartial} ({100.0 * fieldPartial / Math.Max(1, geo):0.00}%) part open (0.05 to 0.95: " +
+                     $"a 2 m texel's blend across a wall); with the probes judging, {judgedOpenCovered} covered pixels still read open, and {streetClosed} " +
+                     $"({100.0 * streetClosed / Math.Max(1, geo):0.00}%) pixels the field calls plainly open (over 0.9: outdoors through the window) are closed by the probes (under 0.5)");
+            }
+            finally
+            {
+                IlSet("ProbesJudgeOpen", judgeWas);
+                SvSet("DebugView", 0); IlSet("DebugView", 0);
+                LightSet("LinearReflections", true); LightSet("SunScale", sunWas);
+                foreach (var l in lamps) if (l) l.enabled = true;
+                SvHold(cam, null);
+            }
         }
 
         // ---- 4. the city tunnel ----
@@ -936,22 +1033,24 @@ namespace GraphicsOverhaulSelfTest
             }
             // Steps compared where both are above 2% of their own peak (near none at the end of the sweep, a relative step is the
             // noise of a tiny number: run interior-light-c's worst steps were 100% on both), after the first frames (the jump
-            // to the sweep's start).
+            // to the sweep's start). Over two frames: the sky's SH is updated every other frame and the window light follows
+            // it a frame apart, so a one-frame step compares one's move with the other's pause (run interior-light-e: the
+            // light's 10.5% where the sky held still, its 13.6% the frame after; over the two the light moved 11%, the sky 13.5%).
             float peakE = series.Max(x => x.E), peakSky = series.Max(x => x.Sky);
             float worstE = 0f, worstSky = 0f, worstExcess = 0f;
             int worstAt = -1, counted = 0;
             for (int i = 4; i < series.Count; i++)
             {
-                if (Mathf.Min(series[i].E, series[i - 1].E) < 0.02f * peakE || Mathf.Min(series[i].Sky, series[i - 1].Sky) < 0.02f * peakSky) continue;
+                if (Mathf.Min(series[i].E, series[i - 2].E) < 0.02f * peakE || Mathf.Min(series[i].Sky, series[i - 2].Sky) < 0.02f * peakSky) continue;
                 counted++;
-                float se = Mathf.Abs(series[i].E - series[i - 1].E) / Mathf.Max(series[i].E, series[i - 1].E);
-                float ss = Mathf.Abs(series[i].Sky - series[i - 1].Sky) / Mathf.Max(series[i].Sky, series[i - 1].Sky);
+                float se = Mathf.Abs(series[i].E - series[i - 2].E) / Mathf.Max(series[i].E, series[i - 2].E);
+                float ss = Mathf.Abs(series[i].Sky - series[i - 2].Sky) / Mathf.Max(series[i].Sky, series[i - 2].Sky);
                 worstE = Mathf.Max(worstE, se); worstSky = Mathf.Max(worstSky, ss);
                 if (se - ss > worstExcess) { worstExcess = se - ss; worstAt = i; }
             }
             string around = worstAt < 0 ? "" : "; round the worst (time, light, sky): " + string.Join(" ", Enumerable.Range(Math.Max(0, worstAt - 3), Math.Min(series.Count, worstAt + 3) - Math.Max(0, worstAt - 3))
                 .Select(i => $"{168f + 18f * i / 240f:0.00}:{series[i].E / Mathf.Max(peakE, 1e-30f):0.0000}/{series[i].Sky / Mathf.Max(peakSky, 1e-30f):0.0000}"));
-            Check("interior-light day: through sunset the window light steps no more than the sky between frames (by 5% at most), with no capture",
+            Check("interior-light day: through sunset the window light steps no more than the sky over two frames (by 5% at most), with no capture",
                   counted > 60 && worstExcess < 0.05f && IlGet<int>("ProbesCaptured") == cap0,
                   $"{series.Count} frames ({counted} above 2% of their peaks): the window light's worst step {worstE:P1}, the sky's {worstSky:P1}, the worst excess {worstExcess:P1}" +
                   $"{around}; {IlGet<int>("ProbesCaptured") - cap0} probes captured, {IlGet<int>("SunMapsDrawn") - maps0} light maps drawn");

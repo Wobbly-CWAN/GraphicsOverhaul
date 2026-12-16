@@ -42,7 +42,8 @@ namespace GraphicsOverhaul
         public float FadeFrom = 320f, FadeTo = 480f;   // toward the coarse tiles' edge (512 m) the product fades to open
         public float Row0Up = -1f;             // as the wetness's: row 0 of the camera's targets is the bottom of the view
         public int RecomputePerFrame = 1;      // tiles recomputed a frame for a neighbour or a tile found without one
-        /// <summary>The self-test's: 1, the compose writes the visibility itself in place of the surfaces' light.</summary>
+        /// <summary>The self-test's: the compose writes, in place of the surfaces' light, 1 the visibility, 2 the field's own
+        /// open share, 3 the open share it used (the interior probes may have closed it).</summary>
         public int DebugView = 0;
 
         // ---- the self-test's

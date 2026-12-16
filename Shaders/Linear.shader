@@ -121,15 +121,18 @@ Shader "Hidden/GraphicsOverhaul/Linear"
                 // and tunnel probes' (below). The sky's share only, not the sun, the lamps or the emission.
                 float vis, open;
                 float raw = _GOLinDepth.Load(int3(p, 0));
-                sky = GO_SkyLight(p, raw, n, sky, vis, open);
+                vis = GO_SkyVisPixel(p, raw, n, open);
+                float openField = open;
                 // Under cover, the probes' light where they reach (none far past their grid or where every probe is behind a
-                // wall). The reflections keep the sky cube's open share, and get the room's light where the probes reach.
+                // wall); where they cover the point they also judge how open it is (vis and open come back adjusted). The
+                // reflections keep the sky cube's open share, and get the room's light where the probes reach.
                 // GO_InteriorPixel is the whole read (gates and weight), shared with GO_AmbientPixel so a later pass (the SSGI)
                 // takes out exactly this light.
-                float4 spec = float4(0, 0, 0, open);
                 float3 E = 0;
                 float3 rad[9], wI, toEye;
-                float cov = GO_InteriorPixel(p, raw, n, open, rad, wI, toEye);
+                float cov = GO_InteriorPixel(p, raw, n, vis, open, rad, wI, toEye);
+                sky *= vis;
+                float4 spec = float4(0, 0, 0, open);
                 if (cov > 0)
                 {
                     E = GO_IIrradiance(rad, n);
@@ -137,7 +140,9 @@ Shader "Hidden/GraphicsOverhaul/Linear"
                     spec.rgb = cov * GO_IMirror(rad, reflect(-toEye, n)) * _GOIRefl.x;
                 }
                 if (_GOIOn.w > 0.5) _GOISpec[p] = spec;
-                if (_GOSkyVisOn.z > 0.5) return float4(vis.xxx, src.a);       // the self-test's views: the visibility,
+                if (_GOSkyVisOn.z > 2.5) return float4(open.xxx, src.a);      // the self-test's views: the open share
+                if (_GOSkyVisOn.z > 1.5) return float4(openField.xxx, src.a); // as used, the field's own,
+                if (_GOSkyVisOn.z > 0.5) return float4(vis.xxx, src.a);       // the visibility,
                 if (_GOIOn.z > 4.5)                                           // GO_AmbientPixel's probe weight, red (0 at
                 {                                                             // every pixel outdoors: the SSGI relies on it)
                     float visK;

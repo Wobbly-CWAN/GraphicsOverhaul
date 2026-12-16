@@ -58,6 +58,13 @@ namespace GraphicsOverhaul
         public bool Enabled = true;
         /// <summary>The reflections' per pixel occlusion (the sky cube's share, the room's light where it's hidden).</summary>
         public bool SpecOcclusion = true;
+        /// <summary>Where the probes cover a pixel, they judge how open it is (their own overhead open share, blended as their
+        /// light is), not the height field, whose 2 m texels straddle a room's walls (a white ceiling corner and a sky-coloured
+        /// strip by a house's window wall, owner 2026-12-16) and read a river over a road tunnel as open sky. They can only
+        /// close what the field calls open. The catch to watch: probes indoors see the street through a window (glass is left
+        /// out of their capture), so the street within a probe cell of the window is partly closed too (the probes' light
+        /// takes its place there); the self-test's house breakdown counts it.</summary>
+        public bool ProbesJudgeOpen = true;
         public float Strength = 1f;
         // The bake's interior lattice (Bake/BakeFormat.InteriorSpacing: 2 m from the world origin), a box of it round the camera.
         public int DimX = 6, DimY = 3, DimZ = 6;
@@ -510,6 +517,7 @@ namespace GraphicsOverhaul
             public readonly List<Entry> JobList = new List<Entry>();
             // the light's map
             public int SunFront = -1;
+            public bool LightSeen = true;   // a sun or moon to map at the camera's last recording (its sun may be hidden there)
             public bool SunJob;
             public int SunEntry;
             public readonly List<Entry> SunList = new List<Entry>();
@@ -747,6 +755,7 @@ namespace GraphicsOverhaul
         {
             float now = Time.unscaledTime;
             _frameDraws = 0;
+            v.LightSeen = LightNow(out _, out _, out _);
             if (!v.Cleared)
             {
                 _cb.SetRenderTarget(v.Mrt, v.Depth);
@@ -1080,7 +1089,7 @@ namespace GraphicsOverhaul
                 cb.SetGlobalVector(IdDims, new Vector4(v.Dx, v.Dy, v.Dz, v.Sy));
                 // The shares go into the next relight's mix (they move slowly: a fade into a tunnel); the ratio is this frame's.
                 v.SkyK = skyK; v.SunK = sunK;
-                cb.SetGlobalVector(IdScale, new Vector4(ratio, 0f, NormalBias * v.S, ViewBias * v.S));
+                cb.SetGlobalVector(IdScale, new Vector4(ratio, ProbesJudgeOpen ? 1f : 0f, NormalBias * v.S, ViewBias * v.S));
                 var lo = v.BoxMin; var hi = v.BoxMax;
                 cb.SetGlobalVector(IdBoxMin, new Vector4(lo.x, lo.y, lo.z, BoxFade));
                 cb.SetGlobalVector(IdBoxMax, new Vector4(hi.x, hi.y, hi.z, 0f));
@@ -1115,12 +1124,14 @@ namespace GraphicsOverhaul
                    $"{v.Scenes.Count} scenes round it{(v.ScenesReady ? "" : " (being indexed)")}; light map {(v.SunFront >= 0 ? (v.SunIsSun ? "sun" : "moon") : v.SunJob ? "being drawn" : "none")}";
         }
 
-        /// <summary>Every probe the camera wants is captured (or inside a wall), its scenes indexed and its light map drawn.</summary>
+        /// <summary>Every probe the camera wants is captured (or inside a wall), its scenes indexed and its light map drawn
+        /// (when the camera had a sun or moon at its last recording: the game hides it in a road tunnel, and the lighting's
+        /// light is the last camera's, so it's judged as the recording saw it, not now).</summary>
         public bool Settled(Camera cam)
         {
             if (!cam || !_vols.TryGetValue(cam, out var v) || !v.ScenesReady || v.Job >= 0 || v.SunJob) return false;
             for (int i = 0; i < v.Slots; i++) if (v.State[i] == SlotState.Queued || v.Stale[i]) return false;
-            return v.ReadyCount > 0 && (v.SunFront >= 0 && v.SunBase == v.Base || !LightNow(out _, out _, out _));
+            return v.ReadyCount > 0 && (v.SunFront >= 0 && v.SunBase == v.Base || !v.LightSeen);
         }
 
         /// <summary>The exposure (Kx) the probes were last relit at: their light / this is the light itself.</summary>

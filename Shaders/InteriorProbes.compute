@@ -4,8 +4,10 @@
 //   drawn whole, and what they show is geometry, so a long hall's far wall or a tunnel's tube past the reach closes its bins;
 //   run interior-light-b lit a tunnel's middle as much as its end when a hit past the reach counted as sky), the hits' mean
 //   albedo, normal and distance, and the distance's two moments (a miss counts as the reach) for the read's leak test; the
-//   probe's own counts (open, hit, back faces: a probe that sees back faces over a quarter of its sphere is inside something
-//   and isn't used).
+//   probe's own counts (open, back faces: a probe that sees back faces over a quarter of its sphere is inside something and
+//   isn't used) and how open it is overhead (the escaping share of the upper hemisphere, weighted by the height squared: 0
+//   under a roof or a tunnel's tube, 1 under the open sky), which the read uses in place of the height field's open share
+//   wherever the probes cover a point (a room is the probes' to judge, not a 2 m texel that straddles its wall).
 // CSRelight, every frame (one group per slot): the incoming light from the bins, as L2 radiance SH:
 //   sky set: V x the sky's radiance (the lighting's sky SH, deconvolved) + (1 - V) x albedo / pi x the hit's sky light;
 //   sun set: (1 - V) x albedo / pi x the light's x x max(0, n.l) x its shadow, + the hit's share of the room's light.
@@ -39,6 +41,7 @@ float4 _GOIReduce;   // x the slot, y the atlas's columns (faces), z the reach (
 groupshared float3 gsA[64][9];
 groupshared float3 gsB[64][9];
 groupshared float4 gsC[64];
+groupshared float2 gsU[64];
 groupshared float gsV[64][9];
 
 [numthreads(64, 1, 1)]
@@ -49,6 +52,7 @@ void CSReduce(uint3 gtid : SV_GroupThreadID)
     float far_ = _GOIReduce.z;
     float px = 2.0 / side;
     float4 cnt = 0;   // open, hit, back face, all (solid angles)
+    float2 up = 0;    // overhead: open, all (solid angle x max(0, y)^2)
     float vsh[9];     // the bake's V: the orthonormal projection of the directions above the horizon that escape (the reach)
     [unroll] for (int i0 = 0; i0 < 9; i0++) vsh[i0] = 0;
     for (int b = (int)t; b < GO_I_BINS; b += 64)
@@ -68,10 +72,13 @@ void CSReduce(uint3 gtid : SV_GroupThreadID)
             float4 a = _GOIAtlasA.Load(int3(org + q, 0));
             float d = abs(a.a);
             tot += dw;
+            float3 dir = GO_IFaceDir((int)f, x, y);
+            float wu = dw * max(0, dir.y) * max(0, dir.y);
+            up.y += wu;
             if (d <= 1e-4 || !(d == d))
             {
                 miss += dw; m1 += dw * far_; m2 += dw * far_ * far_;
-                float3 dir = GO_IFaceDir((int)f, x, y);
+                up.x += wu;
                 if (dir.y > 0)
                 {
                     float Y[9];
@@ -96,6 +103,7 @@ void CSReduce(uint3 gtid : SV_GroupThreadID)
         cnt += float4(miss, hitW, back, tot);
     }
     gsC[t] = cnt;
+    gsU[t] = up;
     [unroll] for (int i2 = 0; i2 < 9; i2++) gsV[t][i2] = vsh[i2];
     GroupMemoryBarrierWithGroupSync();
     if (t < 9)
@@ -107,10 +115,11 @@ void CSReduce(uint3 gtid : SV_GroupThreadID)
     if (t == 0)
     {
         float4 s = 0;
-        for (int k = 0; k < 64; k++) s += gsC[k];
+        float2 u = 0;
+        for (int k = 0; k < 64; k++) { s += gsC[k]; u += gsU[k]; }
         float all = max(s.w, 1e-6);
         float backShare = s.z / all;
-        _GOIInfoRW[slot] = float4(backShare < 0.25 ? 1 : 0, s.x / all, s.y / all, backShare);
+        _GOIInfoRW[slot] = float4(backShare < 0.25 ? 1 : 0, s.x / all, u.y > 0 ? u.x / u.y : 1, backShare);
     }
 }
 
