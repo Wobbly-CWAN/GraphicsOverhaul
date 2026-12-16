@@ -208,40 +208,64 @@ namespace GraphicsOverhaulSelfTest
             Check("wx-wet: dry, the frame is the one with the setting off (under 0.5% of the pixels differ by over 0.02)", ch >= 0f && ch < 0.005f, $"{ch:P3}");
         }
 
-        /// <summary>A lit lamp post near the village with a flat open place 18 m from it, the lamp's head in sight: the eye
-        /// 1.6 m over that place, the head, the ground under the post.</summary>
-        private static bool FindLampStreet(out Vector3 eye, out Vector3 head, out Vector3 foot)
+        /// <summary>A lit lamp post near the village and a flat open place dist m from it (the first of dists that fits, 16 ways
+        /// round each post): the eye eyeUp over that place, the lamp's head, the ground under the post, where the head mirrors
+        /// in the ground, and a point to look at that frames both. The mirror point has to be on flat ground at the post's
+        /// height, open (no fence or kerb over it), seen from the eye and seeing the head, and the head and it within three
+        /// quarters of a view vfov degrees tall. (Run wxwet-w3: the 18 m spot it found then had the mirror point behind a
+        /// picket fence, at the screen's bottom edge, so the check's box saw the fence, not the road.)</summary>
+        private static bool FindLampStreet(float eyeUp, float[] dists, float vfov, out Vector3 eye, out Vector3 head, out Vector3 foot,
+                                           out Vector3 mirror, out Vector3 look)
         {
-            eye = head = foot = default;
+            eye = head = foot = mirror = look = default;
             var lightF = typeof(LampPost).GetField("light", BindingFlags.Instance | BindingFlags.NonPublic);
             var centre = IslandSpots[0].Stand;
+            var posts = new List<(Vector3 Head, Vector3 Foot)>();
             foreach (var post in UnityEngine.Object.FindObjectsOfType<LampPost>().OrderBy(p => (p.transform.position - centre).sqrMagnitude).Take(40))
             {
                 var light = lightF?.GetValue(post) as Light ?? post.GetComponentInChildren<Light>(true);
                 if (!light || !light.isActiveAndEnabled || light.intensity <= 0f) continue;
                 var h = light.transform.position;
-                bool found = false; var f = Vector3.zero;
                 foreach (var hit in Physics.RaycastAll(h, Vector3.down, 60f, ~0, QueryTriggerInteraction.Ignore).OrderBy(x => x.distance))
                 {
                     if (hit.collider.transform.IsChildOf(post.transform)) continue;
-                    found = hit.normal.y > 0.95f; f = hit.point;
+                    if (hit.normal.y > 0.95f) posts.Add((h, hit.point));
                     break;
                 }
-                if (!found) continue;
-                for (int k = 0; k < 8; k++)
-                {
-                    var dir = Quaternion.Euler(0f, 45f * k, 0f) * Vector3.forward;
-                    var at = f + dir * 18f;
-                    if (!Physics.Raycast(new Vector3(at.x, f.y + 4f, at.z), Vector3.down, out var g, 10f, ~0, QueryTriggerInteraction.Ignore)) continue;
-                    if (g.normal.y < 0.95f || Mathf.Abs(g.point.y - f.y) > 1.5f) continue;
-                    var mid = Vector3.Lerp(g.point, f, 0.5f);
-                    if (!Physics.Raycast(new Vector3(mid.x, f.y + 4f, mid.z), Vector3.down, out var gm, 10f, ~0, QueryTriggerInteraction.Ignore) || gm.normal.y < 0.95f) continue;
-                    var e = g.point + Vector3.up * 1.6f;
-                    if (Physics.Linecast(e, h + (e - h).normalized * 0.6f, ~0, QueryTriggerInteraction.Ignore)) continue;   // the head in sight
-                    eye = e; head = h; foot = f;
-                    return true;
-                }
             }
+            bool Flat(Vector3 at, float y, float within, out float gy)
+            {
+                gy = y;
+                if (!Physics.Raycast(new Vector3(at.x, y + 4f, at.z), Vector3.down, out var g, 10f, ~0, QueryTriggerInteraction.Ignore)) return false;
+                gy = g.point.y;
+                return g.normal.y >= 0.95f && Mathf.Abs(g.point.y - y) <= within;
+            }
+            var lift = Vector3.up * 0.05f;
+            foreach (float dist in dists)
+                foreach (var (h, f) in posts)
+                    for (int k = 0; k < 16; k++)
+                    {
+                        var dir = Quaternion.Euler(0f, 22.5f * k, 0f) * Vector3.forward;
+                        var at = f + dir * dist;
+                        if (!Flat(at, f.y, 0.5f, out float ey) || !Flat(Vector3.Lerp(at, f, 0.5f), f.y, 1f, out _)) continue;
+                        var e = new Vector3(at.x, ey + eyeUp, at.z);
+                        if (Physics.Linecast(e, h + (e - h).normalized * 0.6f, ~0, QueryTriggerInteraction.Ignore)) continue;   // the head in sight
+                        // The mirror point on the post's ground plane, then on the ground found there.
+                        var img = new Vector3(h.x, 2f * f.y - h.y, h.z);
+                        var m = e + (e.y - f.y) / (e.y - img.y) * (img - e);
+                        if (!Flat(m, f.y, 0.3f, out float my)) continue;
+                        img.y = 2f * my - h.y;
+                        m = e + (e.y - my) / (e.y - img.y) * (img - e);
+                        if (!Flat(m, my, 0.1f, out _)) continue;
+                        if (Physics.Linecast(e, m + lift, ~0, QueryTriggerInteraction.Ignore)) continue;   // the eye sees it
+                        if (Physics.Linecast(m + lift, h + (m - h).normalized * 0.6f, ~0, QueryTriggerInteraction.Ignore)) continue;   // it sees the head
+                        var dH = (h - e).normalized;
+                        var dM = (m - e).normalized;
+                        if (Vector3.Angle(dH, dM) > 0.75f * vfov) continue;
+                        eye = e; head = h; foot = f; mirror = m;
+                        look = e + (dH + dM).normalized * 10f;
+                        return true;
+                    }
             return false;
         }
 
@@ -257,19 +281,16 @@ namespace GraphicsOverhaulSelfTest
             _restore.Add(() => refl.SetSerializedValue(reflWas));
             yield return SetTimeAndWait(260f);
             yield return Wait(4f);   // the lamps fade in over 1 s
-            if (!FindLampStreet(out var eye, out var head, out var foot))
+            var cam = Cam();
+            if (!FindLampStreet(1.6f, new[] { 18f, 25f, 12f, 35f }, cam ? cam.fieldOfView : 60f, out var eye, out var head, out var foot, out var mirror, out var look))
             {
                 Skip("wx-wet: the lamp mirrored in the wet road", "no lit lamp post with a flat open view near the village");
                 yield return SetTimeAndWait(90f);
                 yield break;
             }
-            var look = foot + Vector3.up;
-            Info($"wx-wet street: the lamp's head {head}, the ground under it {foot}, the eye {eye}");
+            Info($"wx-wet street: the lamp's head {head}, the ground under it {foot}, the eye {eye}, the head's mirror point {mirror}");
             yield return Pin(eye, look);
-            var cam = Cam();
-            // Where the head mirrors in the road: the ray from the eye to its image under the ground's plane.
-            var image = new Vector3(head.x, 2f * foot.y - head.y, head.z);
-            var mirror = eye + (eye.y - foot.y) / (eye.y - image.y) * (image - eye);
+            cam = Cam();
             var sp = cam ? cam.WorldToScreenPoint(mirror) : Vector3.zero;
             bool inView = cam && sp.z > 0f && sp.x > 0f && sp.y > 0f && sp.x < Screen.width && sp.y < Screen.height;
 
