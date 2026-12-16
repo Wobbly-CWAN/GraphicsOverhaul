@@ -61,13 +61,16 @@ namespace GraphicsOverhaul
         // ---- the main thread's budget
         /// <summary>The most the update may spend in a frame (ms): a tile's slice stops drawing when the next renderer's
         /// estimate would pass it. A camera's own tile gets MinSliceMs a frame whatever the rest took.</summary>
-        public float FrameBudgetMs = 0.8f, MinSliceMs = 0.15f;
+        public float FrameBudgetMs = 0.6f, MinSliceMs = 0.15f;
         /// <summary>Frames a tile may wait with its bucket full but the budget spent before it, before it gets MinSliceMs anyway.</summary>
         public int StarveFrames = 20;
         /// <summary>What a bucket must hold before its work starts in a frame with nothing drawn yet (ms).</summary>
         public float MinBatchMs = 0.4f;
         /// <summary>Tiles finished in a frame, at most.</summary>
         public int MaxTilesPerFrame = 2;
+        /// <summary>Draws in a frame's buffer, at most: its run varies by the renderers (0.8 to 17 us a draw on 1.2, fieldcost-e),
+        /// and a run past its estimate made the frames over 1.2 ms.</summary>
+        public int MaxDrawsPerFrame = 160;
         /// <summary>The average time a frame (ms) the tiles other than a camera's own may take: missing and load-marked tiles from
         /// a bucket filled by RateMs a frame (up to BurstMs), the age refresh from one filled by RefreshRateMs (up to RefreshBurstMs).</summary>
         public float RateMs = 0.3f, BurstMs = 4f, RefreshRateMs = 0.08f, RefreshBurstMs = 1f;
@@ -1127,7 +1130,7 @@ namespace GraphicsOverhaul
                 coarseFirst = j.Key.Layer == 0;
                 // At most MaxTilesPerFrame tiles finished in a frame: each switches render targets three times, and five in a
                 // frame made a 1.2 ms run (fieldcost-d).
-                if (LastTiles >= MaxTilesPerFrame) break;
+                if (LastTiles >= MaxTilesPerFrame || _frameDraws >= MaxDrawsPerFrame) break;
                 if (_job[j.Key.Layer] == null) Review(j.Key.Layer, now, mask);   // done: the next tile for that layer
                 else if (_job[j.Key.Layer] == j && _watch.Elapsed.TotalMilliseconds + 0.02 >= stop) break;   // the budget's spent
             }
@@ -1309,7 +1312,7 @@ namespace GraphicsOverhaul
             while (true)
             {
                 double until = (j.Walk.Last ? stopMs - _finishMs - 2 * drawMs : stopMs) - _runFixedMs;
-                if (looked > 0 && _watch.Elapsed.TotalMilliseconds + (_frameDraws + draws + 4) * drawMs > until) break;
+                if (looked > 0 && (_watch.Elapsed.TotalMilliseconds + (_frameDraws + draws + 4) * drawMs > until || _frameDraws + draws >= MaxDrawsPerFrame)) break;
                 var e = _rends.Next(j.Walk);
                 if (e == null) { done = true; break; }
                 looked++;
@@ -1608,14 +1611,19 @@ namespace GraphicsOverhaul
             {
                 var b = _bodies[i];
                 if (b.InNear || !b.Rb) continue;
-                See(b, now);
-                if (NearDyn(b.LastPos, NearMargin)) { b.InNear = true; _nearSet.Add(b); }
+                var pos = b.Tr.position;
+                See(b, pos, now);
+                if (DynGap(pos) <= NearMargin) { b.InNear = true; _nearSet.Add(b); }
             }
+            int frame = Time.frameCount;
             for (int i = _nearSet.Count - 1; i >= 0; i--)
             {
                 var b = _nearSet[i];
-                var rb = b.Rb;
-                if (!rb || b.Serial != _listSerial || !NearDyn(b.LastPos, NearMargin))
+                Vector3 pos = default;
+                float gap = float.MaxValue;
+                bool keep = b.Rb && b.Serial == _listSerial;
+                if (keep) { pos = b.Tr.position; gap = DynGap(pos); keep = gap <= NearMargin; }
+                if (!keep)
                 {
                     b.InNear = false;
                     b.HasWorld = false;
@@ -1623,33 +1631,38 @@ namespace GraphicsOverhaul
                     _nearSet.RemoveAt(_nearSet.Count - 1);
                     continue;
                 }
-                // Asleep, it hasn't moved since it was read (a body moved by hand is woken by the physics): as it was. Most
-                // bodies by a road are parked. Not a kinematic one: the game moves those itself (a remote player's car).
-                if (b.HasWorld && rb.IsSleeping() && !rb.isKinematic) { if (NearDyn(b.LastPos, 0f)) _near.Add(b); continue; }
-                See(b, now);
-                if (NearDyn(b.LastPos, 0f)) { b.World = b.Tr.localToWorldMatrix * b.Box; b.HasWorld = true; _near.Add(b); }
-                else b.HasWorld = false;
+                bool moved = pos != b.LastPos;
+                See(b, pos, now);
+                if (gap > 0f) continue;
+                // Its box read again when it moved, and one frame in eight anyway (a turn on the spot); most bodies by a road
+                // are parked (fieldcost-e: 268 bodies near the village's layer, 0.24 ms a frame reading every box).
+                if (moved || !b.HasWorld || ((i + frame) & 7) == 0) { b.World = b.Tr.localToWorldMatrix * b.Box; b.HasWorld = true; }
+                _near.Add(b);
             }
+        }
+
+        // How far past every dynamic layer's reach a point is on the ground (negative inside one).
+        private float DynGap(Vector3 p)
+        {
+            float g = float.MaxValue;
+            for (int k = 0; k < _dynBoxes.Count; k++)
+            {
+                var d = _dynBoxes[k];
+                float e = Mathf.Max(Mathf.Abs(p.x - d.x), Mathf.Abs(p.z - d.y)) - d.z;
+                if (e < g) g = e;
+            }
+            return g;
         }
 
         // A body looked at: where it is, and whether it moves (speed from the transform: on a network client a remote body's
         // velocity reads 0).
-        private void See(Body b, float now)
+        private void See(Body b, Vector3 pos, float now)
         {
-            var pos = b.Tr.position;
             float dt = Mathf.Max(1e-3f, _simNow - b.LastAt);
             float speed = (pos - b.LastPos).magnitude / dt;
             if (speed > MoverSpeed && speed < 200f) b.MovingUntil = now + MovingHold;
             b.LastPos = pos;
             b.LastAt = _simNow;
-        }
-
-        // Within a dynamic layer's reach (its half side and 15 m) and margin more, of any camera that has one.
-        private bool NearDyn(Vector3 p, float margin)
-        {
-            foreach (var d in _dynBoxes)
-                if (Mathf.Abs(p.x - d.x) <= d.z + margin && Mathf.Abs(p.z - d.y) <= d.z + margin) return true;
-            return false;
         }
 
         // The camera's dynamic layer: every body within DynSide/2 (and 15 m) as its box from above; the moving ones twice.
