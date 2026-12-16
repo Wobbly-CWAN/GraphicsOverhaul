@@ -55,7 +55,6 @@ namespace GraphicsOverhaul
         private readonly Queue<GameObject> _walkQueue = new Queue<GameObject>();
         private readonly List<GameObject> _rootTmp = new List<GameObject>();
         private readonly List<Light> _lightTmp = new List<Light>();
-        private readonly HashSet<int> _rootNow = new HashSet<int>();
         private int _sweepAt;
         private float _sweptAt;
         private bool _prune;
@@ -135,23 +134,24 @@ namespace GraphicsOverhaul
                 if (!_scenes.TryGetValue(sc.handle, out var sr)) _scenes[sc.handle] = sr = new SceneRoots();
                 int rc = sc.rootCount;
                 if (rc == sr.Count && i != sweep) continue;
-                bool first = sr.Count < 0;
+                bool first = sr.Count < 0, changed = rc != sr.Count;
                 sr.Count = rc;
                 _rootTmp.Clear();
                 sc.GetRootGameObjects(_rootTmp);
-                _rootNow.Clear();
                 foreach (var r in _rootTmp)
                 {
-                    int id = r.GetInstanceID();
-                    _rootNow.Add(id);
-                    if (sr.Ids.Contains(id)) continue;
+                    if (sr.Ids.Contains(r.GetInstanceID())) continue;
+                    changed = true;
                     // A scene loaded since: its roots a few a frame (the game's chunk lights start hidden and fade in over a second,
                     // DynamicLight). A new root (a car spawned): at once, its lights may be on this frame.
                     if (first && !start) _walkQueue.Enqueue(r);
                     else Walk(r, now);
                 }
-                sr.Ids.Clear();
-                sr.Ids.UnionWith(_rootNow);
+                if (changed)   // a sweep that met nothing new leaves the set as it was
+                {
+                    sr.Ids.Clear();
+                    foreach (var r in _rootTmp) sr.Ids.Add(r.GetInstanceID());
+                }
             }
             // A few a frame: at least a 60th of the queue, so a scene's lights are all found within a second or so (the game's
             // chunk lights start hidden and fade in over a second); more while under WalkMs.
