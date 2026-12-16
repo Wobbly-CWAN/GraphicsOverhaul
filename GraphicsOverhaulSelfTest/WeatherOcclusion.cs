@@ -131,10 +131,26 @@ namespace GraphicsOverhaulSelfTest
             bool Drawn(Collider col)
             {
                 if (!col || (cam.cullingMask & (1 << col.gameObject.layer)) == 0) return false;
+                // A terrain draws without a Renderer component: its Terrain decides (wxocc-b counted every terrain as
+                // invisible and compared the field with rooms under the mountain).
+                if (col is TerrainCollider) { var t = col.GetComponent<Terrain>(); return t && t.enabled && t.drawHeightmap; }
                 foreach (var r in col.GetComponentsInParent<Renderer>()) if (r.enabled && r.gameObject.activeInHierarchy) return true;
                 foreach (var r in col.GetComponentsInChildren<Renderer>()) if (r.enabled) return true;
                 return false;
             }
+            // What's drawn without a collider (a canopy, foliage, wires) stops rain too, so the field sits on it: a field over the
+            // collider is right where a drawn mesh's bounds reach that height (wxocc-b's jungle: the field on the canopy at 105.7 m,
+            // the ground's collider at 68.3 m). A field under a drawn collider is a hole, and stays a miss.
+            var drawnNear = new List<Bounds>();
+            foreach (var r in UnityEngine.Object.FindObjectsByType<Renderer>(FindObjectsInactive.Exclude, FindObjectsSortMode.None))
+            {
+                if (!r || !r.enabled || r is ParticleSystemRenderer || r is TrailRenderer || r is LineRenderer) continue;
+                if ((cam.cullingMask & (1 << r.gameObject.layer)) == 0) continue;
+                var rb = r.bounds;
+                if (rb.max.x < c.x - 32f || rb.min.x > c.x + 32f || rb.max.z < c.z - 32f || rb.min.z > c.z + 32f) continue;
+                drawnNear.Add(rb);
+            }
+            int over = 0;
             for (int i = -7; i <= 7; i++)
                 for (int j = -7; j <= 7; j++)
                 {
@@ -155,11 +171,16 @@ namespace GraphicsOverhaulSelfTest
                     if (float.IsNaN(m)) continue;
                     n++;
                     float d = Mathf.Abs(m - hit.point.y);
+                    if (d > 0.75f && m > hit.point.y)
+                    {
+                        var at = new Vector3(x, m - 0.3f, z);
+                        foreach (var rb in drawnNear) { var e = rb; e.Expand(0.6f); if (e.Contains(at)) { over++; d = 0f; break; } }
+                    }
                     if (d <= 0.75f) close++;
                     else if (d > worst) { worst = d; worstAt = $"({x:0},{z:0}) field {m:0.0}, collider {hit.point.y:0.0} ({hit.collider.name})"; }
                 }
             Check($"wx-occ {spot.Name}: the field agrees with the colliders (within 0.75 m at 90% of points)", n > 50 && close >= 0.9f * n,
-                $"{close}/{n}; worst {worst:0.0} m {worstAt}; invisible colliders passed over {invisible}");
+                $"{close}/{n} ({over} of them over the collider where a drawn mesh is); worst {worst:0.0} m {worstAt}; invisible colliders passed over {invisible}");
 
             // The terrain stamp.
             int tn = 0, tok = 0; float tworst = 0f;
@@ -210,6 +231,10 @@ namespace GraphicsOverhaulSelfTest
                 var b = rs[0].bounds; foreach (var r in rs) b.Encapsulate(r.bounds);
                 int ix = Mathf.FloorToInt((b.center.x - dyn.Box.x) / dyn.Box.z * dr), iz = Mathf.FloorToInt((b.center.z - dyn.Box.y) / dyn.Box.z * dr);
                 float got = ix >= 0 && iz >= 0 && ix < dr && iz < dr ? d[iz * dr + ix] : float.NaN;
+                int drawnTx = 0; foreach (var hv in d) if (hv > -9000f) drawnTx++;
+                int mirZ = dr - 1 - iz;
+                float mirrored = ix >= 0 && mirZ >= 0 && ix < dr && mirZ < dr ? d[mirZ * dr + ix] : float.NaN;
+                Info($"wx-occ {spot.Name}: the dynamic layer has {drawnTx} of {d.Length} texels drawn; at the body's texel {got:0.00}, at its mirror across the layer {mirrored:0.00}");
                 Check($"wx-occ {spot.Name}: the nearest body ({near.name}, {nd:0} m) is in the dynamic layer at its top (within 0.5 m)",
                     !float.IsNaN(got) && Mathf.Abs(got - b.max.y) < 0.5f, $"layer {got:0.00}, its bounds' top {b.max.y:0.00}; bodies in the layer {OccGet<int>("DynBodies")}");
 

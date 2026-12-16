@@ -136,7 +136,7 @@ namespace GraphicsOverhaul
         private readonly Matrix4x4[] _parked = new Matrix4x4[1023], _moving = new Matrix4x4[1023];
         private ComputeBuffer _parkedBuf, _movingBuf;
         private readonly MaterialPropertyBlock _parkedMpb = new MaterialPropertyBlock(), _movingMpb = new MaterialPropertyBlock();
-        private static readonly int IdBodies = Shader.PropertyToID("_GOOccBodies");
+        private static readonly int IdBodies = Shader.PropertyToID("_GOOccBodies"), IdDynDraw = Shader.PropertyToID("_GOOccDynDraw");
         private readonly CommandBuffer _cb = new CommandBuffer { name = "GraphicsOverhaul occlusion" };
         private readonly MaterialPropertyBlock _mpb = new MaterialPropertyBlock();
         private bool _failed;
@@ -292,7 +292,7 @@ namespace GraphicsOverhaul
             int n = 0;
             foreach (var b in _wx)
             {
-                float d = Mathf.Max(0f, Vector3.Distance(p, b.C) - b.H.magnitude);
+                float d = Mathf.Max(0f, Vector3.Distance(p, b.C) - (b.H.z < 0f ? b.H.x + b.H.y : b.H.magnitude));
                 if (d > WxReach) continue;
                 int at = n < WxMax ? n++ : -1;
                 if (at < 0)
@@ -329,9 +329,16 @@ namespace GraphicsOverhaul
             return byDefault;
         }
 
+        // A box, or a capsule or sphere (H.z negative; A1 its axis, H.y the segment's half length, H.x its radius): as the
+        // shader's GO_BoxDist.
         private static float BoxDist(WxBox b, Vector3 p)
         {
             var d = p - b.C;
+            if (b.H.z < 0f)
+            {
+                float t = Mathf.Clamp(Vector3.Dot(d, b.A1), -b.H.y, b.H.y);
+                return (d - b.A1 * t).magnitude - b.H.x;
+            }
             float x = Mathf.Abs(Vector3.Dot(d, b.A0)) - b.H.x, y = Mathf.Abs(Vector3.Dot(d, b.A1)) - b.H.y, z = Mathf.Abs(Vector3.Dot(d, b.A2)) - b.H.z;
             return Mathf.Max(x, Mathf.Max(y, z));
         }
@@ -378,8 +385,28 @@ namespace GraphicsOverhaul
                             Kind = kind,
                         });
                     }
+                    else if (col is CapsuleCollider cc)
+                    {
+                        // As PhysX scales it: the radius by the larger of the two other axes' scales, the height by its own.
+                        var t = cc.transform;
+                        var ls = t.lossyScale;
+                        var axis = cc.direction == 0 ? t.right : cc.direction == 1 ? t.up : t.forward;
+                        float sa = Mathf.Abs(cc.direction == 0 ? ls.x : cc.direction == 1 ? ls.y : ls.z);
+                        float sr = cc.direction == 0 ? Mathf.Max(Mathf.Abs(ls.y), Mathf.Abs(ls.z))
+                                 : cc.direction == 1 ? Mathf.Max(Mathf.Abs(ls.x), Mathf.Abs(ls.z)) : Mathf.Max(Mathf.Abs(ls.x), Mathf.Abs(ls.y));
+                        float r = cc.radius * sr, hl = Mathf.Max(0f, 0.5f * cc.height * sa - r);
+                        _wx.Add(new WxBox { C = t.TransformPoint(cc.center), A0 = Vector3.zero, A1 = axis, A2 = Vector3.zero, H = new Vector3(r, hl, -1f), Kind = kind });
+                    }
+                    else if (col is SphereCollider sc)
+                    {
+                        var t = sc.transform;
+                        var ls = t.lossyScale;
+                        float r = sc.radius * Mathf.Max(Mathf.Abs(ls.x), Mathf.Max(Mathf.Abs(ls.y), Mathf.Abs(ls.z)));
+                        _wx.Add(new WxBox { C = t.TransformPoint(sc.center), A0 = Vector3.zero, A1 = Vector3.up, A2 = Vector3.zero, H = new Vector3(r, 0f, -1f), Kind = kind });
+                    }
                     else
                     {
+                        // A mesh or other shape: its bounds, larger than the shape (none seen in the weather volumes so far).
                         var b = col.bounds;
                         _wx.Add(new WxBox { C = b.center, A0 = Vector3.right, A1 = Vector3.up, A2 = Vector3.forward, H = b.extents, Kind = kind });
                     }
@@ -882,18 +909,17 @@ namespace GraphicsOverhaul
                 else if (np < _parked.Length) _parked[np++] = m;
             }
             DynBodies = np + nm;
-            var view = Matrix4x4.TRS(new Vector3(cx, BuildHeight, cz), Quaternion.Euler(90f, 0f, 0f), new Vector3(1f, 1f, -1f)).inverse;
-            var proj = GL.GetGPUProjectionMatrix(Matrix4x4.Ortho(-half, half, -half, half, 0.5f, 2f * BuildHeight + 2000f), true);
+            var box = new Vector4(cx - half, cz - half, DynSide, 1f);
             _cb.Clear();
             _cb.SetRenderTarget(v.Dyn);
             _cb.ClearRenderTarget(false, true, new Color(-1e4f, -1e4f, -1e4f, -1e4f));
-            _cb.SetViewProjectionMatrices(view, proj);
+            _cb.SetGlobalVector(IdDynDraw, box);   // the shader places each box from it (no camera matrices)
             // The data goes in through the buffer itself, so each camera's draw reads its own bodies.
             if (np > 0) { _cb.SetBufferData(_parkedBuf, _parked, 0, 0, np); _cb.DrawProcedural(Matrix4x4.identity, _tools, PassParked, MeshTopology.Triangles, 36, np, _parkedMpb); }
             if (nm > 0) { _cb.SetBufferData(_movingBuf, _moving, 0, 0, nm); _cb.DrawProcedural(Matrix4x4.identity, _tools, PassMoving, MeshTopology.Triangles, 36, nm, _movingMpb); }
             Graphics.ExecuteCommandBuffer(_cb);
             _cb.Clear();
-            v.DynBox = new Vector4(cx - half, cz - half, DynSide, 1f);
+            v.DynBox = box;
             v.DynReady = true;
         }
 

@@ -45,8 +45,11 @@ Shader "Hidden/GraphicsOverhaul/OcclusionTools"
 
     // ---- bodies
     // A body's box: a unit cube (36 vertices made here) placed by its matrix from the buffer, one instance per body. Drawn
-    // procedurally: an instanced draw would need the instancing variant, which the bundle build strips.
+    // procedurally: an instanced draw would need the instancing variant, which the bundle build strips. The box goes to the
+    // layer's texels the way vertFull's uv does (no view or projection matrix: passing one already made for the GPU to
+    // SetViewProjectionMatrices flipped the layer a second time, and wx-occ read every body's texel empty).
     StructuredBuffer<float4x4> _GOOccBodies;
+    float4 _GOOccDynDraw;         // xy the layer's low corner (x, z), z its side (m)
     struct v2b { float4 pos : SV_POSITION; nointerpolation float2 tb : TEXCOORD0; };
     v2b vertBox(uint vid : SV_VertexID, uint iid : SV_InstanceID)
     {
@@ -55,7 +58,12 @@ Shader "Hidden/GraphicsOverhaul/OcclusionTools"
         float3 vtx = float3(c & 1, (c >> 1) & 1, (c >> 2) & 1) - 0.5;
         v2b o;
         float4x4 m = _GOOccBodies[iid];
-        o.pos = mul(UNITY_MATRIX_VP, mul(m, float4(vtx, 1)));
+        float3 wp = mul(m, float4(vtx, 1)).xyz;
+        float2 uv = (wp.xz - _GOOccDynDraw.xy) / _GOOccDynDraw.z;
+        #if UNITY_UV_STARTS_AT_TOP
+        uv.y = 1 - uv.y;
+        #endif
+        o.pos = float4(uv * 2 - 1, 0.5, 1);
         float half_ = 0.5 * (abs(m._m10) + abs(m._m11) + abs(m._m12));   // the unit box's half height in the world
         o.tb = float2(m._m13 + half_, -(m._m13 - half_));
         return o;

@@ -181,10 +181,19 @@ float3 GO_KindAt(float2 xz)
 /// The snow's share of what lies at a point (0 rain, 1 snow; 0 where nothing does).
 float GO_SnowShare(float3 k) { return k.x + k.y > 1e-3 ? k.x / (k.x + k.y) : 0; }
 
-/// How far outside a weather box a point is (m; negative inside).
+/// How far outside a weather volume a point is (m; negative inside). A box: centre, three axes with their half sizes. A capsule
+/// or sphere (the third half size negative): centre, its axis in the second slot with the segment's half length, its radius in
+/// the first slot's w (a sphere's half length 0). Exact shapes, as the game's own overlap test sees them: the jungle's capsule
+/// as its bounding box reached a stand the game puts outside it.
 float GO_BoxDist(int i, float3 w)
 {
     float3 d = w - _GOWxBox[i * 4].xyz;
+    if (_GOWxBox[i * 4 + 3].w < 0)
+    {
+        float3 ax = _GOWxBox[i * 4 + 2].xyz;
+        float t = clamp(dot(d, ax), -_GOWxBox[i * 4 + 2].w, _GOWxBox[i * 4 + 2].w);
+        return length(d - ax * t) - _GOWxBox[i * 4 + 1].w;
+    }
     float3 a = abs(float3(dot(d, _GOWxBox[i * 4 + 1].xyz), dot(d, _GOWxBox[i * 4 + 2].xyz), dot(d, _GOWxBox[i * 4 + 3].xyz)))
              - float3(_GOWxBox[i * 4 + 1].w, _GOWxBox[i * 4 + 2].w, _GOWxBox[i * 4 + 3].w);
     return max(a.x, max(a.y, a.z));
