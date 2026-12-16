@@ -157,6 +157,17 @@ namespace GraphicsOverhaul
         /// except in a sealed room: the sky's light there is 0 whatever the field says (Lighting.SealedOf, D72).</summary>
         public bool Wants(Camera c) => Enabled && c && Ready && _lighting.LinearRan(c) && _lighting.SealedOf(c) < 1f;
 
+        /// <summary>The field is bound for a camera (as Bind does it) and the tile under the camera is computed, so the compose's
+        /// open share round it is real (before that every point reads as open). The interior probes' per pixel reflections
+        /// hang on it.</summary>
+        public bool Covers(Camera c)
+        {
+            if (!Wants(c) || !_data || !_index || _where.Count == 0) return false;
+            var p = c.transform.position;
+            float side = _occ.CoarseTile;
+            return _where.ContainsKey((Mathf.FloorToInt(p.x / side), Mathf.FloorToInt(p.z / side)));
+        }
+
         private void OnDrawn(int x, int z, bool fresh) => _drawn[(x, z)] = (_drawn.TryGetValue((x, z), out bool was) && was) || fresh;
 
         // ---------------------------------------------------------------- every frame

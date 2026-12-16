@@ -117,6 +117,9 @@ namespace GraphicsOverhaul
         public Shader SsgiShader { get; private set; }
         /// <summary>The sky's visibility over the height field's coarse tiles (SkyVis.compute, step 2a).</summary>
         public ComputeShader SkyVisCompute { get; private set; }
+        /// <summary>The interior probes' capture and their reduce and relight (step 6, InteriorLight.cs).</summary>
+        public Shader InteriorCaptureShader { get; private set; }
+        public ComputeShader InteriorCompute { get; private set; }
         /// <summary>Texel copies out of a camera's G-buffer and depth through named globals (GBufferCopy.shader), for captures
         /// that read them back (the self-test's gi-b, the bake's G-buffer cube).</summary>
         public Shader GBufferCopyShader { get; private set; }
@@ -210,6 +213,7 @@ namespace GraphicsOverhaul
                 else if (s.name == "Hidden/GraphicsOverhaul/SnowShell") SnowShellShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/Ssgi") SsgiShader = s;
                 else if (s.name == "Hidden/GraphicsOverhaul/GBufferCopy") GBufferCopyShader = s;
+                else if (s.name == "Hidden/GraphicsOverhaul/InteriorCapture") InteriorCaptureShader = s;
             }
             foreach (var c in _bundle.LoadAllAssets<ComputeShader>())
             {
@@ -218,6 +222,7 @@ namespace GraphicsOverhaul
                 else if (c.name == "CloudShadow") ShadowCompute = c;
                 else if (c.name == "Ssgi") SsgiCompute = c;
                 else if (c.name == "SkyVis") SkyVisCompute = c;
+                else if (c.name == "InteriorProbes") InteriorCompute = c;
                 else if (c.name == "Accumulation") AccumulationCompute = c;
             }
             if (!Ready)

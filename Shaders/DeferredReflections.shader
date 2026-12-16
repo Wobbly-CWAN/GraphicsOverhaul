@@ -19,6 +19,10 @@
 //   - a game probe (the temple's, the lab's): the game's frame as it showed it (gamma, its own lighting), so the linear light
 //     whose encode shows that colour (the emission's rule in Linear.shader: the look kept; above white the chroma's inverse
 //     x the multiplier), x _GOReflMode.y.
+// The default reflection (the quad, the sky's) is then occluded per pixel by the linear compose's texture (_GOISpecTex, a
+// plain read: the height field's read itself here breaks the 2022.3 compiler): env x its alpha (the share of the point open
+// to the sky) + its rgb (the room's own light along R from the interior probes, where the roof hides the sky). The game's
+// probes (boxes) are left as they are: they hold the room as the game lit it.
 // Pass 1 adds the buffer to RT3 as Unity's HDR path does. _GOReflMode.x 0 (the self-test's old behaviour): nothing added.
 // Debug (_GOReflMode.z): 1 env itself (the reflected source); 2 smoothness, n.v and 1 + occlusion; 3 _LightAsQuad, the sky
 // cube's flag and 1 (which path ran); 2 and 3 write 0 on the background.
@@ -55,6 +59,8 @@ float4 _GOReflSky;      // x the sky cube's radiance to x, y the ambient's satur
 float4 _GOReflGround;   // rgb the ground's radiance in x (the ambient's bounce), seen below the horizon
 float4 _GOReflMode;     // x 1: the linear reflections on, y a game cube's scale, z debug (the header)
 samplerCUBE _GOReflCube; // the sky capture's linear cube: rgb the lookup's radiance above the horizon (0 below), a 2 + the share above
+sampler2D _GOISpecTex;   // the compose's per pixel values: rgb the room's light along R (x), a the sky's share
+float _GOISpecOn;        // 1 when it's written this frame
 
 half3 distanceFromAABB(half3 p, half3 aabbMin, half3 aabbMax)
 {
@@ -107,6 +113,11 @@ float4 GOLinearFrag (unity_v2f_deferred i)
         env = max(0, lerp(l.xxx, env, _GOReflSky.y)) + _GOReflGround.rgb * (1 - saturate(c.a - 2));
     }
     else env = GOGameCube(UNITY_SAMPLE_TEXCUBE_LOD(unity_SpecCube0, Rp, mip), unity_SpecCube0_HDR);
+    if (_LightAsQuad > 0.5 && _GOISpecOn > 0.5)
+    {
+        float4 so = tex2D(_GOISpecTex, uv);
+        env = env * saturate(so.a) + max(0, so.rgb);
+    }
 
     float roughness = pr * pr;
     float3 f0 = GOFromSrgb(g1.rgb);

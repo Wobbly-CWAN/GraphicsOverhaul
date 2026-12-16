@@ -274,7 +274,7 @@ namespace GraphicsOverhaul
             cb.SetGlobalTexture(IdG2, BuiltinRenderTextureType.GBuffer2);
             bool linear = Linear != null && _lighting != null && _lighting.LinearOn(cam);
             cb.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
-            if (linear) Linear.RecordCompose(cb);   // the AO goes on the linear ambient there
+            if (linear) Linear.RecordCompose(cb, cam);   // the AO goes on the linear ambient there
             else cb.DrawProcedural(Matrix4x4.identity, _compose, 0, MeshTopology.Triangles, 3);
             if (linear) Linear.RecordEncode(p.Encode);
             else p.Encode.Clear();

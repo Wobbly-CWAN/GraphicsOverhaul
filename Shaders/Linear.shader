@@ -13,6 +13,10 @@
 //   Step 3a: above white (an HDR emitter, the game's colour x a multiplier), the colour's chroma e / max(e) takes the
 //   inverse and the multiplier max(e) scales it, linear (x its power, 1), so the hue in the buffer stays as the multiplier
 //   grows and it's continuous at white; then x the emission's scale (1, the game's look).
+//   Under cover (the height field's open share below 1) the sky's light is the interior and tunnel probes' (Interior.cginc,
+//   step 6: the sky seen through the openings and its bounce, relit each frame) where they cover the point; and the same
+//   read writes, per pixel, what the reflections pass needs (DeferredReflections.shader): the open share (the sky cube's
+//   share) and the room's own light along the reflected ray where the roof hides the sky, into a texture bound as UAV 1.
 //   Pass 1, the encode, at AfterLighting: x to (1 - exp(-x))^(1/2.2), 1b's white-card curve, per pixel (no tail above
 //   white yet: bloom comes with it).
 // Both mask by the depth (the background, drawn after AfterLighting, holds the last frame there: written back untouched;
@@ -62,6 +66,8 @@ Shader "Hidden/GraphicsOverhaul/Linear"
             Texture2D<uint> _GOAo;          // XeGTAO's final term: visibility x 255
             float _GOAoStrength, _GOAoForce;
             #include "SkyVis.cginc"         // the sky's visibility from the height field (step 2a)
+            #include "Interior.cginc"       // the interior and tunnel probes (step 6)
+            RWTexture2D<float4> _GOISpec : register(u1);   // the reflections' per pixel values (rgb the room's light along R, a the sky's share)
             float4 _GOSHAr, _GOSHAg, _GOSHAb, _GOSHBr, _GOSHBg, _GOSHBb, _GOSHC;                       // the game's probe (what the G-buffer pass saw)
             float4 _GOLinSHAr, _GOLinSHAg, _GOLinSHAb, _GOLinSHBr, _GOLinSHBg, _GOLinSHBb, _GOLinSHC;  // the sky's light, linear, pre-exposed
 
@@ -90,7 +96,11 @@ Shader "Hidden/GraphicsOverhaul/Linear"
             {
                 int2 p = int2(i.pos.xy);
                 float4 src = _GOLinSrc.Load(int3(p, 0));
-                if (!Geometry(p) || _GOLinParams.w > 0.5) return src;
+                if (!Geometry(p) || _GOLinParams.w > 0.5)
+                {
+                    if (_GOIOn.w > 0.5) _GOISpec[p] = float4(0, 0, 0, 1);   // the reflections as they were
+                    return src;
+                }
                 float4 g0 = _GOGBuf0.Load(int3(p, 0));
                 float4 g1 = _GOGBuf1.Load(int3(p, 0));
                 float3 nRaw = _GOGBuf2.Load(int3(p, 0)).xyz * 2 - 1;   // as the game's shaders evaluate it (un-normalised)
@@ -107,11 +117,38 @@ Shader "Hidden/GraphicsOverhaul/Linear"
                 float3 f0 = FromSrgb(g1.rgb);
                 float3 n = normalize(nRaw);
                 float3 sky = max(0, SH(n, _GOLinSHAr, _GOLinSHAg, _GOLinSHAb, _GOLinSHBr, _GOLinSHBg, _GOLinSHBb, _GOLinSHC));
-                // The sky's light at this point (SkyVis.cginc): the height field's visibility x the sky today, the interior and
-                // tunnel probes' later. The sky's share only, not the sun, the lamps or the emission.
-                float vis;
-                sky = GO_SkyLight(p, _GOLinDepth.Load(int3(p, 0)), n, sky, vis);
-                if (_GOSkyVisOn.z > 0.5) return float4(vis.xxx, src.a);   // the self-test's view of the visibility
+                // The sky's light at this point (SkyVis.cginc): the height field's visibility x the sky; under cover, the interior
+                // and tunnel probes' (below). The sky's share only, not the sun, the lamps or the emission.
+                float vis, open;
+                float raw = _GOLinDepth.Load(int3(p, 0));
+                sky = GO_SkyLight(p, raw, n, sky, vis, open);
+                // Under cover, the probes' light where they reach (none far past their grid or where every probe is behind a
+                // wall). The reflections keep the sky cube's open share, and get the room's light where the probes reach.
+                // GO_InteriorPixel is the whole read (gates and weight), shared with GO_AmbientPixel so a later pass (the SSGI)
+                // takes out exactly this light.
+                float4 spec = float4(0, 0, 0, open);
+                float3 E = 0;
+                float3 rad[9], wI, toEye;
+                float cov = GO_InteriorPixel(p, raw, n, open, rad, wI, toEye);
+                if (cov > 0)
+                {
+                    E = GO_IIrradiance(rad, n);
+                    sky += cov * E;
+                    spec.rgb = cov * GO_IMirror(rad, reflect(-toEye, n)) * _GOIRefl.x;
+                }
+                if (_GOIOn.w > 0.5) _GOISpec[p] = spec;
+                if (_GOSkyVisOn.z > 0.5) return float4(vis.xxx, src.a);       // the self-test's views: the visibility,
+                if (_GOIOn.z > 3.5)                                           // the same ambient as a later pass reads it
+                {                                                             // (GO_AmbientPixel, the SSGI's): must match 3's
+                    float visA;
+                    GO_AmbientSH shA;
+                    float kA = GO_AmbientPixel(p, raw, n, visA, shA);
+                    float3 skyA = visA * max(0, SH(n, _GOLinSHAr, _GOLinSHAg, _GOLinSHAb, _GOLinSHBr, _GOLinSHBg, _GOLinSHBb, _GOLinSHC));
+                    return float4(skyA + kA * max(0, GO_AmbientEval(shA, n)), src.a);
+                }
+                if (_GOIOn.z > 2.5) return float4(sky, src.a);                // the whole ambient on a white card,
+                if (_GOIOn.z > 1.5) return float4(cov.xxx, src.a);            // the probes' coverage,
+                if (_GOIOn.z > 0.5) return float4(cov * E, src.a);            // and their light alone (a white card's)
                 float3 diffuse = albedo * (1 - Max3(f0)) * g0.a * Ao(p) * sky;
 
                 // The emission: its look when alone kept (the encode's inverse) up to white; above, the chroma's inverse x the

@@ -1,0 +1,235 @@
+// Graphics Overhaul: the interior probes' reduce and relight (InteriorLight.cs; the design in Interior.cginc).
+// CSReduce, once per probe after its six faces are drawn (one group): each of the 384 bins from its 4 x 4 texels, weighted by
+//   their solid angles: the open share V (nothing opaque within the reach), the hits' mean albedo, normal and distance, and
+//   the distance's two moments (a miss counts as the reach) for the read's leak test; the probe's own counts (open, hit,
+//   back faces: a probe that sees back faces over a quarter of its sphere is inside something and isn't used).
+// CSRelight, every frame (one group per slot): the incoming light from the bins, as L2 radiance SH:
+//   sky set: V x the sky's radiance (the lighting's sky SH, deconvolved) + (1 - V) x albedo / pi x the sky's irradiance on the
+//            hit (the probe's own sky irradiance at the hit's normal, a stand-in for what the hit itself receives);
+//   sun set: (1 - V) x albedo / pi x the light's x x max(0, n.l) x its shadow (a map of the same meshes along the light).
+//   One bounce each; the lamps' bounce is the next slice.
+// CSAt (the self-test's): the compose's read at a list of points and normals.
+#pragma kernel CSReduce
+#pragma kernel CSRelight
+#pragma kernel CSAt
+#define GO_I_NO_PIXEL   // the read without the pixel functions (no SkyVis.cginc here)
+#include "Interior.cginc"
+
+Texture2D<float4> _GOIAtlasA;   // the faces: albedo (linear), the distance (negative on a back face, 0 nothing hit)
+Texture2D<float4> _GOIAtlasN;   // the hits' normals x 0.5 + 0.5
+StructuredBuffer<float4> _GOIBinDir;   // per bin: its mean direction (xyz) and solid angle (w)
+RWStructuredBuffer<float4> _GOIBinsRW;  // per slot 768: (albedo rgb, V), (normal xyz, the hits' mean distance)
+StructuredBuffer<float4> _GOIBinsRO;
+RWStructuredBuffer<float2> _GOIMomentsRW;
+RWStructuredBuffer<float4> _GOIInfoRW;
+RWStructuredBuffer<float4> _GOISHRW;
+RWStructuredBuffer<float> _GOIVisSHRW;   // per slot 9: the bake's sky visibility V (r7-bake.md 1.3), orthonormal L2 mono
+float4 _GOIReduce;   // x the slot, y the atlas's columns (faces), z the reach (m), w a face's side (texels)
+
+groupshared float3 gsA[64][9];
+groupshared float3 gsB[64][9];
+groupshared float4 gsC[64];
+groupshared float gsV[64][9];
+groupshared float3 gsSky[9];
+
+[numthreads(64, 1, 1)]
+void CSReduce(uint3 gtid : SV_GroupThreadID)
+{
+    uint t = gtid.x;
+    int slot = (int)_GOIReduce.x, cols = (int)_GOIReduce.y, side = (int)_GOIReduce.w;
+    float far_ = _GOIReduce.z;
+    float px = 2.0 / side;
+    float4 cnt = 0;   // open, hit, back face, all (solid angles)
+    float vsh[9];     // the bake's V: the orthonormal projection of the directions above the horizon that escape (the reach)
+    [unroll] for (int i0 = 0; i0 < 9; i0++) vsh[i0] = 0;
+    for (int b = (int)t; b < GO_I_BINS; b += 64)
+    {
+        uint f = (uint)b / 64u, bi = (uint)b % 64u, bx = bi % 8u, by = bi / 8u;
+        uint tile = (uint)slot * 6u + f;
+        int2 org = int2((tile % (uint)cols) * (uint)side, (tile / (uint)cols) * (uint)side);
+        int per = (int)((uint)side / 8u);
+        float miss = 0, hitW = 0, back = 0, tot = 0, m1 = 0, m2 = 0, dsum = 0;
+        float3 alb = 0, nrm = 0;
+        for (int j = 0; j < per; j++)
+        for (int i = 0; i < per; i++)
+        {
+            int2 q = int2(bx * per + i, by * per + j);
+            float x = (q.x + 0.5) * px - 1, y = 1 - (q.y + 0.5) * px;
+            float dw = px * px / pow(1 + x * x + y * y, 1.5);
+            float4 a = _GOIAtlasA.Load(int3(org + q, 0));
+            float d = abs(a.a);
+            tot += dw;
+            if (d <= 1e-4 || d > far_ || !(d == d))
+            {
+                miss += dw; m1 += dw * far_; m2 += dw * far_ * far_;
+                float3 dir = GO_IFaceDir((int)f, x, y);
+                if (dir.y > 0)
+                {
+                    float Y[9];
+                    GO_ISHBasis(dir, Y);
+                    [unroll] for (int i1 = 0; i1 < 9; i1++) vsh[i1] += Y[i1] * dw;
+                }
+                continue;
+            }
+            hitW += dw;
+            if (a.a < 0) back += dw;
+            alb += a.rgb * dw;
+            nrm += (_GOIAtlasN.Load(int3(org + q, 0)).xyz * 2 - 1) * dw;
+            dsum += d * dw;
+            m1 += d * dw; m2 += d * d * dw;
+        }
+        float V = tot > 0 ? miss / tot : 1;
+        float3 n = dot(nrm, nrm) > 1e-8 ? normalize(nrm) : float3(0, 1, 0);
+        int o = slot * GO_I_BINS + b;
+        _GOIBinsRW[o * 2] = float4(hitW > 0 ? alb / hitW : 0, V);
+        _GOIBinsRW[o * 2 + 1] = float4(n, hitW > 0 ? dsum / hitW : far_);
+        _GOIMomentsRW[o] = tot > 0 ? float2(m1 / tot, m2 / tot) : float2(far_, far_ * far_);
+        cnt += float4(miss, hitW, back, tot);
+    }
+    gsC[t] = cnt;
+    [unroll] for (int i2 = 0; i2 < 9; i2++) gsV[t][i2] = vsh[i2];
+    GroupMemoryBarrierWithGroupSync();
+    if (t < 9)
+    {
+        float v = 0;
+        for (int k = 0; k < 64; k++) v += gsV[k][t];
+        _GOIVisSHRW[slot * 9 + t] = v;
+    }
+    if (t == 0)
+    {
+        float4 s = 0;
+        for (int k = 0; k < 64; k++) s += gsC[k];
+        float all = max(s.w, 1e-6);
+        float backShare = s.z / all;
+        _GOIInfoRW[slot] = float4(backShare < 0.25 ? 1 : 0, s.x / all, s.y / all, backShare);
+    }
+}
+
+float4 _GOISkyQ[9];     // the sky's radiance: r(d) = sum q_i P_i(d), P = (1, y, z, x, xy, yz, 3z^2 - 1, xz, x^2 - y^2)
+float4 _GOISunDir;      // xyz toward the light, w 1 when its map is valid
+float4 _GOISunX;        // rgb the light's x on a white card facing it (0: none)
+float4 _GOISunC;        // the map's centre (xyz), w its half side (m)
+float4 _GOISunF;        // the light's direction of travel (xyz), w the depth bias (m)
+float4 _GOISunR;        // the map's right (xyz), w its side (texels)
+float4 _GOISunU;        // its up (xyz)
+float4 _GOIBounce;      // x the sky's bounce scale, y the light's, z the reach (m)
+Texture2D<float> _GOISunMap;   // the distance along the light to the nearest mesh (1e6: none)
+
+float3 SkyRadiance(float3 d)
+{
+    float P[9] = { 1, d.y, d.z, d.x, d.x * d.y, d.y * d.z, 3 * d.z * d.z - 1, d.x * d.z, d.x * d.x - d.y * d.y };
+    float3 r = 0;
+    [unroll] for (int i = 0; i < 9; i++) r += _GOISkyQ[i].rgb * P[i];
+    return max(0, r);
+}
+
+float SunLit(float3 h, float3 n)
+{
+    if (_GOISunDir.w < 0.5) return 1;
+    float3 rel = h + n * 0.2 - _GOISunC.xyz;
+    float half_ = max(_GOISunC.w, 1e-3), N = _GOISunR.w;
+    float sx = dot(rel, _GOISunR.xyz) / half_, sy = dot(rel, _GOISunU.xyz) / half_;
+    if (abs(sx) >= 1 || abs(sy) >= 1) return 1;
+    float z = dot(rel, _GOISunF.xyz);
+    float2 c = float2((sx + 1) * 0.5 * N, (1 - sy) * 0.5 * N);
+    float lit = 0;
+    [unroll] for (int k = 0; k < 9; k++)
+    {
+        int2 q = clamp((int2)floor(c) + int2(k % 3 - 1, k / 3 - 1), 0, (int)N - 1);
+        lit += z <= _GOISunMap.Load(int3(q, 0)) + _GOISunF.w ? 1 : 0;
+    }
+    return lit / 9;
+}
+
+[numthreads(64, 1, 1)]
+void CSRelight(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID)
+{
+    uint t = gtid.x;
+    int slot = (int)gid.x;
+    float4 sl = _GOISlot[slot];
+    bool live = sl.w > 0;
+    float3 probe = _GOIGrid.xyz + sl.xyz * float3(_GOIGrid.w, _GOIDims.w, _GOIGrid.w);
+    float3 a[9], s[9];
+    [unroll] for (int i1 = 0; i1 < 9; i1++) { a[i1] = 0; s[i1] = 0; }
+    // Phase 1: the sky through the openings.
+    if (live)
+    {
+        for (int b = (int)t; b < GO_I_BINS; b += 64)
+        {
+            float4 bd = _GOIBinDir[b];
+            float V = _GOIBinsRO[(slot * GO_I_BINS + b) * 2].w;
+            if (V <= 0) continue;
+            float3 L = SkyRadiance(bd.xyz) * (V * bd.w);
+            float Y[9];
+            GO_ISHBasis(bd.xyz, Y);
+            [unroll] for (int i2 = 0; i2 < 9; i2++) a[i2] += L * Y[i2];
+        }
+    }
+    [unroll] for (int i3 = 0; i3 < 9; i3++) gsA[t][i3] = a[i3];
+    GroupMemoryBarrierWithGroupSync();
+    if (t < 9)
+    {
+        float3 sum = 0;
+        for (int k1 = 0; k1 < 64; k1++) sum += gsA[k1][t];
+        gsSky[t] = sum;
+    }
+    GroupMemoryBarrierWithGroupSync();
+    // Phase 2: one bounce off what the probe sees, of the sky (its own irradiance at the hit's normal) and of the light.
+    [unroll] for (int i4 = 0; i4 < 9; i4++) a[i4] = 0;
+    if (live)
+    {
+        for (int b2 = (int)t; b2 < GO_I_BINS; b2 += 64)
+        {
+            int o = (slot * GO_I_BINS + b2) * 2;
+            float4 b0 = _GOIBinsRO[o], b1 = _GOIBinsRO[o + 1];
+            float hitShare = 1 - b0.w;
+            if (hitShare <= 0) continue;
+            float4 bd = _GOIBinDir[b2];
+            float3 n = b1.xyz;
+            float Yn[9];
+            GO_ISHBasis(n, Yn);
+            float3 eSky = 0;
+            [unroll] for (int i5 = 0; i5 < 9; i5++) eSky += gsSky[i5] * (Yn[i5] * GO_IA[i5]);
+            eSky = max(0, eSky);
+            float3 h = probe + bd.xyz * min(b1.w, _GOIBounce.z);
+            float3 eSun = _GOISunX.rgb * max(0, dot(n, _GOISunDir.xyz));
+            if (any(eSun > 0)) eSun *= SunLit(h, n);
+            float kb = hitShare * bd.w / 3.14159265;
+            float3 Lsky = b0.rgb * eSky * (kb * _GOIBounce.x), Lsun = b0.rgb * eSun * (kb * _GOIBounce.y);
+            float Y[9];
+            GO_ISHBasis(bd.xyz, Y);
+            [unroll] for (int i6 = 0; i6 < 9; i6++) { a[i6] += Lsky * Y[i6]; s[i6] += Lsun * Y[i6]; }
+        }
+    }
+    [unroll] for (int i7 = 0; i7 < 9; i7++) { gsA[t][i7] = a[i7]; gsB[t][i7] = s[i7]; }
+    GroupMemoryBarrierWithGroupSync();
+    if (t < 18)
+    {
+        uint c = t % 9;
+        float3 sum = 0;
+        if (t < 9) { for (int k2 = 0; k2 < 64; k2++) sum += gsA[k2][c]; sum += gsSky[c]; }
+        else { for (int k3 = 0; k3 < 64; k3++) sum += gsB[k3][c]; }
+        _GOISHRW[slot * GO_I_SH + t] = live ? float4(sum, 0) : 0;
+    }
+}
+
+StructuredBuffer<float4> _GOIAtPos;   // xyz a point
+StructuredBuffer<float4> _GOIAtNrm;   // xyz its normal
+StructuredBuffer<float4> _GOIAtEye;   // xyz the camera
+RWStructuredBuffer<float4> _GOIAtOut; // per point 2: (E rgb, cover), (env rgb, 0)
+int _GOIAtCount;
+
+[numthreads(64, 1, 1)]
+void CSAt(uint3 id : SV_DispatchThreadID)
+{
+    if ((int)id.x >= _GOIAtCount) return;
+    float3 w = _GOIAtPos[id.x].xyz, n = _GOIAtNrm[id.x].xyz;
+    n = dot(n, n) > 1e-6 ? normalize(n) : float3(0, 1, 0);
+    float3 toEye = _GOIAtEye[id.x].xyz - w;
+    toEye = dot(toEye, toEye) > 1e-6 ? normalize(toEye) : n;
+    float3 R = reflect(-toEye, n);
+    float3 E, env;
+    float c = GO_InteriorAt(w, n, toEye, R, E, env);
+    _GOIAtOut[id.x * 2] = float4(E, c);
+    _GOIAtOut[id.x * 2 + 1] = float4(env, 0);
+}

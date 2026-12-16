@@ -22,8 +22,8 @@
 // Walls read the column a few metres out along their normal, so their own roof doesn't cover them; ground-like faces carry
 // their own plane to each texel, so slopes don't read as covered by the hill above. How far under the top still counts as on
 // it grows with the distance from the camera, where the drawn terrain's LOD strays from its heightmap.
-// Today's form is visibility x the sky's ambient; GO_SkyLight is the one input the compose reads for the sky, so a probe's
-// light can take its place per pixel later.
+// The compose reads visibility x the sky's ambient through GO_SkyLight, with the share that counts as open; under cover the
+// interior and tunnel probes' light comes in by the covered share (Linear.shader, Interior.cginc).
 
 #ifndef GO_SKYVIS_INCLUDED
 #define GO_SKYVIS_INCLUDED
@@ -117,15 +117,24 @@ float GO_SkyVisCore(float3 w, float3 n, float slackAdd, out float open, out floa
 }
 
 /// The visibility the compose uses: the strength applied, and faded to open toward the edge of what's drawn round the camera.
-float GO_SkyVisAt(float3 w, float3 n, bool fade)
+/// openOut: the share of the point that counts as open (1) rather than covered (0), faded and weakened the same way.
+float GO_SkyVisAt(float3 w, float3 n, bool fade, out float openOut)
 {
     float open, found;
     float dist = fade ? length(w.xz - _GOSkyVisFade.xy) : 0;
     float vis = GO_SkyVisCore(w, n, _GOSkyVisCover.w * dist, open, found);
     if (fade && _GOSkyVisFade.w > _GOSkyVisFade.z)
-        vis = lerp(vis, 1, saturate((dist - _GOSkyVisFade.z) / (_GOSkyVisFade.w - _GOSkyVisFade.z)));
-    return lerp(1, vis, saturate(_GOSkyVisOn.y));
+    {
+        float t = saturate((dist - _GOSkyVisFade.z) / (_GOSkyVisFade.w - _GOSkyVisFade.z));
+        vis = lerp(vis, 1, t);
+        open = lerp(open, 1, t);
+    }
+    float s = saturate(_GOSkyVisOn.y);
+    openOut = lerp(1, open, s);
+    return lerp(1, vis, s);
 }
+
+float GO_SkyVisAt(float3 w, float3 n, bool fade) { float o; return GO_SkyVisAt(w, n, fade, o); }
 
 /// A pixel's world position from the raw depth (p the pixel, as SV_Position gives it).
 float3 GO_SkyVisWorld(int2 p, float raw)
@@ -137,20 +146,25 @@ float3 GO_SkyVisWorld(int2 p, float raw)
     return _GOSkyVisCam.xyz + z * (_GOSkyVisFwd.xyz + vx * _GOSkyVisRight.xyz + vy * _GOSkyVisUp.xyz);
 }
 
-/// The compose's read for a pixel: its raw depth and unit world normal.
-float GO_SkyVisPixel(int2 p, float raw, float3 n)
+/// The compose's read for a pixel: its raw depth and unit world normal; open as GO_SkyVisAt's (1 when nothing is bound).
+float GO_SkyVisPixel(int2 p, float raw, float3 n, out float open)
 {
+    open = 1;
     if (_GOSkyVisOn.x < 0.5) return 1;
-    return GO_SkyVisAt(GO_SkyVisWorld(p, raw), n, true);
+    return GO_SkyVisAt(GO_SkyVisWorld(p, raw), n, true, open);
 }
 
-/// The sky's light at a pixel, the one input the compose reads for it: today the height field's visibility x the sky's ambient
-/// (sh, already evaluated at n); where the interior and tunnel probes reach (strategy.md step 6), their light takes its place.
-/// vis: the visibility used (the debug view shows it).
-float3 GO_SkyLight(int2 p, float raw, float3 n, float3 sh, out float vis)
+float GO_SkyVisPixel(int2 p, float raw, float3 n) { float o; return GO_SkyVisPixel(p, raw, n, o); }
+
+/// The sky's light at a pixel from the height field: its visibility x the sky's ambient (sh, already evaluated at n). Under
+/// cover it's none; the compose adds the interior and tunnel probes' light there (Interior.cginc, strategy.md step 6), by
+/// the covered share 1 - open. vis: the visibility used (the debug view shows it).
+float3 GO_SkyLight(int2 p, float raw, float3 n, float3 sh, out float vis, out float open)
 {
-    vis = GO_SkyVisPixel(p, raw, n);
+    vis = GO_SkyVisPixel(p, raw, n, open);
     return sh * vis;
 }
+
+float3 GO_SkyLight(int2 p, float raw, float3 n, float3 sh, out float vis) { float o; return GO_SkyLight(p, raw, n, sh, vis, o); }
 
 #endif

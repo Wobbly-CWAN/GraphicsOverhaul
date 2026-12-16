@@ -110,7 +110,10 @@ namespace GraphicsOverhaul
         /// system"); the exposure meter widens its range with it, so the eye adapts to the room.</summary>
         public float InsideOf(Camera c) => c && _views.TryGetValue(c, out var v) ? v.Inside : 0f;
         public float InsideSeconds = 0.8f;
-        public float InsideReflection = 0.25f;   // the sky reflection's share inside a building (until the height field does it per pixel)
+        public float InsideReflection = 0.25f;   // the sky reflection's share inside a building, where it isn't occluded per pixel
+        /// <summary>True for a camera whose sky reflection the linear compose occludes per pixel (InteriorLight.cs): its
+        /// InsideReflection cut is left out.</summary>
+        public Func<Camera, bool> ReflectionsPerPixel;
 
         // ---- D72's sealed rooms ----
         /// <summary>The owner's rule (D72): a room reached through a portal is lit only by its own lights ("no fake ambient
@@ -875,7 +878,7 @@ namespace GraphicsOverhaul
             // in: its flat ambient and gamma sun can't be taken into linear light.
             bool linear = Linear && w >= 0.999f && LinearPossible != null && LinearPossible();
             if (linear) v.LinearFrame = Time.frameCount;
-            if (linear) LinearReflectionsFor(v);
+            if (linear) LinearReflectionsFor(v, ReflectionsPerPixel != null && ReflectionsPerPixel(cam));
             float fb = linear ? ForwardBoost : 1f;
 
             // With the cloud shadows bound, the lights stay on however dim their average: the gaps get T(x) / avg' back.
@@ -916,9 +919,9 @@ namespace GraphicsOverhaul
         /// the sky in the lookup's radiance units as drawn; its up card's irradiance is Capture.Up. The ambient scales the same
         /// sky so a white card facing up shows SkyUpX, and a white card under a whole sky of radiance L has E = pi L, so a
         /// radiance in the cube is x = pi x SkyUpX / Up x L: a mirror then shows the sky as a white card under it would.</summary>
-        private void LinearReflectionsFor(View v)
+        private void LinearReflectionsFor(View v, bool perPixel)
         {
-            float share = SkyReflection * Mathf.Lerp(1f, InsideReflection, v.Inside);
+            float share = SkyReflection * (perPixel ? 1f : Mathf.Lerp(1f, InsideReflection, v.Inside));
             float up = Capture != null ? Lum(Capture.Up) : 0f;
             bool cube = UseCaptureReflection && CaptureFresh && Capture.CubeLinear && up > 1e-8f && SkyUpX > 0f;
             ReflSkyNow = new Vector4(cube ? Mathf.PI * SkyUpX / up * share : 0f, AmbientSatNow, cube ? 1f : 0f, 0f);

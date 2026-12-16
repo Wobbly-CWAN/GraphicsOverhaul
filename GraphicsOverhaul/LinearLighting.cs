@@ -43,6 +43,8 @@ namespace GraphicsOverhaul
         private readonly LightingFeature _lighting;
         private Material _mat;
         private bool _slotted;
+        /// <summary>The interior and tunnel probes (step 6): their globals bound into the compose, and the reflections' texture.</summary>
+        public InteriorLight Interior;
 
         public LinearLighting(BaseUnityPlugin mod, ManualLogSource log, SkyFeature sky, LightingFeature lighting)
         {
@@ -144,7 +146,7 @@ namespace GraphicsOverhaul
 
         /// <summary>The compose, into the AO's BeforeReflections buffer in place of its gamma pass (the AO term, the game's SH
         /// and RT0/RT2 are already bound by it).</summary>
-        public void RecordCompose(CommandBuffer cb)
+        public void RecordCompose(CommandBuffer cb, Camera cam)
         {
             var mat = Mat();
             var sh = _lighting.ShLin;
@@ -175,11 +177,15 @@ namespace GraphicsOverhaul
             cb.SetGlobalTexture(IdG1, BuiltinRenderTextureType.GBuffer1);
             cb.SetGlobalTexture(IdG2, BuiltinRenderTextureType.GBuffer2);
             cb.SetGlobalTexture(IdDepth, BuiltinRenderTextureType.ResolvedDepth);
+            // The probes (InteriorLight.cs), and the texture the compose writes for the reflections (UAV 1: one target bound).
+            var spec = Interior != null ? Interior.RecordBind(cb, cam) : null;
             cb.GetTemporaryRT(IdTmp, -1, -1, 0, FilterMode.Point, RenderTextureFormat.ARGBHalf);
             cb.Blit(BuiltinRenderTextureType.CameraTarget, IdTmp);
             cb.SetGlobalTexture(IdSrc, IdTmp);
+            if (spec) cb.SetRandomWriteTarget(1, spec);
             cb.SetRenderTarget(BuiltinRenderTextureType.CameraTarget);
             cb.DrawProcedural(Matrix4x4.identity, mat, 0, MeshTopology.Triangles, 3);
+            if (spec) cb.ClearRandomWriteTargets();
             cb.ReleaseTemporaryRT(IdTmp);
             // Debug bit 2, and the identity: the lights and reflections as Unity's.
             if ((_lighting.LinearDebug & 2) == 0 && !_lighting.LinearIdentity) cb.SetGlobalFloat(IdOn, 1f);
@@ -201,6 +207,7 @@ namespace GraphicsOverhaul
             cb.DrawProcedural(Matrix4x4.identity, mat, 1, MeshTopology.Triangles, 3);
             cb.ReleaseTemporaryRT(IdTmp);
             cb.SetGlobalFloat(IdOn, 0f);
+            InteriorLight.Shut(cb);
             cb.SetRenderTarget(BuiltinRenderTextureType.CameraTarget, BuiltinRenderTextureType.CameraTarget);
         }
 
