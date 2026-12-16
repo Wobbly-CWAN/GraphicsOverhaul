@@ -29,20 +29,35 @@ namespace GraphicsOverhaulSelfTest
         /// of what's behind them. Rows from the bottom, as a screenshot's. A screenshot's change can't stand in for it: after
         /// the post stack a unit of alpha moved red-minus-green by 21 to 41 of 255 depending on the scene (wxprecip-f2), and
         /// a drop's change depends on what's behind it.</summary>
-        private IEnumerator LightGrab(Camera cam, Action<float[], int, int> done)
+        private IEnumerator LightGrab(Camera cam, Action<float[], int, int> done, Action<float[]> depth = null)
         {
             if (!cam) { done(null, 0, 0); yield break; }
             int w = cam.pixelWidth, h = cam.pixelHeight;
             var rt = new RenderTexture(w, h, 0, RenderTextureFormat.ARGBHalf, RenderTextureReadWrite.Linear);
             rt.Create();
-            Action undo = () => { PSet("TestLight", null); PSet("TestLightCam", null); };
+            RenderTexture dt = null;
+            if (depth != null)
+            {
+                dt = new RenderTexture(w, h, 0, RenderTextureFormat.RFloat, RenderTextureReadWrite.Linear);
+                dt.Create();
+            }
+            Action undo = () => { PSet("TestLight", null); PSet("TestLightCam", null); PSet("TestDepth", null); };
             _restore.Add(undo);
-            PSet("TestLight", rt); PSet("TestLightCam", cam);
+            PSet("TestLight", rt); PSet("TestLightCam", cam); PSet("TestDepth", dt);
             yield return null; yield return null;
             var prev = RenderTexture.active;
             RenderTexture.active = rt;
             var tex = new Texture2D(w, h, TextureFormat.RGBAHalf, false, true);
             tex.ReadPixels(new Rect(0, 0, w, h), 0, 0, false);
+            float[] z = null;
+            if (dt != null)
+            {
+                RenderTexture.active = dt;
+                var dtex = new Texture2D(w, h, TextureFormat.RFloat, false, true);
+                dtex.ReadPixels(new Rect(0, 0, w, h), 0, 0, false);
+                z = dtex.GetRawTextureData<float>().ToArray();
+                UnityEngine.Object.Destroy(dtex);
+            }
             RenderTexture.active = prev;
             undo();
             _restore.Remove(undo);
@@ -52,6 +67,8 @@ namespace GraphicsOverhaulSelfTest
             UnityEngine.Object.Destroy(tex);
             rt.Release();
             UnityEngine.Object.Destroy(rt);
+            if (dt != null) { dt.Release(); UnityEngine.Object.Destroy(dt); }
+            if (depth != null) depth(z);
             done(v, w, h);
         }
 
@@ -73,7 +90,7 @@ namespace GraphicsOverhaulSelfTest
 
         /// <summary>A streak on the screen: its centre (pixels, y up), its direction and its length (pixels, the capsule's ends
         /// left out).</summary>
-        private struct Streak { public Vector2 Mid, Dir; public float Length, Width; public int Pixels; }
+        private struct Streak { public Vector2 Mid, Dir; public float Length, Width, Peak; public int Pixels; }
 
         /// <summary>The streaks on the frozen frame, alone in a depth band (m), a share of the drops drawn (0 all). Solid: the
         /// capsules' cores, each pixel counting once (magenta on a screenshot); shape: their profiles (the blur's) through the
@@ -121,13 +138,14 @@ namespace GraphicsOverhaulSelfTest
                 if (!mask[i0]) continue;
                 mask[i0] = false;
                 stack.Push(i0);
-                double sw = 0, sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0; int n = 0; bool edge = false;
+                double sw = 0, sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, peak = 0; int n = 0; bool edge = false;
                 while (stack.Count > 0)
                 {
                     int i = stack.Pop();
                     int x = i % w, y = i / w;
                     if (x < 2 || y < 2 || x >= w - 2 || y >= h - 2) edge = true;
                     double q = rise[i];
+                    if (q > peak) peak = q;
                     sw += q; sx += q * x; sy += q * y; sxx += q * x * x; syy += q * y * y; sxy += q * x * y; n++;
                     for (int dy = -1; dy <= 1; dy++)
                         for (int dx = -1; dx <= 1; dx++)
@@ -147,7 +165,7 @@ namespace GraphicsOverhaulSelfTest
                 // A uniform bar's variance along it is its extent squared over 12: the long extent less the short one is the
                 // streak without its round ends.
                 float len = (float)(Math.Sqrt(12 * l1) - Math.Sqrt(12 * l2));
-                outv.Add(new Streak { Mid = new Vector2((float)mx + 0.5f, (float)my + 0.5f), Dir = dir, Length = Mathf.Max(0f, len), Width = (float)Math.Sqrt(12 * l2), Pixels = n });
+                outv.Add(new Streak { Mid = new Vector2((float)mx + 0.5f, (float)my + 0.5f), Dir = dir, Length = Mathf.Max(0f, len), Width = (float)Math.Sqrt(12 * l2), Peak = (float)peak, Pixels = n });
             }
             done(outv);
         }
@@ -202,7 +220,12 @@ namespace GraphicsOverhaulSelfTest
             for (int it = 0; it < 40; it++) { float mid = 0.5f * (lo + hi); if (DiscWidth(mid, 0.5f, cut) < w0) lo = mid; else hi = mid; }
             float r = 0.5f * (lo + hi);
             float want = DiscWidth(r, 0.5f + 0.5f * coc, cut);
-            Info($"wx-precip depth of field: {sharp.Count} drops 1.2 to 1.8 m off sharp, median width {w0:0.0} px (core radius {r:0.0}); {soft.Count} blurred, {w1:0.0} px; the lens's blur {coc:0.0} px at {zMid} m (aperture {apWas}, focus {focus} m) makes them {want:0.0} px");
+            // A blurred disc's middle is 0.5 + r / 2s of the profile, its pixels about pi (r + s)^2: a half disc (wxprecip-w2c:
+            // still drops' ribbons drew their two round ends on one side) has the same peak and half the pixels.
+            float p1 = Median(soft.Select(k => k.Peak).ToList()), n1 = Median(soft.Select(k => (float)k.Pixels).ToList());
+            float sB = 0.5f + 0.5f * coc;
+            Info($"wx-precip depth of field: {sharp.Count} drops 1.2 to 1.8 m off sharp, median width {w0:0.0} px (core radius {r:0.0}); {soft.Count} blurred, {w1:0.0} px; the lens's blur {coc:0.0} px at {zMid} m (aperture {apWas}, focus {focus} m) makes them {want:0.0} px; " +
+                 $"blurred discs' median peak {p1:0.00} (the profile's {Mathf.Min(1f, 0.5f + r / (2f * sB)):0.00}), median pixels {n1:0} (a disc's about {Mathf.PI * (r + sB) * (r + sB):0})");
             if (sharp.Count >= 5 && soft.Count >= 5)
                 Check("wx-precip: depth of field widens the drops 1.2 to 1.8 m off as the lens does (width within 30%)",
                       w0 > 0f && Mathf.Abs(w1 / want - 1f) < 0.3f, $"{w0:0.0} px sharp, {w1:0.0} px blurred against {want:0.0}");
@@ -339,6 +362,160 @@ namespace GraphicsOverhaulSelfTest
 
             undo();
             _restore.Remove(undo);
+        }
+
+        /// <summary>The veil's high frequencies over the sky, at most (mean |Laplacian| over the mean coverage; provisional).</summary>
+        private const float VeilHfMax = 0.25f;
+        /// <summary>The veil's streaks past VeilFarFrom m, at most (each row's coverage less its 17-pixel running mean, rms over
+        /// the mean).</summary>
+        private const float VeilFarMax = 0.05f, VeilFarFrom = 15f;
+        /// <summary>The windy storm's wind for the veil's look (m/s): the streaks slant and the columns crowd.</summary>
+        private const float VeilWind = 12f;
+
+        /// <summary>The veil's look in a windy rain storm at eye height, looking a little up the most open way (the owner, of a
+        /// storm sky covered in crisp streaks: "what are these streaks?", then of the same sky in dotted lines and moire: "very
+        /// ugly"). On the light measure with the boxes hidden (the veil alone): over the sky its high frequencies (mean
+        /// |Laplacian| over the mean coverage, on pixels whose 3x3 is all sky) under VeilHfMax, logged with the drops too; past
+        /// VeilFarFrom (the depth band) its streaks along each row (the coverage less its 17-pixel running mean, rms over the
+        /// mean, on runs open past the band) under VeilFarMax: far rain is a haze. On the frame (screenshots with the boxes and
+        /// without): the near drops' contrast over the sky and over the ground, logged. Shots with all and with the veil alone,
+        /// for the sky's crops.</summary>
+        private IEnumerator VeilLookChecks(Vector3 eye0, Func<Camera> cam)
+        {
+            var was = (A: PGet("ForceAmount"), K: PGet("ForceKind"), S: PGet("ForceStorm"), W: PGet("ForceWind"));
+            float tsWas = Time.timeScale;
+            Action undo = () =>
+            {
+                PSet("ForceAmount", was.A); PSet("ForceKind", was.K); PSet("ForceStorm", was.S); PSet("ForceWind", was.W);
+                PSet("HideBoxes", false); PSet("HideSplashes", false); PSet("TestBand", Vector2.zero);
+                Time.timeScale = tsWas > 0f ? tsWas : 1f;
+            };
+            _restore.Add(undo);
+            PSet("ForceAmount", 1f); PSet("ForceKind", "rain"); PSet("ForceStorm", 1f); PSet("ForceWind", VeilWind);
+            var (look, run) = OpenHeading(eye0, -6f, 150f);
+            yield return Pin(eye0, eye0 + look * 30f);
+            yield return Wait(3f);   // the share eases in over 2 s
+            Time.timeScale = 0f;
+            yield return null;
+            var c = cam();
+            int w = 0, h = 0;
+            float[] veil = null, all = null, far = null, z = null;
+            if (c)
+            {
+                PSet("HideSplashes", true);
+                PSet("HideBoxes", true);
+                yield return LightGrab(c, (x, ww, hh) => { veil = x; w = ww; h = hh; }, d => z = d);
+                PSet("HideBoxes", false);
+                yield return LightGrab(c, (x, ww, hh) => all = x);
+                PSet("HideBoxes", true);
+                PSet("TestBand", new Vector2(VeilFarFrom, 1e4f));
+                yield return LightGrab(c, (x, ww, hh) => far = x);
+                PSet("TestBand", Vector2.zero);
+                PSet("HideBoxes", false);
+                PSet("HideSplashes", false);
+            }
+            if (veil == null || all == null || far == null || z == null || z.Length != w * h)
+            {
+                Skip("wx-precip: veil: over the sky no aliased streaks or dots", "no light measure");
+                undo();
+                _restore.Remove(undo);
+                yield break;
+            }
+            // All of it the rays' way up (bottom-up, as a screenshot).
+            if (DepthFlipped(z, w, h, c)) { FlipRows(z, w, h); FlipRows(veil, w, h); FlipRows(all, w, h); FlipRows(far, w, h); }
+            float skyFrom = 0.5f * c.farClipPlane;
+            var sky = new bool[w * h];
+            for (int i = 0; i < sky.Length; i++) sky[i] = z[i] > skyFrom;
+            float hfVeil = Hf(veil, sky, w, h, out int nHf, out float meanVeil), hfAll = Hf(all, sky, w, h, out _, out float meanAll);
+            float ripple = RowRipple(far, z, VeilFarFrom + 0.5f, w, h, out int nFar, out float meanFar);
+            Info($"wx-precip veil: in a rain storm, wind {VeilWind} m/s, at eye height looking {run:0} m open; {StatsText(c)}");
+            Info($"wx-precip veil: over the sky ({nHf} pixels) the veil's coverage {meanVeil:0.000}, its high frequencies {hfVeil:0.000} of it; with the drops {meanAll:0.000} and {hfAll:0.000}; " +
+                 $"past {VeilFarFrom} m ({nFar} pixels) {meanFar:0.000}, its ripple along the rows {ripple:0.000} of it");
+            if (nHf > 5000) Check($"wx-precip: veil: over the sky no aliased streaks or dots (the veil's mean |Laplacian| under {VeilHfMax} of its mean, the boxes hidden)", hfVeil >= 0f && hfVeil < VeilHfMax, $"{hfVeil:0.000} (with the drops {hfAll:0.000})");
+            else Skip("wx-precip: veil: over the sky no aliased streaks or dots", $"{nHf} sky pixels");
+            if (nFar > 5000) Check($"wx-precip: veil: past {VeilFarFrom} m a haze, not streaks (each row's ripple under {VeilFarMax:P0} of its mean, the boxes hidden)", ripple >= 0f && ripple < VeilFarMax, $"{ripple:0.000}");
+            else Skip($"wx-precip: veil: past {VeilFarFrom} m a haze, not streaks", $"{nFar} pixels open past it");
+
+            // On the frame: the near drops (the boxes) against the sky and against the ground, as change over what's behind.
+            PSet("HideBoxes", true);
+            yield return null; yield return null;
+            yield return G13Grab();
+            var bg = G13Lum(_g13Grab);
+            int sw = _g13Grab ? _g13Grab.width : 0, shh = _g13Grab ? _g13Grab.height : 0;
+            PSet("HideBoxes", false);
+            yield return null; yield return null;
+            yield return G13Grab();
+            var fg = G13Lum(_g13Grab);
+            if (bg != null && fg != null && sw == w && shh == h && fg.Length == bg.Length)
+            {
+                double dS = 0, aS = 0, bS = 0, dG = 0, aG = 0, bG = 0; int nS = 0, nG = 0;
+                for (int i = 0; i < bg.Length; i++)
+                {
+                    float d = fg[i] - bg[i];
+                    if (sky[i]) { dS += d; aS += Math.Abs(d); bS += bg[i]; nS++; }
+                    else if (z[i] > 3f) { dG += d; aG += Math.Abs(d); bG += bg[i]; nG++; }
+                }
+                string Part(double dd, double aa, double bb, int nn) => nn > 0 && bb > 0 ? $"{aa / bb:0.000} (signed {dd / bb:+0.000;-0.000}; behind {bb / nn:0.000}, {nn} pixels)" : "-";
+                Info($"wx-precip veil: the near drops' contrast on the frame (mean |change| over the mean behind them): over the sky {Part(dS, aS, bS, nS)}, over the ground {Part(dG, aG, bG, nG)}");
+            }
+            else Info($"wx-precip veil: the near drops' contrast not measured (screenshot {sw}x{shh}, camera {w}x{h})");
+            yield return Shot("wxp-veil-sky");
+            PSet("HideBoxes", true);
+            yield return null; yield return null;
+            yield return Shot("wxp-veil-alone");
+            PSet("HideBoxes", false);
+            undo();
+            _restore.Remove(undo);
+        }
+
+        /// <summary>An image's high frequencies where a mask holds: the mean |Laplacian| (4 neighbours) over the mean, on pixels
+        /// whose 3x3 is all in the mask.</summary>
+        private static float Hf(float[] c, bool[] m, int w, int h, out int n, out float mean)
+        {
+            double lap = 0, sum = 0;
+            n = 0;
+            for (int y = 1; y < h - 1; y++)
+                for (int x = 1; x < w - 1; x++)
+                {
+                    int i = y * w + x;
+                    if (!m[i] || !m[i - 1] || !m[i + 1] || !m[i - w] || !m[i + w] || !m[i - w - 1] || !m[i - w + 1] || !m[i + w - 1] || !m[i + w + 1]) continue;
+                    lap += Math.Abs(4 * c[i] - c[i - 1] - c[i + 1] - c[i - w] - c[i + w]);
+                    sum += c[i];
+                    n++;
+                }
+            mean = n > 0 ? (float)(sum / n) : 0f;
+            return n > 0 && sum > 0 ? (float)(lap / sum) : -1f;
+        }
+
+        /// <summary>Streaks along the rows: on runs of pixels whose scene lies past `open` (m), each pixel at least 8 from a
+        /// run's ends less the mean of the 17 round it; their rms over the mean.</summary>
+        private static float RowRipple(float[] c, float[] z, float open, int w, int h, out int n, out float mean)
+        {
+            double r2 = 0, sum = 0;
+            n = 0;
+            for (int y = 0; y < h; y++)
+            {
+                int row = y * w, x = 0;
+                while (x < w)
+                {
+                    if (z[row + x] < open) { x++; continue; }
+                    int x0 = x;
+                    while (x < w && z[row + x] >= open) x++;
+                    if (x - x0 < 17) continue;
+                    double win = 0;
+                    for (int k = x0; k < x0 + 17; k++) win += c[row + k];
+                    for (int k = x0 + 8; k < x - 8; k++)
+                    {
+                        double d = c[row + k] - win / 17;
+                        r2 += d * d;
+                        sum += c[row + k];
+                        n++;
+                        if (k + 9 < x) win += c[row + k + 9] - c[row + k - 8];
+                    }
+                }
+            }
+            mean = n > 0 ? (float)(sum / n) : 0f;
+            return n > 0 && sum > 0 ? (float)(Math.Sqrt(r2 / n) / (sum / n)) : -1f;
         }
     }
 }

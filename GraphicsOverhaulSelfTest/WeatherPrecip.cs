@@ -59,14 +59,16 @@ namespace GraphicsOverhaulSelfTest
         }
 
         /// <summary>Each depth band's drops' light per metre: the light measure's coverage (PrecipStreaks.cs LightGrab: linear,
-        /// free of what's behind the drops and of the post stack), its mean over the pixels whose scene lies past the band (+2
-        /// m), over the band's depth. A screenshot's change measured the background instead: the same middle-box flakes read 4x
-        /// brighter at eye height (against the dark cloud sky the whiteout doesn't reach) than from 10 m up (against fogged
-        /// ground the colour of a fogged flake), wxprecip-f2-1.2. Snow has no veil past the middle box (the whiteout carries
-        /// it), so with snowCore only rays in the middle box's unfaded core at both the band's ends count: the near box and its
-        /// handover lie inside it, the middle box's own fade into the whiteout doesn't. Steps: moments averaged, time running
-        /// stepSeconds between them so the drops move on (few drops a band, as in light snow, are noisy).</summary>
-        private IEnumerator BandShares((float A, float B)[] bands, Action<float[]> done, bool snowCore = false, int steps = 1, float stepSeconds = 3f)
+        /// free of what's behind the drops and of the post stack), its mean over the pixels whose scene lies past the band (half
+        /// a metre: by the frame's own depth, per pixel, which the measure takes too), over the band's depth. A screenshot's
+        /// change measured the background instead (wxprecip-f2-1.2). The open pixels came from colliders hit along 16-pixel
+        /// cells' rays before: a cell's lower pixels at a grazing ground, the snow's shells and what has no collider hid a
+        /// band's drops in pixels still counted. Snow has no veil past the middle box (the whiteout carries it), so with
+        /// snowCore only rays in the middle box's unfaded core at both the band's ends count: the near box and its handover lie
+        /// inside it, the middle box's own fade into the whiteout doesn't. Steps: moments averaged, time running stepSeconds
+        /// between them so the drops move on (few drops a band, as in light snow, are noisy). noCover: drops and veil drawn
+        /// under cover too (the height map not read), the layers alone.</summary>
+        private IEnumerator BandShares((float A, float B)[] bands, Action<float[]> done, bool snowCore = false, int steps = 1, float stepSeconds = 3f, bool noCover = false)
         {
             var cam = Player0();
             var outv = new float[bands.Length];
@@ -75,17 +77,13 @@ namespace GraphicsOverhaulSelfTest
             float ts = Time.timeScale;
             Time.timeScale = 0f;
             PSet("HideSplashes", true);
+            PSet("TestNoCover", noCover);
             yield return null; yield return null;
             int w = cam.pixelWidth, h = cam.pixelHeight, cw = (w + 15) / 16, ch = (h + 15) / 16;
-            var dist = new float[cw * ch];
             var dirs = new Vector3[cw * ch];
             for (int cy = 0; cy < ch; cy++)
                 for (int cx = 0; cx < cw; cx++)
-                {
-                    var ray = cam.ScreenPointToRay(new Vector3(cx * 16 + 8f, cy * 16 + 8f, 0f));
-                    dirs[cy * cw + cx] = ray.direction;
-                    dist[cy * cw + cx] = Physics.Raycast(ray, out var hit, 1000f, ~0, QueryTriggerInteraction.Ignore) ? hit.distance : 1e4f;
-                }
+                    dirs[cy * cw + cx] = cam.ScreenPointToRay(new Vector3(cx * 16 + 8f, cy * 16 + 8f, 0f)).direction;
             // The middle box as Precip places it (BoxAt), for snow's core.
             var pos = cam.transform.position;
             var fwd = cam.transform.forward;
@@ -95,10 +93,11 @@ namespace GraphicsOverhaulSelfTest
             var mid = pos + ahead * (S * (float)PGet("BoxAhead"));
             var box = new Vector4(mid.x - S / 2f, pos.y - S * (float)PGet("BoxBelow"), mid.z - S / 2f, S);
             var edge = new Vector3((float)PGet("EdgeSoft"), (float)PGet("TopSoft"), (float)PGet("BottomSoft"));
-            var openU = new double[bands.Length]; var openF = new double[bands.Length];
-            var nU = new int[bands.Length]; var nF = new int[bands.Length];
-            double blockU = 0, blockF = 0, openAllU = 0, openAllF = 0; long nbU = 0, nbF = 0, noU = 0, noF = 0;
-            var ok = new bool[cw * ch];
+            var open = new double[bands.Length];
+            var n = new long[bands.Length];
+            var core = new bool[cw * ch];
+            int flip = -1;
+            float[] z = null;
             for (int step = 0; step < steps; step++)
             for (int i = 0; i < bands.Length; i++)
             {
@@ -111,48 +110,72 @@ namespace GraphicsOverhaulSelfTest
                     yield return null; yield return null;
                 }
                 float A = bands[i].A, B = bands[i].B;
-                for (int c = 0; c < ok.Length; c++)
+                for (int c = 0; c < core.Length; c++)
                 {
-                    ok[c] = dist[c] >= B + 2f;
-                    if (ok[c] && snowCore)
-                    {
-                        float per = 1f / Mathf.Max(0.05f, Vector3.Dot(dirs[c], fwd));   // ray length per metre of view depth
-                        ok[c] = BoxWeight(pos + dirs[c] * (A * per), box, edge) > 0.95f && BoxWeight(pos + dirs[c] * (B * per), box, edge) > 0.95f;
-                    }
+                    float per = 1f / Mathf.Max(0.05f, Vector3.Dot(dirs[c], fwd));   // ray length per metre of view depth
+                    core[c] = !snowCore || BoxWeight(pos + dirs[c] * (A * per), box, edge) > 0.95f && BoxWeight(pos + dirs[c] * (B * per), box, edge) > 0.95f;
                 }
                 PSet("TestBand", new Vector2(A, B));
                 float[] v = null;
-                yield return LightGrab(cam, (x, ww, hh) => v = x);
-                if (v == null) continue;
-                // Rows from the bottom as the rays' (the screen's); the flipped reading is kept too in case the target isn't,
-                // and told apart by the pixels whose scene is nearer than the band, where no drop of it shows.
+                if (i == 0) z = null;   // the scene's depth once a moment (time stands still between its bands)
+                if (z == null) yield return LightGrab(cam, (x, ww, hh) => v = x, d => z = d);
+                else yield return LightGrab(cam, (x, ww, hh) => v = x);
+                if (v == null || z == null || v.Length != w * h || z.Length != w * h) continue;
+                if (flip < 0)
+                {
+                    flip = DepthFlipped(z, w, h, cam) ? 1 : 0;
+                    if (flip == 1) Info("wx-precip F2: the light measure reads top-down (its depth against the colliders): flipped");
+                }
                 for (int y = 0; y < h; y++)
                 {
-                    int rowU = (y / 16) * cw, rowF = ((h - 1 - y) / 16) * cw;
+                    int row = (flip == 1 ? h - 1 - y : y) * w, crow = (y / 16) * cw;
                     for (int x = 0; x < w; x++)
                     {
-                        float val = v[y * w + x];
-                        int cu = rowU + x / 16, cf = rowF + x / 16;
-                        if (ok[cu]) { openU[i] += val; nU[i]++; }
-                        if (ok[cf]) { openF[i] += val; nF[i]++; }
-                        if (dist[cu] < A) { blockU += val; nbU++; } else if (dist[cu] >= B + 2f) { openAllU += val; noU++; }
-                        if (dist[cf] < A) { blockF += val; nbF++; } else if (dist[cf] >= B + 2f) { openAllF += val; noF++; }
+                        if (z[row + x] < B + 0.5f || !core[crow + x / 16]) continue;
+                        open[i] += v[row + x];
+                        n[i]++;
                     }
                 }
             }
             PSet("TestBand", Vector2.zero);
             PSet("HideSplashes", false);
+            PSet("TestNoCover", false);
             Time.timeScale = ts;
-            // Behind the scene a band's drops are faded out (soft): the right reading has little light there.
-            double leakU = nbU > 0 && openAllU > 0 ? (blockU / nbU) / (openAllU / noU) : 0, leakF = nbF > 0 && openAllF > 0 ? (blockF / nbF) / (openAllF / noF) : 1;
-            bool flip = leakF < 0.5 * leakU;
-            if (flip) Info($"wx-precip F2: the light measure read upside down (behind-the-scene light {leakU:0.00} of the open's as stored, {leakF:0.00} flipped): flipped");
             for (int i = 0; i < bands.Length; i++)
-            {
-                int n = flip ? nF[i] : nU[i];
-                outv[i] = n > 1000 ? (float)((flip ? openF[i] : openU[i]) / n) / (bands[i].B - bands[i].A) : -1f;
-            }
+                outv[i] = n[i] > 1000 ? (float)(open[i] / n[i]) / (bands[i].B - bands[i].A) : -1f;
             done(outv);
+        }
+
+        /// <summary>Whether the light measure's rows run top-down (against the rays' and a screenshot's, bottom-up): its depth
+        /// held against the colliders' along rays on a 32-pixel grid, as read and flipped; the better agreement wins.</summary>
+        private static bool DepthFlipped(float[] z, int w, int h, Camera cam)
+        {
+            int agree = 0, agreeF = 0;
+            var fwd = cam.transform.forward;
+            float far = 0.5f * cam.farClipPlane;
+            for (int y = 8; y < h; y += 32)
+                for (int x = 8; x < w; x += 32)
+                {
+                    var ray = cam.ScreenPointToRay(new Vector3(x + 0.5f, y + 0.5f, 0f));
+                    float want = Physics.Raycast(ray, out var hit, far, ~0, QueryTriggerInteraction.Ignore) ? hit.distance * Vector3.Dot(ray.direction, fwd) : -1f;
+                    float u = z[y * w + x], f = z[(h - 1 - y) * w + x];
+                    if (want < 0f ? u > far : Mathf.Abs(u - want) < 0.1f * want + 0.3f) agree++;
+                    if (want < 0f ? f > far : Mathf.Abs(f - want) < 0.1f * want + 0.3f) agreeF++;
+                }
+            return agreeF > agree;
+        }
+
+        /// <summary>An image's rows the other way up, in place.</summary>
+        private static void FlipRows(float[] a, int w, int h)
+        {
+            var tmp = new float[w];
+            for (int y = 0; y < h / 2; y++)
+            {
+                int r0 = y * w, r1 = (h - 1 - y) * w;
+                Array.Copy(a, r0, tmp, 0, w);
+                Array.Copy(a, r1, a, r0, w);
+                Array.Copy(tmp, 0, a, r1, w);
+            }
         }
 
         /// <summary>Precip.shader's BoxFade: a box's weight at p (1 inside, fading over its sides, top and bottom).</summary>
@@ -224,6 +247,44 @@ namespace GraphicsOverhaulSelfTest
             if (counted < 4) { Skip($"wx-precip: F2 {label}: no step by distance", $"too few bands past the scene: {all}"); return; }
             Check($"wx-precip: F2 {label}: no step by distance in the drops' light (each depth band within {tol:P0} of a smooth fit through its neighbours, per metre)", bad.Count == 0,
                   (bad.Count > 0 ? "off: " + string.Join(", ", bad) + "; " : "") + "x1e-4 per m: " + all);
+        }
+
+        /// <summary>F2's light as drawn beside the layers' own (drawn under cover too): what the cover takes per band, and the
+        /// share of each band's air the camera's height map puts under cover (points along rays on a 32-pixel grid that reach
+        /// past the band, by the colliders).</summary>
+        private void CoverInfo(string label, (float A, float B)[] bands, float[] layers, float[] drawn)
+        {
+            if (layers == null || drawn == null) return;
+            var under = new string[bands.Length];
+            var cam = Player0();
+            var hm = cam ? PrecipHeight(cam) : (Vector4.zero, null, 0);
+            float[] map = hm.Map ? ReadMap(hm.Map) : null;
+            for (int i = 0; i < bands.Length; i++)
+            {
+                under[i] = "-";
+                if (map == null || hm.Box.w < 0.5f) continue;
+                int all = 0, covered = 0;
+                var fwd = cam.transform.forward;
+                for (int y = 16; y < cam.pixelHeight; y += 32)
+                    for (int x = 16; x < cam.pixelWidth; x += 32)
+                    {
+                        var ray = cam.ScreenPointToRay(new Vector3(x, y, 0f));
+                        float per = 1f / Mathf.Max(0.05f, Vector3.Dot(ray.direction, fwd));
+                        float reach = Physics.Raycast(ray, out var hit, 500f, ~0, QueryTriggerInteraction.Ignore) ? hit.distance : 1e4f;
+                        if (reach < bands[i].B * per + 0.5f) continue;
+                        for (int k = 0; k < 6; k++)
+                        {
+                            var pt = ray.origin + ray.direction * (Mathf.Lerp(bands[i].A, bands[i].B, (k + 0.5f) / 6f) * per);
+                            float m = MapAt(map, hm.Map.width, hm.Box, pt.x, pt.z);
+                            if (float.IsNaN(m)) continue;
+                            all++;
+                            if (pt.y < m) covered++;
+                        }
+                    }
+                if (all > 0) under[i] = $"{(float)covered / all:P0}";
+            }
+            Info($"wx-precip F2 {label}: as drawn (the cover's height map read), x1e-4 per m, its share of the layers' own and the band's air under the map: " +
+                 string.Join(", ", bands.Select((b, i) => $"{b.A:0}-{b.B:0} m " + (drawn[i] < 0f ? "-" : $"{drawn[i] * 1e4f:0.00} ({(layers[i] > 0f ? drawn[i] / layers[i] : 0f):0.00}, {under[i]})"))));
         }
 
         /// <summary>The most open heading from an eye (of 16, tilted down by tilt degrees): its direction and how far it runs.</summary>
@@ -575,7 +636,9 @@ namespace GraphicsOverhaulSelfTest
                 }
             }
 
-            // F2: no step by distance where the boxes meet, at eye height on the street and from 10 m up.
+            // F2: no step by distance where the boxes meet, at eye height on the street and from 10 m up. Checked on the layers
+            // alone (drawn under cover too); the light as drawn logged beside it, with what the cover takes per band (wxprecip-
+            // w2c-1.2: every case dipped at 18-24 m on 1.2, where the island's street has trees, lamps and the snow's shells).
             {
                 var street = IslandSpots[1];
                 var bands = new[] { (2f, 5f), (5f, 8f), (8f, 11f), (11f, 14f), (14f, 18f), (18f, 24f), (24f, 32f), (32f, 44f) };
@@ -585,10 +648,13 @@ namespace GraphicsOverhaulSelfTest
                     var (dir, run) = OpenHeading(eye, up > 0f ? 25f : 3f, 300f);
                     yield return Pin(eye, eye + dir * 30f);
                     yield return Wait(1.5f);
-                    float[] v = null;
+                    float[] v = null, drawn = null;
                     var stF2 = PrecipStats(Cam());
-                    yield return BandShares(bands, x => v = x, SF<int>(stF2, "SnowDrops") > 0 && SF<int>(stF2, "RainDrops") == 0);
+                    bool snowOnly = SF<int>(stF2, "SnowDrops") > 0 && SF<int>(stF2, "RainDrops") == 0;
+                    yield return BandShares(bands, x => v = x, snowOnly, noCover: true);
+                    yield return BandShares(bands, x => drawn = x, snowOnly);
                     Info($"wx-precip F2 {(up > 0f ? "10 m up" : "eye height")}: open {run:0} m; {StatsText(Cam())}");
+                    CoverInfo(up > 0f ? "10 m up" : "eye height", bands, v, drawn);
                     BandCheck(up > 0f ? "from 10 m up" : "at eye height", bands, v, 0.2f);
                     yield return Shot($"wxp-f2-{(up > 0f ? "up" : "eye")}");
                 }
@@ -603,9 +669,11 @@ namespace GraphicsOverhaulSelfTest
                     var (dir, run) = OpenHeading(eye, 3f, 300f);
                     yield return Pin(eye, eye + dir * 30f);
                     yield return Wait(2f);
-                    float[] v = null;
-                    yield return BandShares(bands, x => v = x, true, 3);
+                    float[] v = null, drawn = null;
+                    yield return BandShares(bands, x => v = x, true, 3, noCover: true);
+                    yield return BandShares(bands, x => drawn = x, true, 3);
                     Info($"wx-precip F2 light snow: open {run:0} m; {StatsText(Cam())}");
+                    CoverInfo("light snow", bands, v, drawn);
                     BandCheck("in light snow in calm air", bands, v, 0.2f);
                     back();
                     _restore.Remove(back);
@@ -659,6 +727,8 @@ namespace GraphicsOverhaulSelfTest
 
             // The streaks follow each drop's motion relative to the camera (PrecipStreaks.cs), on the street as F1 and F2.
             yield return StreakMotionChecks(IslandSpots[1].Eye, Cam);
+            // The veil's look in a windy rain storm: far rain a haze, no aliased streaks over the sky (PrecipStreaks.cs).
+            yield return VeilLookChecks(IslandSpots[1].Eye, Cam);
             yield return Pin(view.Eye, view.Look);
 
             // Frame time per level in the storm (vsync off).
