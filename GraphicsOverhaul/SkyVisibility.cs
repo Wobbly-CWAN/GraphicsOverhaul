@@ -50,15 +50,6 @@ namespace GraphicsOverhaul
         /// field to keep within FineKeep of each camera it runs on.</summary>
         public bool Fine = true;
         public float FineStep = 1.5f, FineFrom = 16f, FineTo = 22f, FineKeep = 28f;
-        /// <summary>How the fine read rebuilds a building's edge from the texels round it (SkyVis.cginc GO_SkyFineEdge): 0 the
-        /// 2 x 2 blend of their answers (a wall at an angle to the map leaks a half-open band inside it), 1 the 2 x 2 edge,
-        /// 2 the 4 x 4 edge (a cubic B-spline over the answers, sharpened across the edge by FineSharp).</summary>
-        public int FineEdge = 2;
-        public float FineSharp = 4f;
-        /// <summary>The camera-side shift (the cheap path): each read moved toward the camera by this many texels, fine and
-        /// coarse, so a wall's staircase falls on its far side, which the wall hides. 0 off. It fails looking into a room
-        /// from outside (the floor by the window reads toward the opening).</summary>
-        public float CameraSideFine = 0f, CameraSideCoarse = 0f;
         /// <summary>The self-test's: the compose writes, in place of the surfaces' light, 1 the visibility, 2 the field's own
         /// open share, 3 the open share it used (the interior probes may have closed it).</summary>
         public int DebugView = 0;
@@ -106,7 +97,7 @@ namespace GraphicsOverhaul
             IdProbePos = Shader.PropertyToID("_GOSkyProbePos"), IdProbeNrm = Shader.PropertyToID("_GOSkyProbeNrm"),
             IdProbeOut = Shader.PropertyToID("_GOSkyProbeOut"), IdProbeCount = Shader.PropertyToID("_GOSkyProbeCount"),
             IdFineAtlas = Shader.PropertyToID("_GOSkyFineAtlas"), IdFineIndex = Shader.PropertyToID("_GOSkyFineIndex"),
-            IdFine = Shader.PropertyToID("_GOSkyFine"), IdFineFade = Shader.PropertyToID("_GOSkyFineFade"), IdEdge = Shader.PropertyToID("_GOSkyEdge");
+            IdFine = Shader.PropertyToID("_GOSkyFine"), IdFineFade = Shader.PropertyToID("_GOSkyFineFade");
 
         public SkyVisibility(BaseUnityPlugin mod, ManualLogSource log, SkyFeature sky, LightingFeature lighting, OcclusionFeature occ)
         {
@@ -219,7 +210,6 @@ namespace GraphicsOverhaul
             cb.SetComputeTextureParam(cs, kernel, IdFineIndex, FineIndexOr());
             cb.SetComputeVectorParam(cs, IdFine, ok ? FineParams() : Vector4.zero);
             cb.SetComputeVectorParam(cs, IdFineFade, FineFade(fineAt));
-            cb.SetComputeVectorParam(cs, IdEdge, Edge(false));   // the probes' hits aren't a view: no camera-side shift
             return ok;
         }
 
@@ -429,8 +419,6 @@ namespace GraphicsOverhaul
         private Vector4 FineParams() => FineReady
             ? new Vector4(1f, _occ.FineTile / OcclusionFeature.TileTexels, OcclusionFeature.TileTexels, FineStep) : Vector4.zero;
         private Vector4 FineFade(Vector3 p) => new Vector4(p.x, p.z, FineFrom, Mathf.Max(FineTo, FineFrom + 0.1f));
-        private Vector4 Edge(bool view) => new Vector4(Mathf.Clamp(FineEdge, 0, 2), view ? Mathf.Max(0f, CameraSideFine) : 0f,
-                                                       view ? Mathf.Max(0f, CameraSideCoarse) : 0f, Mathf.Max(1f, FineSharp));
         // A 1 x 1 stand-in where the field's textures aren't there, so a kernel that declares them still runs.
         private Texture FineAtlasOr() => FineReady ? (Texture)_occ.Atlas : Texture2D.blackTexture;
         private Texture FineIndexOr() => FineReady ? (Texture)_occ.Index : Texture2D.blackTexture;
@@ -464,18 +452,14 @@ namespace GraphicsOverhaul
             Shader.SetGlobalTexture(IdFineIndex, FineIndexOr());
             Shader.SetGlobalVector(IdFine, FineParams());
             Shader.SetGlobalVector(IdFineFade, FineFade(pos));
-            Shader.SetGlobalVector(IdEdge, Edge(true));
         }
 
         // ---------------------------------------------------------------- the self-test's
 
         /// <summary>The visibility at points with normals as the compose reads it, without the fade: x the visibility, y the open
-        /// share of the read, z 1 where the point's tile is computed. Waits for the GPU.</summary>
-        public Vector4[] At(Vector3[] points, Vector3[] normals) => At(points, normals, null);
-
-        /// <summary>As above, read as from a camera at from (the camera-side shift's and the fine fade's centre; player 1's
-        /// camera when null). w: the fine top over the point (m above it) where the fine read ran, -3e4 where it didn't.</summary>
-        public Vector4[] At(Vector3[] points, Vector3[] normals, Vector3? from)
+        /// share of the read, z 1 where the point's tile is computed, w the fine top over the point (m above it) where the fine
+        /// read ran, -3e4 where it didn't. Waits for the GPU.</summary>
+        public Vector4[] At(Vector3[] points, Vector3[] normals)
         {
             int n = points?.Length ?? 0;
             var res = new Vector4[n];
@@ -503,9 +487,8 @@ namespace GraphicsOverhaul
                 cs.SetTexture(_kProbe, IdFineAtlas, FineAtlasOr());
                 cs.SetTexture(_kProbe, IdFineIndex, FineIndexOr());
                 cs.SetVector(IdFine, FineParams());
-                var c0 = from ?? (ModCameras.All.Count > 0 && ModCameras.All[0].Camera ? ModCameras.All[0].Camera.transform.position : Vector3.zero);
+                var c0 = ModCameras.All.Count > 0 && ModCameras.All[0].Camera ? ModCameras.All[0].Camera.transform.position : Vector3.zero;
                 cs.SetVector(IdFineFade, FineFade(c0));
-                cs.SetVector(IdEdge, Edge(true));
                 cs.SetBuffer(_kProbe, IdProbePos, pos);
                 cs.SetBuffer(_kProbe, IdProbeNrm, nrm);
                 cs.SetBuffer(_kProbe, IdProbeOut, outb);

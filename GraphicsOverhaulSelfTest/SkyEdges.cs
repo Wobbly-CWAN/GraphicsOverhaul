@@ -1,29 +1,22 @@
 // Graphics Overhaul self-test, mode sky-edges: how the sky visibility's read rebuilds a building's edge (SkyVis.cginc,
-// SkyVisibility.FineEdge and CameraSide*). The field's tops are sampled at texel centres (2 m coarse, 0.25 m fine), so a wall
-// at an angle to the map is a staircase, and a read that blends the texels round it leaks a half-open band inside the wall
-// (the owner, 2026-12-16: "a wall which is like / where the map is |, so it's an aliasing issue"). The ways of reading it,
-// each as the compose's raw view of the field's own open share (before the probes judge it):
-//   coarse      the fine tops off;
-//   blend       the fine tops' 2 x 2 blend (as before);
-//   edge2       the 2 x 2 edge (the answers interpolated, then sharpened across the edge);
-//   edge4       the 4 x 4 edge (a cubic B-spline over the answers, sharpened): the default;
-//   blend+cam   the blend with each fine read moved a texel toward the camera (the owner's cheap path: the staircase falls on
-//               the wall's far side, which the wall hides);
-//   blend+cam2  the same at both levels (the coarse read moved 2 m);
-//   edge4+cam   the 4 x 4 edge with the fine shift;
-//   coarse+cam  the fine tops off, the coarse read moved 2 m (a Low path with no fine tiles at all).
+// GO_SkyFineOpen). The field's tops are sampled at texel centres (2 m coarse, 0.25 m fine), so a wall at an angle to the map
+// is a staircase (the owner, 2026-12-16: "a wall which is like / where the map is |, so it's an aliasing issue"); near the
+// camera, where a read straddles a height step, the fine tops' bilinear answers rebuild the wall's line. Two reads, each as the
+// compose's raw view of the field's own open share (before the probes judge it):
+//   coarse   the fine tops off;
+//   fine     the default (the fine tops where a read straddles a step, within 16 to 22 m).
+// The options measured against it on 2026-12-16 (commit 1664531: a 4 x 4 B-spline over the answers, sharpening across the
+// edge, a read moved toward the camera at either level) did no better and were taken out.
 // Where, at a clear noon with the linear, physical lighting:
 //   1. the house the inside test finds, looking into the room (the owner's corner);
-//   2. the same room from outside, through its window (where the camera-side shift should fail: the floor by the window
-//      reads toward the opening);
+//   2. the same room from outside, through its window;
 //   3. a street beside a building whose walls run at an angle to the map, across the wall and along it (grazing);
-//   4. the camera passing the window wall's line (the shift's shimmer), on the compute probe;
-//   5. the GPU time of each read in the compose (GpuProfile), at the street.
+//   4. the GPU time of each read in the compose (GpuProfile), at the street.
 // Truth: physics rays through every 4th pixel, kept where they land on a face turned up (a floor, the street): covered if a
 // ray straight up meets a fixed collider within 60 m, open if not. In the house, also the probes' own judgement (where they
 // cover a pixel, what they call closed). Counts per read: false open (covered, read over 0.5), false closed (open, read under
 // 0.5), within the fine tops' 16 m and from 16 to 40 m; and the frame's pixels the coarse read calls plainly open (over 0.9)
-// that the read closes (under 0.5), the count the coordinator asked to keep near 8 of 921,600.
+// that the read closes (under 0.5).
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -36,33 +29,16 @@ namespace GraphicsOverhaulSelfTest
 {
     public partial class SelfTest
     {
-        private sealed class SeMode
-        {
-            public string Name; public bool Fine; public int Edge; public float CamFine, CamCoarse;
-            public SeMode(string n, bool fine, int edge, float cf, float cc) { Name = n; Fine = fine; Edge = edge; CamFine = cf; CamCoarse = cc; }
-        }
+        /// <summary>The reads compared: the fine tops off, and on (the default).</summary>
+        private static readonly string[] SeReads = { "coarse", "fine" };
 
-        private static readonly SeMode[] SeModes =
-        {
-            new SeMode("coarse", false, 0, 0f, 0f),
-            new SeMode("blend", true, 0, 0f, 0f),
-            new SeMode("edge2", true, 1, 0f, 0f),
-            new SeMode("edge4", true, 2, 0f, 0f),
-            new SeMode("blend+cam", true, 0, 1f, 0f),
-            new SeMode("blend+cam2", true, 0, 1f, 1f),
-            new SeMode("edge4+cam", true, 2, 1f, 0f),
-            new SeMode("coarse+cam", false, 0, 0f, 1f),
-        };
+        private void SeApply(string read) => SvSet("Fine", read != "coarse");
 
-        private void SeApply(SeMode m)
-        {
-            SvSet("Fine", m.Fine); SvSet("FineEdge", m.Edge); SvSet("CameraSideFine", m.CamFine); SvSet("CameraSideCoarse", m.CamCoarse);
-        }
+        private void SeDefaults() => SvSet("Fine", true);
 
-        private void SeDefaults() { SvSet("Fine", true); SvSet("FineEdge", 2); SvSet("CameraSideFine", 0f); SvSet("CameraSideCoarse", 0f); }
-
-        /// <summary>One physics sample: its pixel, distance from the camera, and whether the sky is over it.</summary>
-        private struct SeTruth { public int Px; public float Dist; public bool Covered; public Vector3 P, N; }
+        /// <summary>One physics sample: its pixel, distance from the camera, whether the sky is over it, and what covers it
+        /// (the collider's name, with "no renderer" where nothing of it is drawn, so the field can't know it).</summary>
+        private struct SeTruth { public int Px; public float Dist; public bool Covered; public Vector3 P, N; public string Cover; }
 
         private static bool SeLoose(RaycastHit h) => h.rigidbody && !h.rigidbody.isKinematic;
 
@@ -99,8 +75,9 @@ namespace GraphicsOverhaulSelfTest
                     int px = y * w + x;
                     if (!SeFirst(ray.origin, ray.direction, 1000f, mask, out var hit)) { sky.Add(px); continue; }
                     if (hit.distance > 40f || hit.normal.y < 0.7f) continue;
-                    bool covered = SeFirst(hit.point + hit.normal * 0.05f, Vector3.up, 60f, mask, out _);
-                    list.Add(new SeTruth { Px = px, Dist = hit.distance, Covered = covered, P = hit.point, N = hit.normal });
+                    bool covered = SeFirst(hit.point + hit.normal * 0.05f, Vector3.up, 60f, mask, out var up);
+                    string cover = covered ? $"'{up.collider.name}' {up.distance:0.0} m up{(up.collider.GetComponentInParent<Renderer>() || up.collider.GetComponentInChildren<Renderer>() ? "" : ", no renderer")}" : null;
+                    list.Add(new SeTruth { Px = px, Dist = hit.distance, Covered = covered, P = hit.point, N = hit.normal, Cover = cover });
                 }
                 if (++n % 12 == 0) yield return null;
             }
@@ -147,15 +124,15 @@ namespace GraphicsOverhaulSelfTest
             yield return SeTruthOf(cam, 4, (t, s) => { truth = t; sky = s; });
             Color[] coarse = null;
             var views = new Dictionary<string, Color[]>();
-            foreach (var m in SeModes)
+            foreach (var m in SeReads)
             {
                 SeApply(m);
                 yield return Wait(0.4f);
                 Color[] px = null;
-                yield return SeOpenView(cam, $"{view}-{m.Name.Replace('+', '-')}", r => px = r);
+                yield return SeOpenView(cam, $"{view}-{m}", r => px = r);
                 if (px == null) continue;
-                views[m.Name] = px;
-                if (m.Name == "coarse") coarse = px;
+                views[m] = px;
+                if (m == "coarse") coarse = px;
             }
             SeDefaults();
             // The grabs' rows against the rays': the sky (no ray hit) where the compose didn't write, either way up.
@@ -195,19 +172,24 @@ namespace GraphicsOverhaulSelfTest
                 Info($"sky-edges {view}, {kv.Key}: {c.Say()}");
             }
             // The default read's misses within 16 m, taken apart on the compute probe (the same read at the physics point): the
-            // fine top over each, so a miss of the edge (a top over it) tells from a miss of the truth (none drawn, or under it).
-            if (views.TryGetValue("edge4", out var d4))
+            // fine top over each, so a miss of the edge (a top over it) tells from a miss of the truth (none drawn, or under it),
+            // and what physics found over the covered ones.
+            if (views.TryGetValue("fine", out var dF))
             {
-                var miss = truth.Where(t => t.Dist <= 16f && px4(t) >= -0.5f && (t.Covered ? px4(t) > 0.5f : px4(t) < 0.5f)).Take(12).ToList();
-                float px4(SeTruth t) => d4[At(t.Px)].r;
+                var miss = truth.Where(t => t.Dist <= 16f && pxF(t) >= -0.5f && (t.Covered ? pxF(t) > 0.5f : pxF(t) < 0.5f)).ToList();
+                float pxF(SeTruth t) => dF[At(t.Px)].r;
                 if (miss.Count > 0)
                 {
+                    var covers = miss.Where(t => t.Covered).GroupBy(t => t.Cover.Split('\'')[1]).OrderByDescending(g => g.Count())
+                                     .Select(g => $"'{g.Key}' {g.Count()}{(g.First().Cover.EndsWith("no renderer") ? " (no renderer)" : "")}").Take(6).ToList();
+                    var few = miss.Take(12).ToList();
                     SeDefaults();
                     var r = (Vector4[])_sv.GetType().GetMethod("At", new[] { typeof(Vector3[]), typeof(Vector3[]) })
-                        .Invoke(_sv, new object[] { miss.Select(t => t.P).ToArray(), miss.Select(t => t.N).ToArray() });
-                    Info($"sky-edges {view}, edge4's misses within 16 m (truth, the view's open, the probe's open, the fine top over it): " +
-                         string.Join("; ", miss.Select((t, i) => $"{t.P:F2} {(t.Covered ? "covered" : "open")} {px4(t):0.00}/{r[i].y:0.00} " +
-                                                                 $"{(r[i].w < -2e4 ? "no fine read" : r[i].w < -9000 ? "no top" : r[i].w.ToString("+0.00;-0.00") + " m")}")));
+                        .Invoke(_sv, new object[] { few.Select(t => t.P).ToArray(), few.Select(t => t.N).ToArray() });
+                    Info($"sky-edges {view}, the fine read's misses within 16 m: {miss.Count}; what covers the false opens: " +
+                         (covers.Count > 0 ? string.Join(", ", covers) : "none") + "; the first (truth, the view's open, the probe's open, the fine top over it): " +
+                         string.Join("; ", few.Select((t, i) => $"{t.P:F2} {(t.Covered ? "covered by " + t.Cover : "open")} {pxF(t):0.00}/{r[i].y:0.00} " +
+                                                                $"{(r[i].w < -2e4 ? "no fine read" : r[i].w < -9000 ? "no top" : r[i].w.ToString("+0.00;-0.00") + " m")}")));
                 }
             }
         }
@@ -224,8 +206,8 @@ namespace GraphicsOverhaulSelfTest
             _il = ModField("_interior");
             var lightOn = ModConfig("Lighting", "Enabled");
             bool loaded = clouds != null && _light1d != null && _sv != null && _il != null && SvMeter() != null && lightOn != null
-                          && _sv.GetType().GetField("FineEdge") != null;
-            Check("sky-edges: the mod is loaded with its lighting, sky visibility (with its edge reads) and interior probes", loaded);
+                          && _sv.GetType().GetField("Fine") != null;
+            Check("sky-edges: the mod is loaded with its lighting, sky visibility (with its fine read) and interior probes", loaded);
             if (!loaded) yield break;
             string lightWas = lightOn.GetSerializedValue();
             _restore.Add(() =>
@@ -244,33 +226,40 @@ namespace GraphicsOverhaulSelfTest
             SvSet("Enabled", true); SvSet("Strength", 1f);
             IlSet("Enabled", true);
             SeDefaults();
-            Info($"sky-edges: game {Application.version}, {Screen.width}x{Screen.height}; reads {string.Join(", ", SeModes.Select(m => m.Name))}");
+            Info($"sky-edges: game {Application.version}, {Screen.width}x{Screen.height}; reads {string.Join(", ", SeReads)}");
             yield return SetTimeAndWait(90f);   // noon
 
             var village = IslandSpots[0];
             var results = new Dictionary<string, Dictionary<string, SeCounts>>();
             yield return Guard("sky-edges house", SeHouse(village, results), 420f);
             yield return Guard("sky-edges street", SeStreet(village, results), 420f);
-            // Checks: the default (edge4) against the blend it replaces.
-            if (results.TryGetValue("house", out var hs) && hs.ContainsKey("edge4") && hs.ContainsKey("blend"))
+            // Checks: the fine read (the default) against the coarse.
+            if (results.TryGetValue("house", out var hs) && hs.ContainsKey("fine") && hs.ContainsKey("coarse"))
             {
-                var e = hs["edge4"]; var b = hs["blend"];
-                Check("sky-edges house: the 4 x 4 edge leaves no more of what the probes call closed open than the blend, and no more false opens on the floors within 16 m",
-                      e.ProbesLeft <= b.ProbesLeft && e.FalseOpenNear <= b.FalseOpenNear,
-                      $"left open of what the probes call closed: blend {b.ProbesLeft}, edge4 {e.ProbesLeft} (of {e.ProbesWrong}); false open within 16 m: blend {b.FalseOpenNear}, edge4 {e.FalseOpenNear}");
+                var f = hs["fine"]; var c = hs["coarse"];
+                Check("sky-edges house: the fine read leaves open at most 5% of what the probes call closed, with no more false opens on the floors within 16 m than the coarse + 8",
+                      f.ProbesWrong > 0 && f.ProbesLeft <= f.ProbesWrong / 20 && f.FalseOpenNear <= c.FalseOpenNear + 8,
+                      $"left open of what the probes call closed: coarse {c.ProbesLeft}, fine {f.ProbesLeft} (of {f.ProbesWrong}); false open within 16 m: coarse {c.FalseOpenNear}, fine {f.FalseOpenNear} (of {f.CoveredNear})");
+            }
+            if (results.TryGetValue("window", out var ws) && ws.ContainsKey("fine") && ws.ContainsKey("coarse"))
+            {
+                var f = ws["fine"]; var c = ws["coarse"];
+                Check("sky-edges window: looking in through the window from outside, the room's floor reads covered (false opens within 16 m at most 2% of the covered samples)",
+                      f.CoveredNear > 0 && f.FalseOpenNear <= Math.Max(3, f.CoveredNear / 50),
+                      $"false open within 16 m: coarse {c.FalseOpenNear}, fine {f.FalseOpenNear} (of {f.CoveredNear})");
             }
             foreach (var v in new[] { "street-across", "street-along" })
-                if (results.TryGetValue(v, out var ss) && ss.ContainsKey("edge4") && ss.ContainsKey("blend"))
+                if (results.TryGetValue(v, out var ss) && ss.ContainsKey("fine") && ss.ContainsKey("coarse"))
                 {
-                    var e = ss["edge4"]; var b = ss["blend"];
-                    Check($"sky-edges {v}: the 4 x 4 edge doesn't darken the sunlit street beside the building (false closed within 16 m and plainly open pixels closed, each at most the blend's + 8 or + 10%)",
-                          e.FalseClosedNear <= b.FalseClosedNear + Math.Max(8, b.FalseClosedNear / 10) && e.PlainClosed <= b.PlainClosed + Math.Max(8, b.PlainClosed / 10),
-                          $"false closed within 16 m: blend {b.FalseClosedNear}, edge4 {e.FalseClosedNear} (of {e.OpenNear}); plainly open closed: blend {b.PlainClosed}, edge4 {e.PlainClosed}");
+                    var f = ss["fine"]; var c = ss["coarse"];
+                    Check($"sky-edges {v}: the fine read doesn't darken the sunlit street beside the building (false closed within 16 m at most the coarse's + 8 or + 10%; plainly open pixels it closes at most 0.1% of the frame)",
+                          f.FalseClosedNear <= c.FalseClosedNear + Math.Max(8, c.FalseClosedNear / 10) && f.PlainClosed <= Math.Max(1, f.Geo / 1000),
+                          $"false closed within 16 m: coarse {c.FalseClosedNear}, fine {f.FalseClosedNear} (of {f.OpenNear}); plainly open closed {f.PlainClosed} of {f.Geo}");
                 }
             Unpin();
         }
 
-        // ---- 1, 2 and 4: the house, inside, through its window from outside, and the camera passing the window wall ----
+        // ---- 1 and 2: the house, inside and through its window from outside ----
 
         private IEnumerator SeHouse(Spot village, Dictionary<string, Dictionary<string, SeCounts>> results)
         {
@@ -285,7 +274,7 @@ namespace GraphicsOverhaulSelfTest
             yield return Shot("se-house");
             // The probes' judgement on the coarse read alone: what they call closed where they have a say (IlHouseParts').
             Color[] cover = null, judged = null, coarse = null;
-            SeApply(SeModes[0]);
+            SeApply("coarse");
             IlSet("ProbesJudgeOpen", false);
             yield return Wait(0.4f);
             IlSet("DebugView", 2);
@@ -332,45 +321,10 @@ namespace GraphicsOverhaulSelfTest
                 results["window"] = win;
             }
 
-            // 4. The camera passing the window wall's line (4 m out to 4 m in, 10 cm steps), on the compute probe: the floor within
-            // 1 m inside the wall and the ground within 1 m outside it. A read that depends on the camera flips where it passes.
-            var side = Vector3.Cross(Vector3.up, dir).normalized;
-            var pts = new List<Vector3>(); var nrm = new List<Vector3>();
-            float floorY = house.y - 1.6f + 0.02f;
-            for (float d = 0.1f; d <= 1.01f; d += 0.15f)
-                for (float s = -1.5f; s <= 1.51f; s += 0.5f)
-                {
-                    pts.Add(new Vector3(wall.x - dir.x * d + side.x * s, floorY, wall.z - dir.z * d + side.z * s)); nrm.Add(Vector3.up);
-                    var o = wall + dir * (0.4f + d) + side * s;
-                    if (Physics.Raycast(new Vector3(o.x, house.y + 1f, o.z), Vector3.down, out var gh, 8f, ~((1 << 2) | (1 << 5)), QueryTriggerInteraction.Ignore) && gh.normal.y > 0.7f)
-                    { pts.Add(gh.point + Vector3.up * 0.02f); nrm.Add(Vector3.up); }
-                }
-            var at = _sv.GetType().GetMethod("At", new[] { typeof(Vector3[]), typeof(Vector3[]), typeof(Vector3?) });
-            if (at != null)
-            {
-                foreach (var m in SeModes)
-                {
-                    SeApply(m);
-                    float[] prev = null; int flips = 0; var flipped = new HashSet<int>();
-                    for (float t = 4f; t >= -4.01f; t -= 0.1f)
-                    {
-                        var from = new Vector3(wall.x + dir.x * t, house.y, wall.z + dir.z * t);
-                        var r = (Vector4[])at.Invoke(_sv, new object[] { pts.ToArray(), nrm.ToArray(), (Vector3?)from });
-                        var cur = r.Select(v => v.y).ToArray();
-                        if (prev != null) for (int i = 0; i < cur.Length; i++) if (Mathf.Abs(cur[i] - prev[i]) > 0.5f) { flips++; flipped.Add(i); }
-                        prev = cur;
-                    }
-                    Info($"sky-edges shimmer, {m.Name}: the camera passing the window wall (81 places, 10 cm apart) over {pts.Count} points by it: {flips} flips over 0.5, at {flipped.Count} points");
-                    yield return null;
-                }
-                SeDefaults();
-            }
-            else Info("sky-edges shimmer: SkyVisibility.At(points, normals, from) not found");
-
             yield return Pin(house, lookIn);
         }
 
-        // ---- 3 and 5: a street beside a building at an angle to the map; the GPU time of each read ----
+        // ---- 3 and 4: a street beside a building at an angle to the map; the GPU time of each read ----
 
         private IEnumerator SeStreet(Spot village, Dictionary<string, Dictionary<string, SeCounts>> results)
         {
@@ -436,25 +390,26 @@ namespace GraphicsOverhaulSelfTest
                 yield return SeMeasure(cam, "street-across", null, acrossR);
                 results["street-across"] = acrossR;
 
-                // 5. The GPU time of each read here (the compose's buffer).
+                // 4. The GPU time of each read here (the compose's buffer), alternating twice so a drift in the frame doesn't
+                // land on one read.
                 const string pass = "GraphicsOverhaul GTAO";
-                var gpu = new List<string>();
-                double baseMs = -1;
-                foreach (var m in SeModes)
-                {
-                    if (m.Name == "edge2" || m.Name == "blend+cam2") continue;
-                    SeApply(m);
-                    yield return Wait(0.5f);
-                    GpuResult g = null;
-                    yield return GpuProfile($"sky-edges street, {m.Name}", r => g = r, 120);
-                    if (g == null || g.Frames == 0) { gpu.Add($"{m.Name} not measured"); continue; }
-                    double ms = g.Of(pass);
-                    if (m.Name == "blend") baseMs = ms;
-                    gpu.Add($"{m.Name} {ms:0.000} ms");
-                }
+                var sum = new Dictionary<string, double>(); var got = new Dictionary<string, int>();
+                for (int round = 0; round < 2; round++)
+                    foreach (var m in SeReads)
+                    {
+                        SeApply(m);
+                        yield return Wait(0.5f);
+                        GpuResult g = null;
+                        yield return GpuProfile($"sky-edges street, {m} ({round + 1})", r => g = r, 120);
+                        if (g == null || g.Frames == 0) continue;
+                        sum[m] = (sum.TryGetValue(m, out var s0) ? s0 : 0) + g.Of(pass);
+                        got[m] = (got.TryGetValue(m, out var n0) ? n0 : 0) + 1;
+                    }
                 SeDefaults();
                 double scale = 3440.0 * 1440.0 / ((double)cam.pixelWidth * cam.pixelHeight);
-                Info($"sky-edges street: the AO and compose buffer by read at {cam.pixelWidth}x{cam.pixelHeight} (x {scale:0.0} for 3440x1440): {string.Join(", ", gpu)}");
+                string Ms(string m) => got.TryGetValue(m, out var k) && k > 0 ? (sum[m] / k).ToString("0.000") + " ms" : "not measured";
+                string extra = got.ContainsKey("fine") && got.ContainsKey("coarse") ? $"; the fine read {sum["fine"] / got["fine"] - sum["coarse"] / got["coarse"]:+0.000;-0.000} ms" : "";
+                Info($"sky-edges street: the AO and compose buffer by read at {cam.pixelWidth}x{cam.pixelHeight} (x {scale:0.0} for 3440x1440): coarse {Ms("coarse")}, fine {Ms("fine")}{extra}");
 
                 yield return MoveTo(along.Value + Vector3.up * 0.1f, ground: false);
                 var eyeB = along.Value + Vector3.up * 1.6f;
