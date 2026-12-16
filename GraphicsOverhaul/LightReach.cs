@@ -85,9 +85,11 @@ namespace GraphicsOverhaul
                 if (_known.Contains(l)) continue;
                 _known.Add(l);
                 // On: new this frame (Scan finds the active ones every frame), not drawn yet, so it eases in from nothing.
-                // Off: its switching on is the game's (crisp, or eased after a long pause).
+                // Off: off since before it was found, so as after a long pause: it eases in when it comes on (a pooled
+                // vehicle's headlights, a chunk's lights switched on within a second of being listed popped in at full,
+                // light-reach d); only a known light the game switches off and on within OffSeconds stays crisp.
                 _state[l] = l.isActiveAndEnabled ? new State { Since = now, From = 0f, On = true }
-                                                 : new State { Since = now - RampSeconds, From = 1f, On = false, OffAt = now };
+                                                 : new State { Since = now - RampSeconds, From = 1f, On = false, OffAt = now - OffSeconds };
             }
             if (_known.Count > 2 * _lights.Count + 500)
             {
