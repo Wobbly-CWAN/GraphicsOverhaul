@@ -5,10 +5,11 @@
 // So each point light near the camera gets, once, a small cube of the distances from it to the opaque scene (LampCube.shader:
 // a hidden camera at the light, one face a frame, the nearest lights first), which it carries as its cookie; the deferred
 // shader (DeferredShading.shader GOCubeStatic) compares each pixel's distance with it and lights only what the light sees.
-// Nothing a frame on the CPU once drawn. What it holds is what stood there when drawn, without the characters, the bodies
-// that move, or the lamp's own small fixture; the live shadows add the movers and the soft edges for the lights that count
-// most. A light that moves is drawn again, and one that keeps moving keeps the guard. A light with a cookie of its own keeps
-// it (and the guard).
+// What it holds is what was at rest there when drawn (doors, parked vehicles, props included), without the characters, the
+// bodies in motion, or the lamp's own small fixture; the live shadows add the movers and the soft edges for the lights that
+// count most. A cube is drawn again when a body it holds moves (a door swung, a car driven off: else the cube keeps their old
+// place, lamp-leak's village-close) or one it left out comes to rest, checked a few hundred bodies a frame. A light that moves
+// is drawn again, and one that keeps moving keeps the guard. A light with a cookie of its own keeps it (and the guard).
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
@@ -42,7 +43,18 @@ namespace GraphicsOverhaul
         private const string CubeName = "GraphicsOverhaul lamp cube";
         public static bool IsCube(Texture t) => t && t.name == CubeName;
 
-        private sealed class Cube { public RenderTexture Rt; public int Faces, Res; public Vector3 Pos; public bool Ready; public float DrawnAt; public readonly List<Renderer> Hide = new List<Renderer>(); }
+        private sealed class Cube
+        {
+            public RenderTexture Rt; public int Faces, Res, Redraws; public Vector3 Pos; public bool Ready, Stale; public float DrawnAt;
+            public readonly List<Renderer> Hide = new List<Renderer>();
+            public readonly List<Held> Bodies = new List<Held>();   // the bodies in its reach when drawn: at rest (drawn) or moving (left out)
+            public string Why;                                      // the last redraw's cause (the self-test's)
+            public readonly HashSet<Rigidbody> Restless = new HashSet<Rigidbody>();   // moved again within 3 s of a redraw: left out for good
+        }
+        private struct Held { public Rigidbody B; public Vector3 P; public Quaternion R; public bool Moving, Restless; }
+        private static bool InMotion(Rigidbody b) => !b.isKinematic && !b.IsSleeping() && (b.velocity.sqrMagnitude > 0.01f || b.angularVelocity.sqrMagnitude > 0.01f);
+        private int _staleAt;   // the round robin's place in the cubes (bodies checked a frame: StaleChecks)
+        public int StaleChecks = 300;
         private readonly Dictionary<Light, Cube> _cubes = new Dictionary<Light, Cube>();
         private readonly HashSet<Light> _movers = new HashSet<Light>();
         private Camera _cubeCam;
@@ -89,6 +101,7 @@ namespace GraphicsOverhaul
             CubesReady = ready;
             if (!want) return;
             _movers.RemoveWhere(l => !l);
+            CheckStale();
 
             Light next = null;
             float best = float.MaxValue;
@@ -101,7 +114,7 @@ namespace GraphicsOverhaul
                 if (_cubes.TryGetValue(l, out var c))
                 {
                     bool moved = (c.Pos - p).sqrMagnitude > 0.0025f;
-                    if (c.Ready && !moved) continue;
+                    if (c.Ready && c.Faces == 0 && !moved && !c.Stale) continue;
                     if (moved && c.Ready && Time.unscaledTime - c.DrawnAt < 3f) { FreeCube(l); _movers.Add(l); continue; }   // it keeps moving
                     if (moved) c.Faces = 0;
                 }
@@ -138,7 +151,13 @@ namespace GraphicsOverhaul
             }
             var p = l.transform.position;
             float reach = l.range * Mathf.Max(1f, GuardReach) * 1.05f;   // Update: the game's range (the reach stretches it per camera)
-            if (c.Faces == 0) { c.Pos = p; GatherHidden(l, p, reach, c.Hide); }
+            if (c.Faces == 0)
+            {
+                c.Pos = p;
+                if (c.Ready) c.Redraws++;
+                c.Stale = false;
+                GatherHidden(l, p, reach, c);
+            }
             if (!_cubeCam)
             {
                 var go = new GameObject("GraphicsOverhaul lamp cubes") { hideFlags = HideFlags.HideAndDontSave };
@@ -184,7 +203,6 @@ namespace GraphicsOverhaul
                 c.Faces = 0;
                 c.Ready = true;
                 c.DrawnAt = Time.unscaledTime;
-                c.Hide.Clear();
                 l.cookie = c.Rt;
             }
             LastCubeMs = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
@@ -195,9 +213,12 @@ namespace GraphicsOverhaul
 
         /// <summary>What a light's cube leaves out: its own small fixture (as lamp-leak's reference: a mesh under 2 m within
         /// 0.3 m of it) and the bodies that move within its reach.</summary>
-        private void GatherHidden(Light l, Vector3 p, float reach, List<Renderer> hide)
+        private void GatherHidden(Light l, Vector3 p, float reach, Cube c)
         {
+            var hide = c.Hide;
+            var bodies = c.Bodies;
             hide.Clear();
+            bodies.Clear();
             if (Time.unscaledTime - _allRenderersAt > 5f || _allRenderers == null)
             {
                 _allRenderersAt = Time.unscaledTime;
@@ -214,7 +235,10 @@ namespace GraphicsOverhaul
             for (int i = 0; i < n; i++)
             {
                 var rb = _overlap[i] ? _overlap[i].attachedRigidbody : null;
-                if (rb && !rb.isKinematic && _bodies.Add(rb)) hide.AddRange(rb.GetComponentsInChildren<Renderer>());
+                if (!rb || !_bodies.Add(rb)) continue;
+                bool restless = c.Restless.Contains(rb), moving = restless || InMotion(rb);
+                bodies.Add(new Held { B = rb, P = rb.position, R = rb.rotation, Moving = moving, Restless = restless });
+                if (moving) hide.AddRange(rb.GetComponentsInChildren<Renderer>());
             }
         }
 
@@ -255,12 +279,45 @@ namespace GraphicsOverhaul
             string Top(List<KeyValuePair<float, string>> xs) => string.Join(", ", xs.OrderByDescending(x => x.Key).Take(6).Select(x => x.Value));
             var hid = new List<string>();
             foreach (var r in c.Hide) if (r) hid.Add($"'{r.name}' {r.bounds.size.magnitude:0.0} m{(r.GetComponentInParent<Rigidbody>() ? " (a body)" : "")}");
+            var held = new List<string>();
+            foreach (var h in c.Bodies)
+                if (h.B) held.Add($"'{h.B.name}'{(h.B.isKinematic ? " kinematic" : "")}{(h.Restless ? " restless" : h.Moving ? " left out, moving" : "")} moved {(h.B.position - h.P).magnitude:0.00} m {Quaternion.Angle(h.B.rotation, h.R):0} deg");
             var tagList = new List<string>();
             foreach (var kv in tags) tagList.Add($"'{kv.Key}' {kv.Value}");
-            return $"{casters} casters in its reach {reach:0.#} m; hidden {c.Hide.Count} ({string.Join(", ", hid.GetRange(0, Mathf.Min(8, hid.Count)))}); " +
+            return $"{casters} casters in its reach {reach:0.#} m; drawn {Time.unscaledTime - c.DrawnAt:0} s ago, {c.Redraws} redraws (last: {c.Why ?? "none"}); " +
+                   $"bodies {c.Bodies.Count} ({string.Join(", ", held.GetRange(0, Mathf.Min(10, held.Count)))}); hidden {c.Hide.Count} ({string.Join(", ", hid.GetRange(0, Mathf.Min(8, hid.Count)))}); " +
                    $"materials by RenderType: {string.Join(", ", tagList)}; not drawn for their RenderType: {tagMiss.Count} ({Top(tagMiss)}); " +
                    $"for their layer: {layerMiss.Count} ({Top(layerMiss)})";
         }
+
+        /// <summary>A few hundred bodies a frame, round the cubes in turn: a cube whose held body moved (2 cm, 2 degrees) or whose
+        /// left-out body came to rest is drawn again.</summary>
+        private void CheckStale()
+        {
+            if (_cubes.Count == 0) return;
+            if (_staleList.Count != _cubes.Count || _staleList.Exists(x => !_cubes.ContainsKey(x))) { _staleList.Clear(); _staleList.AddRange(_cubes.Keys); }
+            int budget = StaleChecks, n = _staleList.Count;
+            for (int k = 0; k < n && budget > 0; k++)
+            {
+                _staleAt = (_staleAt + 1) % n;
+                var l = _staleList[_staleAt];
+                if (!l || !_cubes.TryGetValue(l, out var c) || !c.Ready || c.Faces != 0 || c.Stale) continue;
+                foreach (var h in c.Bodies)
+                {
+                    budget--;
+                    if (h.Restless) continue;
+                    if (!h.B) { c.Stale = true; c.Why = "a body went away"; break; }
+                    if (h.Moving ? !InMotion(h.B) : (h.B.position - h.P).sqrMagnitude > 4e-4f || Quaternion.Angle(h.B.rotation, h.R) > 2f)
+                    {
+                        c.Stale = true;
+                        c.Why = h.Moving ? $"'{h.B.name}' came to rest" : $"'{h.B.name}' moved";
+                        if (!h.Moving && Time.unscaledTime - c.DrawnAt < 3f) { c.Restless.Add(h.B); c.Why += " again (left out for good)"; }
+                        break;
+                    }
+                }
+            }
+        }
+        private readonly List<Light> _staleList = new List<Light>();
 
         private void FreeCube(Light l)
         {
