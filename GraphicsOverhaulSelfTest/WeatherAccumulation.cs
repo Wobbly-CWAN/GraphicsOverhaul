@@ -52,16 +52,18 @@ namespace GraphicsOverhaulSelfTest
         private T AccPorGet<T>(string name) { var p = AccPor; return (T)p.GetType().GetProperty(name).GetValue(p); }
 
         /// <summary>After a move: the camera's fine tiles drawn and stepped (9 or more), or 15 s; then their porosity measured
-        /// (the queue empty, or 20 s more: a tile's measure is spread over frames under the porosity's budget).</summary>
+        /// (no new tile waiting for its first measure, or 20 s more: a tile's measure is spread over frames under the
+        /// porosity's budget; measures again of tiles already measured don't hold it up).</summary>
         private IEnumerator AccWaitTiles(string label)
         {
             float t0 = Time.unscaledTime;
             yield return WaitFor(() => AccGet<bool>("Ready") && AccGet<int>("Stepped") >= 9, 15f);
             float t1 = Time.unscaledTime;
-            yield return WaitFor(() => AccPorGet<int>("Pending") == 0, 20f);
-            int left = AccPorGet<int>("Pending");
-            Info($"wx-acc {label}: {AccGet<int>("Stepped")} slots stepped after {t1 - t0:0.0} s (ready {AccGet<bool>("Ready")}); the porosity's queue " +
-                 $"{(left == 0 ? "empty" : left + " tiles still queued")} after {Time.unscaledTime - t1:0.0} s more ({AccPorGet<int>("Measured")} tiles measured since load)");
+            yield return WaitFor(() => AccPorGet<int>("FirstPending") == 0, 20f);
+            int left = AccPorGet<int>("FirstPending");
+            Info($"wx-acc {label}: {AccGet<int>("Stepped")} slots stepped after {t1 - t0:0.0} s (ready {AccGet<bool>("Ready")}); the porosity's new tiles " +
+                 $"{(left == 0 ? "all measured" : left + " still unmeasured")} after {Time.unscaledTime - t1:0.0} s more ({AccPorGet<int>("Measured")} tiles measured since load, " +
+                 $"{AccPorGet<int>("Pending")} queued, failed {AccPorGet<bool>("Failed")})");
         }
 
         /// <summary>The state round a point: per texel (water mm, snow mm, top m, porosity), r -1 where the tile isn't in the
@@ -402,6 +404,7 @@ namespace GraphicsOverhaulSelfTest
                 yield return Pin(area.At + new Vector3(0f, 25f, -5f), area.At);   // over it: the fine tiles are wanted round the camera
                 yield return AccWaitTiles($"F5 underpass search ({area.Name})");
                 var m = AccMap($"F5 underpass search ({area.Name})", area.At, 128f);
+                if (m.Px == null) { Check($"wx-acc F5 underpass: the state is read ({area.Name})", false, $"ready {AccGet<bool>("Ready")}, {AccGet<int>("Stepped")} slots stepped"); yield break; }
                 var why = new List<string>();
                 foreach (var cand in cands.Take(10))
                 {
@@ -526,7 +529,7 @@ namespace GraphicsOverhaulSelfTest
                 yield return AccRain(300f);
                 var m = AccMap($"F7 ({name})", spot.Stand, 64f);
                 AccProbe(m, "the stand", spot.Stand);
-                if (m.Px == null) { notes.Add($"{name}: the state wasn't read"); continue; }
+                if (m.Px == null) { Check($"wx-acc F7: the state is read ({name})", false, $"ready {AccGet<bool>("Ready")}, {AccGet<int>("Stepped")} slots stepped"); yield break; }
                 var (sl, po) = AccClasses(m);
                 Info($"wx-acc F7 ground ({name}): after 300 s of storm, the water (median) on sealed {sl.Text}");
                 Info($"wx-acc F7 ground ({name}): on porous {po.Text}; the open levels {AccGet<float>("FilmOpen"):0.000} flat, {AccGet<float>("PitOpen"):0.000} hollow");
@@ -743,9 +746,10 @@ namespace GraphicsOverhaulSelfTest
             Info($"wx-acc costs: the porosity over the window: {queued} tiles queued again, {measured} measured, {texels} texels read, " +
                  $"{(texels > 0 ? por.Sum() * 1000.0 / texels : 0):0.00} us a texel all in, {por.Count(x => x > 0.15):0} frames over 0.15 ms, {AccPorGet<int>("Pending")} tiles still queued");
             Check("wx-acc costs: the update's main-thread time stays under 0.5 ms on average", upd.Average() < 0.5, $"{upd.Average():0.000} ms");
-            if (texels == 0) Skip("wx-acc costs: the porosity's main-thread time in its worst frame", $"nothing measured in the window ({queued} tiles queued, {AccPorGet<int>("Pending")} pending)");
-            else Check("wx-acc costs: the porosity's main-thread time stays under 0.3 ms in every frame", por.Max() < 0.3,
-                       $"{por.Max():0.000} ms worst, {por.Average():0.000} mean over 120 frames, {measured} tiles and {texels} texels measured");
+            Check("wx-acc costs: the porosity is still measuring (it stops for good after three failed tiles in a row)", !AccPorGet<bool>("Failed"), $"failed {AccPorGet<bool>("Failed")}");
+            if (queued == 0) Skip("wx-acc costs: the porosity's main-thread time in its worst frame", "no fine slot to measure again");
+            else Check("wx-acc costs: the porosity's main-thread time stays under 0.3 ms in every frame, measuring all the while", por.Max() < 0.3 && texels > 0,
+                       $"{por.Max():0.000} ms worst, {por.Average():0.000} mean over 120 frames, {measured} tiles and {texels} texels measured of {queued} queued");
             GpuResult on = null, off = null;
             yield return GpuProfile("wx-acc on", r => on = r);
             _accF.GetType().GetField("Enabled").SetValue(_accF, false);

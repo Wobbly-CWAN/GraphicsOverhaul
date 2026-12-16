@@ -20,6 +20,7 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using BepInEx.Logging;
 using Unity.Collections;
 using Unity.Jobs;
@@ -69,12 +70,13 @@ namespace GraphicsOverhaul
         private RenderTexture _atlas;
         private Texture2D _stage, _blank;
         private ushort[] _px;
-        private readonly List<(int Slot, int X, int Z)> _todo = new List<(int, int, int)>();
+        // Queued measures; First: the slot's tile hasn't been measured yet (it reads unknown until it is).
+        private readonly List<(int Slot, int X, int Z, bool First)> _todo = new List<(int, int, int, bool)>();
         private NativeArray<RaycastCommand> _cmds;
         private NativeArray<RaycastHit> _hits;
         private JobHandle _job;
-        private bool _scheduled, _failed;
-        private int _slot, _x, _z, _done;
+        private bool _scheduled, _failed, _first;
+        private int _slot, _x, _z, _done, _errors;
         private Phase _phase;
         private readonly Stopwatch _watch = new Stopwatch();
 
@@ -102,6 +104,8 @@ namespace GraphicsOverhaul
         /// <summary>The self-test's: texels read since load, and tiles queued or being measured.</summary>
         public long TexelsRead { get; private set; }
         public int Pending => _todo.Count + (_phase != Phase.Idle ? 1 : 0);
+        /// <summary>The self-test's: tiles not measured yet since they came into their slots (queued or being measured).</summary>
+        public int FirstPending => _todo.Count(t => t.First) + (_phase != Phase.Idle && _first && _slot >= 0 ? 1 : 0);
         public RenderTexture Atlas => _atlas;
         public bool Failed => _failed;
 
@@ -142,12 +146,17 @@ namespace GraphicsOverhaul
             Graphics.CopyTexture(_blank, 0, 0, 0, 0, Texels, Texels, _atlas, 0, 0, (slot % Slots) * Texels, (slot / Slots) * Texels);
         }
 
-        /// <summary>Measures a fine tile (32 m) into a slot, after the ones queued before it.</summary>
-        public void Request(int slot, int x, int z)
+        /// <summary>
+        /// Measures a fine tile (32 m) into a slot, after the ones queued before it. first: the tile is new in the slot (its
+        /// measure goes before measures again). A slot already queued for the same tile keeps its place.
+        /// </summary>
+        public void Request(int slot, int x, int z, bool first)
         {
             if (!Setup()) return;
-            _todo.RemoveAll(t => t.Slot == slot);
-            _todo.Add((slot, x, z));
+            int at = _todo.FindIndex(t => t.Slot == slot);
+            if (at >= 0 && _todo[at].X == x && _todo[at].Z == z) { if (first) _todo[at] = (slot, x, z, true); return; }
+            if (at >= 0) _todo.RemoveAt(at);
+            _todo.Add((slot, x, z, first));
         }
 
         /// <summary>
@@ -165,9 +174,13 @@ namespace GraphicsOverhaul
             }
             catch (Exception e)
             {
-                _log.LogWarning($"Porosity: measuring failed ({e.GetType().Name}: {e.Message}); every surface reads as unknown from now on");
+                // One measure dropped (a terrain unloaded under it, say); a third in a row stops measuring for good.
                 if (_scheduled) { _job.Complete(); _scheduled = false; }
-                _failed = true;
+                _phase = Phase.Idle;
+                _seen.Clear();
+                _failed = ++_errors >= 3;
+                _log.LogWarning($"Porosity: measuring a tile failed ({e.GetType().Name}: {e.Message}); " +
+                                (_failed ? "every surface reads as unknown from now on" : "that tile reads as unknown"));
             }
             finally { LastMs = _watch.Elapsed.TotalMilliseconds; }
         }
@@ -181,11 +194,15 @@ namespace GraphicsOverhaul
                 case Phase.Idle:
                 {
                     if (_todo.Count == 0) return false;
-                    int pick = 0;
-                    if (wanted != null)
-                        for (int t = 0; t < _todo.Count; t++)
-                            if (_todo[t].Slot < wanted.Length && wanted[_todo[t].Slot] > 0f) { pick = t; break; }
-                    (_slot, _x, _z) = _todo[pick];
+                    // New tiles before measures again, and within each the slots a camera uses this frame first.
+                    int pick = 0, rank = int.MaxValue;
+                    for (int t = 0; t < _todo.Count && rank > 0; t++)
+                    {
+                        bool used = wanted == null || _todo[t].Slot < wanted.Length && wanted[_todo[t].Slot] > 0f;
+                        int r = (_todo[t].First ? 0 : 2) + (used ? 0 : 1);
+                        if (r < rank) { rank = r; pick = t; }
+                    }
+                    (_slot, _x, _z, _first) = _todo[pick];
                     _todo.RemoveAt(pick);
                     _seen.Clear();
                     _done = 0;
@@ -237,6 +254,7 @@ namespace GraphicsOverhaul
                         _stage.Apply(false);
                         Graphics.CopyTexture(_stage, 0, 0, 0, 0, Texels, Texels, _atlas, 0, 0, (_slot % Slots) * Texels, (_slot / Slots) * Texels);
                         Measured++;
+                        _errors = 0;
                     }
                     _seen.Clear();   // the patches' splats go with it
                     _phase = Phase.Idle;
@@ -305,6 +323,7 @@ namespace GraphicsOverhaul
 
         private static Vector2 Cell(TerrainPatch pt, Vector3 p)
         {
+            if (!pt.Data) return Unknown;   // unloaded since the patch was made (its rows are fetched as the hits reach them)
             int ix = Mathf.Clamp(Mathf.FloorToInt((p.x - pt.X) * pt.ToCellX) - pt.X0, 0, pt.W - 1);
             int iz = Mathf.Clamp(Mathf.FloorToInt((p.z - pt.Z) * pt.ToCellZ) - pt.Z0, 0, pt.H - 1);
             if (!pt.Rows[iz]) Weigh(pt, iz);

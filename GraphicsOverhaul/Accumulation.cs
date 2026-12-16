@@ -266,13 +266,13 @@ namespace GraphicsOverhaul
                 {
                     st.Has = true; st.X = x; st.Z = z; st.SteppedMs = double.NegativeInfinity; st.DrawnAt = drawnAt;
                     _por.Clear(i);
-                    _por.Request(i, x, z);
+                    _por.Request(i, x, z, true);
                     st.MeasuredAt = now;
                 }
                 else if (drawnAt != st.DrawnAt)
                 {
                     st.DrawnAt = drawnAt;
-                    if (now - st.MeasuredAt > _por.RemeasureSeconds) { _por.Request(i, x, z); st.MeasuredAt = now; }
+                    if (now - st.MeasuredAt > _por.RemeasureSeconds) { _por.Request(i, x, z, false); st.MeasuredAt = now; }
                 }
                 if (wantedAt != now) continue;   // not wanted this frame: kept, not stepped
                 bool seed = restart || clock - st.SteppedMs > ReseedAfter * 1000.0;
@@ -495,7 +495,7 @@ namespace GraphicsOverhaul
         {
             int n = 0;
             for (int i = 0; i < Slots; i++)
-                if (_slots[i].Has) { _por.Request(i, _slots[i].X, _slots[i].Z); n++; }
+                if (_slots[i].Has) { _por.Request(i, _slots[i].X, _slots[i].Z, false); n++; }
             return n;
         }
 
