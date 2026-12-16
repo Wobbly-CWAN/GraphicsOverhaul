@@ -42,6 +42,9 @@ namespace GraphicsOverhaul
         // The filter's taps grow with a wide penumbra, to stay about 2 texels apart (farther, a texel's steps show through
         // as a ripple along the edge), up to this many times the level's.
         public float TapsMost = 2.5f;
+        // The sun's and moon's caster bias while the mod reads their maps (below 0: the game's, 0.2). The game's pushes a
+        // small thing's shadow several cm off it; the mod's read biases by the receiver's own plane instead.
+        public float CasterBias = -1f;
         public int Debug = 0;                // the self-test's: SunShadows.shader's debug outputs
         public bool UnityRead = false;       // the self-test's: Unity's own PCF 7x7 from the mod's shader
 
@@ -58,7 +61,7 @@ namespace GraphicsOverhaul
         private readonly SkyFeature _sky;
         private readonly ConfigEntry<SunShadowQuality> _quality;
         private readonly ConfigEntry<ContactShadowQuality> _contact;
-        private readonly Dictionary<Light, LightShadowResolution> _resWas = new Dictionary<Light, LightShadowResolution>();
+        private readonly Dictionary<Light, (LightShadowResolution Res, float Bias)> _resWas = new Dictionary<Light, (LightShadowResolution, float)>();
         private readonly List<Light> _gone = new List<Light>();
         private bool _held, _warned;
 
@@ -113,8 +116,10 @@ namespace GraphicsOverhaul
         private void Hold(Light l, LightShadowResolution res)
         {
             if (!l) return;
-            if (!_resWas.ContainsKey(l)) _resWas[l] = l.shadowResolution;
+            if (!_resWas.TryGetValue(l, out var was)) _resWas[l] = was = (l.shadowResolution, l.shadowBias);
             if (l.shadowResolution != res) l.shadowResolution = res;
+            float bias = CasterBias >= 0f ? CasterBias : was.Bias;
+            if (l.shadowBias != bias) l.shadowBias = bias;
         }
 
         private void Release()
@@ -125,7 +130,7 @@ namespace GraphicsOverhaul
                 _held = false;
             }
             if (_resWas.Count == 0) return;
-            foreach (var kv in _resWas) if (kv.Key) kv.Key.shadowResolution = kv.Value;
+            foreach (var kv in _resWas) if (kv.Key) { kv.Key.shadowResolution = kv.Value.Res; kv.Key.shadowBias = kv.Value.Bias; }
             _resWas.Clear();
         }
 

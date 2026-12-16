@@ -370,6 +370,11 @@ fixed4 frag_go(v2f i) : SV_Target
     float3 n = normalize(tex2D(_CameraGBufferTexture2, i.uv.xy).xyz * 2 - 1);
     float3 L = normalize(unity_WorldToShadow[0][2].xyz) * GO_TOWARD;
     float nl = dot(n, L);
+    // The receiver moves off its surface toward the light's side: a face turned away from the light (a billboard, a
+    // two-sided leaf or blade lit from behind) moved the other way would sink behind its own caster and shadow itself,
+    // which the game's own read never did (the laptop's sun-shadows runs: the quest marker and the snow's grass tufts).
+    float3 nr = nl >= 0 ? n : -n;
+    float nlr = abs(nl);
     int c = GOCascadeOf(wpos.xyz, vpos.z);
     int count = (int)_GOSunTaps.w;
     if (dbg == 3) return c * 0.25;
@@ -378,7 +383,7 @@ fixed4 frag_go(v2f i) : SV_Target
     r.blocker = 0; r.radius = 0;
     if (c < count)
     {
-        r = GOCascadeShadow(c, wpos.xyz, n, nl);
+        r = GOCascadeShadow(c, wpos.xyz, nr, nlr);
         s = r.s;
 #if defined(SHADOWS_SPLIT_SPHERES) && !defined(SHADOWS_SINGLE_CASCADE)
         // Over the outer share of the sphere, toward the next cascade's read (past the last one, toward lit).
@@ -392,7 +397,7 @@ fixed4 frag_go(v2f i) : SV_Target
             else
             {
                 float3 dn = wpos.xyz - unity_ShadowSplitSpheres[cn].xyz;
-                if (dot(dn, dn) < unity_ShadowSplitSqRadii[cn]) s = lerp(s, GOCascadeShadow(cn, wpos.xyz, n, nl).s, t);
+                if (dot(dn, dn) < unity_ShadowSplitSqRadii[cn]) s = lerp(s, GOCascadeShadow(cn, wpos.xyz, nr, nlr).s, t);
             }
         }
 #endif

@@ -81,7 +81,7 @@ namespace GraphicsOverhaulSelfTest
                 _ssProbeBuf?.Release();
                 if (_ssMaskRt) { _ssMaskRt.Release(); UnityEngine.Object.Destroy(_ssMaskRt); }
                 SsHold(false);
-                SsSet("TapsMost", 2.5f);
+                SsSet("TapsMost", 2.5f); SsSet("CasterBias", -1f);
                 foreach (var o in _ssMade) if (o) UnityEngine.Object.Destroy(o);
                 SsSet("Debug", 0); SsSet("UnityRead", false);
                 _ssQ.SetSerializedValue(qWas); _ssC.SetSerializedValue(cWas);
@@ -155,28 +155,18 @@ namespace GraphicsOverhaulSelfTest
 
             // Orientation: the copy's rows, the projection the contact march uses, the atlas's size.
             yield return SsPose(_ssO - _ssHS * 10f + Vector3.up * 6f, _ssO);
-            // The light's buffers haven't run by this point in any run yet, though they do from the first section on (and at
-            // once when moved to the moon). Kicks in turn until the probe answers, and which one did, for the record.
-            var kicks = new (string Name, Func<IEnumerator> Do)[]
+            // The light's buffers run once its shadows do: after the clock's jump from night, the game fades the sun's
+            // shadows in over a few real seconds (a run's setup found them running after 4 s and not before).
+            float t0 = Time.realtimeSinceStartup;
+            bool ran = false;
+            while (!ran && Time.realtimeSinceStartup - t0 < 15f)
             {
-                ("a few frames", () => Frames(5)),
-                ("the buffers taken off the light and put back", () => { SsDisarm(); SsArm(); return Frames(5); }),
-                ("4 real seconds", () => Wait(4f)),
-                ("the slot given back and taken again", () => SsKickSlot()),
-                ("the clock moved and back", () => SsKickTime()),
-                ("a look at the village and back", () => SsKickView()),
-            };
-            string kicked = null;
-            foreach (var (name, k) in kicks)
-            {
-                yield return k();
-                var pa = new Vector4[26];
                 yield return Frames(3);
+                var pa = new Vector4[26];
                 _ssProbeBuf.GetData(pa);
-                Info($"sun-shadows: the probe after {name}: marker {(pa[25] == new Vector4(1, 2, 3, 4) ? "there" : "missing")}");
-                if (pa[25] == new Vector4(1, 2, 3, 4)) { kicked = name; break; }
+                ran = pa[25] == new Vector4(1, 2, 3, 4);
             }
-            Info($"sun-shadows: the light's buffers ran after {kicked ?? "none of the kicks"}");
+            Info($"sun-shadows: the light's buffers {(ran ? "ran" : "still hadn't run")} after {Time.realtimeSinceStartup - t0:0.0} s (the sun's shadow strength {_ssLight.shadowStrength:0.00})");
             SsSet("Debug", 9);
             var v = new float[0];
             yield return SsMask(m => v = m);
@@ -221,16 +211,6 @@ namespace GraphicsOverhaulSelfTest
         // ---------------------------------------------------------------- instruments
 
         private void SsSet(string field, object value) => _ss.GetType().GetField(field).SetValue(_ss, value);
-
-        private IEnumerator SsKickSlot() { yield return SsLevel("Off"); yield return Frames(5); yield return SsLevel("Medium"); yield return Frames(5); }
-        private IEnumerator SsKickTime() { Time.timeScale = 1f; yield return SetTimeAndWait(27f); yield return SetTimeAndWait(25f); Time.timeScale = 0f; }
-        private IEnumerator SsKickView()
-        {
-            var close = Over("village-close", new Vector3(293, 31, 10), 9f, new Vector3(240, 26, -40));
-            yield return SsPose(close.Eye, close.Look);
-            yield return Wait(2f);
-            yield return SsPose(_ssO - _ssHS * 10f + Vector3.up * 6f, _ssO);
-        }
 
         /// <summary>Holds player 1's exposure where it is (true) or lets it adapt again (false): the meter's deadband would
         /// otherwise leave it elsewhere after a level's shadows changed the frame and went back.</summary>
@@ -549,14 +529,14 @@ namespace GraphicsOverhaulSelfTest
             // The frame's own drift over about as long as the round trip to Medium and back takes.
             yield return Wait(9f); yield return SsMask(x => mc = x); yield return Capture(t => c = t);
             var modeOff = GraphicsSettings.GetShaderMode(BuiltinShaderType.ScreenSpaceShadows);
-            var resOff = _ssLight.shadowResolution;
+            var resOff = _ssLight.shadowResolution; float biasOff = _ssLight.shadowBias;
             yield return SsLevel("Medium"); yield return Wait(4f); yield return SsMask(x => mm = x); yield return Capture(t => m = t);
             var modeOn = GraphicsSettings.GetShaderMode(BuiltinShaderType.ScreenSpaceShadows);
             var shaderOn = GraphicsSettings.GetCustomShader(BuiltinShaderType.ScreenSpaceShadows);
             var resOn = _ssLight.shadowResolution;
             yield return SsLevel("Off"); yield return Wait(4f); yield return SsMask(x => mb = x); yield return Capture(t => b = t);
             var modeOff2 = GraphicsSettings.GetShaderMode(BuiltinShaderType.ScreenSpaceShadows);
-            var resOff2 = _ssLight.shadowResolution;
+            var resOff2 = _ssLight.shadowResolution; float biasOff2 = _ssLight.shadowBias;
             float Diff(Texture2D x, Texture2D y)
             {
                 var px = x.GetPixels(); var py = y.GetPixels();
@@ -572,7 +552,7 @@ namespace GraphicsOverhaulSelfTest
                  $"the frame's mean difference Off against Off after Medium {ab:0.00000}, Off against itself 9 s on {bc:0.00000}, Off against Medium {am:0.00000}");
             Check("sun identity: Off gives the slot back to the game's own shader", modeOff != BuiltinShaderMode.UseCustom && modeOff2 != BuiltinShaderMode.UseCustom && modeOn == BuiltinShaderMode.UseCustom
                   && shaderOn && shaderOn.name == "Hidden/GraphicsOverhaul/SunShadows", $"{modeOff}, {modeOn} '{shaderOn?.name}', {modeOff2}");
-            Check("sun identity: Off puts the sun's map resolution back", resOff == resOff2, $"{resOff}, on {resOn}, {resOff2}");
+            Check("sun identity: Off puts the sun's map resolution and caster bias back", resOff == resOff2 && biasOff == biasOff2, $"{resOff}, on {resOn}, {resOff2}; bias {biasOff} then {biasOff2}");
             Check("sun identity: with the setting Off the shadow mask is the game's again after a level ran (pixels differing by over 0.02 within the mask's own noise)", mab <= Mathf.Max(2f * mbc, 0.0005f), $"{mab:P3} against noise {mbc:P3}");
             Check("sun identity: with the setting Off the frame is unchanged after a level ran (within the frame's own noise)", ab <= Mathf.Max(2f * bc, 0.0005f), $"{ab:0.00000} against noise {bc:0.00000}");
             Check("sun identity: Medium changes the mask (the shadows are the mod's)", mam > 0.002f, $"{mam:0.0000}");
@@ -806,9 +786,11 @@ namespace GraphicsOverhaulSelfTest
                     }
                 var fs = new List<string>();
                 var acne = new Dictionary<string, float>(); var leak = new Dictionary<string, float>();
-                foreach (var q in new[] { "Off", "Medium", "Ultra" })
+                foreach (var q in new[] { "Off", "Medium", "Ultra", "Medium bias 0.1", "Medium bias 0.05" })
                 {
-                    yield return SsLevel(q);
+                    yield return SsLevel(q.Split(' ')[0]);
+                    SsSet("CasterBias", q.Contains("bias") ? float.Parse(q.Split(' ')[2], System.Globalization.CultureInfo.InvariantCulture) : -1f);
+                    yield return Frames(3);
                     float[] mk = null;
                     yield return SsMask(x => mk = x);
                     int W = _ssMaskRt.width;
@@ -816,8 +798,9 @@ namespace GraphicsOverhaulSelfTest
                     acne[q] = lit.Count > 0 ? (float)lit.Count(pt => A(pt.x, pt.y) < 0.85f) / lit.Count : float.NaN;
                     leak[q] = dark.Count > 0 ? (float)dark.Count(pt => A(pt.x, pt.y) > 0.3f) / dark.Count : float.NaN;
                     fs.Add($"{q}: acne {acne[q] * 100f:0.00}% of {lit.Count} clearly lit, leaks {leak[q] * 100f:0.00}% of {dark.Count} clearly shadowed");
-                    if (t < 20f) yield return Shot($"sun-acne-t{t:0}-{q}");
+                    if (t < 20f && !q.Contains("bias")) yield return Shot($"sun-acne-t{t:0}-{q}");
                 }
+                SsSet("CasterBias", -1f);
                 Info($"sun acne, the sun {e:0.0} degrees up: " + string.Join("; ", fs));
                 foreach (var q in new[] { "Medium", "Ultra" })
                     Check($"sun acne: at {q} with the sun {e:0} degrees up, no acne on lit faces (under 0.5% of clearly lit pixels read under 0.85) and no light through (under 1% of clearly shadowed read over 0.3)",
@@ -963,14 +946,17 @@ namespace GraphicsOverhaulSelfTest
                 yield return SsPose(at - _ssHS * 2.4f + _ssAX * 0.3f + Vector3.up * 1.3f, at - _ssHS * 0.1f);
                 Time.timeScale = 0f;
                 var rows = new Dictionary<string, float[]>();
-                foreach (var (q, c) in new[] { ("Off", "Off"), ("Medium", "Off"), ("Medium", "Medium"), ("Ultra", "Ultra") })
+                foreach (var (q, c, b) in new[] { ("Off", "Off", -1f), ("Medium", "Off", -1f), ("Medium", "Medium", -1f), ("Ultra", "Ultra", -1f), ("Medium", "Off", 0.1f), ("Medium", "Off", 0.05f) })
                 {
                     yield return SsLevel(q, c);
+                    SsSet("CasterBias", b);
+                    yield return Frames(3);
                     float[] mk = null;
                     yield return SsMask(x => mk = x);
-                    rows[$"{q}/{c}"] = pts.Select(x => SsAt(mk, x.p + Vector3.up * 0.001f)).ToArray();
-                    if (t < 20f && q != "Ultra") yield return Shot($"sun-contact-{q}-contact{c}");
+                    rows[$"{q}/{c}{(b >= 0f ? $" bias {b}" : "")}"] = pts.Select(x => SsAt(mk, x.p + Vector3.up * 0.001f)).ToArray();
+                    if (t < 20f && q != "Ultra" && b < 0f) yield return Shot($"sun-contact-{q}-contact{c}");
                 }
+                SsSet("CasterBias", -1f);
                 for (int i = 0; i < pts.Length; i++)
                     Info($"sun contact, the sun {e:0.0} up: {pts[i].name} (in shadow by a ray: {truth[i]}): " + string.Join(", ", rows.Select(kv => $"{kv.Key} {kv.Value[i]:0.00}")));
                 var on = rows["Medium/Medium"]; var off = rows["Medium/Off"];
@@ -1061,13 +1047,13 @@ namespace GraphicsOverhaulSelfTest
                 yield return Wait(1f);
                 Time.timeScale = 0f;
                 NeutralLuts();
-                foreach (var (q, c) in new[] { ("Off", "Off"), ("Medium", "Medium"), ("Ultra", "Ultra") })
+                foreach (var (q, c) in new[] { ("Off", "Off"), ("Medium", "Off"), ("Medium", "Medium"), ("Ultra", "Ultra") })
                 {
                     yield return SsLevel(q, c);
                     if (q == "Off") { yield return Wait(4f); SsHold(true); }   // Off's exposure for all three: like for like
                     yield return Frames(4);
                     NeutralLuts();
-                    yield return Shot($"sun-view-{name}-{q}");
+                    yield return Shot($"sun-view-{name}-{q}{(q != "Off" && c == "Off" ? "-nocontact" : "")}");
                 }
                 SsHold(false);
                 Time.timeScale = 1f;
