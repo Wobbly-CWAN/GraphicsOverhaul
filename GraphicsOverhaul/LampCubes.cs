@@ -41,11 +41,10 @@ namespace GraphicsOverhaul
         public static int CubeRes(LampShadowQuality q) => q == LampShadowQuality.Low ? 128 : 256;
         public float CubeRadius = 100f;   // lights within this of the camera (on x and z: the game's lit square, LightReach.Edge)
         public int MaxCubes = 96;
-        // The static read keeps a whole texel of normal offset: at a half it shadowed a driveway and a curb in stripes (acne,
-        // lamp-leak village-close, lampleak-q-win), as it compares the receiver's own depth, not its plane, at each tap. The
-        // cost: window light on the ground at a grazing angle moved by about three times that (4900 to 6900 px of bands in
-        // village-close against the reference, with no live shadows).
-        public float CubeBias = 0.03f, CubeNormalTexels = 1f;
+        // The static read compares the receiver's plane at each texel (DeferredShading's GOCubeStatic), so it needs no normal
+        // offset: a whole texel of one kept acne off a driveway and a curb but moved window light on the ground at a grazing
+        // angle by some three texels (4900 to 6900 px of bands in lamp-leak village-close, against the reference).
+        public float CubeBias = 0.03f;
         /// <summary>The cubes' main-thread time a frame (ms): the walk, the draws recorded and the buffer's run.</summary>
         public float CubeBudgetMs = 0.3f;
         /// <summary>A renderer whose bounds hold the light with every side within this (m) encloses it (a lamp's shell): not a
@@ -206,7 +205,7 @@ namespace GraphicsOverhaul
             _cubeAt = cam.transform.position;
             _cubeMask = cam.cullingMask;
             _cubeAtSet = true;
-            Shader.SetGlobalVector(IdLampCube, CubeOn && CubesWanted ? new Vector4(1f, CubeBias, CubeNormalTexels, CubeRes(_quality.Value)) : Vector4.zero);
+            Shader.SetGlobalVector(IdLampCube, CubeOn && CubesWanted ? new Vector4(1f, CubeBias, 0f, CubeRes(_quality.Value)) : Vector4.zero);
         }
 
         private static float Cheb(Vector3 a, Vector3 b) => Mathf.Max(Mathf.Abs(a.x - b.x), Mathf.Abs(a.z - b.z));

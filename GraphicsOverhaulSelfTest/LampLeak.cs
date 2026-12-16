@@ -1571,13 +1571,13 @@ namespace GraphicsOverhaulSelfTest
             var modShadowed = new HashSet<Light>(lights.Where(l => _lw.TryGetValue(l.GetInstanceID(), out var r) && r.Sh != LightShadows.None && r.Str > 0.5f));
             Info($"lamp-leak {v.Name} at {ship}: leak {diff}; {v.Lit} px lit by the indoor lights; the mod shadows {modShadowed.Count} of them ({string.Join(", ", modShadowed.Select(l => l.name))}), " +
                  $"{LkGet("LastCount")} lights in all");
-            // The live read's normal offset (ReadNormalTexels) at 1, a half and a quarter of a texel, the static read's as shipped
-            // (at a half it shadowed the driveway and the curb in stripes, lampleak-q-win): the leak each leaves (window light on
-            // the ground at a grazing angle, moved by the offset: the bands) and what each darkens; acne, the surface shadowing
-            // itself, shows in the darker patches (saved, to look at).
+            // The live read's normal offset (ReadNormalTexels) at 1, a half and a quarter of a texel (the static read has none: it
+            // reads the receiver's plane): the leak each leaves (window light on the ground at a grazing angle, moved by the
+            // offset: the bands) and what each darkens; acne, the surface shadowing itself, shows in the darker patches (saved, to
+            // look at).
             {
                 var T = _lkLamp.GetType();
-                float r0 = (float)T.GetField("ReadNormalTexels").GetValue(_lkLamp), c0 = (float)T.GetField("CubeNormalTexels").GetValue(_lkLamp);
+                float r0 = (float)T.GetField("ReadNormalTexels").GetValue(_lkLamp);
                 var dk0 = LkCompare(rf.C, real.C, w, h);
                 var rowsO = new List<string> { $"{r0:0.##} (shipping): leak {diff.Leak} ({diff.Strict} strict), darker {diff.Missing} ({dk0.Leak} in patches)" };
                 if (dk0.Leak >= 50) LkCrops($"{tag}-offset{r0:0.##}-darker", real, rf, dk0, 2);
@@ -1598,7 +1598,7 @@ namespace GraphicsOverhaulSelfTest
                 }
                 finally { T.GetField("ReadNormalTexels").SetValue(_lkLamp, r0); }
                 yield return Frames(3);
-                Info($"lamp-leak offsets {v.Name} at {ship}: the live read's normal offset (texels; the static read's {c0:0.##}): {string.Join("; ", rowsO)}");
+                Info($"lamp-leak offsets {v.Name} at {ship}: the live read's normal offset (texels): {string.Join("; ", rowsO)}");
             }
             // The cheaper settings lamp-cost weighs: fewer live shadows (the rest on their static cubes), fewer taps in the soft
             // read, both; the leak each leaves here.
@@ -1636,9 +1636,10 @@ namespace GraphicsOverhaulSelfTest
                     yield return LkCubeOrient(l, x => o = x);
                     Info($"lamp-leak cube orientation {v.Name} '{WxPath(l.transform)}': {o}");
                 }
-            if (v.Name == "village-close" || v.Name == "city")
+            if (v.Name == "village-close" || v.Name == "city" || v.Name == "street" || v.Name.StartsWith("Jelly"))
             {
-                // The static cubes alone (no live shadows) against the same reference.
+                // The static cubes alone (no live shadows) against the same reference; acne (the surface shadowing itself) would
+                // be in the darker crops.
                 var T = _lkLamp.GetType();
                 string row;
                 try
@@ -1655,26 +1656,6 @@ namespace GraphicsOverhaulSelfTest
                         LkOverview($"{tag}-cubes-only", fm, rf);
                         LkCrops($"{tag}-cubes-only-darker", fm, rf, LkCompare(rf.C, fm.C, w, h), 3);
                     }
-                    // The read's normal offset (CubeNormalTexels): the receiver moved off its surface that many texels, which
-                    // moves a window's light on the ground at a grazing angle by some three times as much (run m's bands).
-                    float nt0 = (float)T.GetField("CubeNormalTexels").GetValue(_lkLamp);
-                    try
-                    {
-                        foreach (float nt in new[] { 0.5f, 0.25f })
-                        {
-                            T.GetField("CubeNormalTexels").SetValue(_lkLamp, nt);
-                            yield return Frames(3);
-                            LkFrame fo = null;
-                            yield return LkContrib(null, lights, r => fo = r);
-                            if (fo == null) continue;
-                            var dn = LkCompare(fo.C, rf.C, w, h);
-                            row += $"; with the offset {nt} texels: {dn.Leak} px brighter ({dn.Strict} strict), {dn.Missing} darker";
-                            // By eye: acne (the surface shadowing itself) is in the darker patches.
-                            LkOverview($"{tag}-cubes-offset{nt:0.##}", fo, rf);
-                            LkCrops($"{tag}-cubes-offset{nt:0.##}-darker", fo, rf, LkCompare(rf.C, fo.C, w, h), 3);
-                        }
-                    }
-                    finally { T.GetField("CubeNormalTexels").SetValue(_lkLamp, nt0); }
                 }
                 finally { T.GetField("LiveOn").SetValue(_lkLamp, true); }
                 yield return Wait(1f);

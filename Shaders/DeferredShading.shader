@@ -254,29 +254,42 @@ float3 GOShadowNormal(float3 rayF, float2 uv, float lin01, float3 wpos)
 
 // The static occlusion cubes (LampCubes.cs, LampCube.shader): a light the live shadows leave out carries, as its cookie, a
 // cube of the distances from it to the opaque scene and the terrain, stored as -1 / (1 + d) (below zero: no game cookie is; 0:
-// nothing there). x 1 they're read, y the bias (m), z the receiver's offset along its normal (cube texels), w the cubes' size.
+// nothing there). x 1 they're read, y the bias (m), w the cubes' size.
 float4 _GOLampCube;
 #if defined (POINT_COOKIE)
-static const float2 GOQuad[4] = { float2(-0.5, -0.5), float2(0.5, -0.5), float2(-0.5, 0.5), float2(0.5, 0.5) };
-// How much of the light reaches the pixel past what its static cube recorded: four taps half a texel round its direction
-// (a fixed pattern), each lit where the receiver, moved off its surface, is no farther than the nearest surface there.
+static const float2 GOCorner[4] = { float2(0, 0), float2(1, 0), float2(0, 1), float2(1, 1) };
+// How much of the light reaches the pixel past what its static cube recorded, read on the receiver's plane: the four texel
+// centres round its direction, each lit where the receiver's plane meets that texel's own direction no farther than the
+// nearest surface recorded there, weighted bilinearly. A flat receiver meets, at every texel, the depth the cube recorded of
+// that same surface, so it doesn't shadow itself (acne) without moving the receiver off its surface (which moved a window's
+// light on the ground by some three texels at a grazing angle: the bands), and a shadow's edge stays at its occluder's texels.
 float GOCubeStatic(float3 vec, float3 n)
 {
     float3 a = abs(vec);
-    float texel = 2.0 * max(a.x, max(a.y, a.z)) / max(16.0, _GOLampCube.w);
-    float3 v = vec + n * (_GOLampCube.z * texel);
-    float len = length(v);
-    float3 dir = v / max(1e-5, len);
-    float3 up = abs(dir.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0);
-    float3 t1 = normalize(cross(up, dir)), t2 = cross(dir, t1);
+    float res = max(16.0, _GOLampCube.w);
+    // The face (D3D's layout): its axis, and the directions its s and t run along.
+    float3 ax, su, tu;
+    if (a.x >= a.y && a.x >= a.z) { float sg = vec.x >= 0 ? 1 : -1; ax = float3(sg, 0, 0); su = float3(0, 0, -sg); tu = float3(0, -1, 0); }
+    else if (a.y >= a.z) { float sg = vec.y >= 0 ? 1 : -1; ax = float3(0, sg, 0); su = float3(1, 0, 0); tu = float3(0, 0, sg); }
+    else { float sg = vec.z >= 0 ? 1 : -1; ax = float3(0, 0, sg); su = float3(sg, 0, 0); tu = float3(0, -1, 0); }
+    float2 st = (float2(dot(su, vec), dot(tu, vec)) / max(1e-6, dot(ax, vec)) * 0.5 + 0.5) * res - 0.5;
+    float2 base = floor(st), f = st - base;
+    float len = length(vec), dv = dot(n, vec);
     float lit = 0;
     [unroll] for (int k = 0; k < 4; k++)
     {
-        float r = texCUBElod(_LightTexture0, float4(v + (t1 * GOQuad[k].x + t2 * GOQuad[k].y) * texel, 0)).r;
+        // A texel centre (kept on the face) and its direction; where the receiver's plane meets that (as GOOnPlane does).
+        float2 c = (clamp(base + GOCorner[k], 0, res - 1) + 0.5) / res * 2 - 1;
+        float3 u = normalize(ax + su * c.x + tu * c.y);
+        float du = dot(n, u);
+        float t = abs(du) > 1e-4 ? dv / du : 0;
+        t = t > 0 ? clamp(t, 0.5 * len, 2.0 * len) : len;
+        float r = texCUBElod(_LightTexture0, float4(u, 0)).r;
         float occ = r < 0 ? -1.0 / min(-1e-6, r) - 1.0 : 1e6;
-        lit += len - _GOLampCube.y <= occ ? 1 : 0;
+        float2 w = lerp(1 - f, f, GOCorner[k]);
+        lit += t - _GOLampCube.y <= occ ? w.x * w.y : 0;
     }
-    return lit * 0.25;
+    return lit;
 }
 #endif
 
