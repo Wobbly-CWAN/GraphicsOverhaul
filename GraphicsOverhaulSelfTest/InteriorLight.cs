@@ -129,6 +129,25 @@ namespace GraphicsOverhaulSelfTest
             return len > 1e-3f && IlRay(a, d / len, len, out _);
         }
 
+        /// <summary>The probes' weight in GO_AmbientPixel (the SSGI's read) over the frame, from the compose's debug view 5 (k x 4
+        /// in red): the share of pixels with k over about 0.02, and the largest seen.</summary>
+        private IEnumerator IlWeight(Action<float, float> done)
+        {
+            int was = (int)IlField("DebugView");
+            IlSet("DebugView", 5);
+            yield return Wait(0.3f);
+            yield return G13Grab();
+            IlSet("DebugView", was);
+            var px = _g13Grab ? _g13Grab.GetPixels() : null;
+            if (px == null || px.Length == 0) { done(-1f, -1f); yield break; }
+            int on = 0; float most = 0f;
+            foreach (var c in px)
+            {
+                if (c.r > 0.08f && c.r > 3f * Mathf.Max(c.g, c.b)) { on++; most = Mathf.Max(most, c.r); }
+            }
+            done(on / (float)px.Length, most);
+        }
+
         private Camera IlCam() => ModCameras.All.FirstOrDefault(c => c.LocalPlayerId == 0)?.Camera;
 
         /// <summary>The product's read at points (normals), seen from eye: per point the probes' light on a card (rgb, at the
@@ -261,6 +280,11 @@ namespace GraphicsOverhaulSelfTest
             IlLook outdoors = default;
             yield return IlGrab(l => outdoors = l);
             Info("interior-light " + outdoors.Say("outdoors (the village)"));
+            // Outdoors the probes add nothing: GO_AmbientPixel's weight is 0 at every pixel (the SSGI stays as it was there).
+            float kShare = 0f, kMost = 0f;
+            yield return IlWeight((a, b) => { kShare = a; kMost = b; });
+            Check("interior-light outdoors: GO_AmbientPixel's probe weight is 0 at every pixel (the village)", kShare == 0f,
+                  kShare < 0f ? "the frame wasn't read" : $"{kShare:P3} of pixels over about 0.02 (red up to {kMost:0.00}); {IlCall<string>("StateOf", cam)}");
 
             var nearPts = new List<Vector3>();
             yield return Guard("interior-light museum", IlMuseum(outdoors, nearPts), 420f);
@@ -352,6 +376,11 @@ namespace GraphicsOverhaulSelfTest
                       $"{off} of {amb.Length} pixels differ by over 2.5/255, the worst by {worst * 255f:0.0}/255, mean {sum / amb.Length * 255.0:0.00}/255; the ambient view's mean {lit / amb.Length:0.000}");
             }
             else Check("interior-light museum: the ambient through GO_AmbientPixel (the SSGI's read) is the compose's own", false, "the frames weren't read");
+            // The weight view's positive control: in the hall the probes carry most of the ambient.
+            float kHall = 0f, kHallMost = 0f;
+            yield return IlWeight((a, b) => { kHall = a; kHallMost = b; });
+            Check("interior-light museum: GO_AmbientPixel's probe weight is above 0 over most of the hall (the weight view works)", kHall > 0.3f,
+                  kHall < 0f ? "the frame wasn't read" : $"{kHall:P1} of pixels (red up to {kHallMost:0.00})");
 
             // After, the exposure free.
             SvHold(cam, null);

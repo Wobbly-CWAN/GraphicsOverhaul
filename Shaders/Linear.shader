@@ -138,6 +138,12 @@ Shader "Hidden/GraphicsOverhaul/Linear"
                 }
                 if (_GOIOn.w > 0.5) _GOISpec[p] = spec;
                 if (_GOSkyVisOn.z > 0.5) return float4(vis.xxx, src.a);       // the self-test's views: the visibility,
+                if (_GOIOn.z > 4.5)                                           // GO_AmbientPixel's probe weight, red (0 at
+                {                                                             // every pixel outdoors: the SSGI relies on it)
+                    float visK;
+                    GO_AmbientSH shK;
+                    return float4(4 * GO_AmbientPixel(p, raw, n, visK, shK), 0, 0, src.a);
+                }
                 if (_GOIOn.z > 3.5)                                           // the same ambient as a later pass reads it
                 {                                                             // (GO_AmbientPixel, the SSGI's): must match 3's
                     float visA;

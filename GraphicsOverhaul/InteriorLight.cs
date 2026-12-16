@@ -72,7 +72,8 @@ namespace GraphicsOverhaul
         public float RoofRay = 40f;            // a roof this close overhead counts as cover (m)
         public float KeepSeconds = 30f;        // a grid not wanted for this long is let go
         public int DebugView = 0;              // the self-test's (the compose writes them): 1 the probes' light alone, 2 their coverage,
-                                               // 3 the whole ambient on a white card, 4 the same through GO_AmbientPixel (the SSGI's read)
+                                               // 3 the whole ambient on a white card, 4 the same through GO_AmbientPixel (the SSGI's read),
+                                               // 5 GO_AmbientPixel's probe weight x 4 in red
 
         // ---- the self-test's
         public double LastUpdateMs { get; private set; }
@@ -150,8 +151,8 @@ namespace GraphicsOverhaul
 
         private const string Usage = "interior: the interior and tunnel probes (step 6, with linear lighting on). interior <on|off>. " +
                                      "interior strength <0 to 1>. interior reflections <on|off>: the sky's reflection occluded per pixel. " +
-                                     "interior debug <off|light|cover|ambient|ssgi>: the surfaces show the probes' light, their coverage, the whole ambient (a white card's), " +
-                                     "or the same as the SSGI reads it. interior again: every probe captured again.";
+                                     "interior debug <off|light|cover|ambient|ssgi|weight>: the surfaces show the probes' light, their coverage, the whole ambient (a white " +
+                                     "card's), the same as the SSGI reads it, or the probes' weight in it (red). interior again: every probe captured again.";
 
         private void Command(ConsoleCall call)
         {
@@ -173,8 +174,8 @@ namespace GraphicsOverhaul
                     if (a.Count < 2 || !(a[1] == "on" || a[1] == "off")) { call.Error("interior reflections <on|off>"); return; }
                     SpecOcclusion = a[1] == "on"; call.Reply($"Reflections occluded per pixel: {a[1]}."); break;
                 case "debug":
-                    int d = a.Count < 2 ? -1 : Array.IndexOf(new[] { "off", "light", "cover", "ambient", "ssgi" }, a[1].ToLowerInvariant());
-                    if (d < 0) { call.Error("interior debug <off|light|cover|ambient|ssgi>"); return; }
+                    int d = a.Count < 2 ? -1 : Array.IndexOf(new[] { "off", "light", "cover", "ambient", "ssgi", "weight" }, a[1].ToLowerInvariant());
+                    if (d < 0) { call.Error("interior debug <off|light|cover|ambient|ssgi|weight>"); return; }
                     DebugView = d; call.Reply($"Debug view {a[1]}."); break;
                 case "again":
                     foreach (var vol in _vols.Values) Requeue(vol);
