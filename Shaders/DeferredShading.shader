@@ -104,7 +104,8 @@ float GOLightEdge()
 float4 _GOLampShadow;         // LampShadows.cs: x 1 the mod reads its shadowed point lights' cubes itself (GOCubeShadowExact), y the
                               // constant bias (m), z the receiver's offset along its normal (cube texels)
 float4 _GOLampSoft;           // LampShadows.cs: x the emitter's radius (m), y the filter's least width (cube texels), z taps (0: hard
-                              // edges, GOCubeShadowExact), w the self-test reference's least width (texels of its finer cube)
+                              // edges, GOCubeShadowExact); w the self-test reference's base near plane: it adds the mod's cube size
+                              // x 1e-5 m to each light's, so its finer cube filters over the mod's texel
 float4 _GOLampRef;            // the self-test's (lamp-leak): x 1 the exact cube test for shadowed point lights (2 Unity's own read, 0 the
                               // mod's choice), y its constant bias
                               // (m), z its normal offset (texels) (x 3: the soft read with the mod's emitter and taps, at _GOLampSoft.w's least width); w the probe for shadowed point lights (others write 0): 1 Unity's
@@ -165,32 +166,45 @@ float GOCubeOccluder(float3 v)
 // sill and soft metres out; and a filter over that width, never under `minTexels` cube texels, where a texel's steps would
 // show at grazing angles. `taps` (up to 16) of the fixed disc for the search and as many for the filter; no blocker found in
 // the search: lit, without the filter.
-float GOCubeShadowSoft(float3 vec, float2 uv, float bias, float texels, float emitter, float minTexels, float taps)
+// The receiver's plane met along a direction from the light: a tap of the filter compares what the cube recorded there with
+// the receiver's own surface in that direction, not its centre's depth, so a wide filter on a surface the light grazes doesn't
+// shadow the surface itself.
+float3 GOOnPlane(float3 u, float3 v, float3 n)
+{
+    float dn = dot(n, u);
+    float t = abs(dn) > 1e-4 ? dot(n, v) / dn : 0;
+    float lv = length(v), lu = length(u);
+    return t > 0 ? u * clamp(t, 0.5 * lv / lu, 2.0 * lv / lu) : u * (lv / lu);
+}
+// floorRes over 0: the filter's least width in texels of a cube that size (the self-test's reference, whose own cube is finer),
+// else of the cube read.
+float GOCubeShadowSoft(float3 vec, float2 uv, float bias, float texels, float emitter, float minTexels, float taps, float floorRes)
 {
     float3 n = normalize(tex2D(_CameraGBufferTexture2, uv).xyz * 2 - 1);
     float cw, ch;
     _ShadowMapTexture.GetDimensions(cw, ch);
     float3 a = abs(vec);
-    float texel = 2.0 * max(a.x, max(a.y, a.z)) / max(1.0, cw);
+    float axis0 = max(a.x, max(a.y, a.z));
+    float texel = 2.0 * axis0 / max(1.0, cw);
+    float floorTexel = floorRes > 0.5 ? 2.0 * axis0 / max(1.0, floorRes) : texel;
     float3 v = vec + n * (texels * texel);
     float len = length(v);
     float3 dir = v / max(1e-5, len);
     float3 up = abs(dir.y) < 0.99 ? float3(0, 1, 0) : float3(1, 0, 0);
     float3 t1 = normalize(cross(up, dir)), t2 = cross(dir, t1);
     // The search: within the emitter's reach of the receiver (blockers nearer the light than half a metre are the fixture's).
-    float searchR = max(2.0 * texel, emitter * (len / 0.5 - 1.0));
+    float searchR = max(2.0 * floorTexel, emitter * (len / 0.5 - 1.0));
     float sumB = 0, nB = 0;
     int nt = (int)clamp(taps, 1, 16);
     {
-        float axisS = max(a.x, max(a.y, a.z));   // the centre: the receiver's own direction
-        float occ = GOCubeOccluder(v);
         a = abs(v);
-        axisS = max(a.x, max(a.y, a.z));
+        float axisS = max(a.x, max(a.y, a.z));
+        float occ = GOCubeOccluder(v);
         if (occ < axisS - bias) { sumB += occ / axisS; nB += 1; }
     }
     [loop] for (int k = 0; k < nt; k++)
     {
-        float3 sv = v + (t1 * GOPoisson[k].x + t2 * GOPoisson[k].y) * searchR;
+        float3 sv = GOOnPlane(v + (t1 * GOPoisson[k].x + t2 * GOPoisson[k].y) * searchR, v, n);
         float3 sa = abs(sv);
         float axisS = max(sa.x, max(sa.y, sa.z));
         float occ = GOCubeOccluder(sv);
@@ -198,11 +212,11 @@ float GOCubeShadowSoft(float3 vec, float2 uv, float bias, float texels, float em
     }
     if (nB < 0.5) return 1;
     float dB = max(0.05, len * (sumB / nB));
-    float r = max(minTexels * texel, emitter * (len - dB) / dB);
+    float r = max(minTexels * floorTexel, emitter * (len - dB) / dB);
     float lit = 0;
     [loop] for (int j = 0; j < nt; j++)
     {
-        float3 pv = v + (t1 * GOPoisson[j].x + t2 * GOPoisson[j].y) * r;
+        float3 pv = GOOnPlane(v + (t1 * GOPoisson[j].x + t2 * GOPoisson[j].y) * r, v, n);
         lit += UNITY_SAMPLE_TEXCUBE_SHADOW(_ShadowMapTexture, float4(pv, GOCubeDepth(pv, bias)));
     }
     return lit / nt;
@@ -265,11 +279,12 @@ void GOLightParams (unity_v2f_deferred i, out float3 outWorldPos, out float2 out
         #if defined (SHADOWS_CUBE) && defined (SHADOWS_CUBE_IN_DEPTH_TEX)
         if (_GOLampRef.x > 0.5 && _GOLampRef.x < 1.5) shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowExact(tolight, uv, _GOLampRef.y, _GOLampRef.z));
         else if (_GOLampRef.x > 2.5)
-            shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowSoft(tolight, uv, _GOLampRef.y, _GOLampRef.z, _GOLampSoft.x, _GOLampSoft.w, _GOLampSoft.z));
+            shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowSoft(tolight, uv, _GOLampRef.y, _GOLampRef.z, _GOLampSoft.x, _GOLampSoft.y, _GOLampSoft.z,
+                round((_LightProjectionParams.y / _LightProjectionParams.x - _GOLampSoft.w) * 1e5)));
         else if (_GOLampRef.x < 0.5 && _GOLampShadow.x > 0.5)
         {
             [branch] if (_GOLampSoft.z > 0.5)
-                shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowSoft(tolight, uv, _GOLampShadow.y, _GOLampShadow.z, _GOLampSoft.x, _GOLampSoft.y, _GOLampSoft.z));
+                shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowSoft(tolight, uv, _GOLampShadow.y, _GOLampShadow.z, _GOLampSoft.x, _GOLampSoft.y, _GOLampSoft.z, 0));
             else
                 shadow = lerp(_LightShadowData.r, 1.0, GOCubeShadowExact(tolight, uv, _GOLampShadow.y, _GOLampShadow.z));
         }

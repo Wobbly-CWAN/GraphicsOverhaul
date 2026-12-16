@@ -55,7 +55,7 @@ namespace GraphicsOverhaulSelfTest
             public bool Exact = true;                        // the shader's exact cube read (else Unity's, even where the mod reads its own)
             public bool Soft = true;                         // exact, filtered as the mod filters (its emitter, taps, least width in metres)
             public float ResScale = 2f;                      // over 0: each light's cube this times the mod's footprint size (at most 2048)
-            public float Bias = 0.02f, NormalTexels = 1f;    // the exact read's constant bias (m) and normal offset (texels)
+            public float Bias = 0.01f, NormalTexels = 1f;    // the exact read's constant bias (m) and normal offset (texels)
             public float UBias = 0.01f, UNormal = 0f;        // Unity's shadowBias (its own read) and normal bias (the casters' inset)
             public LightShadowResolution Tier = LightShadowResolution.VeryHigh;
             public int Res = 1024;                           // shadowCustomResolution (0: the tier's)
@@ -234,7 +234,7 @@ namespace GraphicsOverhaulSelfTest
             Info("lamp-leak: the leak by view: " + string.Join("; ", views.Select(v => $"{v.Name} ({v.Kind}) {v.LeakBefore} px at {Ship} as the mod was, {v.Leak} now, {v.LeakU} at Ultra{v.Note}")));
             Info("lamp-leak cause, summed over the views (leaked pixels against the reference with that one thing as the mod has it): " +
                  string.Join("; ", causeRows.Select(kv => $"{kv.Key} {kv.Value.Sum()} ({string.Join("/", kv.Value)})")));
-            var byLight = lightRows.Where(x => x.R.D.Leak > 0).OrderByDescending(x => x.R.D.Leak).ToList();
+            var byLight = lightRows.Where(x => x.R.L && x.R.D.Leak > 0).OrderByDescending(x => x.R.D.Leak).ToList();
             Info("lamp-leak cause, the leaking lights (most first): " + string.Join("; ", byLight.Take(16).Select(x => $"{x.V.Name}: '{WxPath(x.R.L.transform)}' {x.R.D.Leak} px ({x.R.State})")));
 
             // ---- the cost, at the city facade (the most indoor lights near): the GPU's work per setting ----
@@ -280,7 +280,7 @@ namespace GraphicsOverhaulSelfTest
                 var qv = (int)Enum.Parse(_lkLamp.GetType().Assembly.GetType("GraphicsOverhaul.LampShadowQuality"), LkQ.GetSerializedValue());
                 int taps = (int)_lkLamp.GetType().GetMethod("Taps").Invoke(null, new object[] { Enum.ToObject(_lkLamp.GetType().Assembly.GetType("GraphicsOverhaul.LampShadowQuality"), qv) });
                 float minT = (float)LkGet("MinTexels");
-                Shader.SetGlobalVector(IdLkSoft, new Vector4((float)LkGet("EmitterRadius"), minT, taps, minT * Mathf.Max(1f, rf.ResScale)));
+                Shader.SetGlobalVector(IdLkSoft, new Vector4((float)LkGet("EmitterRadius"), minT, taps, rf.Near));
             }
             if (rf != null)
             {
@@ -291,9 +291,12 @@ namespace GraphicsOverhaulSelfTest
                                                 Res = l.shadowResolution, Custom = l.shadowCustomResolution, Mask = l.cullingMask });
                     l.shadows = LightShadows.Hard; l.shadowStrength = 1f; l.shadowBias = rf.UBias; l.shadowNormalBias = rf.UNormal; l.shadowNearPlane = rf.Near;
                     l.shadowResolution = rf.Tier;
-                    l.shadowCustomResolution = rf.ResScale > 0f && cam
-                        ? Mathf.Min(2048, Mathf.RoundToInt(rf.ResScale * (int)_lkLamp.GetType().GetMethod("ResFor").Invoke(_lkLamp, new object[] { cam, l })))
-                        : rf.Res;
+                    int fixedRes = (int)LkGet("FixedRes");
+                    int modRes = fixedRes > 0 ? fixedRes : cam ? (int)_lkLamp.GetType().GetMethod("ResFor").Invoke(_lkLamp, new object[] { cam, l }) : 512;
+                    l.shadowCustomResolution = rf.ResScale > 0f ? Mathf.Min(2048, Mathf.RoundToInt(rf.ResScale * modRes)) : rf.Res;
+                    // The soft read filters over the mod's texel (in metres), not its own finer one: the mod's cube size rides
+                    // on the near plane (DeferredShading.shader decodes it).
+                    if (rf.Exact && rf.Soft) l.shadowNearPlane = rf.Near + modRes * 1e-5f;
                     if (rf.FullMask) l.cullingMask = -1;
                 }
                 if (rf.Casters)
@@ -1061,9 +1064,9 @@ namespace GraphicsOverhaulSelfTest
             }
             {
                 LkFrame fine = null;
-                yield return LkContrib(rf0.With(r => { r.Res = 2048; r.ResScale = 0f; r.Bias = 0.01f; r.NormalTexels = 0.5f; }), lights, r => fine = r);
+                yield return LkContrib(rf0.With(r => { r.Res = 2048; r.ResScale = 0f; r.Bias = 0.005f; r.NormalTexels = 0.5f; }), lights, r => fine = r);
                 var c1 = LkCompare(rf.C, fine?.C, w, h); var c2 = LkCompare(fine?.C, rf.C, w, h);
-                Info($"lamp-leak {v.Name}: the reference against itself at 2048 a face and half the bias: {c1.Leak} px brighter, {c2.Leak} px darker");
+                Info($"lamp-leak {v.Name}: the reference against itself at 2048 a face, half the bias and half the offset: {c1.Leak} px brighter, {c2.Leak} px darker");
                 v.Note += $" (convergence {c1.Leak}/{c2.Leak})";
                 if (c1.Leak + c2.Leak >= LkFail / 2) LkCrops($"{tag}-converge", rf, fine, c1.Leak >= c2.Leak ? c1 : c2, 2);
             }

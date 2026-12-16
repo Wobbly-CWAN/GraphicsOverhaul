@@ -51,7 +51,7 @@ namespace GraphicsOverhaul
         // (20 m at its Low and Medium). The mod's read: a constant ReadBias and the receiver moved ReadNormalTexels cube texels
         // along its normal; the casters aren't inset (normal bias 0), which would move the wall's face deeper too.
         public bool OwnRead = true;
-        public float ReadBias = 0.02f, ReadNormalTexels = 1f;
+        public float ReadBias = 0.01f, ReadNormalTexels = 1f;
         private static readonly int IdLampShadow = Shader.PropertyToID("_GOLampShadow"), IdLampSoft = Shader.PropertyToID("_GOLampSoft");
         // Soft edges (the owner: "at specific angles, shadows have a lot of stairstepping ... interior light shadows that go
         // outside"): a cube face's texels, projected metres out through a window onto the ground at a grazing angle, show as
@@ -62,16 +62,19 @@ namespace GraphicsOverhaul
         public bool SoftOn = true;   // the self-test's switch: off, hard edges (GOCubeShadowExact)
         public int FixedRes = 0;     // the self-test's: over 0, every cube this size (the footprint's choice ignored)
         public static int Taps(LampShadowQuality q) => q == LampShadowQuality.Low ? 8 : q == LampShadowQuality.Medium ? 12 : 16;
-        // The cube's size from the light's footprint on screen: about a texel to TexelPixels pixels on what it lights near the
-        // camera (receivers about half its game range from it), in powers of two from 128 to the quality's most. Low cubes for
-        // lights far off, fine ones near.
+        // The cube's size from the light's footprint on screen: about a texel to TexelPixels pixels on what it lights nearest the
+        // camera (the worst case: a receiver at its game range from it, as near the camera as that allows), in powers of two
+        // from 128 to the quality's most. Small cubes for lights far off, fine ones for lights near or lighting near (lamp-leak:
+        // a city light 14 m inside lighting the facade by the camera leaked at 256 a face, where a texel there is 11 cm and a
+        // wall the light grazes records depths that far apart).
         public float TexelPixels = 2f;
         public static int MaxRes(LampShadowQuality q) => q == LampShadowQuality.Low ? 256 : q == LampShadowQuality.Medium ? 512 : q == LampShadowQuality.High ? 1024 : 2048;
         /// <summary>The cube size for a light seen from a camera (also the self-test's).</summary>
         public int ResFor(Camera cam, Light l)
         {
-            float d = Mathf.Clamp(0.5f * l.range / Mathf.Max(1f, GuardReach), 2f, 8f);   // the game's range (the reach stretched it)
-            float dc = Mathf.Max(1f, (l.transform.position - cam.transform.position).magnitude - d);
+            float range = l.range / Mathf.Max(1f, GuardReach);   // the game's range (the reach stretched it)
+            float dist = (l.transform.position - cam.transform.position).magnitude;
+            float d = Mathf.Clamp(Mathf.Min(range, dist), 1f, 16f), dc = Mathf.Max(1f, dist - range);
             float t = Mathf.Tan(0.5f * cam.fieldOfView * Mathf.Deg2Rad);
             float want = 2f * d / Mathf.Max(1e-4f, 2f * dc * t / Mathf.Max(1, cam.pixelHeight) * TexelPixels);
             int res = 128;
