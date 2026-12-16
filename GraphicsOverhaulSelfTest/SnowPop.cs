@@ -135,6 +135,22 @@ namespace GraphicsOverhaulSelfTest
             yield return Case("clear, standing, kinds and openness 1", 2f, 0f, 0f, 1.7f, new Vector4(0f, 1f, 1f, 0f));
             yield return Case("clear, turning 30 deg/s", 6f, 0f, 30f, 1.7f, Vector4.zero);
             yield return Case("clear, walking 5 m/s", 6f, 5f, 0f, 1.7f, Vector4.zero);
+            // Probes (not checked): the textured term's luminance ramp for the palette's near-white elsewhere, and off.
+            {
+                var lumF = S.GetField("SnowishLum");
+                if (lumF != null)
+                {
+                    var lumWas = (Vector2)lumF.GetValue(_popSnow);
+                    _restore.Add(() => lumF.SetValue(_popSnow, lumWas));
+                    foreach (var ramp in new[] { new Vector2(0.93f, 0.95f), new Vector2(0.78f, 0.84f), new Vector2(2f, 3f) })
+                    {
+                        lumF.SetValue(_popSnow, ramp);
+                        yield return Case(ramp.x > 1f ? "clear, walking, probe: the palette's near-white not snow"
+                                                      : $"clear, walking, probe: the palette's near-white from {ramp.x:0.00} to {ramp.y:0.00}", 6f, 5f, 0f, 1.7f, Vector4.zero);
+                    }
+                    lumF.SetValue(_popSnow, lumWas);
+                }
+            }
             // Creeping: under 2 cm a frame every block's world point moves by the camera's step (on level ground), so the whole
             // screen matches, the far field's edges too (moving faster, only blocks that land on last frame's points match).
             yield return Case("clear, creeping 0.6 m/s", 8f, 0.6f, 0f, 1.7f, Vector4.zero);
@@ -180,7 +196,7 @@ namespace GraphicsOverhaulSelfTest
             foreach (var r in runs.Where(r => r.Name.EndsWith("standing")))
                 Check($"snow-pop: {r.Name}: nothing pops (under 0.05% of the matched blocks a frame, at worst)", r.Matched > 0 && r.WorstShare < 0.0005f,
                       $"worst {r.WorstShare:P3}{r.WorstAt}; {r.PopFrames} of {r.Frames} frames pop; {r.Matched / Mathf.Max(1, r.Frames)} blocks a frame");
-            foreach (var r in runs.Where(r => !r.Name.EndsWith("standing") && !r.Name.Contains("without") && !r.Name.Contains("openness")))
+            foreach (var r in runs.Where(r => !r.Name.EndsWith("standing") && !r.Name.Contains("without") && !r.Name.Contains("openness") && !r.Name.Contains("probe")))
                 Check($"snow-pop: {r.Name}: no frame pops 0.5% of what it sees", r.Matched > 0 && r.WorstShare < 0.005f,
                       $"worst {r.WorstShare:P3}{r.WorstAt}; {r.PopFrames} of {r.Frames} frames pop; {r.Matched / Mathf.Max(1, r.Frames)} blocks a frame");
             float capNearest = runs.Min(r => r.CapNearest), reach = PopShellSetting("ShellReach");
@@ -229,6 +245,25 @@ namespace GraphicsOverhaulSelfTest
                 double x = lum, y = d[i].b;
                 sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y;
                 if (Mathf.Abs(lum - d[i].b) < 0.03f) agree++;
+            }
+            // Open, bright, neutral surfaces (b - r within 0.02, chroma under 0.05) by luminance: how many blocks, how much the
+            // textured term takes them, their smoothness; the textured term's luminance ramp should sit where none are.
+            {
+                var cnt = new int[20]; var tex = new float[20]; var smo = new float[20];
+                int blue = 0;
+                for (int i = 0; i < n; i++)
+                {
+                    if (a[i].b < 0.9f) continue;
+                    float l = 0.2126f * c[i].r + 0.7152f * c[i].g + 0.0722f * c[i].b;
+                    float ch = Mathf.Max(c[i].r, Mathf.Max(c[i].g, c[i].b)) - Mathf.Min(c[i].r, Mathf.Min(c[i].g, c[i].b));
+                    if (c[i].b - c[i].r >= 0.02f) { if (l >= 0.6f) blue++; continue; }
+                    if (Mathf.Abs(c[i].b - c[i].r) >= 0.02f || ch >= 0.05f || l < 0.6f) continue;
+                    int k = Mathf.Min(19, (int)((l - 0.6f) / 0.02f));
+                    cnt[k]++; tex[k] += a[i].a; smo[k] += d[i].g;
+                }
+                var bins = Enumerable.Range(0, 20).Where(k => cnt[k] > 0)
+                    .Select(k => $"{0.6f + 0.02f * k:0.00} {cnt[k]} (textured {tex[k] / cnt[k]:0.00}, smooth {smo[k] / cnt[k]:0.00})");
+                Info($"snow-pop look at {where}: open bright neutral blocks by luminance: {string.Join("; ", bins)}; bluish (b - r 0.02 or more) {blue}");
             }
             int m = R.Count;
             double corr = m > 2 ? (m * sxy - sx * sy) / Math.Sqrt(Math.Max(1e-12, (m * sxx - sx * sx) * (m * syy - sy * sy))) : 0;

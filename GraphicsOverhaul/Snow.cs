@@ -74,6 +74,13 @@ namespace GraphicsOverhaul
         // moves and every FilletEvery seconds (the field's tiles and the wind change); it fades over its last 4 m.
         public float FilletHeight = 0.35f, FilletReach = 0.6f, FilletStep = 0.35f, FilletWindward = 0.6f;
         public float FilletSize = 64f, FilletTexel = 0.125f, FilletSnap = 8f, FilletEvery = 2f;
+        // Everything read from the fillet map (the fillets, the top's slope for facing up, a wall's foot) fades with the distance
+        // from the camera over FilletFade m before the map's box can end there: the box moves in snaps and is drawn again from
+        // the field's tiles, so near its edge a fillet or a slope appeared or went in one frame (snow-pop, walls 25 to 32 m off).
+        public float FilletFade = 6f;
+        // The game's snow in the G-buffer (the textured term): its texture's blue-white (b over r, this ramp) or the palette's
+        // near-white (luminance, this ramp); a neutral grey as pale isn't snow.
+        public Vector2 SnowishLum = new Vector2(0.86f, 0.92f), SnowishBlue = new Vector2(0.02f, 0.06f);
         // Roads cleared to slush (F16, the owner's concept: "roads cleared to slush with tyre tracks, pavements and verges
         // white"): the game's lanes (Road, its RoadNodeBase path; the same in 1.1) drawn into a map round the camera, LaneHalf m
         // each side of a lane's path. On a lane the cover is SlushCover of the open ground's (patchy, in the drifts' hollows
@@ -272,6 +279,7 @@ namespace GraphicsOverhaul
             IdCoarse = Shader.PropertyToID("_GOSnowCoarse"), IdCoarseBox = Shader.PropertyToID("_GOSnowCoarseBox"),
             IdTrackLook = Shader.PropertyToID("_GOSnowTrackLook"), IdFillet = Shader.PropertyToID("_GOSnowFillet"),
             IdFilletBox = Shader.PropertyToID("_GOSnowFilletBox"), IdFilletPar = Shader.PropertyToID("_GOSnowFilletPar"),
+            IdFilletFade = Shader.PropertyToID("_GOSnowFilletFade"), IdSnowish = Shader.PropertyToID("_GOSnowSnowish"),
             IdRoads = Shader.PropertyToID("_GOSnowRoads"), IdRoadBox = Shader.PropertyToID("_GOSnowRoadBox"), IdRoadPar = Shader.PropertyToID("_GOSnowRoadPar"),
             IdRoadLane = Shader.PropertyToID("_GOSnowRoadLane"), IdSlush = Shader.PropertyToID("_GOSnowSlush"),
             IdRoadA = Shader.PropertyToID("_GORoadA"), IdRoadB = Shader.PropertyToID("_GORoadB");
@@ -807,6 +815,13 @@ namespace GraphicsOverhaul
             }
             cb.SetGlobalVector(IdFilletBox, filletBox);
             cb.SetGlobalVector(IdFilletPar, new Vector4(FilletStep, FilletReach, v.FilletWind.x, v.FilletWind.y));
+            {
+                // The camera is within half a snap of the box's middle on each axis, and the share fades over the box's last
+                // 4.5 m: everything nearer than this is inside the box at full share.
+                float fEnd = 0.5f * filletRes * FilletTexel - 0.5f * FilletSnap - 4.5f;
+                cb.SetGlobalVector(IdFilletFade, new Vector4(Mathf.Max(0f, fEnd - FilletFade), Mathf.Max(0.01f, fEnd), 0f, 0f));
+            }
+            cb.SetGlobalVector(IdSnowish, new Vector4(SnowishLum.x, SnowishLum.y, SnowishBlue.x, SnowishBlue.y));
             RoadGlobals(cb, v);
 
             // The surface.

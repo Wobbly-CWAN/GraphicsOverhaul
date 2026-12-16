@@ -37,6 +37,8 @@ Shader "Hidden/GraphicsOverhaul/Snow"
         sampler2D _GOSnowFillet;          // the fillet map (pass 14)
         float4 _GOSnowFilletBox;          // its box: xy low corner, z side (0: none), w texel (m)
         float4 _GOSnowFilletPar;          // x the step a fillet forms against (m), y its reach (m), zw the wind's way (unit, 0 calm)
+        float4 _GOSnowFilletFade;         // the fillet map's reads fade from x to y m off the camera (inside its box wherever it is)
+        float4 _GOSnowSnowish;            // the game's snow in the G-buffer: xy its luminance ramp (the palette's near-white), zw b - r's
         float4 _GOSnowTrackBoxF;          // the fine level's box (z 0: none)
         sampler2D _GOSnowRoads;           // the road map (pass 15): r a lane's share, g its wheel paths', b the lane's height + 1000
         float4 _GOSnowRoadBox;            // its box: xy low corner, z side (0: none), w texel (m)
@@ -128,15 +130,18 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             depth = v.x * match;
             return float3(g.x, 0, g.y) * match;
         }
+        // How much of the fillet map a point takes: all near the camera, none from where the box (moving in snaps, drawn again
+        // from the field's tiles) could end, smoothly between, so nothing it gives appears in one frame.
+        float FilletNear(float2 xz) { return 1 - smoothstep(_GOSnowFilletFade.x, _GOSnowFilletFade.y, length(xz - _GOSnowCam.xz)); }
         // The fillet map at a point: (the fillet's share 0 to 1, the ground beside the step, the top's normal y or -1, the top);
-        // the share fades over the box's last 4 m.
+        // the share fades over the box's last 4 m and with the distance from the camera.
         float4 FilletMap(float2 xz)
         {
             float2 uv = (xz - _GOSnowFilletBox.xy) / _GOSnowFilletBox.z;
             if (_GOSnowFilletBox.z <= 0 || any(uv <= 0) || any(uv >= 1)) return float4(0, -1e4, -1, -1e4);
             float4 m = tex2Dlod(_GOSnowFillet, float4(uv, 0, 0));
             float2 e2 = min(xz - _GOSnowFilletBox.xy, _GOSnowFilletBox.xy + _GOSnowFilletBox.z - xz);
-            return float4(m.r * saturate((min(e2.x, e2.y) - 0.5) / 4), m.g - 1000, m.b, m.a - 1000);
+            return float4(m.r * saturate((min(e2.x, e2.y) - 0.5) / 4) * FilletNear(xz), m.g - 1000, m.b, m.a - 1000);
         }
 
         // The road map at a point on a surface at height y: (a lane's share, its wheel paths' share), 0 off the lanes, at
@@ -249,7 +254,7 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             // (snow-pop on 1.1: every pop left at half cover walking had the normal's y move 0.015 or more on a slope halfway
             // up the ramp); elsewhere by the pixel's normal.
             float4 fm = FilletMap(w.xz);
-            float onTop = fm.b >= 0 ? (1 - saturate((abs(w.y - fm.a) - 0.2) / 0.2)) * saturate((n.y - 0.2) / 0.15) : 0;
+            float onTop = fm.b >= 0 ? (1 - saturate((abs(w.y - fm.a) - 0.2) / 0.2)) * saturate((n.y - 0.2) / 0.15) * FilletNear(w.xz) : 0;
             float up = smoothstep(0.35, 0.75, lerp(n.y, fm.b, onTop));
             if (up <= 0) return WallFillet(n, w, z, g0, g1, nNew, sNew, dbg, dbg2);
             float open = _GOSnowSwitch.y > 0.5 ? 1 : GO_Open(w, n.y) * (1 - GO_OnMover(w));   // where the sky reaches; a moving body keeps its own (W3b)
@@ -303,7 +308,7 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             // The game's snow is its texture's blue-white (b over r by about 0.12) or the palette's near-white (0.955): a
             // neutral grey as pale (a kerb, a pavement, concrete at 0.6 to 0.8) isn't snow, and takes the fresh cover (the
             // owner's street before W3's smooth look: the pavement only looked snowy through the old grain's sparkle).
-            float snowish = max(smoothstep(0.02, 0.06, alb.b - alb.r), smoothstep(0.86, 0.92, lum));
+            float snowish = max(smoothstep(_GOSnowSnowish.z, _GOSnowSnowish.w, alb.b - alb.r), smoothstep(_GOSnowSnowish.x, _GOSnowSnowish.y, lum));
             float textured = up * open * smoothstep(refLum - 0.28, refLum - 0.14, lum) * (1 - smoothstep(0.18, 0.26, chroma))
                            * (1 - smoothstep(0.03, 0.10, alb.r - alb.b)) * snowish * (1 - rd.x);   // open: not a pale floor indoors
             float texturedOld = up * open * smoothstep(0.6, 0.75, lum) * (1 - smoothstep(0.08, 0.16, chroma));
