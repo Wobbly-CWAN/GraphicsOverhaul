@@ -53,12 +53,13 @@ namespace GraphicsOverhaul
         // Seconds to cover at full snowfall and to melt from covered (outside the snowy places); tracks refill in FillSeconds of
         // full snowfall.
         public float CoverSeconds = 120f, MeltSeconds = 900f, FillSeconds = 90f;
-        // The look: bumps' and grooves' strength, packed snow's albedo factor, fresh snow's albedo (gamma) and smoothness.
+        // The look: bumps' and grooves' strength, packed snow's albedo factor, fresh snow's smoothness, and its albedo (gamma)
+        // until the game's own snow is measured (GameSnow; this is that on 1.2's snow mountain, the G-buffer's median).
         public float BumpStrength = 0.35f, GrooveStrength = 0.6f, PackedFactor = 0.82f, SnowSmooth = 0.3f;
         // After the owner's snow shader workflow: the swells' and grain's strength, the share of cells that glint, a glint's
         // smoothness, the hollows' blue (0 to 1).
         public float DetailStrength = 1f, GlintShare = 0.08f, GlintSmooth = 0.92f, HollowBlue = 1f;
-        public Color SnowAlbedo = new Color(0.93f, 0.95f, 1f);
+        public Color SnowAlbedo = new Color(0.71f, 0.76f, 0.80f);
         // The track map: its side (m), texel (m), the snap its centre moves by (m); stamps: feet and wheels.
         public float TrackSize = 64f, TrackTexel = 0.125f, TrackSnap = 8f, StampReach = 80f;
         public float FootRadius = 0.13f, FootDepth = 0.6f, WheelDepth = 1f, WheelMinWidth = 0.18f;
@@ -66,15 +67,91 @@ namespace GraphicsOverhaul
         public float Row0Up = -1f;
         /// <summary>The self-test's: the cover forced (0 to 1), or -1.</summary>
         public float ForceCover = -1f;
-        /// <summary>The self-test's (snow-pop): 1 leaves a term of the cover out: x the textured snow, y the field's openness, z its
-        /// kinds, w the ground's memory (the camera's level instead). And for DebugCam, per block of DebugBlock pixels: DebugA the
-        /// cover's terms (the snow, the level, the openness, the textured snow), DebugB the world point (y -1e5 where there's
-        /// none) and the luminance after the snow, DebugC the albedo before the snow (gamma) and 1 - the specular. AccOnLast: whether the last camera drawn took its cover from the memory.</summary>
+        /// <summary>The self-test's (snow-pop): 1 leaves a term of the cover out: x the textured snow (2: found as before W3), y
+        /// the field's openness, z its kinds, w the ground's memory (the camera's level instead). And for DebugCam, per block of
+        /// DebugBlock pixels: DebugA the cover's terms (the snow, the level, the openness, the textured snow), DebugB the world
+        /// point (y -1e5 where there's none) and the luminance after the snow, DebugC the albedo before the snow (gamma) and the
+        /// normal's y, DebugD the fresh cover, the smoothness before, the game's snow texture's luminance there and the textured
+        /// snow as found before W3. AccOnLast: whether the last camera drawn took its cover from the memory.</summary>
         public Vector4 Switch = Vector4.zero;
         public Camera DebugCam = null;
         public int DebugBlock = 8;
-        public RenderTexture DebugA, DebugB, DebugC;
+        public RenderTexture DebugA, DebugB, DebugC, DebugD;
         public bool AccOnLast => _accOn;
+
+        // The game's own snow (F11, one snow material): the texture of the terrain layer the game labels Snow, mapped as the
+        // terrain maps it (fresh snow and the shells take it), and its mean (gamma), read back once. Looked for every few
+        // seconds until found; a scene without a snow layer keeps SnowAlbedo.
+        public Color GameSnow { get; private set; }
+        public bool GameSnowMeasured { get; private set; }
+        public string GameSnowFrom { get; private set; } = "none";
+        private Texture2D _gameTex;
+        private Terrain _gameTerrain;
+        private Vector4 _gameMap, _gameRes;
+        private float _gameNext;
+        private RenderTexture _gameRt;
+        private Color Look => GameSnowMeasured ? GameSnow : SnowAlbedo;
+        private static readonly int IdGameTex = Shader.PropertyToID("_GOSnowGameTex"), IdGameMap = Shader.PropertyToID("_GOSnowGameMap"),
+            IdGameRes = Shader.PropertyToID("_GOSnowGameRes");
+
+        private void FindGameSnow()
+        {
+            if ((_gameTex && _gameTerrain) || Time.unscaledTime < _gameNext) return;
+            _gameNext = Time.unscaledTime + 5f;
+            _gameTex = null; _gameTerrain = null; _gameMap = Vector4.zero;
+            GameSnowMeasured = false;
+            GameSnowFrom = "none";
+            var mgr = UnitySingleton<TerrainLayerSurfaceManager>.InstanceExists ? UnitySingleton<TerrainLayerSurfaceManager>.Instance : null;
+            foreach (var t in Terrain.activeTerrains)
+            {
+                var layers = t && t.terrainData ? t.terrainData.terrainLayers : null;
+                if (layers == null) continue;
+                foreach (var l in layers)
+                {
+                    if (!l || !(l.diffuseTexture is Texture2D tex) || l.tileSize.x <= 0f || l.tileSize.y <= 0f) continue;
+                    bool snow = (mgr && mgr.GetWobblySurface(l) == WobblySurface.Snow) || l.name.IndexOf("snow", StringComparison.OrdinalIgnoreCase) >= 0;
+                    if (!snow) continue;
+                    // The terrain's splat UV: (p - its corner) / the tile + the offset / the tile.
+                    var o = t.GetPosition();
+                    _gameTex = tex; _gameTerrain = t;
+                    _gameMap = new Vector4(1f / l.tileSize.x, 1f / l.tileSize.y, (l.tileOffset.x - o.x) / l.tileSize.x, (l.tileOffset.y - o.z) / l.tileSize.y);
+                    _gameRes = new Vector4(Mathf.Log(tex.width / l.tileSize.x, 2f), 0f, 0f, 0f);
+                    GameSnowFrom = $"terrain layer '{l.name}' ('{tex.name}', {tex.width}x{tex.height}, tile {l.tileSize.x:0.##} x {l.tileSize.y:0.##} m, offset {l.tileOffset}) on '{t.name}' at {o}";
+                    MeasureGameSnow(tex);
+                    return;
+                }
+            }
+        }
+
+        // The mean: the texture drawn into 64 x 64 and its 1 x 1 mip read back (gamma: the game draws in gamma space).
+        private void MeasureGameSnow(Texture2D tex)
+        {
+            if (!SystemInfo.supportsAsyncGPUReadback) return;
+            if (!_gameRt)
+            {
+                _gameRt = new RenderTexture(64, 64, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear)
+                    { useMipMap = true, autoGenerateMips = true, hideFlags = HideFlags.HideAndDontSave, name = "GraphicsOverhaul game snow's mean" };
+                _gameRt.Create();
+            }
+            Graphics.Blit(tex, _gameRt);
+            var from = tex;
+            AsyncGPUReadback.Request(_gameRt, 6, TextureFormat.RGBA32, r =>
+            {
+                if (r.hasError || _gameTex != from) return;
+                var c = r.GetData<Color32>()[0];
+                var m = new Color(c.r / 255f, c.g / 255f, c.b / 255f);
+                GameSnow = QualitySettings.activeColorSpace == ColorSpace.Linear ? m.gamma : m;
+                GameSnowMeasured = true;
+                _log.LogInfo($"Fresh snow: the game's snow from {GameSnowFrom}, its mean {GameSnow.r:0.000}, {GameSnow.g:0.000}, {GameSnow.b:0.000} (gamma)");
+            });
+        }
+
+        private void GameSnowGlobals(CommandBuffer cb)
+        {
+            if (_gameTex) cb.SetGlobalTexture(IdGameTex, _gameTex);
+            cb.SetGlobalVector(IdGameMap, _gameTex ? _gameMap : Vector4.zero);
+            cb.SetGlobalVector(IdGameRes, _gameRes);
+        }
 
         private sealed class View
         {
@@ -170,6 +247,7 @@ namespace GraphicsOverhaul
             _stampA.Clear(); _stampB.Clear();
             StampsNow = 0;
             if (_failed || !_on.Value || _views.Count == 0) return;
+            FindGameSnow();
             if (Time.unscaledTime - _listed > 1f)
             {
                 _listed = Time.unscaledTime;
@@ -357,7 +435,9 @@ namespace GraphicsOverhaul
             // With the ground's memory the cover is per corner (SnowShell.shader), the snowy place's base under it.
             cb.SetGlobalVector(IdShell, new Vector4(ShellDepth, _accOn ? 1f : cover, reach, ShellLip));
             cb.SetGlobalVector(IdShellAcc, new Vector4(_accOn ? 1f : 0f, _accBase, 0f, 0f));
-            cb.SetGlobalVector(IdShellLook, new Vector4(SnowAlbedo.r, SnowAlbedo.g, SnowAlbedo.b, SnowSmooth));
+            var look = Look;
+            cb.SetGlobalVector(IdShellLook, new Vector4(look.r, look.g, look.b, SnowSmooth));
+            GameSnowGlobals(cb);
             var sh = RenderSettings.ambientProbe;
             for (int c = 0; c < 3; c++)
             {
@@ -480,7 +560,9 @@ namespace GraphicsOverhaul
             cb.SetGlobalFloat(IdRow0, Row0Up);
             cb.SetGlobalVector(IdLevel, new Vector4(cover, BumpStrength, GrooveStrength, PackedFactor));
             cb.SetGlobalVector(IdAcc, new Vector4(_accOn ? 1f : 0f, 0f, 0f, 0f));
-            cb.SetGlobalVector(IdLook, new Vector4(SnowAlbedo.r, SnowAlbedo.g, SnowAlbedo.b, SnowSmooth));
+            var look = Look;
+            cb.SetGlobalVector(IdLook, new Vector4(look.r, look.g, look.b, SnowSmooth));
+            GameSnowGlobals(cb);
             cb.SetGlobalVector(IdFx, new Vector4(DetailStrength, GlintShare, GlintSmooth, HollowBlue));
             cb.SetGlobalVector(IdSwitch, Switch);
             var sh = RenderSettings.ambientProbe;
@@ -503,9 +585,11 @@ namespace GraphicsOverhaul
                     if (DebugA) { DebugA.Release(); UnityEngine.Object.Destroy(DebugA); }
                     if (DebugB) { DebugB.Release(); UnityEngine.Object.Destroy(DebugB); }
                     if (DebugC) { DebugC.Release(); UnityEngine.Object.Destroy(DebugC); }
+                    if (DebugD) { DebugD.Release(); UnityEngine.Object.Destroy(DebugD); }
                     DebugA = Rt(dw, dh, RenderTextureFormat.ARGBHalf, "GraphicsOverhaul snow debug A");
                     DebugB = Rt(dw, dh, RenderTextureFormat.ARGBFloat, "GraphicsOverhaul snow debug B");
                     DebugC = Rt(dw, dh, RenderTextureFormat.ARGBHalf, "GraphicsOverhaul snow debug C");
+                    DebugD = Rt(dw, dh, RenderTextureFormat.ARGBHalf, "GraphicsOverhaul snow debug D");
                 }
                 cb.SetGlobalVector(IdDebug, new Vector4(DebugBlock, 0f, 0f, 0f));
                 cb.SetRenderTarget(DebugA);
@@ -514,6 +598,8 @@ namespace GraphicsOverhaul
                 cb.DrawProcedural(Matrix4x4.identity, _mat, 10, MeshTopology.Triangles, 3);
                 cb.SetRenderTarget(DebugC);
                 cb.DrawProcedural(Matrix4x4.identity, _mat, 11, MeshTopology.Triangles, 3);
+                cb.SetRenderTarget(DebugD);
+                cb.DrawProcedural(Matrix4x4.identity, _mat, 12, MeshTopology.Triangles, 3);
             }
             cb.SetGlobalTexture(IdMaskA, v.MaskA);
             cb.SetGlobalTexture(IdMaskB, v.MaskB);
@@ -549,6 +635,7 @@ namespace GraphicsOverhaul
             _views.Clear();
             if (_mat) UnityEngine.Object.Destroy(_mat);
             if (_shellMat) UnityEngine.Object.Destroy(_shellMat);
+            if (_gameRt) { _gameRt.Release(); UnityEngine.Object.Destroy(_gameRt); }
         }
     }
 }

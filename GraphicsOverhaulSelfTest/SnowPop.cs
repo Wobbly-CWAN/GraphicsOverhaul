@@ -3,10 +3,14 @@
 // Fresh snow on, at noon, on 1.2's snowy island (1.1: its default kind set to snow and the field's tiles drawn again), a camera
 // standing, turning, walking and driving, in clear weather (snow lying) and in the storm (falling). Every frame the snow pass
 // writes, per block of 8 x 8 pixels, the cover's terms (the snow, the level, the openness, the textured snow) and the world
-// point there (Snow.shader passes 9 and 10); each block is matched to last frame's block at the same world point (0.1 m cells,
-// so a moving camera is matched too), and a jump of 0.3 or more in the snow is a pop, put down to the term that jumped with
-// it. Beside it, per frame: the ground's memory (ready, slots stepped, whether the snow took it), the field (the camera's
-// mode, fine tiles drawn and missing), the shells (drawn, listed). Then the same drive with a term left out (Snow.Switch).
+// point there (Snow.shader passes 9 to 12); each block is matched to last frame's block at the same world point (within 2 cm:
+// the same block for a still camera, else one in the same 0.1 m cell), and a jump of 0.3 or more in the snow is a pop, put
+// down to the term that jumped with it. Only where the game's surface there stayed the same (its albedo within 0.04, its
+// normal's y within 0.05) is a pop the snow's own: elsewhere the picture under it changed (a body moved, a shell came or
+// went). Beside it, per frame: the ground's memory (ready, slots stepped, whether the snow took it), the field (the camera's
+// mode, fine tiles drawn and missing), the shells (drawn, listed, the cap). Then the same drive with a term left out
+// (Snow.Switch). Round 2 matched by the 0.1 m cell alone: at 9 m two neighbouring blocks share a cell, and the 58 pops a
+// frame standing still were blocks matched to their neighbour.
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -22,13 +26,16 @@ namespace GraphicsOverhaulSelfTest
     {
         private object _popSnow, _popAcc, _popOcc;
         private Texture2D _popTexA, _popTexB;
-        private float[] _popCur, _popPrev;           // per block: snow, level, open, textured, lum
+        private float[] _popCur, _popPrev;           // per block (PopStride): snow, level, open, textured, y, normal's y, fresh, textured as before W3, smoothness, the game's snow texture's luminance
+        private const int PopStride = 10;
         private Dictionary<long, int> _popCellsCur = new Dictionary<long, int>(), _popCellsPrev = new Dictionary<long, int>();
 
         private sealed class PopRun
         {
             public string Name;
             public int Frames, Matched, PopFrames, Pops, ByLevel, ByOpen, ByTextured, ByNone, LumPops;
+            public int Moved, MovedPops, OldPops, OldWorstFrame, CapFrames;
+            public float OldWorstShare, CapNearest = float.MaxValue;
             public int ReadyOff, AccOff, NoStep, ModeChanges, AccFlips, ReadyFlips, PopsAtFlip, TileFrames, PopsAtTile, ShellLists, PopsAtShell;
             public int Alternating, InJobTile, Detailed;
             public float WorstShare;
@@ -69,6 +76,7 @@ namespace GraphicsOverhaulSelfTest
                 if (_popTexA) UnityEngine.Object.Destroy(_popTexA);
                 if (_popTexB) UnityEngine.Object.Destroy(_popTexB);
                 if (_popTexC) UnityEngine.Object.Destroy(_popTexC);
+                if (_popTexD) UnityEngine.Object.Destroy(_popTexD);
             });
             int clear = Array.FindIndex(all, w => w?.data != null && w.data.fogEndDistance > 1000f && w.data.rainState == WeatherIntensity.None);
             int storm = Array.FindIndex(all, w => w?.data != null && w.data.bIsStorm);
@@ -156,13 +164,17 @@ namespace GraphicsOverhaulSelfTest
             yield return Shot("snowpop-mountain");
             S.GetField("DebugCam").SetValue(_popSnow, null);
 
-            // The checks: a standing camera shows no pop at all; moving, no frame pops more than 0.5% of what it sees.
+            // The checks, on surfaces that stayed the same: a standing camera shows no pop at all; moving, no frame pops more
+            // than 0.5% of what it sees. And the shells aren't cut by their cap where they're still deep.
             foreach (var r in runs.Where(r => r.Name.EndsWith("standing")))
                 Check($"snow-pop: {r.Name}: nothing pops (under 0.05% of the matched blocks a frame, at worst)", r.Matched > 0 && r.WorstShare < 0.0005f,
-                      $"worst {r.WorstShare:P3}{r.WorstAt}; {r.PopFrames} of {r.Frames} frames pop");
+                      $"worst {r.WorstShare:P3}{r.WorstAt}; {r.PopFrames} of {r.Frames} frames pop; {r.Matched / Mathf.Max(1, r.Frames)} blocks a frame");
             foreach (var r in runs.Where(r => !r.Name.EndsWith("standing") && !r.Name.Contains("without") && !r.Name.Contains("openness")))
                 Check($"snow-pop: {r.Name}: no frame pops 0.5% of what it sees", r.Matched > 0 && r.WorstShare < 0.005f,
-                      $"worst {r.WorstShare:P3}{r.WorstAt}; {r.PopFrames} of {r.Frames} frames pop");
+                      $"worst {r.WorstShare:P3}{r.WorstAt}; {r.PopFrames} of {r.Frames} frames pop; {r.Matched / Mathf.Max(1, r.Frames)} blocks a frame");
+            float capNearest = runs.Min(r => r.CapNearest), reach = PopShellSetting("ShellReach");
+            Check("snow-pop: the shells' cap cuts none nearer than 0.7 of their reach (where they're still deep)",
+                  capNearest >= 0.7f * reach, runs.Sum(r => r.CapFrames) == 0 ? "never capped" : $"the nearest cut {capNearest:0.0} m, the reach {reach:0} m");
         }
 
         /// <summary>The game's own snow as the G-buffer has it before the snow pass (the shells off for it: they'd be ours;
@@ -178,30 +190,46 @@ namespace GraphicsOverhaulSelfTest
             reachF.SetValue(_popSnow, reachWas);
             var da = S.GetField("DebugA").GetValue(_popSnow) as RenderTexture;
             var dc = S.GetField("DebugC").GetValue(_popSnow) as RenderTexture;
-            if (!da || !dc) { Info($"snow-pop look at {where}: no debug targets"); yield break; }
+            var dd = S.GetField("DebugD").GetValue(_popSnow) as RenderTexture;
+            if (!da || !dc || !dd) { Info($"snow-pop look at {where}: no debug targets"); yield break; }
             int w = da.width, h = da.height, n = w * h;
             var ta = new Texture2D(w, h, TextureFormat.RGBAHalf, false, true);
             var tc = new Texture2D(w, h, TextureFormat.RGBAHalf, false, true);
+            var td = new Texture2D(w, h, TextureFormat.RGBAHalf, false, true);
             var was = RenderTexture.active;
             RenderTexture.active = da; ta.ReadPixels(new Rect(0, 0, w, h), 0, 0, false);
             RenderTexture.active = dc; tc.ReadPixels(new Rect(0, 0, w, h), 0, 0, false);
+            RenderTexture.active = dd; td.ReadPixels(new Rect(0, 0, w, h), 0, 0, false);
             RenderTexture.active = was;
-            var a = ta.GetPixels(); var c = tc.GetPixels();
-            UnityEngine.Object.Destroy(ta); UnityEngine.Object.Destroy(tc);
-            var R = new List<float>(); var G = new List<float>(); var B = new List<float>(); var L = new List<float>(); var O = new List<float>();
-            int fresh = 0;
+            var a = ta.GetPixels(); var c = tc.GetPixels(); var d = td.GetPixels();
+            UnityEngine.Object.Destroy(ta); UnityEngine.Object.Destroy(tc); UnityEngine.Object.Destroy(td);
+            var R = new List<float>(); var G = new List<float>(); var B = new List<float>(); var L = new List<float>(); var Sm = new List<float>();
+            int fresh = 0, oldPart = 0;
+            // The texture as the snow maps it against the G-buffer's albedo on the game's snow: their correlation (1 where the
+            // mapping is the terrain's) and how many blocks agree within 0.03.
+            double sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0; int agree = 0;
             for (int i = 0; i < n; i++)
             {
                 if (a[i].g >= 0.05f && a[i].r > 0.5f) fresh++;
                 if (a[i].a < 0.9f) continue;
-                R.Add(c[i].r); G.Add(c[i].g); B.Add(c[i].b); O.Add(c[i].a);
-                L.Add(0.2126f * c[i].r + 0.7152f * c[i].g + 0.0722f * c[i].b);
+                float lum = 0.2126f * c[i].r + 0.7152f * c[i].g + 0.0722f * c[i].b;
+                R.Add(c[i].r); G.Add(c[i].g); B.Add(c[i].b); Sm.Add(d[i].g); L.Add(lum);
+                if (d[i].a > 0.1f && d[i].a < 0.9f) oldPart++;
+                double x = lum, y = d[i].b;
+                sx += x; sy += y; sxx += x * x; syy += y * y; sxy += x * y;
+                if (Mathf.Abs(lum - d[i].b) < 0.03f) agree++;
             }
-            string Q(List<float> v) { if (v.Count == 0) return "-"; v.Sort(); return $"{v[v.Count / 4]:0.000}/{v[v.Count / 2]:0.000}/{v[3 * v.Count / 4]:0.000}"; }
+            int m = R.Count;
+            double corr = m > 2 ? (m * sxy - sx * sy) / Math.Sqrt(Math.Max(1e-12, (m * sxx - sx * sx) * (m * syy - sy * sy))) : 0;
+            string Q(List<float> v) { if (v.Count == 0) return "-"; v.Sort(); return $"{v[v.Count / 20]:0.000}/{v[v.Count / 4]:0.000}/{v[v.Count / 2]:0.000}/{v[3 * v.Count / 4]:0.000}/{v[19 * v.Count / 20]:0.000}"; }
             var alb = S.GetField("SnowAlbedo").GetValue(_popSnow) is Color sa ? sa : Color.clear;
-            Info($"snow-pop look at {where}: the game's snow in {R.Count} of {n} blocks ({fresh} with fresh cover); its albedo (gamma, quartiles) " +
-                 $"r {Q(R)}, g {Q(G)}, b {Q(B)}, luminance {Q(L)}; 1 - specular {Q(O)}; the fresh snow's {alb.r:0.00}, {alb.g:0.00}, {alb.b:0.00} " +
-                 $"(luminance {0.2126f * alb.r + 0.7152f * alb.g + 0.0722f * alb.b:0.000})");
+            bool measured = (bool)S.GetProperty("GameSnowMeasured").GetValue(_popSnow);
+            var game = (Color)S.GetProperty("GameSnow").GetValue(_popSnow);
+            Info($"snow-pop look at {where}: the game's snow (the textured term 0.9 or more, the shells off) in {m} of {n} blocks ({fresh} with fresh cover); " +
+                 $"its albedo (gamma; 5th, 25th, 50th, 75th, 95th percentiles) r {Q(R)}, g {Q(G)}, b {Q(B)}, luminance {Q(L)}; its smoothness {Q(Sm)}; " +
+                 $"part-way (0.1 to 0.9) by the textured term as before W3 in {oldPart}. The game's snow texture as the snow maps it against the G-buffer there: " +
+                 $"correlation {corr:0.00}, within 0.03 in {agree} of {m}. The game's snow measured: {(measured ? $"{game.r:0.000}, {game.g:0.000}, {game.b:0.000}" : "no")} " +
+                 $"from {S.GetProperty("GameSnowFrom").GetValue(_popSnow)}; SnowAlbedo {alb.r:0.00}, {alb.g:0.00}, {alb.b:0.00}");
         }
 
         /// <summary>The game's snow materials and terrain layers by name: their colour and their texture's mean (gamma), read
@@ -325,24 +353,30 @@ namespace GraphicsOverhaulSelfTest
             S.GetField("ForceCover").SetValue(_popSnow, 0.5f);
             yield return Pin(flat + Vector3.up * 1.5f - dir * 1.2f, flat + dir * 0.5f);
             yield return Wait(1f);
+            // The fresh cover itself (DebugD's r; on 1.2's island the snow term is the game's snow everywhere).
             var da = S.GetField("DebugA").GetValue(_popSnow) as RenderTexture;
+            var dd = S.GetField("DebugD").GetValue(_popSnow) as RenderTexture;
             int part = 0, full = 0, none = 0, all = 0;
-            if (da)
+            if (da && dd)
             {
                 var t = new Texture2D(da.width, da.height, TextureFormat.RGBAHalf, false, true);
+                var t2 = new Texture2D(dd.width, dd.height, TextureFormat.RGBAHalf, false, true);
                 var was = RenderTexture.active;
                 RenderTexture.active = da; t.ReadPixels(new Rect(0, 0, da.width, da.height), 0, 0, false);
+                RenderTexture.active = dd; t2.ReadPixels(new Rect(0, 0, dd.width, dd.height), 0, 0, false);
                 RenderTexture.active = was;
-                foreach (var c in t.GetPixels())
+                var pa = t.GetPixels(); var pd = t2.GetPixels();
+                for (int i = 0; i < pa.Length && i < pd.Length; i++)
                 {
-                    if (c.g < 0.01f) continue;   // no level: not open ground facing up
+                    if (pa[i].g < 0.01f) continue;   // no level: not open ground facing up
                     all++;
-                    if (c.r >= 0.9f) full++; else if (c.r <= 0.1f) none++; else part++;
+                    float fr = pd[i].r;
+                    if (fr >= 0.9f) full++; else if (fr <= 0.1f) none++; else part++;
                 }
-                UnityEngine.Object.Destroy(t);
+                UnityEngine.Object.Destroy(t); UnityEngine.Object.Destroy(t2);
             }
             yield return Shot("snowpop-half-cover-close");
-            Info($"snow-pop look, close up at half cover: {all} blocks with a level; snow 0.9 or more {full}, 0.1 or less {none}, between {part}");
+            Info($"snow-pop look, close up at half cover: {all} blocks with a level; fresh cover 0.9 or more {full}, 0.1 or less {none}, between {part}");
             Check("snow-pop: close up at half cover the snow's edge is sharp (under a third of the blocks part-way, and patches of both)",
                   all >= 100 && part < all / 3 && full > all / 10 && none > all / 10, $"{part} part-way, {full} snow, {none} bare of {all}");
             back();
@@ -357,7 +391,10 @@ namespace GraphicsOverhaulSelfTest
         }
 
         private string PopSummary(PopRun r) =>
-            $"snow-pop {r.Name}: {r.Frames} frames, {r.Matched / Mathf.Max(1, r.Frames)} blocks matched a frame; {r.PopFrames} frames pop " +
+            $"snow-pop {r.Name}: {r.Frames} frames, {r.Matched / Mathf.Max(1, r.Frames)} blocks a frame matched on a surface that stayed the same " +
+            $"(and {r.Moved / Mathf.Max(1, r.Frames)} where it changed, {r.MovedPops} pops there); the textured snow found as before W3: {r.OldPops} pops " +
+            $"(worst {r.OldWorstShare:P3} at frame {r.OldWorstFrame}); shells capped in {r.CapFrames} frames" +
+            $"{(r.CapFrames > 0 ? $" (the nearest cut {r.CapNearest:0.0} m)" : "")}. Now: {r.PopFrames} frames pop " +
             $"(worst {r.WorstShare:P3}{r.WorstAt}), {r.Pops} pops: level {r.ByLevel}, openness {r.ByOpen}, textured {r.ByTextured}, none of them {r.ByNone}; " +
             $"{r.LumPops} blocks whose light after the snow jumps 0.15 or more. Memory: off {r.ReadyOff} frames (flips {r.ReadyFlips}), not taken {r.AccOff} " +
             $"(flips {r.AccFlips}), no slot stepped {r.NoStep}; pops in a frame where either flipped {r.PopsAtFlip}. Field: mode changes {r.ModeChanges}, " +
@@ -378,6 +415,9 @@ namespace GraphicsOverhaulSelfTest
             bool? readyWas = null, accWas = null;
             string modeWas = null;
             int candsWas = (int)S.GetProperty("ShellCandidates").GetValue(_popSnow);
+            _shellNearF = S.GetField("_shellNear", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            int shellMax = Mathf.RoundToInt(PopShellSetting("ShellMax"));
+            if (_popPrevW != null) Array.Clear(_popPrevW, 0, _popPrevW.Length);
             int f = 0;
             while (Time.time - t0 < seconds)
             {
@@ -412,16 +452,36 @@ namespace GraphicsOverhaulSelfTest
                 readyWas = ready; accWas = taken; modeWas = mode; candsWas = cands;
 
                 string jobs = PopJobs(out var jobTiles);
-                int matched = 0, pops = 0, byL = 0, byO = 0, byT = 0, byN = 0, lumPops = 0;
+                // The shells' cap: renderers past ShellMax cut from the nearest-first list; the nearest cut (m) matters where
+                // the shells are still deep (under 0.7 of the reach).
+                if (_shellNearF.GetValue(_popSnow) is System.Collections.IList near && near.Count > shellMax && shellMax > 0)
+                {
+                    r.CapFrames++;
+                    var cut = (ValueTuple<float, Renderer>)near[shellMax];
+                    r.CapNearest = Mathf.Min(r.CapNearest, Mathf.Sqrt(cut.Item1));
+                }
+                int matched = 0, pops = 0, byL = 0, byO = 0, byT = 0, byN = 0, lumPops = 0, moved = 0, movedPops = 0, oldPops = 0;
                 if (havePrev)
                     for (int i = 0; i < n; i++)
                     {
-                        int k = 5 * i;
-                        if (_popCur[k + 4] < -1e4f) continue;   // no surface (the y, kept in the lum slot below)
-                        if (!_popCellsPrev.TryGetValue(PopKeyAt(i), out int j)) continue;
-                        int q = 5 * j;
-                        matched++;
+                        int k = PopStride * i;
+                        if (_popCur[k + 4] < -1e4f) continue;   // no surface
+                        int j = -1;
+                        if (PopNear(i, i)) j = i;
+                        else if (_popCellsPrev.TryGetValue(PopKeyAt(i), out int jj) && PopNear(i, jj)) j = jj;
+                        if (j < 0) continue;
+                        int q = PopStride * j;
                         float ds = Mathf.Abs(_popCur[k] - _popPrev[q]);
+                        // The game's surface there changed: not the snow's doing.
+                        if (Mathf.Abs(_popCurAlb[i] - _popPrevAlb[j]) >= 0.04f || Mathf.Abs(_popCur[k + 5] - _popPrev[q + 5]) >= 0.05f)
+                        {
+                            moved++;
+                            if (ds >= 0.3f) movedPops++;
+                            continue;
+                        }
+                        matched++;
+                        float oldNow = Mathf.Max(_popCur[k + 6], _popCur[k + 7]), oldWas = Mathf.Max(_popPrev[q + 6], _popPrev[q + 7]);
+                        if (Mathf.Abs(oldNow - oldWas) >= 0.3f) oldPops++;
                         if (Mathf.Abs(_popCurLum[i] - _popPrevLum[j]) >= 0.15f) lumPops++;
                         if (ds < 0.3f) continue;
                         pops++;
@@ -436,7 +496,8 @@ namespace GraphicsOverhaulSelfTest
                             r.Detailed++;
                             r.Lines.Append($"    block {i % _popW0}, {i / _popW0} at ({wp.x:0.00}, {wp.y:0.00}, {wp.z:0.00}), {(wp - cam.transform.position).magnitude:0.0} m, fine tile " +
                                            $"({Mathf.FloorToInt(wp.x / 32f)}, {Mathf.FloorToInt(wp.z / 32f)}): snow {_popPrev[q]:0.00}>{_popCur[k]:0.00}, level {_popPrev[q + 1]:0.00}>{_popCur[k + 1]:0.00}, " +
-                                           $"open {_popPrev[q + 2]:0.00}>{_popCur[k + 2]:0.00}, textured {_popPrev[q + 3]:0.00}>{_popCur[k + 3]:0.00}, albedo {_popPrevAlb[j]:0.000}>{_popCurAlb[i]:0.000}" +
+                                           $"open {_popPrev[q + 2]:0.00}>{_popCur[k + 2]:0.00}, textured {_popPrev[q + 3]:0.00}>{_popCur[k + 3]:0.00}, fresh {_popPrev[q + 6]:0.00}>{_popCur[k + 6]:0.00}, " +
+                                           $"albedo {_popPrevAlb[j]:0.000}>{_popCurAlb[i]:0.000}, normal y {_popPrev[q + 5]:0.00}>{_popCur[k + 5]:0.00}" +
                                            $"{(_popOldOk && i == j ? $", two frames before snow {_popOld[k]:0.00}" : "")}\n");
                         }
                         if (l) byL++;
@@ -444,15 +505,21 @@ namespace GraphicsOverhaulSelfTest
                         if (t) byT++;
                         if (!l && !o && !t) byN++;
                     }
+                r.Moved += moved; r.MovedPops += movedPops; r.OldPops += oldPops;
+                if (matched >= PopMinMatched)
+                {
+                    float oldShare = (float)oldPops / matched;
+                    if (oldShare > r.OldWorstShare) { r.OldWorstShare = oldShare; r.OldWorstFrame = f; }
+                }
                 r.Matched += matched; r.Pops += pops; r.ByLevel += byL; r.ByOpen += byO; r.ByTextured += byT; r.ByNone += byN; r.LumPops += lumPops;
-                float share = matched > 0 ? (float)pops / matched : 0f;
+                float share = matched >= PopMinMatched ? (float)pops / matched : 0f;
                 if (share >= 0.0005f) r.PopFrames++;
                 if (pops > 0 && flip) r.PopsAtFlip += pops;
                 if (pops > 0 && fineDrawn > 0) r.PopsAtTile += pops;
                 if (pops > 0 && listed) r.PopsAtShell += pops;
                 if (share > r.WorstShare) { r.WorstShare = share; r.WorstAt = $" at frame {f}"; }
                 if ((share >= 0.0005f || flip || modeChange || listed || stepped == 0) && r.Lines.Length < 12000)
-                    r.Lines.Append($"  {f}: {matched}, {pops} ({byL}/{byO}/{byT}/{byN}), lum {lumPops}; {(ready ? "ready" : "OFF")}/{stepped}/{(taken ? "taken" : "LEVEL")}, " +
+                    r.Lines.Append($"  {f}: {matched}, {pops} ({byL}/{byO}/{byT}/{byN}), lum {lumPops}, as before W3 {oldPops}; surface changed {moved} ({movedPops} pops); {(ready ? "ready" : "OFF")}/{stepped}/{(taken ? "taken" : "LEVEL")}, " +
                                    $"{mode}/{fineDrawn}/{missing}, {shells}/{(listed ? "LISTED" : "-")}; jobs {jobs}\n");
                 // This frame becomes the last, the last the one before.
                 if (_popOld == null || _popOld.Length != _popPrev.Length) _popOld = new float[_popPrev.Length];
@@ -460,13 +527,38 @@ namespace GraphicsOverhaulSelfTest
                 _popOldOk = havePrev;
                 (_popCur, _popPrev) = (_popPrev, _popCur);
                 (_popCurAlb, _popPrevAlb) = (_popPrevAlb, _popCurAlb);
+                (_popW, _popPrevW) = (_popPrevW, _popW);
                 (_popCurLum, _popPrevLum) = (_popPrevLum, _popCurLum);
                 (_popCellsCur, _popCellsPrev) = (_popCellsPrev, _popCellsCur);
                 havePrev = true;
             }
         }
 
-        private float[] _popCurLum, _popPrevLum, _popCurAlb, _popPrevAlb, _popOld, _popW;
+        // The shells' reach (m) or cap at the precipitation quality now (Snow.ShellReach, ShellMax).
+        private float PopShellSetting(string name)
+        {
+            var S = _popSnow.GetType();
+            if (!(S.GetField("_quality", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)?.GetValue(_popSnow) is ConfigEntryBase qe)) return 0f;
+            int q = Convert.ToInt32(qe.BoxedValue);
+            switch (S.GetField(name).GetValue(_popSnow))
+            {
+                case float[] f: return f[Mathf.Clamp(q, 0, f.Length - 1)];
+                case int[] i: return i[Mathf.Clamp(q, 0, i.Length - 1)];
+                default: return 0f;
+            }
+        }
+
+        private float[] _popCurLum, _popPrevLum, _popCurAlb, _popPrevAlb, _popOld, _popW, _popPrevW;
+        private const int PopMinMatched = 300;   // a frame's share counts from this many matched blocks
+        private System.Reflection.FieldInfo _shellNearF;
+
+        // Whether block i now and block j last frame are the same world point (within 2 cm).
+        private bool PopNear(int i, int j)
+        {
+            if (_popPrevW == null || j < 0 || 3 * j + 2 >= _popPrevW.Length || _popPrevW[3 * j + 1] < -1e4f) return false;
+            float dx = _popW[3 * i] - _popPrevW[3 * j], dy = _popW[3 * i + 1] - _popPrevW[3 * j + 1], dz = _popW[3 * i + 2] - _popPrevW[3 * j + 2];
+            return dx * dx + dy * dy + dz * dz < 0.02f * 0.02f;
+        }
         private bool _popOldOk;
         private int _popW0;
         private readonly HashSet<long> _popJobTiles = new HashSet<long>();
@@ -501,20 +593,24 @@ namespace GraphicsOverhaulSelfTest
 
         /// <summary>Reads the two debug targets: per block its terms (and the world y, marking where there's no surface) into
         /// _popCur, its light into _popCurLum, its 0.1 m world cell into _popKeys and _popCellsCur. Returns the blocks.</summary>
-        private Texture2D _popTexC;
+        private Texture2D _popTexC, _popTexD;
         private int PopRead(RenderTexture da, RenderTexture db)
         {
             var dc = _popSnow.GetType().GetField("DebugC").GetValue(_popSnow) as RenderTexture;
+            var dd = _popSnow.GetType().GetField("DebugD").GetValue(_popSnow) as RenderTexture;
             int w = da.width, h = da.height, n = w * h;
             if (!_popTexA || _popTexA.width != w || _popTexA.height != h)
             {
                 if (_popTexA) UnityEngine.Object.Destroy(_popTexA);
                 if (_popTexB) UnityEngine.Object.Destroy(_popTexB);
                 if (_popTexC) UnityEngine.Object.Destroy(_popTexC);
+                if (_popTexD) UnityEngine.Object.Destroy(_popTexD);
                 _popTexA = new Texture2D(w, h, TextureFormat.RGBAHalf, false, true);
                 _popTexB = new Texture2D(w, h, TextureFormat.RGBAFloat, false, true);
                 _popTexC = new Texture2D(w, h, TextureFormat.RGBAHalf, false, true);
-                _popCur = new float[5 * n]; _popPrev = new float[5 * n];
+                _popTexD = new Texture2D(w, h, TextureFormat.RGBAHalf, false, true);
+                _popCur = new float[PopStride * n]; _popPrev = new float[PopStride * n];
+                _popPrevW = new float[3 * n];
                 _popCurLum = new float[n]; _popPrevLum = new float[n];
                 _popCurAlb = new float[n]; _popPrevAlb = new float[n];
                 _popW = new float[3 * n];
@@ -529,10 +625,12 @@ namespace GraphicsOverhaulSelfTest
             RenderTexture.active = db;
             _popTexB.ReadPixels(new Rect(0, 0, w, h), 0, 0, false);
             if (dc) { RenderTexture.active = dc; _popTexC.ReadPixels(new Rect(0, 0, w, h), 0, 0, false); }
+            if (dd) { RenderTexture.active = dd; _popTexD.ReadPixels(new Rect(0, 0, w, h), 0, 0, false); }
             RenderTexture.active = was;
             var a = _popTexA.GetRawTextureData<ushort>();
             var b = _popTexB.GetRawTextureData<float>();
             var cc = _popTexC.GetRawTextureData<ushort>();
+            var de = _popTexD.GetRawTextureData<ushort>();
             for (int i = 0; i < n; i++)
                 _popCurAlb[i] = 0.2126f * Mathf.HalfToFloat(cc[4 * i]) + 0.7152f * Mathf.HalfToFloat(cc[4 * i + 1]) + 0.0722f * Mathf.HalfToFloat(cc[4 * i + 2]);
             _popCellsCur.Clear();
@@ -540,9 +638,11 @@ namespace GraphicsOverhaulSelfTest
             {
                 float x = b[4 * i], y = b[4 * i + 1], z = b[4 * i + 2];
                 _popW[3 * i] = x; _popW[3 * i + 1] = y; _popW[3 * i + 2] = z;
-                int k = 5 * i;
+                int k = PopStride * i;
                 for (int c = 0; c < 4; c++) _popCur[k + c] = Mathf.HalfToFloat(a[4 * i + c]);
                 _popCur[k + 4] = y;
+                _popCur[k + 5] = Mathf.HalfToFloat(cc[4 * i + 3]);
+                for (int c = 0; c < 4; c++) _popCur[k + 6 + c] = Mathf.HalfToFloat(de[4 * i + c]);
                 _popCurLum[i] = b[4 * i + 3];
                 if (y < -1e4f) { _popKeys[i] = long.MinValue; continue; }
                 long key = ((long)(Mathf.FloorToInt(x * 10f) & 0x1FFFFF) << 42) | ((long)(Mathf.FloorToInt(y * 10f) & 0x1FFFFF) << 21) | (long)(Mathf.FloorToInt(z * 10f) & 0x1FFFFF);

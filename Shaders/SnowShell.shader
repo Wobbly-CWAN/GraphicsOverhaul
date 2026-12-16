@@ -29,6 +29,8 @@ Shader "Hidden/GraphicsOverhaul/SnowShell"
 
             float4 _GOShell;            // x depth at full (m), y the cover (0 to 1), z the reach (m), w the lip (share of the depth)
             float4 _GOShellLook;        // rgb albedo (gamma), a smoothness
+            sampler2D _GOSnowGameTex;   // the game's own snow, as the fresh snow takes it (Snow.shader's GameSnow)
+            float4 _GOSnowGameMap, _GOSnowGameRes;
             float4 _GOSHAr, _GOSHAg, _GOSHAb, _GOSHBr, _GOSHBg, _GOSHBb, _GOSHC;
 
             float4 _GOShellAcc;         // x 1: the cover per corner from the ground's memory (then _GOShell.y is 1), y a snowy place's base cover
@@ -59,7 +61,7 @@ Shader "Hidden/GraphicsOverhaul/SnowShell"
 
             struct appdata { float4 vertex : POSITION; float3 normal : NORMAL; };
             struct v2g { float3 w : TEXCOORD0; float3 n : TEXCOORD1; };
-            struct g2f { float4 pos : SV_POSITION; float3 n : TEXCOORD0; float open : TEXCOORD1; };
+            struct g2f { float4 pos : SV_POSITION; float3 n : TEXCOORD0; float open : TEXCOORD1; float3 w : TEXCOORD2; };
 
             v2g vert(appdata v)
             {
@@ -75,6 +77,7 @@ Shader "Hidden/GraphicsOverhaul/SnowShell"
                 o.pos = mul(UNITY_MATRIX_VP, float4(w, 1));
                 o.n = n;
                 o.open = open;
+                o.w = w;
                 return o;
             }
 
@@ -125,7 +128,15 @@ Shader "Hidden/GraphicsOverhaul/SnowShell"
             {
                 clip(i.open - 0.5);
                 float3 n = normalize(i.n);
-                float3 diff = _GOShellLook.rgb * 0.7791;
+                // The game's own snow (F11), its texture's mip from a pixel's size here.
+                float3 alb = _GOShellLook.rgb;
+                if (_GOSnowGameMap.x > 0)
+                {
+                    float foot = max(length(ddx(i.w)), length(ddy(i.w)));
+                    float3 t = tex2Dlod(_GOSnowGameTex, float4(i.w.xz * _GOSnowGameMap.xy + _GOSnowGameMap.zw, 0, max(0, log2(max(foot, 1e-4)) + _GOSnowGameRes.x))).rgb;
+                    alb = lerp(alb, t, smoothstep(0.3, 0.6, n.y));   // the sides the mean: mapped from above they'd streak
+                }
+                float3 diff = alb * 0.7791;
                 gbuf o;
                 o.g0 = float4(diff, 1);
                 o.g1 = float4(0.2209, 0.2209, 0.2209, _GOShellLook.a);

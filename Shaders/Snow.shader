@@ -4,14 +4,15 @@
 //   Snow here is either fresh cover (a level that builds while it snows, on open up-facing ground: the precipitation's height
 //   map) or the snow already in the textures (1.2's island, the snow mountain: bright, grey-white, facing up). On both: a
 //   drifted noise in the normals (lit bumps) and the track map's grooves (wheels and feet, Snow.cs), packed snow a little
-//   darker. Fresh cover also turns the albedo white.
+//   darker. Fresh cover also turns the albedo to the game's own snow (its texture, F11).
 //   Pass 0: mask A, the new RT0 (rgb) and a flag (a). Pass 1: mask B, the new normal (rgb, x 0.5 + 0.5) and smoothness (a).
 //   Pass 2, RT3: += new diffuse x matOcc x G(SH(new n)) - old x matOcc x G(SH(old n)): the ambient the G-buffer pass wrote
 //   becomes the one for the new surface, so the AO and linear composes (which read the new RT0 and RT2) stay exact.
 //   Passes 3 to 5: RT0, RT1's smoothness, RT2 replaced where flagged (others discarded).
 //   The track map (RGFloat, top-down round the camera: r the groove's depth 0 to 1, g the ground's height + 1000):
 //   pass 6 stamps (capsules, max blend), pass 7 refills (r x a factor) while it snows, pass 8 copies the old map re-centred.
-//   Passes 9 to 11, the self-test's (snow-pop): the cover's terms, the world point and the albedo before the snow per block.
+//   Passes 9 to 12, the self-test's (snow-pop): per block the cover's terms, the world point, the albedo before the snow, the
+//   fresh cover and the game's snow texture there.
 Shader "Hidden/GraphicsOverhaul/Snow"
 {
     SubShader
@@ -33,9 +34,12 @@ Shader "Hidden/GraphicsOverhaul/Snow"
         float _GOSnowRow0Up;              // as the wetness's Row0Up
         float4 _GOSnowAcc;                // x 1: the fresh cover per texel from the ground's memory (Accumulation.cginc)
         float4 _GOSnowLevel;              // x the fresh cover (0 to 1), y the bumps' strength, z the grooves' strength, w packed snow's albedo factor
-        float4 _GOSnowLook;               // rgb fresh snow's albedo (gamma), a its smoothness
+        float4 _GOSnowLook;               // rgb fresh snow's albedo (gamma; the game's snow's mean once measured), a its smoothness
+        sampler2D _GOSnowGameTex;         // the game's own snow (F11): the texture of the terrain layer it labels Snow
+        float4 _GOSnowGameMap;            // xy 1 / that layer's tile (m), zw its offset: uv = xz * xy + zw, as the terrain maps it; x 0: none
+        float4 _GOSnowGameRes;            // x log2 of the texture's texels per metre (its mip from the footprint)
         float4 _GOSnowFx;                 // x the swells' and grain's strength, y the share of cells that glint, z a glint's smoothness, w the hollows' blue
-        float4 _GOSnowSwitch;             // the self-test's (snow-pop), 1 leaves a term out: x the textured snow, y the field's openness (1), z its kinds (snow lies), w the ground's memory (the camera's level)
+        float4 _GOSnowSwitch;             // the self-test's (snow-pop), 1 leaves a term out: x the textured snow, y the field's openness (1), z its kinds (snow lies), w the ground's memory (the camera's level); x 2 finds the textured snow as before W3
         float4 _GOSnowDebug;              // the self-test's: x the debug passes' block (pixels)
         // After the owner's snow shader workflow (a broad displacement, a fine one, subsurface scattering, glints on the peaks):
         // in a deferred G-buffer that is metre-wide swells and 3 cm grain in the normal, a little blue in the hollows (the
@@ -79,11 +83,21 @@ Shader "Hidden/GraphicsOverhaul/Snow"
         }
         float3 G(float3 x) { return max(1.055 * pow(max(x, 0), 0.416666667) - 0.055, 0); }
 
-        // The surface after the snow: rgb the new RT0, a flag; n the new normal, s the new smoothness; for the self-test, the
-        // cover's terms (dbg: the snow, the level, the openness, the textured snow) and the world point (y -1e5 where none).
-        float4 Surface(int2 p, out float3 nNew, out float sNew, out float4 dbg, out float3 wpos)
+        // The game's own snow here: its terrain layer's texture as the terrain maps it, the mip from the footprint (m); else
+        // the mean.
+        float3 GameSnow(float2 xz, float fp)
         {
-            dbg = 0; wpos = float3(0, -1e5, 0);
+            if (_GOSnowGameMap.x <= 0) return _GOSnowLook.rgb;
+            return tex2Dlod(_GOSnowGameTex, float4(xz * _GOSnowGameMap.xy + _GOSnowGameMap.zw, 0, max(0, log2(max(fp, 1e-4)) + _GOSnowGameRes.x))).rgb;
+        }
+
+        // The surface after the snow: rgb the new RT0, a flag; n the new normal, s the new smoothness; for the self-test, the
+        // cover's terms (dbg: the snow, the level, the openness, the textured snow; dbg2: the fresh cover, the smoothness
+        // before, the game's snow texture's luminance here, the textured snow found as before W3) and the world point (y -1e5
+        // where none).
+        float4 Surface(int2 p, out float3 nNew, out float sNew, out float4 dbg, out float4 dbg2, out float3 wpos)
+        {
+            dbg = 0; dbg2 = 0; wpos = float3(0, -1e5, 0);
             float4 g0 = _GOGBuf0.Load(int3(p, 0));
             float4 g1 = _GOGBuf1.Load(int3(p, 0));
             float3 n = normalize(_GOGBuf2.Load(int3(p, 0)).xyz * 2 - 1);
@@ -123,15 +137,26 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             float hgt = lerp(0.5 * soft + 0.01, 1 - 0.5 * soft - 0.01, saturate(0.5 + fe.h));
             float fresh = c <= 0 ? 0 : saturate((c - hgt) / soft + 0.5);
             open *= snowLies;   // only where snow lies (the jungle's rain zone keeps none; a sleet band at its edge)
-            // Snow already in the textures: bright and nearly grey (RT0 is albedo x 0.78 for the gamma dielectric).
+            // Snow already in the textures (RT0 is albedo x 0.78 for the gamma dielectric): as bright as the game's snow or
+            // brighter, its blue tint or grey, not warm. The ramps sit below the spread of the game's snow texture's texels (its
+            // mean 0.71, 0.78, 0.83, luminance 0.76 on 1.2, quartiles 0.74 to 0.81 in the G-buffer), so on the game's snow the
+            // term is 1 on every texel. Before W3 it ramped over 0.6 to 0.75 and the snow's own chroma (0.08 to 0.16): right
+            // across that spread, so each texel was its own threshold and the bumps and glints on the game's snow flickered as
+            // the texels under a pixel changed (snow-pop, W3).
             float omr = 1 - max(g1.r, max(g1.g, g1.b));
             float3 alb = omr > 0.02 ? g0.rgb / omr : 0;
             float lum = dot(alb, float3(0.2126, 0.7152, 0.0722));
             float chroma = max(alb.r, max(alb.g, alb.b)) - min(alb.r, min(alb.g, alb.b));
-            float textured = up * open * smoothstep(0.6, 0.75, lum) * (1 - smoothstep(0.08, 0.16, chroma));   // open: not a pale floor indoors
-            if (_GOSnowSwitch.x > 0.5) textured = 0;
+            float refLum = dot(_GOSnowLook.rgb, float3(0.2126, 0.7152, 0.0722));
+            float textured = up * open * smoothstep(refLum - 0.28, refLum - 0.14, lum) * (1 - smoothstep(0.18, 0.26, chroma))
+                           * (1 - smoothstep(0.03, 0.10, alb.r - alb.b));   // open: not a pale floor indoors
+            float texturedOld = up * open * smoothstep(0.6, 0.75, lum) * (1 - smoothstep(0.08, 0.16, chroma));
+            if (_GOSnowSwitch.x > 1.5) textured = texturedOld;
+            else if (_GOSnowSwitch.x > 0.5) textured = 0;
             float snow = max(fresh, textured);
+            float3 game = GameSnow(w.xz, fp);
             dbg = float4(snow, level, open, textured);
+            dbg2 = float4(fresh, g1.a, dot(game, float3(0.2126, 0.7152, 0.0722)), texturedOld);
             if (snow < 0.01) return float4(g0.rgb, 0);
 
             // Bumps: the drifts' slope, the swells (metres wide) and the grain (3 cm), each octave faded as it shrinks under the
@@ -156,9 +181,10 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             float cs = 0.015 * exp2(lod);
             float3 gh = Hash33(floor(w / cs) + 17.0);
             float glint = step(gh.x, _GOSnowFx.y) * snow * (1 - smoothstep(30, 60, z));   // on 1.2's textured snow too
-            // Fresh cover: toward the snow's own albedo; packed snow a little darker.
-            float3 target = _GOSnowLook.rgb * omr;
-            float3 rgb = lerp(g0.rgb, target, fresh) * lerp(1, _GOSnowLevel.w, depth * snow);
+            // Fresh cover: toward the game's own snow (F11: one snow material; its texture as the terrain maps it, so where the
+            // cover meets the game's snow there's no seam), not over the game's snow itself; packed snow a little darker.
+            float3 target = game * omr;
+            float3 rgb = lerp(g0.rgb, target, fresh * (1 - textured)) * lerp(1, _GOSnowLevel.w, depth * snow);
             float hollow = saturate((0.45 - d0) * 2.5) * snow * _GOSnowFx.w;
             rgb *= lerp(float3(1, 1, 1), float3(0.86, 0.92, 1.0), hollow);
             sNew = lerp(g1.a, _GOSnowLook.a, fresh);
@@ -183,8 +209,8 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             #pragma target 5.0
             float4 frag(v2f i) : SV_Target
             {
-                float3 n; float s; float4 d; float3 w;
-                return Surface(int2(i.pos.xy), n, s, d, w);
+                float3 n; float s; float4 d, d2; float3 w;
+                return Surface(int2(i.pos.xy), n, s, d, d2, w);
             }
             ENDCG
         }
@@ -198,8 +224,8 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             #pragma target 5.0
             float4 frag(v2f i) : SV_Target
             {
-                float3 n; float s; float4 d; float3 w;
-                Surface(int2(i.pos.xy), n, s, d, w);
+                float3 n; float s; float4 d, d2; float3 w;
+                Surface(int2(i.pos.xy), n, s, d, d2, w);
                 return float4(n * 0.5 + 0.5, s);
             }
             ENDCG
@@ -368,8 +394,8 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             float4 frag(v2f i) : SV_Target
             {
                 int b = (int)_GOSnowDebug.x;
-                float3 n; float s; float4 d; float3 w;
-                Surface(int2(i.pos.xy) * b + b / 2, n, s, d, w);
+                float3 n; float s; float4 d, d2; float3 w;
+                Surface(int2(i.pos.xy) * b + b / 2, n, s, d, d2, w);
                 return d;
             }
             ENDCG
@@ -385,14 +411,14 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             float4 frag(v2f i) : SV_Target
             {
                 int b = (int)_GOSnowDebug.x;
-                float3 n; float s; float4 d; float3 w;
-                float4 c = Surface(int2(i.pos.xy) * b + b / 2, n, s, d, w);
+                float3 n; float s; float4 d, d2; float3 w;
+                float4 c = Surface(int2(i.pos.xy) * b + b / 2, n, s, d, d2, w);
                 return float4(w, dot(c.rgb, float3(0.2126, 0.7152, 0.0722)));
             }
             ENDCG
         }
 
-        // 11: the self-test's: the albedo there before the snow (gamma, RT0 over 1 - the specular), and 1 - the specular
+        // 11: the self-test's: the albedo there before the snow (gamma, RT0 over 1 - the specular), and the normal's y
         Pass
         {
             CGPROGRAM
@@ -404,8 +430,27 @@ Shader "Hidden/GraphicsOverhaul/Snow"
                 int2 p = int2(i.pos.xy) * (int)_GOSnowDebug.x + (int)_GOSnowDebug.x / 2;
                 float4 g0 = _GOGBuf0.Load(int3(p, 0));
                 float4 g1 = _GOGBuf1.Load(int3(p, 0));
+                float ny = _GOGBuf2.Load(int3(p, 0)).y * 2 - 1;
                 float omr = 1 - max(g1.r, max(g1.g, g1.b));
-                return float4(omr > 0.02 ? g0.rgb / omr : 0, omr);
+                return float4(omr > 0.02 ? g0.rgb / omr : 0, ny);
+            }
+            ENDCG
+        }
+
+        // 12: the self-test's: the fresh cover, the smoothness before, the game's snow texture's luminance there, the textured
+        // snow found as before W3
+        Pass
+        {
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma target 5.0
+            float4 frag(v2f i) : SV_Target
+            {
+                int b = (int)_GOSnowDebug.x;
+                float3 n; float s; float4 d, d2; float3 w;
+                Surface(int2(i.pos.xy) * b + b / 2, n, s, d, d2, w);
+                return d2;
             }
             ENDCG
         }
