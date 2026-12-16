@@ -69,6 +69,9 @@ namespace GraphicsOverhaul
         public float SnowFlutter = 0.12f;                      // m: the circle a flake flutters round its path
         /// <summary>Near snowflakes as ribbons along their curved path (Medium and up).</summary>
         public bool Ribbons = true;
+        /// <summary>Near raindrops' segments (Medium and up): 2 runs a ribbon through the drop now, half a shutter ago and a
+        /// shutter ago, each as the camera saw it, so a turning camera curves the streaks; 1 a straight streak.</summary>
+        public int RainSegments = 2;
         // The whiteout (F12): falling snow's extinction (PrecipPhysics.SnowExtinction x WhiteoutBoost) and blowing snow's in a
         // gale (BlowMax per m from BlowFrom to BlowTo m/s at the ground), with the in-scattered colour: the light at the flakes
         // x the snow's albedo (white by day, dark at night). Under cover the near air clears (the camera's cover).
@@ -77,8 +80,13 @@ namespace GraphicsOverhaul
         public float EaseSeconds = 2f;
         /// <summary>m: a kind is drawn when it falls within this of the camera (the field decides each drop).</summary>
         public float KindReach = 200f;
-        /// <summary>The camera's velocity for the streaks: smoothed over this (s); faster than MaxCamSpeed m/s is a jump.</summary>
+        /// <summary>The camera's velocity (the veil's share, the self-test's): smoothed over this (s); faster than MaxCamSpeed
+        /// m/s is a jump.</summary>
         public float CamVelSmooth = 0.1f, MaxCamSpeed = 90f;
+        /// <summary>The camera's pose history for the streaks (each point of a streak seen by the camera as it was then):
+        /// moving faster than MaxCamSpeed or turning faster than MaxCamTurn degrees/s, or a gap over HistorySeconds, is a jump
+        /// (a pin, a respawn, a cut) and starts it again, so a jump doesn't smear the drops.</summary>
+        public float MaxCamTurn = 1440f, HistorySeconds = 0.25f;
         // The lamps on the drops: the nearest spot lights (street lamps, car lights) whose reach comes within LampReach of the
         // camera, at most the level's count. Point lights are the game's indoor and decor lights (light-g11), whose light would
         // reach the rain outside through their walls: off unless PointLamps.
@@ -156,6 +164,12 @@ namespace GraphicsOverhaul
         public bool HideVeil = false;
         /// <summary>The self-test's: only drops (and veil sheets) at a view depth in this band (m) drawn; y 0 for all.</summary>
         public Vector2 TestBand = Vector2.zero;
+        /// <summary>The self-test's: the surface wind forced (m/s), or -1 for the state's.</summary>
+        public float ForceWind = -1f;
+        /// <summary>The self-test's streak geometry: drops hang still (no fall, wind or eddies: only the camera's motion streaks
+        /// them), the share of drops drawn (0 all), drawn as solid white capsules.</summary>
+        public bool TestStill = false, TestSolid = false;
+        public float TestKeep = 0f;
 
         /// <summary>A camera's numbers on its last frame (the self-test's; one object per camera, filled in place).</summary>
         public sealed class Stats
@@ -165,6 +179,10 @@ namespace GraphicsOverhaul
             public int RainDrops, SnowDrops, Sheets, Splashes;
             public bool RainOn, SnowOn;
             public Vector3 CamVel;
+            /// <summary>Over rain's shutter, the camera's turn (degrees) and move (m) from its pose history; the history's starts
+            /// again after a jump (counted).</summary>
+            public float Turned, Moved;
+            public int Jumps;
             /// <summary>The fog colour drawn with, the snow's (the light at the flakes x the albedo), the snow's share of
             /// the extinction.</summary>
             public Color Whiteout, SnowLight;
@@ -191,6 +209,12 @@ namespace GraphicsOverhaul
             public int Splashes;
             public Vector3 LastPos, CamVel;
             public bool HasPos;
+            // The camera's poses (newest at HHead), for the streaks.
+            public const int Hist = 16;
+            public readonly float[] HT = new float[Hist];
+            public readonly Vector3[] HP = new Vector3[Hist];
+            public readonly Quaternion[] HR = new Quaternion[Hist];
+            public int HN, HHead;
             public readonly int[] Count = new int[4];   // what each layer draws this frame
             public readonly Stats Stats = new Stats();
         }
@@ -302,7 +326,8 @@ namespace GraphicsOverhaul
             IdSplashCrown = Shader.PropertyToID("_GOPrecipSplashCrown"), IdSplashDrop = Shader.PropertyToID("_GOPrecipSplashDrop"),
             IdSplashLook = Shader.PropertyToID("_GOPrecipSplashLook"), IdVeilSheet = Shader.PropertyToID("_GOVeilSheet"), IdVeil = Shader.PropertyToID("_GOVeil"),
             IdVeilFall = Shader.PropertyToID("_GOVeilFall"), IdVeilWind = Shader.PropertyToID("_GOVeilWind"), IdVeilNear = Shader.PropertyToID("_GOVeilNear"),
-            IdVeilMid = Shader.PropertyToID("_GOVeilMid");
+            IdVeilMid = Shader.PropertyToID("_GOVeilMid"), IdViewHalf = Shader.PropertyToID("_GOPrecipViewHalf"),
+            IdViewFull = Shader.PropertyToID("_GOPrecipViewFull"), IdTest = Shader.PropertyToID("_GOPrecipTest");
 
         private void Draw(ModCamera c, Camera cam)
         {
@@ -320,7 +345,9 @@ namespace GraphicsOverhaul
             v.LastTime = now;
             var stats = v.Stats;
 
-            // The camera's own motion, for the streaks (taken out of each drop's path: rain slants toward a moving car, F1).
+            // The camera's own motion: its smoothed velocity (the veil's share, the self-test's) and its pose history, from which
+            // each streak's points are seen as the camera saw them over the shutter (rain slants toward a moving car, F1; a
+            // turning camera streaks and curves the drops).
             var pos = cam.transform.position;
             if (dt > 0f)
             {
@@ -330,6 +357,8 @@ namespace GraphicsOverhaul
             }
             v.LastPos = pos;
             v.HasPos = true;
+            Remember(v, now, pos, cam.transform.rotation);
+            var nowToWorld = Matrix4x4.TRS(pos, cam.transform.rotation, Vector3.one);
 
             // How hard it falls: the weather state's rate R (mm/h); what falls where: the field, per drop. A kind is drawn when it
             // falls anywhere near (both across a rain zone's edge).
@@ -452,14 +481,14 @@ namespace GraphicsOverhaul
                 float kb = snow ? burst : 0f;
                 float veer = StormVeer * storm * (snow ? 0.3f + 0.7f * kb : 1f) * veer0;
                 var wd = new Vector2(wd0.x * Mathf.Cos(veer) - wd0.y * Mathf.Sin(veer), wd0.x * Mathf.Sin(veer) + wd0.y * Mathf.Cos(veer));
-                float wind = (live ? st.SurfaceWind(kind) : 0f) * gust * (1f + (snow ? BurstGust * kb : 0f));
+                float wind = ForceWind >= 0f ? ForceWind : (live ? st.SurfaceWind(kind) : 0f) * gust * (1f + (snow ? BurstGust * kb : 0f));
                 if (kind == v.Kind) v.Wind = wind;
                 float meanFall = 0f, meanArea = 0f, meanSize = 0f;
                 for (int g = 0; g < 4; g++)
                 {
                     float size = snow ? PrecipPhysics.FlakeRatio * _d[g] : _d[g];
                     float fall = snow ? PrecipPhysics.FlakeSpeed(size) * SnowSpread[g] : PrecipPhysics.Atlas(_d[g]);
-                    _gVel[g] = new Vector3(wd.x * wind, -fall, wd.y * wind);
+                    _gVel[g] = TestStill ? Vector3.zero : new Vector3(wd.x * wind, -fall, wd.y * wind);
                     _gArea[g] = PrecipPhysics.Area(size);
                     meanFall += 0.25f * fall; meanArea += 0.25f * _gArea[g]; meanSize += 0.25f * size;
                 }
@@ -468,10 +497,19 @@ namespace GraphicsOverhaul
                 float boost = snow ? SnowBoost : RainBoost, cap = snow ? SnowCap : RainCap;
                 var typical = new Vector3(wd.x * wind, -meanFall, wd.y * wind) - v.CamVel;
                 float typL = typical.magnitude * shutter;
+                // The camera as it was half a shutter and a shutter ago.
+                var viewHalf = ViewThen(v, cam, nowToWorld, now - 0.5f * shutter);
+                var viewFull = ViewThen(v, cam, nowToWorld, now - shutter);
+                if (!snow)
+                {
+                    PoseAt(v, now - shutter, out var pp, out var pr);
+                    stats.Moved = (pos - pp).magnitude;
+                    stats.Turned = Quaternion.Angle(cam.transform.rotation, pr);
+                }
                 if (snow) { stats.SnowShutter = shutter; stats.SnowFall = meanFall; }
                 else { stats.RainShutter = shutter; stats.RainFall = meanFall; rainFall = meanFall; rainWind = new Vector2(wd.x * wind, wd.y * wind); }
                 float eddy = snow ? Mathf.Lerp(EddyCalm, Mathf.Lerp(EddySnowBurst, EddyBlizzard, storm), kb) : Mathf.Lerp(EddyRainCalm, EddyRainStorm, storm);
-                eddy *= Mathf.Clamp01(v.Amount / 0.35f);
+                eddy *= TestStill ? 0f : Mathf.Clamp01(v.Amount / 0.35f);
                 var turb = new Vector4(eddy, EddyRate * (1f + 0.5f * storm), snow ? EddyVertical : 0f, 1.7f);
                 var screen = new Vector4(cam.pixelWidth, cam.pixelHeight, pixAt1, snow ? SnowOverHaze : RainOverHaze);
                 for (int l = 0; l < 2; l++)
@@ -498,22 +536,25 @@ namespace GraphicsOverhaul
                     if (!snow) { if (l == 0) { leftNear = left; stats.RainK0 = kk; stats.RainLeft0 = left; } else { leftMid = left; stats.RainK1 = kk; stats.RainLeft1 = left; } }
                     else if (l == 0) stats.SnowK0 = kk; else stats.SnowK1 = kk;
                     if (n <= 0) continue;
-                    bool ribbon = snow && l == 0 && Ribbons && _quality.Value != PrecipQuality.Low;
+                    int segs = l != 0 || _quality.Value == PrecipQuality.Low ? 1 : snow ? (Ribbons ? 3 : 1) : Mathf.Clamp(RainSegments, 1, 3);
                     var p = v.Props[k * 2 + l];
                     p.SetVector(IdBox, l == 0 ? boxNear : boxMid);
                     p.SetVector(IdInner, l == 0 ? Vector4.zero : boxNear);
                     p.SetVector(IdEdge, edge);
                     p.SetVectorArray(IdDisp, _disp);
                     p.SetVectorArray(IdGroup, _grp);
-                    p.SetVector(IdVel, new Vector4(v.CamVel.x, v.CamVel.y, v.CamVel.z, shutter));
+                    p.SetVector(IdVel, new Vector4(0f, 0f, 0f, shutter));
+                    p.SetMatrix(IdViewHalf, viewHalf);
+                    p.SetMatrix(IdViewFull, viewFull);
+                    p.SetVector(IdTest, new Vector4(TestKeep, TestSolid ? 1f : 0f, 0f, 0f));
                     p.SetVector(IdSize, new Vector4(width, snow ? MinPixels : RainMinPixels, l == 0 ? (snow ? 0.3f : RainNear) : 2f, 17 + l * 101 + k * 53));
-                    p.SetVector(IdLook, new Vector4(snow ? 1f : 0f, cap, snow ? SnowSoft : RainSoft, snow ? SnowFlutter : 0f));
-                    p.SetVector(IdMode, new Vector4(ribbon ? 1f : 0f, forced ? 1f : 0f, TestBand.x, TestBand.y));
+                    p.SetVector(IdLook, new Vector4(snow ? 1f : 0f, cap, snow ? SnowSoft : RainSoft, snow && !TestStill ? SnowFlutter : 0f));
+                    p.SetVector(IdMode, new Vector4(segs, forced ? 1f : 0f, TestBand.x, TestBand.y));
                     p.SetVector(IdDof, dof);
                     p.SetVector(IdFlake, new Vector4(FlakeSpread, FlakeClumps, FlakeClumpSize, FlakeIrregular));
                     SetLight(p, ambUp, ambSide, sunCol, sunDir, fog, fogColor, screen, lamps);
                     p.SetVector(IdTurb, turb);
-                    v.Count[k * 2 + l] = n * (ribbon ? 3 : 1);
+                    v.Count[k * 2 + l] = n * segs;
                     v.Drops += n;
                     if (snow) stats.SnowDrops += n; else stats.RainDrops += n;
                 }
@@ -580,6 +621,54 @@ namespace GraphicsOverhaul
                 for (int k = 0; k < 2; k++) if (v.Count[k * 2] > 0) v.Cb.DrawProcedural(Matrix4x4.identity, _mat, 0, MeshTopology.Triangles, v.Count[k * 2] * 6, 1, v.Props[k * 2]);
             }
             v.Splashes = splashes;
+        }
+
+        /// <summary>Adds the camera's pose at t to its history; a jump (too fast a move or turn, a gap, or a new pose with no time
+        /// passed) starts the history again.</summary>
+        private void Remember(View v, float t, Vector3 pos, Quaternion rot)
+        {
+            if (v.HN > 0)
+            {
+                int i = v.HHead;
+                float dt = t - v.HT[i];
+                float moved = (pos - v.HP[i]).magnitude, turned = Quaternion.Angle(rot, v.HR[i]);
+                bool jump = dt <= 0f ? moved > 1e-3f || turned > 0.05f
+                                     : moved > MaxCamSpeed * dt || turned > MaxCamTurn * dt || dt > HistorySeconds;
+                if (jump) { v.HN = 0; v.Stats.Jumps++; }
+                else if (dt <= 0f) { v.HP[i] = pos; v.HR[i] = rot; return; }   // the same moment again (time stopped)
+            }
+            v.HHead = (v.HHead + 1) % View.Hist;
+            v.HT[v.HHead] = t; v.HP[v.HHead] = pos; v.HR[v.HHead] = rot;
+            v.HN = Mathf.Min(v.HN + 1, View.Hist);
+        }
+
+        /// <summary>The camera's pose at t from its history (between the two poses round it; its oldest before that).</summary>
+        private static void PoseAt(View v, float t, out Vector3 pos, out Quaternion rot)
+        {
+            int i = v.HHead;
+            pos = v.HP[i]; rot = v.HR[i];
+            if (v.HN == 0 || t >= v.HT[i]) return;
+            for (int n = 1; n < v.HN; n++)
+            {
+                int j = (v.HHead - n + View.Hist) % View.Hist;
+                if (v.HT[j] <= t)
+                {
+                    float a = Mathf.InverseLerp(v.HT[j], v.HT[i], t);
+                    pos = Vector3.Lerp(v.HP[j], v.HP[i], a);
+                    rot = Quaternion.Slerp(v.HR[j], v.HR[i], a);
+                    return;
+                }
+                i = j;
+            }
+            pos = v.HP[i]; rot = v.HR[i];
+        }
+
+        /// <summary>The camera's view (world to camera) at t: the frame's own view moved back by the pose's change since, so the
+        /// frame's conventions carry over and at t = now it is the frame's view exactly.</summary>
+        private static Matrix4x4 ViewThen(View v, Camera cam, Matrix4x4 nowToWorld, float t)
+        {
+            PoseAt(v, t, out var p, out var r);
+            return cam.worldToCameraMatrix * nowToWorld * Matrix4x4.TRS(p, r, Vector3.one).inverse;
         }
 
         /// <summary>A layer's box: S across, ahead of the camera by BoxAhead of it, BoxBelow of it under the camera.</summary>

@@ -3,12 +3,15 @@
 // integrates from the wind and the fall (one per size group, kept within the box), taken modulo the box, so the drops stay
 // put in the world as the camera moves. No simulation and no CPU per drop. Past the boxes, rain is a few sheets of falling
 // streaks round the camera (the veil, pass 2) carrying what the drawn drops leave over (weather-design.md 3.2).
-// A drop is a streak from where it was a shutter time ago to where it is, as the camera saw it (the camera's own motion
-// taken out, so rain slants toward a moving car), drawn as a screen-space capsule at least MinPixels wide; when the drop is
-// thinner than that, its alpha takes the difference (coverage), so far drops don't alias or flicker. Its opacity is what it
-// stands for (Precip.cs: k real drops x the exaggeration x a drop's cross-section) over the area it's drawn on, capped.
-// A near snowflake is a ribbon of three segments along its own curved path through the shutter (the owner: "circular motion
-// blur should be a thing"): its place now, half a shutter ago and a shutter ago give the curve.
+// A drop is a streak from where it was a shutter time ago to where it is, each point seen by the camera as it was at that
+// time (its pose history, Precip.cs): a near drop sweeps across the screen faster than a far one, rain slants toward a moving
+// car, and a turning camera streaks and curves every drop (the owner: "streaks should curve based on path of the particle").
+// It is drawn as a screen-space capsule at least MinPixels wide; when the drop is thinner than that, its alpha takes the
+// difference (coverage), so far drops don't alias or flicker. Its opacity is what it stands for (Precip.cs: k real drops x
+// the exaggeration x a drop's cross-section) over the area its path covers on the screen, capped.
+// Near drops are ribbons along their path through the shutter: its place now, half a shutter ago and a shutter ago, each
+// as the camera saw it (rain two segments through the three points, a snowflake three along the curve through them: the
+// owner's "circular motion blur should be a thing").
 // Under a roof, a bridge or a tree there is nothing: the top-down height map round the camera (PrecipHeight.shader) gives
 // the highest surface, and a drop below it isn't drawn; snow fades as it lands on it. Rain splashes where it lands (pass 1):
 // a crown that rises and falls, droplets on arcs and a soft ripple, each slot at a new place every cycle.
@@ -25,13 +28,19 @@ Shader "Hidden/GraphicsOverhaul/Precip"
     float4 _GOPrecipDisp[4];   // xyz each size group's displacement (m, kept within the box)
     float4 _GOPrecipGroup[4];  // xyz each size group's velocity (m/s), w its opacity numerator: k x the exaggeration x one real
                                // drop's cross-section (m^2); a drawn drop's opacity is that over the area it's drawn on
-    float4 _GOPrecipVel;       // xyz the camera's velocity (m/s), w the shutter (s: the drop's path over it is drawn)
+    float4 _GOPrecipVel;       // w the shutter (s: the drop's path over it is drawn); xyz unused
+    // The camera's view (world to camera) half a shutter and a whole shutter ago, from its pose history (Precip.cs): each point
+    // of a streak is where the drop was then, seen by the camera as it was then. The scene itself has no motion blur, so a
+    // turning camera streaks the drops while the scene stays sharp: that is what a shutter does to the drops alone.
+    float4x4 _GOPrecipViewHalf, _GOPrecipViewFull;
+    float4 _GOPrecipTest;      // the self-test's: x the share of drops drawn (0 all), y 1 solid white capsules (geometry only)
     float4 _GOPrecipSize;      // x width (m), y the least width (pixels), z near fade (m), w the layer's seed
     float4 _GOPrecipEdge;      // x the share of the box's half-width over which drops fade out at its sides, y the same at its
                                // top, z at its bottom (the owner saw the near box's side as "a visible seam that travels with
                                // the player"; a box's bottom face showed as a line from up high)
     float4 _GOPrecipLook;      // x kind (0 rain, 1 snow), y the opacity cap, z the soft fade depth (m), w snow's flutter (m)
-    float4 _GOPrecipMode;      // x 1: ribbons (three segments per drop), y 1: the kind forced (the field's kinds not read),
+    float4 _GOPrecipMode;      // x the segments per drop (1 a straight streak, 2 or 3 a ribbon along the curved path),
+                               // y 1: the kind forced (the field's kinds not read),
                                // zw the self-test's depth band (m; only drops and sheets in it drawn), w 0 off
     float4 _GOPrecipAmbUp;     // rgb the ambient from above
     float4 _GOPrecipAmbSide;   // rgb the ambient from the side
@@ -218,19 +227,29 @@ Shader "Hidden/GraphicsOverhaul/Precip"
             }
 
             /// The quadratic through a (s = 0), m (s = 1/2) and b (s = 1), at s.
-            float3 Curve(float3 a, float3 m, float3 b, float s)
+            float4 Curve(float4 a, float4 m, float4 b, float s)
             {
                 return a * ((1 - s) * (1 - 2 * s)) + m * (4 * s * (1 - s)) + b * (s * (2 * s - 1));
             }
 
+            /// A point where the drop was `back` seconds ago, seen by the camera as it was then: now the frame's own view, a half
+            /// and a whole shutter ago the history's.
+            float4 ClipThen(float3 x, uint when)
+            {
+                if (when == 0u) return UnityWorldToClipPos(x);
+                return mul(UNITY_MATRIX_P, mul(when == 1u ? _GOPrecipViewHalf : _GOPrecipViewFull, float4(x, 1)));
+            }
+
             v2f vert(uint vid : SV_VertexID)
             {
-                bool ribbon = _GOPrecipMode.x > 0.5;
-                uint per = ribbon ? 18u : 6u;
-                uint drop = vid / per, seg = ribbon ? (vid / 6u) % 3u : 0u, corner = vid % 6u;
+                uint segs = (uint)clamp(_GOPrecipMode.x, 1, 3);
+                bool ribbon = segs > 1u;
+                uint per = 6u * segs;
+                uint drop = vid / per, seg = (vid / 6u) % segs, corner = vid % 6u;
                 uint seed = (uint)_GOPrecipSize.w;
                 float3 h = Hash3(drop * 3u + seed * 7919u + 1u);
                 float3 h2 = Hash3(drop * 3u + seed * 7919u + 2u);
+                if (_GOPrecipTest.x > 0 && frac(h.z * 91.7 + h2.x * 13.1) >= _GOPrecipTest.x) return Nothing();
                 uint g = drop & 3u;
                 float S = _GOPrecipBox.w;
                 bool snow = _GOPrecipLook.x > 0.5;
@@ -259,21 +278,29 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                     edge *= kd.z * (snow ? share : 1 - share);
                 }
                 if (edge <= 0.01) return Nothing();
-                // The path over the shutter as the camera saw it: where the drop was T ago, moved by the camera's own motion
-                // since (a car driving into rain sees it slant toward it). A ribbon follows the curve through the drop now,
-                // half a shutter ago and a shutter ago; a plain streak the line.
-                float3 cv = _GOPrecipVel.xyz * T;
-                float3 xT = Place(q, vel, T, S, fl, snow) + wrap + cv;
-                float3 xM = ribbon ? Place(q, vel, 0.5 * T, S, fl, snow) + wrap + 0.5 * cv : 0.5 * (p + xT);
-                float L = ribbon ? length(xM - p) + length(xT - xM) : length(xT - p);
-                float s0 = ribbon ? seg / 3.0 : 0, s1 = ribbon ? (seg + 1) / 3.0 : 1;
-                float3 pHead = Curve(p, xM, xT, s0), tail = Curve(p, xM, xT, s1);
-                pHead.y = max(pHead.y, surface);
-                tail.y = max(tail.y, surface);
-
-                float4 cHead = UnityWorldToClipPos(pHead), cTail = UnityWorldToClipPos(tail);
+                // The path over the shutter as the camera saw it: the drop now, half a shutter ago and a shutter ago, each seen
+                // by the camera as it was then (its motion and its turning: a near drop sweeps across the screen faster than a
+                // far one, and a turning camera streaks and curves them all). A ribbon runs through the three on the screen
+                // (two segments: the points themselves; three: the curve through them), a plain streak from now to a shutter ago.
+                float3 xT = Place(q, vel, T, S, fl, snow) + wrap;
+                xT.y = max(xT.y, surface);
+                float4 c0 = ClipThen(float3(p.x, max(p.y, surface), p.z), 0u), cT = ClipThen(xT, 2u), cM = c0;
+                if (ribbon)
+                {
+                    float3 xM = Place(q, vel, 0.5 * T, S, fl, snow) + wrap;
+                    xM.y = max(xM.y, surface);
+                    cM = ClipThen(xM, 1u);
+                }
+                if (c0.w < 0.05 || cM.w < 0.05 || cT.w < 0.05) return Nothing();
+                float2 halfPx = 0.5 * _GOPrecipScreen.xy;
+                float2 q0 = c0.xy / c0.w * halfPx, qM = cM.xy / cM.w * halfPx, qT = cT.xy / cT.w * halfPx;
+                float pathPx = ribbon ? length(q0 - qM) + length(qM - qT) : length(q0 - qT);
+                float s0 = (float)seg / segs, s1 = (float)(seg + 1u) / segs;
+                float4 cHead = ribbon ? Curve(c0, cM, cT, s0) : c0, cTail = ribbon ? Curve(c0, cM, cT, s1) : cT;
                 if (cHead.w < 0.05 || cTail.w < 0.05) return Nothing();
                 float zMid = 0.5 * (cHead.w + cTail.w);
+                // The path's length in metres at the drop's depth: its light spreads over what the screen shows of it.
+                float L = pathPx * 0.5 * (c0.w + cT.w) * _GOPrecipScreen.z;
                 if (_GOPrecipMode.w > 0 && (zMid < _GOPrecipMode.z || zMid >= _GOPrecipMode.w)) return Nothing();
                 // Width: the drop's own at its depth (a snowflake's own size: most near the mean, some clumps), at least the
                 // least width; its alpha takes the difference. Out of focus it spreads into a soft disc, its light spread with it.
@@ -298,7 +325,6 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 coverage *= max(_GOPrecipDof.z, spread);
                 float irr = snow ? _GOPrecipFlake.w * saturate(1 - coc / max(1, 2 * core)) : 0;   // blurred flakes come out round
                 float hw = core * (1 + 0.45 * irr) + softPx + 0.5;   // the quad's half-width: room for the outline and the blur
-                float2 halfPx = 0.5 * _GOPrecipScreen.xy;
                 float2 sHead = cHead.xy / cHead.w * halfPx, sTail = cTail.xy / cTail.w * halfPx;
                 float2 d = sHead - sTail;
                 float len = length(d);
@@ -309,12 +335,12 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 uint cid = corner < 3u ? corner : corner == 3u ? 0u : corner == 4u ? 2u : 3u;
                 bool head = cid == 1u || cid == 2u;
                 bool left = cid == 0u || cid == 1u;
-                float capHead = seg == 0u ? hw : 0, capTail = (!ribbon || seg == 2u) ? hw : 0;
+                float capHead = seg == 0u ? hw : 0, capTail = seg + 1u == segs ? hw : 0;
                 float4 c = head ? cHead : cTail;
                 float2 sp = (head ? sHead : sTail) + dir * (head ? capHead : -capTail) + perp * (left ? -hw : hw);
                 v2f o;
                 o.pos = float4(sp / halfPx * c.w, c.z, c.w);
-                o.across = float3(left ? -1 : 1, ribbon ? 1 - lerp(s0, s1, head ? 0 : 1) : (head ? 1 : 0), hw);
+                o.across = float3(left ? -1 : 1, 1 - (head ? s0 : s1), hw);
                 o.cap = float2(head ? len + capHead : -capTail, len);
                 o.flake = float4(core, softPx, h.x * 6.2832 + (snow ? _Time.y * (h2.y - 0.5) * 3 : 0), irr);
                 o.screen = ComputeScreenPos(o.pos);
@@ -342,6 +368,11 @@ Shader "Hidden/GraphicsOverhaul/Precip"
                 float scene = LinearEyeDepth(SAMPLE_DEPTH_TEXTURE_PROJ(_CameraDepthTexture, UNITY_PROJ_COORD(i.screen)));
                 float soft = saturate((scene - i.depth) / max(1e-3, _GOPrecipLook.z));
                 float a = i.shade.a * edge * along * soft;
+                if (_GOPrecipTest.y > 0.5)   // the self-test's geometry: the capsule's core, solid magenta
+                {
+                    if (i.shade.a <= 0 || edge < 0.5 || soft < 0.5) discard;
+                    return float4(1, 0, 1, 1);
+                }
                 if (a < 1.0 / 512) discard;
                 return float4(i.shade.rgb, a);
             }
