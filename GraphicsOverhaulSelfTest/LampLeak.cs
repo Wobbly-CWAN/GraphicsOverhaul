@@ -895,7 +895,7 @@ namespace GraphicsOverhaulSelfTest
             yield return Wait(3f);
             Time.timeScale = 0f;
             var rows = new List<string>();
-            GpuResult off = null;
+            GpuResult off = null, shipR = null;
             var T = _lkLamp.GetType();
             bool soft0 = (bool)T.GetField("SoftOn").GetValue(_lkLamp);
             labels ??= new[] { "Off", ship + " without the static cubes", ship + " hard (no soft read)", ship, "Ultra hard (no soft read)", "Ultra", "Off" };
@@ -931,6 +931,7 @@ namespace GraphicsOverhaulSelfTest
                     if (r == null || r.Frames == 0) { rows.Add($"{label}: not read"); continue; }
                     double lit = r.Pass.Where(kv => kv.Key.Contains("BeforeLighting>AfterLighting")).Sum(kv => kv.Value);
                     if (setting == "Off" && off == null) off = r;
+                    if (label == ship) shipR = r;
                     double offLit = off == null ? 0 : off.Pass.Where(kv => kv.Key.Contains("BeforeLighting>AfterLighting")).Sum(kv => kv.Value);
                     rows.Add($"{label}: {LkGet("LastCount")} lights shadowed, {LkGet("CubesReady")} static cubes, GPU {r.GpuMs:0.00} ms ({(off != null ? r.GpuMs - off.GpuMs : 0):+0.00;-0.00}), " +
                              $"the lighting {lit:0.00} ms ({lit - offLit:+0.00;-0.00}), frame {r.FrameMs:0.00} ms, the GPU's headroom {r.HeadroomMs:0.00} ms, {r.Frames} frames; " +
@@ -950,6 +951,10 @@ namespace GraphicsOverhaulSelfTest
             T.GetField("SoftOn").SetValue(_lkLamp, soft0);
             Time.timeScale = ts0;
             Info($"{mode} cost at {v.Name} ({Screen.width}x{Screen.height}): " + string.Join("; ", rows));
+            if (mode == "lamp-cost" && off != null && shipR != null)
+                Check($"lamp-cost {v.Name}: {ship}'s extra GPU time fits the GPU's headroom with the lamp shadows off (the frame stays CPU-bound)",
+                      shipR.GpuMs - off.GpuMs < off.HeadroomMs,
+                      $"{shipR.GpuMs - off.GpuMs:+0.00} ms against {off.HeadroomMs:0.00} ms ({Screen.width}x{Screen.height}; frames {off.FrameMs:0.00} and {shipR.FrameMs:0.00} ms)");
         }
 
         /// <summary>Mode lamp-cost: the lamp shadows' GPU cost at the copy's own resolution (the owner's 3440x1440 on realcopy-1;
