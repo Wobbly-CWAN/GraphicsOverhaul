@@ -68,6 +68,46 @@ namespace GraphicsOverhaulSelfTest
             got?.Invoke(view);
         }
 
+        /// <summary>A rig ability (weather-design.md P0, for F18's prints): a walk's foot plants, made up. Two feet (the game's
+        /// RagdollFoot, on objects of their own) set down a stride apart along dir from start, left and right alternating
+        /// gauge apart, each on the ground under it and turned to the walk, then raised as the game raises a step
+        /// (RagdollFoot.FootStep, its onFootStep event). The feet exist from the start, a little over a second before the first
+        /// step, so a mod that lists feet once a second has them. onPlant gets each step's index and point. Removed after.</summary>
+        private IEnumerator PlantFeet(Vector3 start, Vector3 dir, int steps, float stride = 0.7f, float gauge = 0.25f, float interval = 0.4f,
+            Action<int, Vector3> onPlant = null)
+        {
+            dir.y = 0f;
+            dir = dir.sqrMagnitude > 1e-6f ? dir.normalized : Vector3.forward;
+            var right = Vector3.Cross(Vector3.up, dir);
+            var feet = new RagdollFoot[2];
+            for (int k = 0; k < 2; k++)
+            {
+                var go = new GameObject(k == 0 ? "GraphicsOverhaul self-test foot L" : "GraphicsOverhaul self-test foot R");
+                go.transform.position = start + Vector3.up * 0.5f;
+                feet[k] = go.AddComponent<RagdollFoot>();
+            }
+            try
+            {
+                yield return Wait(1.2f);
+                const int mask = ~((1 << 2) | (1 << 5));
+                for (int i = 0; i < steps; i++)
+                {
+                    int k = i & 1;
+                    var p = start + dir * (stride * i) + right * (k == 0 ? -0.5f : 0.5f) * gauge;
+                    if (Physics.Raycast(p + Vector3.up * 2f, Vector3.down, out var hit, 6f, mask, QueryTriggerInteraction.Ignore)) p = hit.point;
+                    var t = feet[k].transform;
+                    t.SetPositionAndRotation(p + Vector3.up * 0.05f, Quaternion.LookRotation(dir, Vector3.up));
+                    feet[k].FootStep();
+                    onPlant?.Invoke(i, p);
+                    yield return Wait(interval);
+                }
+            }
+            finally
+            {
+                foreach (var f in feet) if (f) UnityEngine.Object.Destroy(f.gameObject);
+            }
+        }
+
         /// <summary>A rig ability (weather-design.md P0): drive a body along a straight line at a set speed, kinematically (no
         /// driver, no physics in the way), then leave it where it ended, kinematic as before. For the moving-body tests (the
         /// dynamic layer, snow and water on cars, tracks). onStep gets the fraction done after each physics step.</summary>
