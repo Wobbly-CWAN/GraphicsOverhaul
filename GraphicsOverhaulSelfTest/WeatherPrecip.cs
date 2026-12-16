@@ -7,6 +7,11 @@
 // The owner's "make sure particles don't appear indoors, and they still have the ground hit effect": the height map round
 // the camera matches the scene's colliders, rain splashes on it, and indoors the frame is the same with the drops hidden
 // (checked against the storm outside, where hiding them changes it).
+// W2b (weather-design.md 3.2, what follows from R): the counts and impacts follow the rate by the formulas (Marshall-Palmer,
+// Gunn-Marshall, Atlas), the veil shows past the boxes, no step by distance where the boxes meet (F2, at eye height and from
+// 10 m up: the drops of each depth band, alone, change the frame by the same amount per metre), streaks stay visible from a
+// camera moving at 25 m/s (F1), the whiteout's fog is the light at the flakes x the snow's albedo (F12), and across the
+// jungle's edge on 1.2 both kinds are drawn.
 using System;
 using System.Collections;
 using System.Collections.Generic;
@@ -26,6 +31,110 @@ namespace GraphicsOverhaulSelfTest
             var tt = t.GetType();
             return ((string)tt.GetField("Item1").GetValue(t), (float)tt.GetField("Item2").GetValue(t), (float)tt.GetField("Item3").GetValue(t),
                     (float)tt.GetField("Item4").GetValue(t), (int)tt.GetField("Item5").GetValue(t), (float)tt.GetField("Item6").GetValue(t));
+        }
+
+        private object PrecipStats(Camera cam) => _precip.GetType().GetMethod("StatsOf").Invoke(_precip, new object[] { cam });
+        private static T SF<T>(object st, string f) => st == null ? default : (T)st.GetType().GetField(f).GetValue(st);
+        private string StatsText(Camera cam)
+        {
+            var st = PrecipStats(cam);
+            if (st == null) return "no stats";
+            return $"R {SF<float>(st, "Rate"):0.0} mm/h, share {SF<float>(st, "Share"):0.00}, rain {SF<bool>(st, "RainOn")} ({SF<int>(st, "RainDrops")} drops, k {SF<float>(st, "RainK0"):0.0}/{SF<float>(st, "RainK1"):0.0}, " +
+                   $"left over {SF<float>(st, "RainLeft0"):0.00}/{SF<float>(st, "RainLeft1"):0.00}, shutter 1/{1f / Mathf.Max(1e-4f, SF<float>(st, "RainShutter")):0} s, fall {SF<float>(st, "RainFall"):0.0} m/s), " +
+                   $"snow {SF<bool>(st, "SnowOn")} ({SF<int>(st, "SnowDrops")} flakes, k {SF<float>(st, "SnowK0"):0}/{SF<float>(st, "SnowK1"):0}, shutter 1/{1f / Mathf.Max(1e-4f, SF<float>(st, "SnowShutter")):0} s), " +
+                   $"veil {SF<int>(st, "Sheets")} sheets at {SF<float>(st, "VeilSigma") * 1000f:0.00}/km, impacts {SF<int>(st, "Splashes")} ({SF<float>(st, "SplashRate"):0.0}/m2/s of a true {SF<float>(st, "Flux"):0}), " +
+                   $"air {SF<float>(st, "AirSigma") * 1000f:0.0}/km, snow {SF<float>(st, "SnowSigma") * 1000f:0.0}/km, camera {SF<Vector3>(st, "CamVel").magnitude:0.0} m/s";
+        }
+
+        // The design's sources, written out again here so the check doesn't read the mod's own: Marshall-Palmer drops of 1 mm
+        // and up per m^3, and their impacts per m^2 per s (Atlas's speeds over the four quartile sizes).
+        private static float MpCount(float r) { float l = 4.1f * Mathf.Pow(r, -0.21f); return 8000f / l * Mathf.Exp(-l); }
+        private static float MpFlux(float r)
+        {
+            float l = 4.1f * Mathf.Pow(r, -0.21f), f = 0f;
+            for (int g = 0; g < 4; g++) { float d = 1f - Mathf.Log(1f - (g + 0.5f) / 4f) / l; f += 9.65f - 10.3f * Mathf.Exp(-0.6f * Mathf.Max(d, 0.6f)); }
+            return MpCount(r) * f / 4f;
+        }
+
+        /// <summary>F2: each depth band's drops alone against none (time stopped): the mean change in brightness per metre of
+        /// band, over the pixels whose surface is past the band (a ray per 16-pixel cell).</summary>
+        private IEnumerator BandShares((float A, float B)[] bands, Action<float[]> done)
+        {
+            var T = _precip.GetType();
+            var hide = T.GetField("HideDrops"); var hideS = T.GetField("HideSplashes"); var band = T.GetField("TestBand");
+            var cam = ModCameras.All.FirstOrDefault(c => c.LocalPlayerId == 0)?.Camera;
+            var outv = new float[bands.Length];
+            if (!cam) { done(outv); yield break; }
+            float ts = Time.timeScale;
+            Time.timeScale = 0f;
+            hideS.SetValue(_precip, true);
+            hide.SetValue(_precip, true);
+            yield return null; yield return null;
+            yield return G13Grab();
+            var a = G13Lum(_g13Grab);
+            int w = _g13Grab.width, h = _g13Grab.height, cw = (w + 15) / 16, ch = (h + 15) / 16;
+            var dist = new float[cw * ch];
+            for (int cy = 0; cy < ch; cy++)
+                for (int cx = 0; cx < cw; cx++)
+                {
+                    var ray = cam.ScreenPointToRay(new Vector3((cx * 16 + 8f) * cam.pixelWidth / w, (cy * 16 + 8f) * cam.pixelHeight / h, 0f));
+                    dist[cy * cw + cx] = Physics.Raycast(ray, out var hit, 1000f, ~0, QueryTriggerInteraction.Ignore) ? hit.distance : 1e4f;
+                }
+            hide.SetValue(_precip, false);
+            for (int i = 0; i < bands.Length; i++)
+            {
+                band.SetValue(_precip, new Vector2(bands[i].A, bands[i].B));
+                yield return null; yield return null;
+                yield return G13Grab();
+                var b = G13Lum(_g13Grab);
+                double sum = 0; int n = 0;
+                for (int k = 0; k < a.Length && k < b.Length; k++)
+                {
+                    if (dist[(k / w / 16) * cw + (k % w) / 16] < bands[i].B + 2f) continue;
+                    sum += Mathf.Abs(b[k] - a[k]); n++;
+                }
+                outv[i] = n > 1000 ? (float)(sum / n) / (bands[i].B - bands[i].A) : -1f;
+            }
+            band.SetValue(_precip, Vector2.zero);
+            hideS.SetValue(_precip, false);
+            Time.timeScale = ts;
+            done(outv);
+        }
+
+        /// <summary>F2's verdict: every band within tol of the median of its neighbours (no step where the boxes meet).</summary>
+        private void BandCheck(string label, (float A, float B)[] bands, float[] v, float tol)
+        {
+            var bad = new List<string>();
+            for (int i = 0; i < v.Length; i++)
+            {
+                if (v[i] < 0f) continue;
+                var nb = new List<float>();
+                if (i > 0 && v[i - 1] >= 0f) nb.Add(v[i - 1]);
+                if (i + 1 < v.Length && v[i + 1] >= 0f) nb.Add(v[i + 1]);
+                if (nb.Count == 0) continue;
+                float med = nb.Count == 1 ? nb[0] : 0.5f * (nb[0] + nb[1]);
+                if (med > 0f && Mathf.Abs(v[i] / med - 1f) > tol) bad.Add($"{bands[i].A:0}-{bands[i].B:0} m {v[i] / med:0.00}x");
+            }
+            int counted = v.Count(x => x >= 0f);
+            string all = string.Join(", ", bands.Select((b, i) => $"{b.A:0}-{b.B:0} m {(v[i] < 0f ? "-" : (v[i] * 1e4f).ToString("0.00"))}"));
+            if (counted < 4) { Skip($"wx-precip: F2 {label}: no step by distance", $"too few bands past the scene: {all}"); return; }
+            Check($"wx-precip: F2 {label}: no step by distance (each depth band within {tol:P0} of its neighbours, per metre)", bad.Count == 0,
+                  (bad.Count > 0 ? "off: " + string.Join(", ", bad) + "; " : "") + "x1e-4 per m: " + all);
+        }
+
+        /// <summary>The most open heading from an eye (of 16, tilted down by tilt degrees): its direction and how far it runs.</summary>
+        private static (Vector3 Dir, float Run) OpenHeading(Vector3 eye, float tilt, float reach)
+        {
+            Vector3 best = Vector3.forward; float run = -1f;
+            for (int k = 0; k < 16; k++)
+            {
+                float yaw = k * 22.5f * Mathf.Deg2Rad;
+                var flat = new Vector3(Mathf.Sin(yaw), 0f, Mathf.Cos(yaw));
+                var dir = Quaternion.AngleAxis(tilt, Vector3.Cross(Vector3.up, flat)) * flat;
+                float r = Physics.Raycast(eye, dir, out var hh, reach, ~0, QueryTriggerInteraction.Ignore) ? hh.distance : reach;
+                if (r > run) { run = r; best = dir; }
+            }
+            return (best, run);
         }
 
         private string PrecipText(Camera cam)
@@ -254,6 +363,13 @@ namespace GraphicsOverhaulSelfTest
             Check($"wx-precip: light weather: {kindHere.ToLowerInvariant()} drawn, the amount following the weather (at most 0.35)", s1.Kind == kindHere && s1.Drops > 0 && target1 > 0f && target1 <= 0.351f && Mathf.Abs(s1.Amount - target1) < 0.05f, $"{PrecipText(Cam())}, heading for {target1:0.###}");
             Check("wx-precip: light weather: the game's rain and snow at rate 0", rates.Count > 0 && rates.All(r => r.Rate < 1e-3f), string.Join(", ", rates.Select(r => $"{r.Name} {r.Rate:0.#}")));
             Check("wx-precip: light weather: a light wind (1.5 to 5 m/s)", s1.Wind > 1.5f && s1.Wind < 5f, $"{s1.Wind:0.##}");
+            {
+                var st1 = PrecipStats(Cam());
+                float r1 = SF<float>(st1, "Rate"), n1 = SF<float>(st1, "RainCount");
+                Info($"wx-precip light (R): {StatsText(Cam())}");
+                Check("wx-precip: light weather: the drops per m^3 are Marshall-Palmer's at the state's rate", r1 > 0f && r1 < 16f && Mathf.Abs(n1 / MpCount(r1) - 1f) < 0.01f,
+                      $"R {r1:0.00} mm/h: {n1:0.0} per m^3, the formula {(r1 > 0f ? MpCount(r1) : 0f):0.0}");
+            }
             q.SetSerializedValue("Medium");
             yield return Wait(1f);
             yield return Shot($"wxp-light-noon");
@@ -265,10 +381,18 @@ namespace GraphicsOverhaulSelfTest
             yield return Wait(3f);
             var s2 = PrecipState(Cam());
             Info($"wx-precip storm: {PrecipText(Cam())}; the game's fog end {RenderSettings.fogEndDistance:0}");
-            Check($"wx-precip: storm: {kindHere.ToLowerInvariant()} at the full amount", s2.Kind == kindHere && s2.Amount > 0.9f && s2.Drops > s1.Drops, PrecipText(Cam()));
+            // W2b: rain draws its whole budget at any rate (each drop stands for more real ones as R grows); snow fewer below
+            // its full rate.
+            Check($"wx-precip: storm: {kindHere.ToLowerInvariant()} at the full amount", s2.Kind == kindHere && s2.Amount > 0.9f && (winter ? s2.Drops > s1.Drops : s2.Drops >= s1.Drops), PrecipText(Cam()));
             Check($"wx-precip: storm: a storm's wind ({(winter ? "a blizzard: over 12" : "over 8")} m/s)", s2.Wind > (winter ? 12f : 8f), $"{s2.Wind:0.##}");
             if (winter) Check("wx-precip: blizzard: the fog closes in on the camera (end at most 110 m)", s2.FogEnd > 0f && s2.FogEnd <= 110f, $"{s2.FogEnd:0}");
-            else Check("wx-precip: rain storm: the fog is the game's", Mathf.Abs(s2.FogEnd - RenderSettings.fogEndDistance) < 1f, $"{s2.FogEnd:0} against {RenderSettings.fogEndDistance:0}");
+            else
+            {
+                // W2a: the air's fog is the weather state's (WeatherAir), not the game's.
+                var air = ModField("_air");
+                float airFog = air != null ? (float)air.GetType().GetMethod("FogOf").Invoke(air, new object[] { Cam() }) : -1f;
+                Check("wx-precip: rain storm: the fog is the air's (no whiteout in rain)", airFog > 0f && Mathf.Abs(s2.FogEnd - airFog) < 1f, $"{s2.FogEnd:0} against the air's {airFog:0} (the game's {RenderSettings.fogEndDistance:0})");
+            }
             yield return Shot("wxp-storm-noon-medium");
             // The height map and the splashes; outside in the storm, hiding the drops changes the frame (the indoor check's control).
             var mc = MapAgainstColliders(Cam());
@@ -282,6 +406,112 @@ namespace GraphicsOverhaulSelfTest
             Info($"wx-precip storm outside: {outside:P2} of the pixels change with the drops hidden");
             Check("wx-precip: storm outside: the drops show (over 1% of the pixels change with them hidden)", outside > 0.01f, $"{outside:P2}");
             for (int f = 0; f < 3; f++) { yield return Wait(0.1f); yield return Shot($"wxp-storm-noon-seq{f}"); }
+
+            // W2b: what follows from R in the storm.
+            {
+                var st2 = PrecipStats(Cam());
+                float r2 = SF<float>(st2, "Rate"), share2 = SF<float>(st2, "Share");
+                Info($"wx-precip storm (R): {StatsText(Cam())}");
+                if (!winter)
+                {
+                    int want = Mathf.RoundToInt(4000f * share2 * Mathf.Min(1f, MpFlux(r2) / MpFlux(30f)));
+                    int got = SF<int>(st2, "Splashes");
+                    Check("wx-precip: rain storm: the impacts are the true rate's share (Marshall-Palmer x Atlas, the whole budget at 30 mm/h)",
+                          r2 > 10f && Mathf.Abs(got - want) <= 2 + 0.01f * want, $"R {r2:0.0}: {got} slots, the formula {want} ({MpFlux(r2):0} impacts per m2 per s)");
+                    Check("wx-precip: rain storm: the veil is drawn past the boxes", SF<int>(st2, "Sheets") > 0 && SF<float>(st2, "VeilSigma") > 0f, StatsText(Cam()));
+                    float veil = -1f;
+                    yield return DropsShare(f => veil = f, 0f, "HideVeil");
+                    Info($"wx-precip storm: {veil:P3} of the pixels change with the veil hidden");
+                    Check("wx-precip: rain storm: the veil shows (over 0.05% of the pixels change with it hidden)", veil > 0.0005f, $"{veil:P3}");
+                }
+                else
+                {
+                    // F12: the whiteout. Its fog is the air's extinction plus the snow's (visibility 3/sigma), its colour the
+                    // air's and the snow's light (the light at the flakes x the albedo) by their shares of it, and far ground,
+                    // fully fogged, shows that colour on the screen.
+                    float air = SF<float>(st2, "AirSigma"), sn = SF<float>(st2, "SnowSigma");
+                    float endWant = 3f / Mathf.Max(1e-6f, air + sn);
+                    Check("wx-precip: blizzard: the fog ends at 3 / (the air's + the snow's extinction)", sn > 0f && Mathf.Abs(s2.FogEnd / endWant - 1f) < 0.05f,
+                          $"fog end {s2.FogEnd:0} m, 3/sigma {endWant:0} m (air {air * 1000f:0.0}/km, snow {sn * 1000f:0.0}/km)");
+                    var white = SF<Color>(st2, "Whiteout");
+                    var snowLight = SF<Color>(st2, "SnowLight");
+                    float wShare = SF<float>(st2, "SnowShare");
+                    Info($"wx-precip blizzard: the fog colour {white}, the snow's light {snowLight} (its share {wShare:0.00}), the game's {RenderSettings.fogColor}");
+                    var cam2 = Cam();
+                    _precip.GetType().GetField("HideDrops").SetValue(_precip, true);
+                    yield return null; yield return null;
+                    yield return G13Grab();
+                    _precip.GetType().GetField("HideDrops").SetValue(_precip, false);
+                    var lum = G13Lum(_g13Grab);
+                    int gw = _g13Grab.width, gh = _g13Grab.height;
+                    double sum = 0; int cells = 0;
+                    for (int cy = 0; cy < gh; cy += 16)
+                        for (int cx = 0; cx < gw; cx += 16)
+                        {
+                            var ray = cam2.ScreenPointToRay(new Vector3((cx + 8f) * cam2.pixelWidth / gw, (cy + 8f) * cam2.pixelHeight / gh, 0f));
+                            if (!Physics.Raycast(ray, out var hit, 1500f, ~0, QueryTriggerInteraction.Ignore) || hit.distance < 1.3f * s2.FogEnd) continue;
+                            sum += lum[Mathf.Min(gh - 1, cy + 8) * gw + Mathf.Min(gw - 1, cx + 8)]; cells++;
+                        }
+                    float wl = 0.2126f * white.r + 0.7152f * white.g + 0.0722f * white.b;
+                    float sl = 0.2126f * snowLight.r + 0.7152f * snowLight.g + 0.0722f * snowLight.b;
+                    if (cells >= 20)
+                    {
+                        float seen = (float)(sum / cells);
+                        Check("wx-precip: blizzard (F12): fully fogged ground shows the whiteout's colour (the snow's share the light at the flakes x the albedo; within 30%)", wl > 0f && Mathf.Abs(seen / wl - 1f) < 0.3f,
+                              $"{cells} cells past {1.3f * s2.FogEnd:0} m: {seen:0.000} against {wl:0.000}; the snow's light alone {sl:0.000} ({seen / Mathf.Max(1e-4f, sl):0.00}x), its share {wShare:0.00}");
+                    }
+                    else Skip("wx-precip: blizzard (F12): fully fogged ground shows the whiteout's colour", $"{cells} cells past {1.3f * s2.FogEnd:0} m");
+                }
+            }
+
+            // F2: no step by distance where the boxes meet, at eye height on the street and from 10 m up.
+            {
+                var street = IslandSpots[1];
+                var bands = new[] { (2f, 5f), (5f, 8f), (8f, 11f), (11f, 14f), (14f, 18f), (18f, 24f), (24f, 32f), (32f, 44f) };
+                foreach (var up in new[] { 0f, 10f })
+                {
+                    var eye = street.Eye + Vector3.up * up;
+                    var (dir, run) = OpenHeading(eye, up > 0f ? 25f : 3f, 300f);
+                    yield return Pin(eye, eye + dir * 30f);
+                    yield return Wait(1.5f);
+                    float[] v = null;
+                    yield return BandShares(bands, x => v = x);
+                    Info($"wx-precip F2 {(up > 0f ? "10 m up" : "eye height")}: open {run:0} m; {StatsText(Cam())}");
+                    BandCheck(up > 0f ? "from 10 m up" : "at eye height", bands, v, 0.35f);
+                    yield return Shot($"wxp-f2-{(up > 0f ? "up" : "eye")}");
+                }
+            }
+
+            // F1: from a camera moving at 25 m/s the streaks (camera-relative, so slanted toward it and longer) stay visible:
+            // at least half the pixels change as standing.
+            {
+                var street = IslandSpots[1];
+                var (dir, run) = OpenHeading(street.Eye, 0f, 120f);
+                var flat = new Vector3(dir.x, 0f, dir.z).normalized;
+                yield return Pin(street.Eye, street.Eye + flat * 30f + Vector3.down * 3f);
+                yield return Wait(1.5f);
+                float standing = -1f;
+                yield return DropsShare(f => standing = f);
+                float go = Mathf.Min(40f, run - 5f) / 25f;
+                if (go > 0.6f && _focusGo != null)
+                {
+                    float t0 = Time.time;
+                    while (Time.time - t0 < go)
+                    {
+                        _focusGo.transform.position = street.Eye + flat * (25f * (Time.time - t0));
+                        yield return null;
+                    }
+                    var camV = SF<Vector3>(PrecipStats(Cam()), "CamVel");
+                    float moving = -1f;
+                    yield return DropsShare(f => moving = f);
+                    yield return Shot("wxp-f1-moving");
+                    Info($"wx-precip F1: standing {standing:P2}, moving {moving:P2}; the camera's velocity {camV.magnitude:0.0} m/s; {StatsText(Cam())}");
+                    Check("wx-precip: F1: the drops see the camera's own motion (25 m/s)", Mathf.Abs(camV.magnitude - 25f) < 4f, $"{camV.magnitude:0.0} m/s");
+                    Check("wx-precip: F1: from a camera moving at 25 m/s the drops stay visible (at least half the pixels change as standing)", standing > 0f && moving >= 0.5f * standing, $"standing {standing:P2}, moving {moving:P2}");
+                }
+                else Skip("wx-precip: F1: from a camera moving at 25 m/s the drops stay visible", $"no open run from the street ({run:0} m)");
+                yield return Pin(view.Eye, view.Look);
+            }
 
             // Frame time per level in the storm (vsync off).
             var times = new Dictionary<string, float>();
@@ -328,6 +558,23 @@ namespace GraphicsOverhaulSelfTest
             yield return Wait(2f);
             yield return Shot("wxp-storm-dusk");
             yield return SetTimeAndWait(90f);
+
+            // Across the jungle's edge on 1.2 (it rains in the jungle, it snows round it): both kinds drawn, each drop by its place.
+            if (winter)
+            {
+                var jungle = IslandSpots[3];
+                yield return MoveTo(jungle.Stand);
+                yield return Pin(jungle.Eye, jungle.Look);
+                yield return Wait(3f);
+                var sj = PrecipStats(Cam());
+                Info($"wx-precip jungle: {StatsText(Cam())}");
+                if (SF<bool>(sj, "RainOn") && SF<bool>(sj, "SnowOn"))
+                    Check("wx-precip: at the jungle's edge both kinds are drawn", SF<int>(sj, "RainDrops") > 0 && SF<int>(sj, "SnowDrops") > 0, StatsText(Cam()));
+                else Skip("wx-precip: at the jungle's edge both kinds are drawn", $"the field has rain {SF<bool>(sj, "RainOn")}, snow {SF<bool>(sj, "SnowOn")} near the view");
+                yield return Shot("wxp-jungle-edge");
+                yield return MoveTo(view.Stand);
+                yield return Pin(view.Eye, view.Look);
+            }
 
             // (5) Indoors: nothing.
             var inside = InteriorSpots.FirstOrDefault();
