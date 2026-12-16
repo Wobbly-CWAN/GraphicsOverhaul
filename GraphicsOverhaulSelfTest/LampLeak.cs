@@ -914,13 +914,20 @@ namespace GraphicsOverhaulSelfTest
                     yield return Wait(1f);
                     if (setting != "Off" && cam) yield return LkCubesWait(cam, LkViewLights(cam, v.Eye), $"{v.Name} cost {setting}");
                     GpuResult r = null;
+                    var RT = _lkReach.GetType();
+                    double find0 = (double)RT.GetProperty("FindMsTotal").GetValue(_lkReach);
+                    int findN0 = (int)RT.GetProperty("FindFrames").GetValue(_lkReach);
                     yield return GpuProfile($"{mode} cost {v.Name} {label}", x => r = x, 120);
+                    int findN = (int)RT.GetProperty("FindFrames").GetValue(_lkReach) - findN0;
+                    double findMs = findN > 0 ? ((double)RT.GetProperty("FindMsTotal").GetValue(_lkReach) - find0) / findN : 0;
                     if (r == null || r.Frames == 0) { rows.Add($"{label}: not read"); continue; }
                     double lit = r.Pass.Where(kv => kv.Key.Contains("BeforeLighting>AfterLighting")).Sum(kv => kv.Value);
                     if (setting == "Off" && off == null) off = r;
                     double offLit = off == null ? 0 : off.Pass.Where(kv => kv.Key.Contains("BeforeLighting>AfterLighting")).Sum(kv => kv.Value);
                     rows.Add($"{label}: {LkGet("LastCount")} lights shadowed, {LkGet("CubesReady")} static cubes, GPU {r.GpuMs:0.00} ms ({(off != null ? r.GpuMs - off.GpuMs : 0):+0.00;-0.00}), " +
-                             $"the lighting {lit:0.00} ms ({lit - offLit:+0.00;-0.00}), frame {r.FrameMs:0.00} ms, the GPU's headroom {r.HeadroomMs:0.00} ms, {r.Frames} frames");
+                             $"the lighting {lit:0.00} ms ({lit - offLit:+0.00;-0.00}), frame {r.FrameMs:0.00} ms, the GPU's headroom {r.HeadroomMs:0.00} ms, {r.Frames} frames; " +
+                             $"the light reach's finding of lights {findMs:0.000} ms a frame ({RT.GetProperty("FindMsMax").GetValue(_lkReach):0.000} at most so far), " +
+                             $"the static cubes {(double)T.GetProperty("LastCubeMs").GetValue(_lkLamp):0.000} ms in the last frame");
                 }
             }
             finally
