@@ -43,6 +43,11 @@ namespace GraphicsOverhaulSelfTest
         // against itself). Lone pixels and slivers under 16 pixels are left out (edges, aliasing).
         private const float LkThr = 0.02f;
         private const int LkMinArea = 16;
+        // ...and the reference lights no pixel within 2 of it that bright: a shadow edge the mod draws a pixel or two off (a
+        // texel's normal offset at 512 a face is under 2 cm at 5 m) is the cube's resolution, not light through a wall. Light
+        // that bleeds lights a surface the reference leaves dark across its width; the strict count (no allowance) is logged
+        // beside it.
+        private const int LkShift = 2;
         // A view fails at 200 leaked pixels (0.02% of 1280x720): a patch of 14 by 14, or a 1-pixel line 200 long along a roof.
         private const int LkFail = 200;
         private int _lkCap = 32;                      // the reference shadows at most this many lights (the ramp may lower it)
@@ -84,17 +89,17 @@ namespace GraphicsOverhaulSelfTest
             public string Name, Kind; public Vector3 Stand, Eye, Look; public Light Light;
             public float Time = -1f, Fov = -1f;   // the time of day and field of view the view needs (-1: the mode's)
             public readonly List<string> Why = new List<string>();
-            public int Leak = -1, LeakU = -1, Lit = -1, LeakBefore = -1;
+            public int Leak = -1, LeakU = -1, Lit = -1, LeakBefore = -1, Strict = -1, StrictU = -1, StrictBefore = -1;
             public string Note = "";
         }
         private sealed class LkFrame { public float[] On, C; public Color32[] Px; public int W, H; }
         private sealed class LkComp { public int Area, X0, Y0, X1, Y1; public float Sum, Max; public long Sx, Sy; public int Cx => (int)(Sx / Math.Max(1, Area)); public int Cy => (int)(Sy / Math.Max(1, Area)); }
         private sealed class LkDiff
         {
-            public int Leak, Over1, Over5, Missing, Rel;   // Rel: leak pixels the mod lights over 1.5 times what the reference does
+            public int Leak, Strict, Over1, Over5, Missing, Rel;   // Strict: with no edge allowance; Rel: leak pixels the mod lights over 1.5 times what the reference does
             public readonly List<LkComp> Comps = new List<LkComp>();
             public readonly List<int> Idx = new List<int>();
-            public override string ToString() => $"{Leak} px in {Comps.Count} patches ({Rel} of them lit over 1.5 times the reference's light; pixels over 0.01: {Over1}, over 0.05: {Over5}; darker than the reference: {Missing})";
+            public override string ToString() => $"{Leak} px in {Comps.Count} patches ({Strict} with no {LkShift}-px edge allowance; {Rel} lit over 1.5 times the reference's light; pixels over 0.01: {Over1}, over 0.05: {Over5}; darker than the reference: {Missing})";
         }
         private sealed class LkLightRow { public Light L; public LkDiff D; public string State; }
 
@@ -271,7 +276,7 @@ namespace GraphicsOverhaulSelfTest
                 q.SetSerializedValue(Ship);
             }
             Time.timeScale = ts0;
-            Info("lamp-leak: the leak by view: " + string.Join("; ", views.Select(v => $"{v.Name} ({v.Kind}) {v.LeakBefore} px at {Ship} as the mod was, {v.Leak} now, {v.LeakU} at Ultra{v.Note}")));
+            Info("lamp-leak: the leak by view: " + string.Join("; ", views.Select(v => $"{v.Name} ({v.Kind}) {v.LeakBefore} px at {Ship} as the mod was, {v.Leak} now, {v.LeakU} at Ultra (with no edge allowance {v.StrictBefore}, {v.Strict}, {v.StrictU}){v.Note}")));
             Info("lamp-leak cause, summed over the views (leaked pixels against the reference with that one thing as the mod has it): " +
                  string.Join("; ", causeRows.Select(kv => $"{kv.Key} {kv.Value.Sum()} ({string.Join("/", kv.Value)})")));
             var byLight = lightRows.Where(x => x.R.L && x.R.D.Leak > 0).OrderByDescending(x => x.R.D.Leak).ToList();
@@ -298,10 +303,10 @@ namespace GraphicsOverhaulSelfTest
                   string.Join(", ", ownersZ.Select(v => $"{v.Name} {v.LeakBefore}")));
             Check($"lamp-leak: every view was measured ({views.Count})", measured.Count == views.Count,
                   string.Join(", ", views.Where(v => v.Leak < 0).Select(v => v.Name)));
-            Check($"lamp-leak: at {Ship} (shipping) no view leaks {LkFail} pixels or more against the reference",
-                  measured.Count > 0 && measured.All(v => v.Leak < LkFail), string.Join(", ", measured.Select(v => $"{v.Name} {v.Leak}")));
-            Check($"lamp-leak: at Ultra no view leaks {LkFail} pixels or more against the reference",
-                  measured.Count > 0 && measured.All(v => v.LeakU >= 0 && v.LeakU < LkFail), string.Join(", ", measured.Select(v => $"{v.Name} {v.LeakU}")));
+            Check($"lamp-leak: at {Ship} (shipping) no view leaks {LkFail} pixels or more against the reference (lit {LkThr} over what it lights within {LkShift} px)",
+                  measured.Count > 0 && measured.All(v => v.Leak < LkFail), string.Join(", ", measured.Select(v => $"{v.Name} {v.Leak} ({v.Strict} strict)")));
+            Check($"lamp-leak: at Ultra no view leaks {LkFail} pixels or more against the reference (lit {LkThr} over what it lights within {LkShift} px)",
+                  measured.Count > 0 && measured.All(v => v.LeakU >= 0 && v.LeakU < LkFail), string.Join(", ", measured.Select(v => $"{v.Name} {v.LeakU} ({v.StrictU} strict)")));
             Time.timeScale = ts0;
             q.SetSerializedValue(qWas);
             Unpin();
@@ -509,16 +514,52 @@ namespace GraphicsOverhaulSelfTest
             var res = new LkDiff();
             if (a == null || b == null || a.Length != b.Length || a.Length != w * h) { res.Leak = -1; return res; }
             int n = w * h;
+            var near = LkMaxNear(b, w, h, LkShift);
             var on = new bool[n];
-            var miss = new bool[n];
+            var strict = new bool[n];
             for (int i = 0; i < n; i++)
             {
                 float d = a[i] - b[i];
-                if (d > LkThr) on[i] = true;
+                if (d > LkThr) strict[i] = true;
+                if (a[i] - near[i] > LkThr) on[i] = true;
                 if (d > 0.01f) res.Over1++;
                 if (d > 0.05f) res.Over5++;
-                if (d < -LkThr) { res.Missing++; miss[i] = true; }
+                if (d < -LkThr) res.Missing++;
             }
+            res.Strict = LkPatches(strict, a, b, w, h, null, null);
+            res.Leak = LkPatches(on, a, b, w, h, res.Comps, res.Idx);
+            foreach (int j in res.Idx) if (a[j] - b[j] > 0.5f * Mathf.Max(0f, b[j])) res.Rel++;
+            res.Comps.Sort((p, q) => q.Sum.CompareTo(p.Sum));
+            return res;
+        }
+
+        /// <summary>Each pixel's largest value within r pixels (a square), in two passes.</summary>
+        private static float[] LkMaxNear(float[] b, int w, int h, int r)
+        {
+            var t = new float[b.Length];
+            var o = new float[b.Length];
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
+                {
+                    float m = float.MinValue;
+                    for (int k = Math.Max(0, x - r); k <= Math.Min(w - 1, x + r); k++) m = Math.Max(m, b[y * w + k]);
+                    t[y * w + x] = m;
+                }
+            for (int y = 0; y < h; y++)
+                for (int x = 0; x < w; x++)
+                {
+                    float m = float.MinValue;
+                    for (int k = Math.Max(0, y - r); k <= Math.Min(h - 1, y + r); k++) m = Math.Max(m, t[k * w + x]);
+                    o[y * w + x] = m;
+                }
+            return o;
+        }
+
+        /// <summary>The pixels marked, in 8-connected patches of LkMinArea or more: their total area; the patches and their
+        /// pixels go to comps and idx when given.</summary>
+        private static int LkPatches(bool[] on, float[] a, float[] b, int w, int h, List<LkComp> comps, List<int> idx)
+        {
+            int n = w * h, total = 0;
             var seen = new bool[n];
             var stack = new Stack<int>();
             var members = new List<int>();
@@ -546,13 +587,11 @@ namespace GraphicsOverhaulSelfTest
                         }
                 }
                 if (comp.Area < LkMinArea) continue;
-                res.Comps.Add(comp);
-                res.Leak += comp.Area;
-                res.Idx.AddRange(members);
-                foreach (int j in members) if (a[j] - b[j] > 0.5f * Mathf.Max(0f, b[j])) res.Rel++;
+                total += comp.Area;
+                comps?.Add(comp);
+                idx?.AddRange(members);
             }
-            res.Comps.Sort((p, q) => q.Sum.CompareTo(p.Sum));
-            return res;
+            return total;
         }
 
         // ---- the pictures ----
@@ -1077,7 +1116,7 @@ namespace GraphicsOverhaulSelfTest
                 if (realB != null && rfB != null)
                 {
                     var diffB = LkCompare(realB.C, rfB.C, realB.W, realB.H);
-                    v.LeakBefore = diffB.Leak;
+                    v.LeakBefore = diffB.Leak; v.StrictBefore = diffB.Strict;
                     var shB = new HashSet<Light>(lights.Where(l => _lw.TryGetValue(l.GetInstanceID(), out var r) && r.Sh != LightShadows.None && r.Str > 0.5f));
                     Info($"lamp-leak {v.Name} at {ship} as the mod was: leak {diffB}; the mod shadows {shB.Count} of {lights.Count}");
                     LkOverview($"{tag}-before", realB, rfB);
@@ -1093,7 +1132,7 @@ namespace GraphicsOverhaulSelfTest
             if (real == null || rf == null) { v.Note = " (the frames weren't read)"; SvHold(cam, null); yield break; }
             int w = real.W, h = real.H;
             var diff = LkCompare(real.C, rf.C, w, h);
-            v.Leak = diff.Leak;
+            v.Leak = diff.Leak; v.Strict = diff.Strict;
             v.Lit = real.C.Count(c => c > LkThr);
             // The mod's state in that frame (the light watch's records, taken after every mod hook).
             var modShadowed = new HashSet<Light>(lights.Where(l => _lw.TryGetValue(l.GetInstanceID(), out var r) && r.Sh != LightShadows.None && r.Str > 0.5f));
@@ -1190,7 +1229,7 @@ namespace GraphicsOverhaulSelfTest
             yield return LkContrib(null, lights, r => realU = r);
             yield return LkContrib(rf0, lights, r => rfU = r);   // at Ultra's cube sizes and taps
             var diffU = LkCompare(realU?.C, rfU?.C, w, h);
-            v.LeakU = diffU.Leak;
+            v.LeakU = diffU.Leak; v.StrictU = diffU.Strict;
             Info($"lamp-leak {v.Name} at Ultra: leak {diffU}; {LkGet("LastCount")} lights shadowed");
             if (realU != null && rfU != null && diffU.Leak > 0) LkCrops($"{tag}-Ultra", realU, rfU, diffU, 2);
             q.SetSerializedValue(ship);
