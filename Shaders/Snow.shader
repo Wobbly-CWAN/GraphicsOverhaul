@@ -11,7 +11,7 @@
 //   Passes 3 to 5: RT0, RT1's smoothness, RT2 replaced where flagged (others discarded).
 //   The track map (RGFloat, top-down round the camera: r the groove's depth 0 to 1, g the ground's height + 1000):
 //   pass 6 stamps (capsules, max blend), pass 7 refills (r x a factor) while it snows, pass 8 copies the old map re-centred.
-//   Passes 9 and 10, the self-test's (snow-pop): the cover's terms and the world point per block of pixels.
+//   Passes 9 to 11, the self-test's (snow-pop): the cover's terms, the world point and the albedo before the snow per block.
 Shader "Hidden/GraphicsOverhaul/Snow"
 {
     SubShader
@@ -386,6 +386,24 @@ Shader "Hidden/GraphicsOverhaul/Snow"
                 float3 n; float s; float4 d; float3 w;
                 float4 c = Surface(int2(i.pos.xy) * b + b / 2, n, s, d, w);
                 return float4(w, dot(c.rgb, float3(0.2126, 0.7152, 0.0722)));
+            }
+            ENDCG
+        }
+
+        // 11: the self-test's: the albedo there before the snow (gamma, RT0 over 1 - the specular), and 1 - the specular
+        Pass
+        {
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            #pragma target 5.0
+            float4 frag(v2f i) : SV_Target
+            {
+                int2 p = int2(i.pos.xy) * (int)_GOSnowDebug.x + (int)_GOSnowDebug.x / 2;
+                float4 g0 = _GOGBuf0.Load(int3(p, 0));
+                float4 g1 = _GOGBuf1.Load(int3(p, 0));
+                float omr = 1 - max(g1.r, max(g1.g, g1.b));
+                return float4(omr > 0.02 ? g0.rgb / omr : 0, omr);
             }
             ENDCG
         }

@@ -118,6 +118,8 @@ namespace GraphicsOverhaulSelfTest
             }
 
             yield return Case("clear, standing", 4f, 0f, 0f, 1.7f, Vector4.zero);
+            PopLook("the village");
+            PopMaterials();
             yield return Case("clear, turning 30 deg/s", 6f, 0f, 30f, 1.7f, Vector4.zero);
             yield return Case("clear, walking 5 m/s", 6f, 5f, 0f, 1.7f, Vector4.zero);
             yield return Case("clear, driving 20 m/s", 6f, 20f, 0f, 4f, Vector4.zero);
@@ -130,6 +132,21 @@ namespace GraphicsOverhaulSelfTest
             yield return Wait(10f);
             yield return Case("storm, standing", 4f, 0f, 0f, 1.7f, Vector4.zero);
             yield return Case("storm, driving 20 m/s", 6f, 20f, 0f, 4f, Vector4.zero);
+            // The snow mountain (snow in its textures on both builds): its look, and a standing camera there.
+            ws.ServerSetWeatherByIndex(clear, true);
+            var mountain = IslandSpots.First(s => s.Name == "snow-mountain");
+            yield return MoveTo(mountain.Stand);
+            yield return Pin(mountain.Eye, mountain.Look);
+            yield return Wait(8f);
+            {
+                var r = new PopRun { Name = "mountain, clear, standing" };
+                yield return PopRecord(r, Cam, 4f, t => (mountain.Eye, Quaternion.LookRotation(mountain.Look - mountain.Eye, Vector3.up)));
+                runs.Add(r);
+                Info(PopSummary(r));
+                if (r.Lines.Length > 0) Info($"snow-pop {r.Name} frames with a pop or a change:\n{r.Lines}");
+            }
+            PopLook("the snow mountain");
+            yield return Shot("snowpop-mountain");
             S.GetField("DebugCam").SetValue(_popSnow, null);
 
             // The checks: a standing camera shows no pop at all; moving, no frame pops more than 0.5% of what it sees.
@@ -139,6 +156,79 @@ namespace GraphicsOverhaulSelfTest
             foreach (var r in runs.Where(r => !r.Name.EndsWith("standing") && !r.Name.Contains("without") && !r.Name.Contains("openness")))
                 Check($"snow-pop: {r.Name}: no frame pops 0.5% of what it sees", r.Matched > 0 && r.WorstShare < 0.005f,
                       $"worst {r.WorstShare:P3}{r.WorstAt}; {r.PopFrames} of {r.Frames} frames pop");
+        }
+
+        /// <summary>The game's own snow as the G-buffer has it (where the pass finds snow in the textures and adds none: the
+        /// textured term 0.9 or more, the level under 0.05), against the fresh snow's albedo: the quartiles of each channel
+        /// and of the luminance (gamma).</summary>
+        private void PopLook(string where)
+        {
+            var S = _popSnow.GetType();
+            var da = S.GetField("DebugA").GetValue(_popSnow) as RenderTexture;
+            var dc = S.GetField("DebugC").GetValue(_popSnow) as RenderTexture;
+            if (!da || !dc) { Info($"snow-pop look at {where}: no debug targets"); return; }
+            int w = da.width, h = da.height, n = w * h;
+            var ta = new Texture2D(w, h, TextureFormat.RGBAHalf, false, true);
+            var tc = new Texture2D(w, h, TextureFormat.RGBAHalf, false, true);
+            var was = RenderTexture.active;
+            RenderTexture.active = da; ta.ReadPixels(new Rect(0, 0, w, h), 0, 0, false);
+            RenderTexture.active = dc; tc.ReadPixels(new Rect(0, 0, w, h), 0, 0, false);
+            RenderTexture.active = was;
+            var a = ta.GetPixels(); var c = tc.GetPixels();
+            UnityEngine.Object.Destroy(ta); UnityEngine.Object.Destroy(tc);
+            var R = new List<float>(); var G = new List<float>(); var B = new List<float>(); var L = new List<float>(); var O = new List<float>();
+            int fresh = 0;
+            for (int i = 0; i < n; i++)
+            {
+                if (a[i].g >= 0.05f && a[i].r > 0.5f) fresh++;
+                if (a[i].a < 0.9f || a[i].g >= 0.05f) continue;
+                R.Add(c[i].r); G.Add(c[i].g); B.Add(c[i].b); O.Add(c[i].a);
+                L.Add(0.2126f * c[i].r + 0.7152f * c[i].g + 0.0722f * c[i].b);
+            }
+            string Q(List<float> v) { if (v.Count == 0) return "-"; v.Sort(); return $"{v[v.Count / 4]:0.000}/{v[v.Count / 2]:0.000}/{v[3 * v.Count / 4]:0.000}"; }
+            var alb = S.GetField("SnowAlbedo").GetValue(_popSnow) is Color sa ? sa : Color.clear;
+            Info($"snow-pop look at {where}: the game's snow in {R.Count} of {n} blocks ({fresh} with fresh cover); its albedo (gamma, quartiles) " +
+                 $"r {Q(R)}, g {Q(G)}, b {Q(B)}, luminance {Q(L)}; 1 - specular {Q(O)}; the fresh snow's {alb.r:0.00}, {alb.g:0.00}, {alb.b:0.00} " +
+                 $"(luminance {0.2126f * alb.r + 0.7152f * alb.g + 0.0722f * alb.b:0.000})");
+        }
+
+        /// <summary>The game's snow materials and terrain layers by name: their colour and their texture's mean (gamma), read
+        /// through the GPU (the textures aren't readable).</summary>
+        private void PopMaterials()
+        {
+            var rt = RenderTexture.GetTemporary(64, 64, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear);
+            var tex = new Texture2D(64, 64, TextureFormat.RGBA32, false, true);
+            Color Mean(Texture t)
+            {
+                if (!t) return Color.clear;
+                Graphics.Blit(t, rt);
+                var was = RenderTexture.active;
+                RenderTexture.active = rt; tex.ReadPixels(new Rect(0, 0, 64, 64), 0, 0, false); tex.Apply(false);
+                RenderTexture.active = was;
+                var px = tex.GetPixels();
+                Color m = Color.clear;
+                foreach (var p in px) m += p;
+                return m / px.Length;
+            }
+            var lines = new List<string>();
+            foreach (var m in Resources.FindObjectsOfTypeAll<Material>())
+            {
+                if (!m || m.name.IndexOf("snow", StringComparison.OrdinalIgnoreCase) < 0 || lines.Count >= 24) continue;
+                var col = m.HasProperty("_Color") ? m.GetColor("_Color") : Color.white;
+                var main = m.HasProperty("_MainTex") ? m.GetTexture("_MainTex") : null;
+                var mean = Mean(main);
+                lines.Add($"material '{m.name}' ({m.shader?.name}): colour {col.r:0.00},{col.g:0.00},{col.b:0.00}; texture '{main?.name}' mean {mean.r:0.000},{mean.g:0.000},{mean.b:0.000}; " +
+                          $"x colour {mean.r * col.r:0.000},{mean.g * col.g:0.000},{mean.b * col.b:0.000}");
+            }
+            foreach (var l in Resources.FindObjectsOfTypeAll<TerrainLayer>())
+            {
+                if (!l || (l.name.IndexOf("snow", StringComparison.OrdinalIgnoreCase) < 0 && (l.diffuseTexture == null || l.diffuseTexture.name.IndexOf("snow", StringComparison.OrdinalIgnoreCase) < 0))) continue;
+                var mean = Mean(l.diffuseTexture);
+                lines.Add($"terrain layer '{l.name}': texture '{l.diffuseTexture?.name}' mean {mean.r:0.000},{mean.g:0.000},{mean.b:0.000}; remap max {l.diffuseRemapMax}; smoothness {l.smoothness:0.00}");
+            }
+            RenderTexture.ReleaseTemporary(rt);
+            UnityEngine.Object.Destroy(tex);
+            Info($"snow-pop the game's snow materials and layers ({lines.Count}):\n  " + string.Join("\n  ", lines));
         }
 
         private static Vector3 PopEye(Vector3 p, float above)

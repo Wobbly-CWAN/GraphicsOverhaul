@@ -69,11 +69,11 @@ namespace GraphicsOverhaul
         /// <summary>The self-test's (snow-pop): 1 leaves a term of the cover out: x the textured snow, y the field's openness, z its
         /// kinds, w the ground's memory (the camera's level instead). And for DebugCam, per block of DebugBlock pixels: DebugA the
         /// cover's terms (the snow, the level, the openness, the textured snow), DebugB the world point (y -1e5 where there's
-        /// none) and the luminance after the snow. AccOnLast: whether the last camera drawn took its cover from the memory.</summary>
+        /// none) and the luminance after the snow, DebugC the albedo before the snow (gamma) and 1 - the specular. AccOnLast: whether the last camera drawn took its cover from the memory.</summary>
         public Vector4 Switch = Vector4.zero;
         public Camera DebugCam = null;
         public int DebugBlock = 8;
-        public RenderTexture DebugA, DebugB;
+        public RenderTexture DebugA, DebugB, DebugC;
         public bool AccOnLast => _accOn;
 
         private sealed class View
@@ -502,14 +502,18 @@ namespace GraphicsOverhaul
                 {
                     if (DebugA) { DebugA.Release(); UnityEngine.Object.Destroy(DebugA); }
                     if (DebugB) { DebugB.Release(); UnityEngine.Object.Destroy(DebugB); }
+                    if (DebugC) { DebugC.Release(); UnityEngine.Object.Destroy(DebugC); }
                     DebugA = Rt(dw, dh, RenderTextureFormat.ARGBHalf, "GraphicsOverhaul snow debug A");
                     DebugB = Rt(dw, dh, RenderTextureFormat.ARGBFloat, "GraphicsOverhaul snow debug B");
+                    DebugC = Rt(dw, dh, RenderTextureFormat.ARGBHalf, "GraphicsOverhaul snow debug C");
                 }
                 cb.SetGlobalVector(IdDebug, new Vector4(DebugBlock, 0f, 0f, 0f));
                 cb.SetRenderTarget(DebugA);
                 cb.DrawProcedural(Matrix4x4.identity, _mat, 9, MeshTopology.Triangles, 3);
                 cb.SetRenderTarget(DebugB);
                 cb.DrawProcedural(Matrix4x4.identity, _mat, 10, MeshTopology.Triangles, 3);
+                cb.SetRenderTarget(DebugC);
+                cb.DrawProcedural(Matrix4x4.identity, _mat, 11, MeshTopology.Triangles, 3);
             }
             cb.SetGlobalTexture(IdMaskA, v.MaskA);
             cb.SetGlobalTexture(IdMaskB, v.MaskB);
