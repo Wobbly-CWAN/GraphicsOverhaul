@@ -63,6 +63,10 @@ namespace GraphicsOverhaul
         public Color SnowAlbedo = new Color(0.71f, 0.76f, 0.80f);
         // The track map: its side (m), texel (m), the snap its centre moves by (m); stamps: feet and wheels.
         public float TrackSize = 64f, TrackTexel = 0.125f, TrackSnap = 8f, StampReach = 80f;
+        // A finer level round the camera (the owner: tracks "not pixelated like ours"; "resolution needs to be significantly
+        // higher as you get closer to camera"): its side (m, 0 for none), texel (m), snap (m). The surface blends from it to
+        // the coarse level over its last 1.5 m.
+        public float TrackFineSize = 16f, TrackFineTexel = 0.03125f, TrackFineSnap = 2f;
         public float FootRadius = 0.13f, FootDepth = 0.6f, WheelDepth = 1f, WheelMinWidth = 0.18f;
         /// <summary>As the wetness's (the self-test checks it).</summary>
         public float Row0Up = -1f;
@@ -176,9 +180,9 @@ namespace GraphicsOverhaul
         private sealed class View
         {
             public CommandBuffer Cb, ShellCb;
-            public RenderTexture MaskA, MaskB, Tracks, TracksOld;
-            public Vector2 Center;
-            public bool TracksReady;
+            public RenderTexture MaskA, MaskB, Tracks, TracksOld, Fine, FineOld;
+            public Vector2 Center, FineCenter;
+            public bool TracksReady, FineReady;
             public float Cover, LastTime = -1f;
             public bool Running;
         }
@@ -211,7 +215,9 @@ namespace GraphicsOverhaul
             IdLook = Shader.PropertyToID("_GOSnowLook"), IdRefill = Shader.PropertyToID("_GOSnowRefill"), IdOld = Shader.PropertyToID("_GOSnowOld"),
             IdOldBox = Shader.PropertyToID("_GOSnowOldBox"), IdStampA = Shader.PropertyToID("_GOStampA"), IdStampB = Shader.PropertyToID("_GOStampB"),
             IdG0 = Shader.PropertyToID("_GOGBuf0"), IdG1 = Shader.PropertyToID("_GOGBuf1"), IdG2 = Shader.PropertyToID("_GOGBuf2"),
-            IdSwitch = Shader.PropertyToID("_GOSnowSwitch"), IdDebug = Shader.PropertyToID("_GOSnowDebug"), IdSun = Shader.PropertyToID("_GOSnowSun");
+            IdSwitch = Shader.PropertyToID("_GOSnowSwitch"), IdDebug = Shader.PropertyToID("_GOSnowDebug"), IdSun = Shader.PropertyToID("_GOSnowSun"),
+            IdTracksF = Shader.PropertyToID("_GOSnowTracksF"), IdTrackBoxF = Shader.PropertyToID("_GOSnowTrackBoxF"),
+            IdCoarse = Shader.PropertyToID("_GOSnowCoarse"), IdCoarseBox = Shader.PropertyToID("_GOSnowCoarseBox");
         private static readonly int[] IdSH =
         {
             Shader.PropertyToID("_GOSHAr"), Shader.PropertyToID("_GOSHAg"), Shader.PropertyToID("_GOSHAb"),
@@ -490,6 +496,53 @@ namespace GraphicsOverhaul
             return rt;
         }
 
+        // One level of the track map: re-centred when the camera's snapped place moves (the old map copied across; a fine level
+        // takes what the old one didn't hold from the coarse one), then this frame's stamps, then the refill while it snows.
+        // Returns its box (xy low corner, z side, w texel).
+        private Vector4 UpdateTracks(CommandBuffer cb, ref RenderTexture map, ref RenderTexture old, ref Vector2 center0, ref bool ready, float size,
+                                     float texel, float snap, Vector3 pos, float fall, float dt, RenderTexture coarse, Vector4 coarseBox)
+        {
+            var center = new Vector2(Mathf.Round(pos.x / snap) * snap, Mathf.Round(pos.z / snap) * snap);
+            var box = new Vector4(center.x - 0.5f * size, center.y - 0.5f * size, size, texel);
+            if (!ready || center != center0)
+            {
+                var oldBox = ready ? new Vector4(center0.x - 0.5f * size, center0.y - 0.5f * size, size, texel) : new Vector4(0f, 0f, -1f, 0f);
+                (map, old) = (old, map);
+                cb.SetGlobalVector(IdTrackBox, box);
+                cb.SetRenderTarget(map);
+                if (ready || coarse)
+                {
+                    cb.SetGlobalTexture(IdOld, old);
+                    cb.SetGlobalVector(IdOldBox, oldBox);
+                    if (coarse) { cb.SetGlobalTexture(IdCoarse, coarse); cb.SetGlobalVector(IdCoarseBox, coarseBox); }
+                    cb.DrawProcedural(Matrix4x4.identity, _mat, coarse ? 13 : 8, MeshTopology.Triangles, 3);
+                }
+                else cb.ClearRenderTarget(false, true, Color.clear);
+                center0 = center;
+                ready = true;
+            }
+            cb.SetGlobalVector(IdTrackBox, box);
+            cb.SetRenderTarget(map);
+            for (int i = 0; i < _stampA.Count; i += 64)
+            {
+                int n = Mathf.Min(64, _stampA.Count - i);
+                for (int k = 0; k < 64; k++)
+                {
+                    _arrA[k] = k < n ? _stampA[i + k] : new Vector4(0, -1e4f, 0, 0.01f);
+                    _arrB[k] = k < n ? _stampB[i + k] : new Vector4(0, -1e4f, 0, 0f);
+                }
+                cb.SetGlobalVectorArray(IdStampA, _arrA);
+                cb.SetGlobalVectorArray(IdStampB, _arrB);
+                cb.DrawProcedural(Matrix4x4.identity, _mat, 6, MeshTopology.Triangles, n * 6);
+            }
+            if (fall > 0.02f && dt > 0f)
+            {
+                cb.SetGlobalFloat(IdRefill, Mathf.Clamp01(1f - dt * fall / FillSeconds));
+                cb.DrawProcedural(Matrix4x4.identity, _mat, 7, MeshTopology.Triangles, 3);
+            }
+            return box;
+        }
+
         private void Record(Camera cam, View v, float cover, float fall, float dt)
         {
             if (!_mat) _mat = new Material(_sky.SnowShader) { hideFlags = HideFlags.HideAndDontSave, name = "GraphicsOverhaul fresh snow" };
@@ -513,6 +566,17 @@ namespace GraphicsOverhaul
                 v.TracksOld.filterMode = FilterMode.Bilinear;
                 v.TracksReady = false;
             }
+            int fineRes = TrackFineSize > 0f && TrackFineTexel > 0f ? Mathf.ClosestPowerOfTwo(Mathf.RoundToInt(TrackFineSize / TrackFineTexel)) : 0;
+            if (fineRes > 0 && (!v.Fine || v.Fine.width != fineRes))
+            {
+                if (v.Fine) { v.Fine.Release(); UnityEngine.Object.Destroy(v.Fine); }
+                if (v.FineOld) { v.FineOld.Release(); UnityEngine.Object.Destroy(v.FineOld); }
+                v.Fine = Rt(fineRes, fineRes, RenderTextureFormat.RGFloat, "GraphicsOverhaul snow tracks (fine)");
+                v.FineOld = Rt(fineRes, fineRes, RenderTextureFormat.RGFloat, "GraphicsOverhaul snow tracks (fine, old)");
+                v.Fine.filterMode = FilterMode.Bilinear;
+                v.FineOld.filterMode = FilterMode.Bilinear;
+                v.FineReady = false;
+            }
             if (v.Cb == null)
             {
                 v.Cb = new CommandBuffer { name = "GraphicsOverhaul fresh snow" };
@@ -522,45 +586,15 @@ namespace GraphicsOverhaul
             cb.Clear();
             var pos = cam.transform.position;
 
-            // The track map: re-centred when the camera's snapped place moves (the old map copied across), then this frame's
-            // stamps, then the refill while it snows.
-            var center = new Vector2(Mathf.Round(pos.x / TrackSnap) * TrackSnap, Mathf.Round(pos.z / TrackSnap) * TrackSnap);
-            var box = new Vector4(center.x - 0.5f * size, center.y - 0.5f * size, size, TrackTexel);
-            if (!v.TracksReady || center != v.Center)
-            {
-                var oldBox = new Vector4(v.Center.x - 0.5f * size, v.Center.y - 0.5f * size, size, TrackTexel);
-                (v.Tracks, v.TracksOld) = (v.TracksOld, v.Tracks);
-                cb.SetGlobalVector(IdTrackBox, box);
-                cb.SetRenderTarget(v.Tracks);
-                if (v.TracksReady)
-                {
-                    cb.SetGlobalTexture(IdOld, v.TracksOld);
-                    cb.SetGlobalVector(IdOldBox, oldBox);
-                    cb.DrawProcedural(Matrix4x4.identity, _mat, 8, MeshTopology.Triangles, 3);
-                }
-                else cb.ClearRenderTarget(false, true, Color.clear);
-                v.Center = center;
-                v.TracksReady = true;
-            }
+            // The track map, coarse then fine (the fine level filled from the coarse where it didn't hold the place before).
+            var box = UpdateTracks(cb, ref v.Tracks, ref v.TracksOld, ref v.Center, ref v.TracksReady, size, TrackTexel, TrackSnap, pos, fall, dt, null, default);
+            var fineBox = Vector4.zero;
+            if (fineRes > 0)
+                fineBox = UpdateTracks(cb, ref v.Fine, ref v.FineOld, ref v.FineCenter, ref v.FineReady, fineRes * TrackFineTexel, TrackFineTexel, TrackFineSnap,
+                                       pos, fall, dt, v.Tracks, box);
             cb.SetGlobalVector(IdTrackBox, box);
-            cb.SetRenderTarget(v.Tracks);
-            for (int i = 0; i < _stampA.Count; i += 64)
-            {
-                int n = Mathf.Min(64, _stampA.Count - i);
-                for (int k = 0; k < 64; k++)
-                {
-                    _arrA[k] = k < n ? _stampA[i + k] : new Vector4(0, -1e4f, 0, 0.01f);
-                    _arrB[k] = k < n ? _stampB[i + k] : new Vector4(0, -1e4f, 0, 0f);
-                }
-                cb.SetGlobalVectorArray(IdStampA, _arrA);
-                cb.SetGlobalVectorArray(IdStampB, _arrB);
-                cb.DrawProcedural(Matrix4x4.identity, _mat, 6, MeshTopology.Triangles, n * 6);
-            }
-            if (fall > 0.02f && dt > 0f)
-            {
-                cb.SetGlobalFloat(IdRefill, Mathf.Clamp01(1f - dt * fall / FillSeconds));
-                cb.DrawProcedural(Matrix4x4.identity, _mat, 7, MeshTopology.Triangles, 3);
-            }
+            cb.SetGlobalVector(IdTrackBoxF, fineBox);
+            if (fineRes > 0) cb.SetGlobalTexture(IdTracksF, v.Fine);
 
             // The surface.
             var tr = cam.transform;
@@ -643,7 +677,7 @@ namespace GraphicsOverhaul
         {
             v.Cb?.Release();
             v.ShellCb?.Release();
-            foreach (var rt in new[] { v.MaskA, v.MaskB, v.Tracks, v.TracksOld })
+            foreach (var rt in new[] { v.MaskA, v.MaskB, v.Tracks, v.TracksOld, v.Fine, v.FineOld })
                 if (rt) { rt.Release(); UnityEngine.Object.Destroy(rt); }
         }
 

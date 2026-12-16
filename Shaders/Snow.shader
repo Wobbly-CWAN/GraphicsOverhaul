@@ -10,7 +10,8 @@
 //   becomes the one for the new surface, so the AO and linear composes (which read the new RT0 and RT2) stay exact.
 //   Passes 3 to 5: RT0, RT1's smoothness, RT2 replaced where flagged (others discarded).
 //   The track map (RGFloat, top-down round the camera: r the groove's depth 0 to 1, g the ground's height + 1000):
-//   pass 6 stamps (capsules, max blend), pass 7 refills (r x a factor) while it snows, pass 8 copies the old map re-centred.
+//   pass 6 stamps (capsules, max blend), pass 7 refills (r x a factor) while it snows, pass 8 copies the old map re-centred;
+//   a finer level round the camera the same way, pass 13 re-centring it from its old map, else from the coarse one.
 //   Passes 9 to 12, the self-test's (snow-pop): per block the cover's terms, the world point, the albedo before the snow, the
 //   fresh cover and the game's snow texture there.
 Shader "Hidden/GraphicsOverhaul/Snow"
@@ -28,6 +29,8 @@ Shader "Hidden/GraphicsOverhaul/Snow"
         Texture2D<float4> _GOGBuf0, _GOGBuf1, _GOGBuf2;
         sampler2D _GOSnowTracks;          // the track map
         float4 _GOSnowTrackBox;           // the track map's box: xy low corner, z size, w its texel (m)
+        sampler2D _GOSnowTracksF;         // its fine level round the camera
+        float4 _GOSnowTrackBoxF;          // the fine level's box (z 0: none)
         float4 _GOSnowCam;                // xyz the camera, w 1 reversed Z
         float4 _GOSnowRight, _GOSnowUp, _GOSnowFwd;   // the camera's axes; w of right tan(half fov x), of up tan(half fov y)
         float4 _GOSnowClip;               // x near, y far, z width, w height (pixels)
@@ -66,12 +69,42 @@ Shader "Hidden/GraphicsOverhaul/Snow"
         float Top(float2 xz) { return GO_Top(xz); }
         float Slack(float ny) { return GO_Slack(ny); }
         bool InMap(float2 xz) { return GO_InMap(xz); }
-        float2 Track(float2 xz)   // (depth, ground height)
+        float2 TrackIn(sampler2D map, float4 box, float2 xz)   // (depth, ground height)
         {
-            float2 uv = (xz - _GOSnowTrackBox.xy) / _GOSnowTrackBox.z;
+            float2 uv = (xz - box.xy) / box.z;
             if (any(uv <= 0) || any(uv >= 1)) return float2(0, -1e4);
-            float2 t = tex2Dlod(_GOSnowTracks, float4(uv, 0, 0)).rg;
+            float2 t = tex2Dlod(map, float4(uv, 0, 0)).rg;
             return float2(t.r, t.g - 1000);
+        }
+        // A level's groove at a point: its depth there (where its ground is this surface: not an overpass above a track) and
+        // the slope of its walls (central differences a texel apart).
+        float3 GrooveIn(sampler2D map, float4 box, float3 w, out float depth)
+        {
+            float2 t0 = TrackIn(map, box, w.xz);
+            float tw = box.w;
+            float match = 1 - saturate((abs(w.y - t0.y) - 0.4) / 0.3);
+            float2 g = float2(TrackIn(map, box, w.xz + float2(tw, 0)).x - TrackIn(map, box, w.xz - float2(tw, 0)).x,
+                              TrackIn(map, box, w.xz + float2(0, tw)).x - TrackIn(map, box, w.xz - float2(0, tw)).x) / (2 * tw);
+            depth = t0.x * match;
+            return float3(g.x, 0, g.y) * match;
+        }
+        // Both levels: the fine one round the camera, blended to the coarse over its last 1.5 m.
+        float3 Groove(float3 w, out float depth)
+        {
+            float3 g = GrooveIn(_GOSnowTracks, _GOSnowTrackBox, w, depth);
+            if (_GOSnowTrackBoxF.z > 0)
+            {
+                float2 e2 = min(w.xz - _GOSnowTrackBoxF.xy, _GOSnowTrackBoxF.xy + _GOSnowTrackBoxF.z - w.xz);
+                float k = saturate((min(e2.x, e2.y) - 0.25) / 1.5);
+                if (k > 0)
+                {
+                    float dF;
+                    float3 gF = GrooveIn(_GOSnowTracksF, _GOSnowTrackBoxF, w, dF);
+                    g = lerp(g, gF, k);
+                    depth = lerp(depth, dF, k);
+                }
+            }
+            return g;
         }
         float3 SH(float3 n, float4 ar, float4 ag, float4 ab, float4 br, float4 bg, float4 bb, float4 c)
         {
@@ -170,13 +203,9 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             float2 slope = dr.g * _GOSnowLevel.y + bu.g;
             float slopeVar = dr.var * _GOSnowLevel.y * _GOSnowLevel.y + bu.var;
             float3 bump = float3(-slope.x, 0, -slope.y);
-            // Grooves: the track map's slope, where its ground is this surface (not an overpass above a track).
-            float2 t0 = Track(w.xz);
-            float tw = _GOSnowTrackBox.w;
-            float match = 1 - saturate((abs(w.y - t0.y) - 0.4) / 0.3);
-            float tx = Track(w.xz + float2(tw, 0)).x, tz = Track(w.xz + float2(0, tw)).x;
-            float depth = t0.x * match;
-            float3 groove = float3((tx - t0.x) / tw, 0, (tz - t0.x) / tw) * match * _GOSnowLevel.z;   // a groove's walls face inward
+            // Grooves: the track map's slope (a groove's walls face inward).
+            float depth;
+            float3 groove = Groove(w, depth) * _GOSnowLevel.z;
             nNew = normalize(n + snow * (bump + groove));
             // Glints (the owner, 2026-12-16: "The little sparkles only show up at certain camera angles when they hit certain
             // snow particles and are used more sparingly, not everywhere"): ice crystals in world-anchored 2 cm cells, a share
@@ -470,6 +499,28 @@ Shader "Hidden/GraphicsOverhaul/Snow"
                 float3 n; float s; float4 d, d2; float3 w;
                 Surface(int2(i.pos.xy) * b + b / 2, n, s, d, d2, w);
                 return d2;
+            }
+            ENDCG
+        }
+
+        // 13: the fine level, re-centred: _GOSnowOld at the new texel's world place, the coarse level where the old one didn't
+        // reach (or there was none: its box's size negative)
+        Pass
+        {
+            CGPROGRAM
+            #pragma vertex vert
+            #pragma fragment frag
+            sampler2D _GOSnowOld, _GOSnowCoarse;
+            float4 _GOSnowOldBox, _GOSnowCoarseBox;
+            float4 frag(v2f i) : SV_Target
+            {
+                float2 uvNew = i.pos.xy / (_GOSnowTrackBox.z / _GOSnowTrackBox.w);
+                float2 w = _GOSnowTrackBox.xy + uvNew * _GOSnowTrackBox.z;
+                float2 uv = (w - _GOSnowOldBox.xy) / _GOSnowOldBox.z;
+                if (_GOSnowOldBox.z > 0 && all(uv > 0) && all(uv < 1)) return tex2Dlod(_GOSnowOld, float4(uv, 0, 0));
+                float2 uc = (w - _GOSnowCoarseBox.xy) / _GOSnowCoarseBox.z;
+                if (any(uc <= 0) || any(uc >= 1)) return float4(0, 0, 0, 0);
+                return tex2Dlod(_GOSnowCoarse, float4(uc, 0, 0));
             }
             ENDCG
         }
