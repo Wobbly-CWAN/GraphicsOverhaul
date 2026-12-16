@@ -102,11 +102,12 @@ namespace GraphicsOverhaul
         // ---- what falls where: the game's weather volumes as boxes for the shaders (Occlusion.cginc GO_FallAt)
         public float WxListEvery = 5f, SleetBand = 20f, WxReach = 800f;
         public const int WxMax = 64;
-        private struct WxBox { public Vector3 C, A0, A1, A2, H; public float Kind; }
+        private struct WxBox { public Vector3 C, A0, A1, A2, H; public float Kind, Vol; }
         private readonly List<WxBox> _wx = new List<WxBox>();
         private float _wxAt = -100f;
         private readonly Vector4[] _wxArr = new Vector4[WxMax * 4];
         private readonly float[] _wxDist = new float[WxMax];
+        private readonly int[] _wxPick = new int[WxMax];
         /// <summary>The self-test's: the weather volumes found and their colliders' kinds ("BoxCollider 12, MeshCollider 1").</summary>
         public int WxBoxes => _wx.Count;
         public string WxTypes { get; private set; } = "";
@@ -317,8 +318,9 @@ namespace GraphicsOverhaul
         private void BindWeather(Vector3 p, CommandBuffer cb = null)
         {
             int n = 0;
-            foreach (var b in _wx)
+            for (int bi = 0; bi < _wx.Count; bi++)
             {
+                var b = _wx[bi];
                 float d = Mathf.Max(0f, Vector3.Distance(p, b.C) - (b.H.z < 0f ? b.H.x + b.H.y : b.H.magnitude));
                 if (d > WxReach) continue;
                 int at = n < WxMax ? n++ : -1;
@@ -331,6 +333,14 @@ namespace GraphicsOverhaul
                     at = far;
                 }
                 _wxDist[at] = d;
+                _wxPick[at] = bi;
+            }
+            // Largest first: GO_FallAt blends in list order, the later on top, so where volumes overlap the smallest wins (a rain
+            // zone inside a snow zone gives rain), the same rule as WeatherFeature.AtGame.
+            Array.Sort(_wxPick, 0, n, Comparer<int>.Create((x, y) => _wx[y].Vol.CompareTo(_wx[x].Vol)));
+            for (int at = 0; at < n; at++)
+            {
+                var b = _wx[_wxPick[at]];
                 _wxArr[at * 4] = new Vector4(b.C.x, b.C.y, b.C.z, b.Kind);
                 _wxArr[at * 4 + 1] = new Vector4(b.A0.x, b.A0.y, b.A0.z, b.H.x);
                 _wxArr[at * 4 + 2] = new Vector4(b.A1.x, b.A1.y, b.A1.z, b.H.y);
@@ -399,6 +409,7 @@ namespace GraphicsOverhaul
                 foreach (var col in wt.GetComponentsInChildren<Collider>())
                 {
                     if (!col || !col.enabled) continue;
+                    int at0 = _wx.Count;
                     var tn = col.GetType().Name;
                     types[tn] = types.TryGetValue(tn, out int c) ? c + 1 : 1;
                     if (col is BoxCollider bc)
@@ -437,6 +448,7 @@ namespace GraphicsOverhaul
                         var b = col.bounds;
                         _wx.Add(new WxBox { C = b.center, A0 = Vector3.right, A1 = Vector3.up, A2 = Vector3.forward, H = b.extents, Kind = kind });
                     }
+                    if (_wx.Count > at0) { var wb = _wx[at0]; wb.Vol = WeatherFeature.VolumeOf(col); _wx[at0] = wb; }
                 }
             }
         }

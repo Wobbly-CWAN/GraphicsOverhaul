@@ -104,12 +104,21 @@ namespace GraphicsOverhaulSelfTest
                 var wf = ModField("_weather");
                 var ground = wf?.GetType().GetMethod("GroundAt")?.Invoke(wf, new object[] { st + Vector3.up * 0.5f })?.ToString() ?? "?";
                 bool agree = ground == "Snow" ? share > 0.5f : ground == "Rain" ? share < 0.5f : true;
+                {
+                    // The volumes at the stand, smallest first (the smallest wins where they overlap).
+                    var hits = Physics.OverlapSphere(st + Vector3.up * 0.5f, 0.5f, LayerMask.GetMask("Weather"), QueryTriggerInteraction.Collide);
+                    var vs = hits.Select(h => (h, wt: h ? h.GetComponentInParent<WeatherTrigger>() : null)).Where(x => x.wt)
+                                 .Select(x => (x.h.name, kind: x.wt.GetWeatherRainingType().ToString(), type: x.h.GetType().Name, vol: x.h.bounds.size.x * x.h.bounds.size.y * x.h.bounds.size.z))
+                                 .OrderBy(x => x.vol).ToList();
+                    Info($"wx-occ {spot.Name}: weather volumes at the stand: {(vs.Count == 0 ? "none (the scene's default)" : string.Join("; ", vs.Select(x => $"{x.name} {x.kind} {x.type} ~{x.vol:0} m³ (bounds)")))}");
+                }
                 Check($"wx-occ {spot.Name}: what lies on the ground agrees with the game's rule at the stand", agree && !float.IsNaN(share),
                     $"field snow share {share:0.00}, game {ground}; weather volumes {OccGet<int>("WxBoxes")} ({OccGet<string>("WxTypes")})");
             }
 
-            // No line where rain meets snow: across the square the snow's share changes by at most 0.06 between neighbouring
-            // texels (0.25 m; the sleet band is 20 m wide, 8-bit steps), where something lies on both.
+            // No line where rain meets snow: across the square the snow's share changes by at most 0.1 between neighbouring
+            // texels. A line is a jump of 0.5 or more; the kinds are stored at 2 m a texel across a 20 m sleet band, so 0.1 a
+            // texel is the band's own slope (run wxocc-c-1.1: 0.063 at the snow mountain's edge).
             {
                 var share = ReadChannel(hm.Map, 2);
                 float step = 0f, lo = 1f, hi = 0f;
@@ -121,8 +130,8 @@ namespace GraphicsOverhaulSelfTest
                         if (zz + 1 < res) step = Mathf.Max(step, Mathf.Abs(share[(zz + 1) * res + xx] - a0));
                         step = Mathf.Max(step, Mathf.Abs(a1 - a0));
                     }
-                Check($"wx-occ {spot.Name}: rain and snow meet without a line (the share changes 0.06 or less between neighbouring texels)",
-                    step <= 0.06f, $"largest step {step:0.000}; share over the square {lo:0.00} to {hi:0.00}");
+                Check($"wx-occ {spot.Name}: rain and snow meet without a line (the share changes 0.1 or less between neighbouring texels)",
+                    step <= 0.1f, $"largest step {step:0.000}; share over the square {lo:0.00} to {hi:0.00}");
             }
 
             // Against the colliders.
@@ -227,8 +236,10 @@ namespace GraphicsOverhaulSelfTest
                 dyn = OccPair("DynOf", cam);
                 var d = ReadChannel(dyn.Map, 0);
                 int dr = dyn.Map.width;
-                var rs = near.GetComponentsInChildren<Renderer>();
-                var b = rs[0].bounds; foreach (var r in rs) b.Encapsulate(r.bounds);
+                // The same renderers the layer's box is built from (Occlusion.Shape): no particles, trails or lines (a torch's
+                // flame reaches 3 m above its body: run wxocc-c-1.2).
+                var rs = near.GetComponentsInChildren<Renderer>().Where(r => r && !(r is ParticleSystemRenderer) && !(r is TrailRenderer) && !(r is LineRenderer)).ToArray();
+                var b = rs.Length > 0 ? rs[0].bounds : new Bounds(near.position, Vector3.zero); foreach (var r in rs) b.Encapsulate(r.bounds);
                 int ix = Mathf.FloorToInt((b.center.x - dyn.Box.x) / dyn.Box.z * dr), iz = Mathf.FloorToInt((b.center.z - dyn.Box.y) / dyn.Box.z * dr);
                 float got = ix >= 0 && iz >= 0 && ix < dr && iz < dr ? d[iz * dr + ix] : float.NaN;
                 int drawnTx = 0; foreach (var hv in d) if (hv > -9000f) drawnTx++;

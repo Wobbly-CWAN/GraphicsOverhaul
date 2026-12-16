@@ -232,13 +232,19 @@ namespace GraphicsOverhaul
             if (!UnitySingleton<WeatherSystem>.InstanceExists) return Precip.None;
             var t = ToPrecip(UnitySingleton<WeatherSystem>.Instance.GetDefaultRainingType());
             if (_weatherMask == -1) _weatherMask = LayerMask.GetMask("Weather");
+            // Where volumes overlap, the smallest wins (a rain zone drawn inside a snow zone gives rain); one that says nothing
+            // falls wins outright, as in the game. The game itself takes the last in PhysX's overlap order (GameplayCameraFX.cs:
+            // 218-229), which isn't stable; the occlusion field uses this same rule, so what's drawn and what's heard agree.
             int n = Physics.OverlapSphereNonAlloc(p, 0.5f, Overlap, _weatherMask, QueryTriggerInteraction.Collide);
+            float best = float.PositiveInfinity;
             for (int i = 0; i < n; i++)
             {
                 var wt = Overlap[i] ? Overlap[i].GetComponentInParent<WeatherTrigger>() : null;
                 if (!wt) continue;
-                t = ToPrecip(wt.GetWeatherRainingType());
-                if (t == Precip.None) break;
+                var k = ToPrecip(wt.GetWeatherRainingType());
+                if (k == Precip.None) return Precip.None;
+                float vol = VolumeOf(Overlap[i]);
+                if (vol < best) { best = vol; t = k; }
             }
             return t;
         }
@@ -256,6 +262,36 @@ namespace GraphicsOverhaul
                 return t != Precip.None ? t : DefaultGame();
             }
             catch (Exception e) { Fail("the weather areas", e); return Precip.None; }
+        }
+
+        /// <summary>A weather volume's size in m³, as PhysX scales its shape (the smallest of overlapping volumes wins: AtGame,
+        /// Occlusion's field).</summary>
+        internal static float VolumeOf(Collider col)
+        {
+            var ls = col.transform.lossyScale;
+            switch (col)
+            {
+                case BoxCollider bc:
+                    return Mathf.Abs(bc.size.x * ls.x * bc.size.y * ls.y * bc.size.z * ls.z);
+                case CapsuleCollider cc:
+                {
+                    float sa = Mathf.Abs(cc.direction == 0 ? ls.x : cc.direction == 1 ? ls.y : ls.z);
+                    float sr = cc.direction == 0 ? Mathf.Max(Mathf.Abs(ls.y), Mathf.Abs(ls.z))
+                             : cc.direction == 1 ? Mathf.Max(Mathf.Abs(ls.x), Mathf.Abs(ls.z)) : Mathf.Max(Mathf.Abs(ls.x), Mathf.Abs(ls.y));
+                    float r = cc.radius * sr, hl = Mathf.Max(0f, 0.5f * cc.height * sa - r);
+                    return Mathf.PI * r * r * 2f * hl + 4f / 3f * Mathf.PI * r * r * r;
+                }
+                case SphereCollider sc:
+                {
+                    float r = sc.radius * Mathf.Max(Mathf.Abs(ls.x), Mathf.Max(Mathf.Abs(ls.y), Mathf.Abs(ls.z)));
+                    return 4f / 3f * Mathf.PI * r * r * r;
+                }
+                default:
+                {
+                    var e = col.bounds.extents;
+                    return 8f * e.x * e.y * e.z;
+                }
+            }
         }
 
         [MethodImpl(MethodImplOptions.NoInlining)]
