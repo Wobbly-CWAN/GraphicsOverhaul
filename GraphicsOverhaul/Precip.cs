@@ -122,9 +122,10 @@ namespace GraphicsOverhaul
         /// <summary>Snow has no veil for what the cap holds back, so each of the middle box's flakes (k_mid / k_near times a
         /// near flake's light) is drawn wider, at most this many times, until the cap shows as much of its light as the near
         /// box shows of a flake of its size and path (Precip.shader, per flake: the boxes hand over at one light per metre,
-        /// F2). The ratio is about 7; 5 keeps at least 0.88 of the near box's light in a blizzard with the wind along the
-        /// view, all of it in gentle snow (whose flakes are dots and need about 2.6).</summary>
-        public float SnowGrowMax = 5f;
+        /// F2). The ratio is about 7 (the boxes' volumes over their budgets, the same at every level), and a streak needs all
+        /// of it in width (a dot its root, about 2.6), so 8 hands over all of it: at 5 a blizzard's middle box kept 0.75 to
+        /// 0.85 of the near box's light per metre where the wind ran across the view (wxprecip-w2d2-1.2: F2's step).</summary>
+        public float SnowGrowMax = 8f;
         public int VeilSegments = 48, VeilRows = 12;
         public float VeilLow = -85f, VeilHigh = 85f, VeilContrast = 0.6f;
         /// <summary>The veil's streaks by how wide a drawn drop is there (pixels): fully at x and up, a uniform haze at y and
