@@ -154,10 +154,11 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             if (_GOSnowSwitch.x > 1.5) textured = texturedOld;
             else if (_GOSnowSwitch.x > 0.5) textured = 0;
             float snow = max(fresh, textured);
-            float3 game = GameSnow(w.xz, fp);
             dbg = float4(snow, level, open, textured);
-            dbg2 = float4(fresh, g1.a, dot(game, float3(0.2126, 0.7152, 0.0722)), texturedOld);
+            dbg2 = float4(fresh, g1.a, 0, texturedOld);
             if (snow < 0.01) return float4(g0.rgb, 0);
+            float3 game = GameSnow(w.xz, fp);
+            dbg2.z = dot(game, float3(0.2126, 0.7152, 0.0722));
 
             // Bumps: the drifts' slope, the swells (metres wide) and the grain (3 cm), each octave faded as it shrinks under the
             // footprint, its slope then a roughness (below) instead of noise.

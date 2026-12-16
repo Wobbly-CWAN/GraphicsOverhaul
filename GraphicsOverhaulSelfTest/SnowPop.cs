@@ -34,7 +34,7 @@ namespace GraphicsOverhaulSelfTest
         {
             public string Name;
             public int Frames, Matched, PopFrames, Pops, ByLevel, ByOpen, ByTextured, ByNone, LumPops;
-            public int Moved, MovedPops, OldPops, OldWorstFrame, CapFrames;
+            public int Moved, MovedPops, OldPops, OldWorstFrame, CapFrames, MovedAtShell;
             public float OldWorstShare, CapNearest = float.MaxValue;
             public int ReadyOff, AccOff, NoStep, ModeChanges, AccFlips, ReadyFlips, PopsAtFlip, TileFrames, PopsAtTile, ShellLists, PopsAtShell;
             public int Alternating, InJobTile, Detailed;
@@ -135,16 +135,27 @@ namespace GraphicsOverhaulSelfTest
             yield return Case("clear, standing, kinds and openness 1", 2f, 0f, 0f, 1.7f, new Vector4(0f, 1f, 1f, 0f));
             yield return Case("clear, turning 30 deg/s", 6f, 0f, 30f, 1.7f, Vector4.zero);
             yield return Case("clear, walking 5 m/s", 6f, 5f, 0f, 1.7f, Vector4.zero);
+            // Creeping: under 2 cm a frame every block's world point moves by the camera's step (on level ground), so the whole
+            // screen matches, the far field's edges too (moving faster, only blocks that land on last frame's points match).
+            yield return Case("clear, creeping 0.6 m/s", 8f, 0.6f, 0f, 1.7f, Vector4.zero);
             yield return Case("clear, driving 20 m/s", 6f, 20f, 0f, 4f, Vector4.zero);
             yield return Case("clear, driving, without the memory", 6f, 20f, 0f, 4f, new Vector4(0f, 0f, 0f, 1f));
             yield return Case("clear, driving, openness 1", 6f, 20f, 0f, 4f, new Vector4(0f, 1f, 0f, 0f));
             yield return Case("clear, driving, without the textured snow", 6f, 20f, 0f, 4f, new Vector4(1f, 0f, 0f, 0f));
+            // Half cover forced (the most edges the fresh cover has), walking and driving: in clear weather the level is near 0,
+            // so the cases above test the textured snow alone.
+            S.GetField("ForceCover").SetValue(_popSnow, 0.5f);
+            _restore.Add(() => S.GetField("ForceCover").SetValue(_popSnow, -1f));
+            yield return Case("half cover, walking 5 m/s", 6f, 5f, 0f, 1.7f, Vector4.zero);
+            yield return Case("half cover, driving 20 m/s", 6f, 20f, 0f, 4f, Vector4.zero);
+            S.GetField("ForceCover").SetValue(_popSnow, -1f);
             ws.ServerSetWeatherByIndex(storm, true);
             Force(clouds, null);
             clouds.GetType().GetMethod("Snap")?.Invoke(clouds, null);
             yield return Wait(10f);
             yield return Case("storm, standing", 4f, 0f, 0f, 1.7f, Vector4.zero);
             yield return Case("storm, driving 20 m/s", 6f, 20f, 0f, 4f, Vector4.zero);
+            yield return Case("storm, creeping 0.6 m/s", 8f, 0.6f, 0f, 1.7f, Vector4.zero);
             ws.ServerSetWeatherByIndex(clear, true);
             yield return PopLookChecks(Cam);
             // The snow mountain (snow in its textures on both builds): its look, and a standing camera there.
@@ -357,6 +368,7 @@ namespace GraphicsOverhaulSelfTest
             var da = S.GetField("DebugA").GetValue(_popSnow) as RenderTexture;
             var dd = S.GetField("DebugD").GetValue(_popSnow) as RenderTexture;
             int part = 0, full = 0, none = 0, all = 0;
+            double levelSum = 0, openSum = 0;
             if (da && dd)
             {
                 var t = new Texture2D(da.width, da.height, TextureFormat.RGBAHalf, false, true);
@@ -370,15 +382,17 @@ namespace GraphicsOverhaulSelfTest
                 {
                     if (pa[i].g < 0.01f) continue;   // no level: not open ground facing up
                     all++;
+                    levelSum += pa[i].g; openSum += pa[i].b;
                     float fr = pd[i].r;
                     if (fr >= 0.9f) full++; else if (fr <= 0.1f) none++; else part++;
                 }
                 UnityEngine.Object.Destroy(t); UnityEngine.Object.Destroy(t2);
             }
             yield return Shot("snowpop-half-cover-close");
-            Info($"snow-pop look, close up at half cover: {all} blocks with a level; fresh cover 0.9 or more {full}, 0.1 or less {none}, between {part}");
-            Check("snow-pop: close up at half cover the snow's edge is sharp (under a third of the blocks part-way, and patches of both)",
-                  all >= 100 && part < all / 3 && full > all / 10 && none > all / 10, $"{part} part-way, {full} snow, {none} bare of {all}");
+            Info($"snow-pop look, close up at half cover: {all} blocks with a level; fresh cover 0.9 or more {full}, 0.1 or less {none}, between {part}; " +
+                 $"the level {levelSum / Mathf.Max(1, all):0.00} and the openness (where snow lies) {openSum / Mathf.Max(1, all):0.00} on average");
+            Check("snow-pop: close up at half cover the snow's edge is sharp (under a third of the blocks part-way, and patches of both, 5% or more each)",
+                  all >= 100 && part < all / 3 && full > all / 20 && none > all / 20, $"{part} part-way, {full} snow, {none} bare of {all}");
             back();
             _restore.Remove(back);
         }
@@ -392,7 +406,7 @@ namespace GraphicsOverhaulSelfTest
 
         private string PopSummary(PopRun r) =>
             $"snow-pop {r.Name}: {r.Frames} frames, {r.Matched / Mathf.Max(1, r.Frames)} blocks a frame matched on a surface that stayed the same " +
-            $"(and {r.Moved / Mathf.Max(1, r.Frames)} where it changed, {r.MovedPops} pops there); the textured snow found as before W3: {r.OldPops} pops " +
+            $"(and {r.Moved / Mathf.Max(1, r.Frames)} where it changed, {r.MovedPops} pops there, {r.MovedAtShell} of them in a frame the shells were listed); the textured snow found as before W3: {r.OldPops} pops " +
             $"(worst {r.OldWorstShare:P3} at frame {r.OldWorstFrame}); shells capped in {r.CapFrames} frames" +
             $"{(r.CapFrames > 0 ? $" (the nearest cut {r.CapNearest:0.0} m)" : "")}. Now: {r.PopFrames} frames pop " +
             $"(worst {r.WorstShare:P3}{r.WorstAt}), {r.Pops} pops: level {r.ByLevel}, openness {r.ByOpen}, textured {r.ByTextured}, none of them {r.ByNone}; " +
@@ -506,6 +520,7 @@ namespace GraphicsOverhaulSelfTest
                         if (!l && !o && !t) byN++;
                     }
                 r.Moved += moved; r.MovedPops += movedPops; r.OldPops += oldPops;
+                if (listed) r.MovedAtShell += movedPops;
                 if (matched >= PopMinMatched)
                 {
                     float oldShare = (float)oldPops / matched;

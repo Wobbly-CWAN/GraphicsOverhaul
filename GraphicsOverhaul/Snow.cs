@@ -94,12 +94,14 @@ namespace GraphicsOverhaul
         private static readonly int IdGameTex = Shader.PropertyToID("_GOSnowGameTex"), IdGameMap = Shader.PropertyToID("_GOSnowGameMap"),
             IdGameRes = Shader.PropertyToID("_GOSnowGameRes");
 
+        private Texture2D _measuredTex;   // the texture GameSnow is the mean of
+
         private void FindGameSnow()
         {
-            if ((_gameTex && _gameTerrain) || Time.unscaledTime < _gameNext) return;
+            // Terrains stream in and out (clones): look again when this one goes, or until the mean is read.
+            if ((_gameTex && _gameTerrain && (GameSnowMeasured || _measuring)) || Time.unscaledTime < _gameNext) return;
             _gameNext = Time.unscaledTime + 5f;
             _gameTex = null; _gameTerrain = null; _gameMap = Vector4.zero;
-            GameSnowMeasured = false;
             GameSnowFrom = "none";
             var mgr = UnitySingleton<TerrainLayerSurfaceManager>.InstanceExists ? UnitySingleton<TerrainLayerSurfaceManager>.Instance : null;
             foreach (var t in Terrain.activeTerrains)
@@ -117,31 +119,45 @@ namespace GraphicsOverhaul
                     _gameMap = new Vector4(1f / l.tileSize.x, 1f / l.tileSize.y, (l.tileOffset.x - o.x) / l.tileSize.x, (l.tileOffset.y - o.z) / l.tileSize.y);
                     _gameRes = new Vector4(Mathf.Log(tex.width / l.tileSize.x, 2f), 0f, 0f, 0f);
                     GameSnowFrom = $"terrain layer '{l.name}' ('{tex.name}', {tex.width}x{tex.height}, tile {l.tileSize.x:0.##} x {l.tileSize.y:0.##} m, offset {l.tileOffset}) on '{t.name}' at {o}";
-                    MeasureGameSnow(tex);
+                    if (_measuredTex != tex) { GameSnowMeasured = false; MeasureGameSnow(tex); }
                     return;
                 }
             }
         }
 
-        // The mean: the texture drawn into 64 x 64 and its 1 x 1 mip read back (gamma: the game draws in gamma space).
+        // The mean: the texture drawn into 16 x 16 and read back, averaged here (gamma: the game draws in gamma space). A
+        // black read (snowpop-c-win: the first one came back 0, 0, 0 while the scene was loading) is thrown away and tried again.
+        private bool _measuring;
         private void MeasureGameSnow(Texture2D tex)
         {
-            if (!SystemInfo.supportsAsyncGPUReadback) return;
+            if (!SystemInfo.supportsAsyncGPUReadback || _measuring) return;
             if (!_gameRt)
             {
-                _gameRt = new RenderTexture(64, 64, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear)
-                    { useMipMap = true, autoGenerateMips = true, hideFlags = HideFlags.HideAndDontSave, name = "GraphicsOverhaul game snow's mean" };
+                _gameRt = new RenderTexture(16, 16, 0, RenderTextureFormat.ARGB32, RenderTextureReadWrite.Linear)
+                    { hideFlags = HideFlags.HideAndDontSave, name = "GraphicsOverhaul game snow's mean" };
                 _gameRt.Create();
             }
             Graphics.Blit(tex, _gameRt);
-            var from = tex;
-            AsyncGPUReadback.Request(_gameRt, 6, TextureFormat.RGBA32, r =>
+            _measuring = true;
+            AsyncGPUReadback.Request(_gameRt, 0, TextureFormat.RGBA32, r =>
             {
-                if (r.hasError || _gameTex != from) return;
-                var c = r.GetData<Color32>()[0];
-                var m = new Color(c.r / 255f, c.g / 255f, c.b / 255f);
-                GameSnow = QualitySettings.activeColorSpace == ColorSpace.Linear ? m.gamma : m;
+                _measuring = false;
+                if (r.hasError || _gameTex != tex) return;
+                var px = r.GetData<Color32>();
+                float sr = 0f, sg = 0f, sb = 0f;
+                for (int i = 0; i < px.Length; i++) { sr += px[i].r; sg += px[i].g; sb += px[i].b; }
+                float k = 1f / (255f * Mathf.Max(1, px.Length));
+                var m = new Color(sr * k, sg * k, sb * k);
+                if (QualitySettings.activeColorSpace == ColorSpace.Linear) m = m.gamma;
+                if (0.2126f * m.r + 0.7152f * m.g + 0.0722f * m.b < 0.05f)
+                {
+                    _log.LogInfo($"Fresh snow: the game's snow from {GameSnowFrom} read back black; trying again");
+                    _gameNext = Time.unscaledTime + 2f;
+                    return;
+                }
+                GameSnow = m;
                 GameSnowMeasured = true;
+                _measuredTex = tex;
                 _log.LogInfo($"Fresh snow: the game's snow from {GameSnowFrom}, its mean {GameSnow.r:0.000}, {GameSnow.g:0.000}, {GameSnow.b:0.000} (gamma)");
             });
         }
