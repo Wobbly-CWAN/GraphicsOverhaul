@@ -244,21 +244,37 @@ namespace GraphicsOverhaul
         private readonly Dictionary<MeshRenderer, bool> _shellJudged = new Dictionary<MeshRenderer, bool>();
         private int _shellSkip = -1;
 
+        // The listing runs over several frames: one find, then ShellListPerFrame renderers judged a frame into a list that
+        // replaces the candidates when it's done (wx-snow measured 2.1 ms for the whole listing in one frame, a hitch every 3 s).
+        // ShellListMs is the longest frame's share of the last listing.
+        public int ShellListPerFrame = 600;
+        private MeshRenderer[] _shellAll;
+        private int _shellAt = -1;
+        private readonly List<Renderer> _shellBuild = new List<Renderer>();
+        private float _shellSliceMax;
+
         private void ListShells()
         {
-            _shellListed = Time.unscaledTime;
             var sw = System.Diagnostics.Stopwatch.StartNew();
-            _shellCands.Clear();
-            if (_shellSkip < 0)
+            if (_shellAt < 0)
             {
-                _shellSkip = 0;
-                foreach (var name in ShellSkipLayers) { int l = LayerMask.NameToLayer(name); if (l >= 0) _shellSkip |= 1 << l; }
+                if (_shellSkip < 0)
+                {
+                    _shellSkip = 0;
+                    foreach (var name in ShellSkipLayers) { int l = LayerMask.NameToLayer(name); if (l >= 0) _shellSkip |= 1 << l; }
+                }
+                _shellAll = UnityEngine.Object.FindObjectsByType<MeshRenderer>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
+                if (_shellJudged.Count > 2 * _shellAll.Length + 1000)   // renderers destroyed with their scene: start afresh
+                    _shellJudged.Clear();
+                _shellBuild.Clear();
+                _shellAt = 0;
+                _shellSliceMax = 0f;
             }
-            var all = UnityEngine.Object.FindObjectsByType<MeshRenderer>(FindObjectsInactive.Exclude, FindObjectsSortMode.None);
-            if (_shellJudged.Count > 2 * all.Length + 1000)   // renderers destroyed with their scene: start afresh
-                _shellJudged.Clear();
-            foreach (var r in all)
+            int end = Mathf.Min(_shellAll.Length, _shellAt + ShellListPerFrame);
+            for (; _shellAt < end; _shellAt++)
             {
+                var r = _shellAll[_shellAt];
+                if (!r) continue;
                 if (!_shellJudged.TryGetValue(r, out bool ok))
                 {
                     ok = false;
@@ -270,9 +286,18 @@ namespace GraphicsOverhaul
                     }
                     _shellJudged[r] = ok;
                 }
-                if (ok && r.enabled) _shellCands.Add(r);
+                if (ok && r.enabled) _shellBuild.Add(r);
             }
-            ShellListMs = (float)sw.Elapsed.TotalMilliseconds;
+            _shellSliceMax = Mathf.Max(_shellSliceMax, (float)sw.Elapsed.TotalMilliseconds);
+            if (_shellAt >= _shellAll.Length)
+            {
+                _shellCands.Clear();
+                _shellCands.AddRange(_shellBuild);
+                _shellAll = null;
+                _shellAt = -1;
+                _shellListed = Time.unscaledTime;
+                ShellListMs = _shellSliceMax;
+            }
         }
 
         /// <summary>The shells for this camera at AfterGBuffer: the nearest visible opaque renderers in reach, drawn through
@@ -292,7 +317,7 @@ namespace GraphicsOverhaul
             ShellsDrawn = 0;
             if (!_sky.SnowShellShader || reach <= 0f || max <= 0 || cover < 0.02f) return;
             if (!_shellMat) _shellMat = new Material(_sky.SnowShellShader) { hideFlags = HideFlags.HideAndDontSave, name = "GraphicsOverhaul snow buildup" };
-            if (Time.unscaledTime - _shellListed > ShellListEvery) ListShells();
+            if (_shellAt >= 0 || Time.unscaledTime - _shellListed > ShellListEvery) ListShells();   // a listing under way goes on
             if (_precip == null || !_precip.MapOf(cam, out var map, out var mbox)) return;   // no map, no shells: nothing would know the roofs
 
             var pos = cam.transform.position;
