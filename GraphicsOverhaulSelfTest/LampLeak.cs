@@ -89,7 +89,14 @@ namespace GraphicsOverhaulSelfTest
         }
         private sealed class LkLightRow { public Light L; public LkDiff D; public string State; }
 
-        private object LkGet(string f) => _lkLamp.GetType().GetField(f).GetValue(_lkLamp);
+        private object LkGet(string f)
+        {
+            var t = _lkLamp.GetType();
+            var fi = t.GetField(f);
+            if (fi != null) return fi.GetValue(_lkLamp);
+            var pi = t.GetProperty(f);
+            return pi != null ? pi.GetValue(_lkLamp) : null;
+        }
         private float LkPointReach() => Mathf.Max(1f, (float)_lkReach.GetType().GetField("PointReach").GetValue(_lkReach));
 
         private IEnumerator LampLeak()
@@ -855,7 +862,7 @@ namespace GraphicsOverhaulSelfTest
                     string state = $"{(modShadowed.Contains(l) ? $"shadowed by the mod (strength {rec?.Str:0.##})" : "not shadowed by the mod (the guard)")}, " +
                                    $"{(lp - v.Eye).magnitude:0} m from the eye, range {l.range:0.#} ({rec?.RR:0.#} as rendered), intensity {l.intensity:0.##}, " +
                                    $"over it: {Hits(Vector3.up)}; under it: {Hits(Vector3.down)}{(Physics.CheckSphere(lp, 0.02f, LkMask, QueryTriggerInteraction.Ignore) ? ", inside a collider" : "")}, " +
-                                   $"culling mask {l.cullingMask}";
+                                   $"culling mask {l.cullingMask}; its own light: {cr.Count(x => x > LkThr)} px in the mod's frame, {cf.Count(x => x > LkThr)} in the reference";
                     lightRows.Add((v, new LkLightRow { L = l, D = d, State = state }));
                     Info($"lamp-leak light {v.Name} '{WxPath(l.transform)}' at {lp}: leak {d}; {state}");
                 }

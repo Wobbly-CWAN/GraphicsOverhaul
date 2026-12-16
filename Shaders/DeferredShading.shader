@@ -88,7 +88,19 @@ float GOLampGuard(float3 wpos)
 }
 float4 _GOLightReach;         // x a spot's range stretch, y a point's (LightReach.cs: the range is k times the game's while the
                               // camera renders; the falloff stays the inverse square of the game's range, 1 / (1 + 25 d^2 / r^2),
-                              // under a smooth window at the stretched edge, so the light fades out instead of stopping)
+                              // under a smooth window at the stretched edge, so the light fades out instead of stopping);
+                              // z the render distance's square round the camera (half-width, m; 0: no edge fade), w where its
+                              // fade starts
+// The edge fade (LightReach.cs; the owner: "i don't like lights popping in as i drive around the town"): the game switches its
+// lights on by 50 m chunks inside that square, and at the lamps' physical brightness its edge pops. Every point and spot light
+// fades by its own distance across the square's outer share, to nothing at the edge: here, so a light the game has just
+// switched on is faded from its first frame.
+float GOLightEdge()
+{
+    if (_GOLightReach.z <= 0) return 1;
+    float2 dc = abs(_LightPos.xz - _WorldSpaceCameraPos.xz);
+    return smoothstep(_GOLightReach.z, _GOLightReach.w, max(dc.x, dc.y));
+}
 float4 _GOLampRef;            // the self-test's (lamp-leak): x 1 the exact cube test for shadowed point lights, y its constant bias
                               // (m), z its normal offset (texels); w the probe for shadowed point lights (others write 0): 1 Unity's
                               // projection terms, 2 its bias terms, 3 the cube's size and the fade (decoded in LampLeak.cs)
@@ -258,6 +270,7 @@ float4 CalculateLinear (unity_v2f_deferred i)
     #else
     lc *= _GOLinParams.x * shadow;
     #endif
+    lc *= GOLightEdge();
 #endif
 
     float4 g0 = tex2D (_CameraGBufferTexture0, uv);

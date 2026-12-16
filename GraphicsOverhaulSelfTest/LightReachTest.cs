@@ -152,7 +152,17 @@ namespace GraphicsOverhaulSelfTest
                 float sc = s.Sh ? Mathf.Lerp(fr.U, fr.P, s.Str) : fr.U;
                 scale = sfull > 1e-6f ? sc / sfull : 1f;
             }
-            return Mathf.Pow(s.IR / iref, 2.2f) * LwFalloff(dref, s.RR, kk) / full * scale;
+            return Mathf.Pow(s.IR / iref, 2.2f) * LwFalloff(dref, s.RR, kk) / full * scale * LwEdge(fr, s.Pos);
+        }
+
+        // The shader's edge fade (DeferredShading.shader, _GOLightReach.zw): by the light's distance from the camera across
+        // the render distance's square, from 1 at Inner to nothing at Edge, smoothstepped, on the light (not its intensity).
+        private static float LwEdge(LrFrame fr, Vector3 lp)
+        {
+            if (fr.Edge <= 0f) return 1f;
+            float cheb = Mathf.Max(Mathf.Abs(lp.x - fr.Cam.x), Mathf.Abs(lp.z - fr.Cam.z));
+            float t = Mathf.Clamp01((cheb - fr.Edge) / Mathf.Min(-1e-3f, fr.Inner - fr.Edge));
+            return t * t * (3f - 2f * t);
         }
 
         // ================================================================== the mode
@@ -214,6 +224,13 @@ namespace GraphicsOverhaulSelfTest
             // The guard off: an unshadowed point light then takes one scale everywhere (the guard would vary it by pixel).
             LightSet("Linear", true); LightSet("Physical", false);
             lamp.GetType().GetField("Guard").SetValue(lamp, false);
+            // A clean card: fresh snow's bumped normals and wet ground's sheen made single pixels at this grazing light read
+            // anything from 0 to twice the law, the same with the reach on and off (run lightreach-a-1.2: q/A 0.30 and 0.24 at
+            // 0.70 r, 0 and 0 at 0.93 r), so they measured the card, not the light.
+            var snowOn = ModConfig("Weather", "FreshSnow"); var wetOn = ModConfig("Weather", "Wetness");
+            string snowWas = snowOn?.GetSerializedValue(), wetWas = wetOn?.GetSerializedValue();
+            _restore.Add(() => { if (snowOn != null) snowOn.SetSerializedValue(snowWas); if (wetOn != null) wetOn.SetSerializedValue(wetWas); });
+            snowOn?.SetSerializedValue("false"); wetOn?.SetSerializedValue("false");
             yield return SetTimeAndWait(270f);
             yield return MoveTo(IslandSpots[0].Stand);
             var c = G3RigCentre;
@@ -268,7 +285,7 @@ namespace GraphicsOverhaulSelfTest
             var pts = rhos.Select(r => new Vector3(lp.x + r, cardY, lp.z)).ToArray();
             int w = cam.pixelWidth, hh = cam.pixelHeight;
             Vector2 Px(Vector3 p) { var s = cam.WorldToScreenPoint(p); return new Vector2(s.x, s.y); }
-            Color[] Read(Color[] px) => px == null ? null : pts.Select(p => G1At(px, w, hh, Px(p), 1)).ToArray();
+            Color[] Read(Color[] px) => px == null ? null : pts.Select(p => G1At(px, w, hh, Px(p), 2)).ToArray();   // a 5 x 5 patch
             foreach (var l in _g3Objects.Select(o => o ? o.GetComponent<Light>() : null)) if (l) l.enabled = false;
             Color[] pOff = null, pOn = null, xOff = null, xOn = null;
             LightSet("LinearDebug", G3Raw | G3NoSpec | G3Probe); yield return Frames(4);
@@ -276,7 +293,7 @@ namespace GraphicsOverhaulSelfTest
             LightSet("LinearDebug", G3Raw | G3NoSpec); yield return Frames(4);
             yield return G3Grab(cam, CameraEvent.AfterLighting, r => xOff = Read(r));
             lampL.enabled = true;
-            yield return G3Wait(1.3f);   // LightReach lists the lights once a second
+            yield return G3Wait(1.3f);   // LightReach lists the lights 4 times a second and eases a new one in over 0.4 s
             yield return G3Grab(cam, CameraEvent.AfterLighting, r => xOn = Read(r));
             yield return Shot($"reach-{label}");
             LightSet("LinearDebug", G3Raw | G3NoSpec | G3Probe); yield return Frames(4);
@@ -363,9 +380,9 @@ namespace GraphicsOverhaulSelfTest
 
         // ---- 2. pop-in ----
 
-        private sealed class LrPop { public string Path; public bool Spot; public float From, To, Dt, Dist, Cheb, IR, IRef, R0, RR; public bool Listed, Game; }
-        private struct LrSample { public int Ord; public float IR, I0, RR, R0, Str; public bool Sh, En; }
-        private sealed class LrFrame { public float Dt, KSpot, KPoint, U, P; public Vector3 Cam; public bool First; }
+        private sealed class LrPop { public string Path; public bool Spot; public float From, To, Dt, Dist, Cheb, IR, IRef, R0, RR; public bool Listed, Game, Chunk; }
+        private struct LrSample { public int Ord; public float IR, I0, RR, R0, Str; public bool Sh, En; public Vector3 Pos; }
+        private sealed class LrFrame { public float Dt, KSpot, KPoint, Edge, Inner, U, P; public Vector3 Cam; public bool First; }
 
         private bool _lrRecording, _lrFirst;
 
@@ -386,7 +403,7 @@ namespace GraphicsOverhaulSelfTest
             {
                 if (!_lrRecording) return;
                 int f = Time.frameCount, ord = framesL.Count;
-                framesL.Add(new LrFrame { Dt = Mathf.Max(Time.deltaTime, Time.unscaledDeltaTime), KSpot = _lwReach.x, KPoint = _lwReach.y, U = _lwU, P = _lwP,
+                framesL.Add(new LrFrame { Dt = Mathf.Max(Time.deltaTime, Time.unscaledDeltaTime), KSpot = _lwReach.x, KPoint = _lwReach.y, Edge = _lwReach.z, Inner = _lwReach.w, U = _lwU, P = _lwP,
                                           Cam = cam.transform.position, First = _lrFirst });
                 _lrFirst = false;
                 listedL.Add((int)lastCount.GetValue(reach));
@@ -396,7 +413,8 @@ namespace GraphicsOverhaulSelfTest
                     var r = kv.Value;
                     if (!r.L || r.Frame != f || !r.EnR || r.IR <= 0f) continue;
                     if (!samples.TryGetValue(kv.Key, out var list)) samples[kv.Key] = list = new List<LrSample>();
-                    list.Add(new LrSample { Ord = ord, IR = r.IR, I0 = r.I0, RR = r.RR, R0 = r.R0, Str = r.Str, Sh = r.Sh != LightShadows.None, En = r.EnR });
+                    list.Add(new LrSample { Ord = ord, IR = r.IR, I0 = r.I0, RR = r.RR, R0 = r.R0, Str = r.Str, Sh = r.Sh != LightShadows.None, En = r.EnR,
+                                            Pos = r.L.transform.position });
                 }
             };
             LwStart(true);
@@ -407,10 +425,10 @@ namespace GraphicsOverhaulSelfTest
             _lwOnPost = null;
 
             // The judgement. The allowance: the fastest designed eases are the game's chunk fade (intensity 1/s, 2.2/s at
-            // most raised to the 2.2) with the reach's edge fade (its smoothstep over 30 m at 15 m/s, 0.75/s on the intensity,
-            // about 1.2/s raised) at the edge of the lit square, 3.4/s together; and nearer in, the lamp shadows' blend of a
-            // point light's scale as its shadow fades in over 0.4 s (2.5/s at most). 3.5/s, plus 0.05 a frame for the
-            // model's rounding. A light from nothing to full in a frame is a step of 1.
+            // most raised to the 2.2) with the shader's edge fade (a smoothstep over 30 m at 15 m/s, 0.75/s on the light) at
+            // the edge of the lit square, 3/s together; nearer in, LightReach's ease of a newly listed light (from 1/k^2 to
+            // full over 0.4 s, 2.1/s) and the lamp shadows' blend as a shadow fades in over 0.4 s (2.5/s at most). 3.5/s, plus
+            // 0.05 a frame for the model's rounding. A light from nothing to full in a frame is a step of 1.
             var pops = new List<LrPop>(); var hard = new List<LrPop>(); var outs = new List<LrPop>();
             var on = new int[framesL.Count]; var lit = new int[framesL.Count]; var unlisted = new int[framesL.Count];
             int entered = 0;
@@ -425,11 +443,11 @@ namespace GraphicsOverhaulSelfTest
                 LrPop Pop(in LrSample s, float from, float to)
                 {
                     var fr = framesL[s.Ord];
-                    var lp = r.L ? r.L.transform.position : Vector3.zero;
+                    var lp = s.Pos;
                     float k = r.Spot ? fr.KSpot : fr.KPoint;
                     return new LrPop { Path = r.Path, Spot = r.Spot, From = from, To = to, Dt = fr.Dt, Dist = (lp - fr.Cam).magnitude,
                                        Cheb = Mathf.Max(Mathf.Abs(lp.x - fr.Cam.x), Mathf.Abs(lp.z - fr.Cam.z)), IR = s.IR, IRef = iref, R0 = s.R0, RR = s.RR,
-                                       Listed = !(k > 1.001f) || s.RR > s.R0 * 1.01f, Game = s.I0 / iref - i0Prev > 0.5f };
+                                       Listed = !(k > 1.001f) || s.RR > s.R0 * 1.01f, Game = s.I0 / iref - i0Prev > 0.5f, Chunk = r.Dl != null };
                 }
                 for (int j = 0; j < list.Count; j++)
                 {
@@ -464,7 +482,7 @@ namespace GraphicsOverhaulSelfTest
             int frames = framesL.Count;
             string P(LrPop p) => $"'{p.Path}' {(p.Spot ? "spot" : "point")} {p.From:0.00} to {p.To:0.00} in {p.Dt * 1000f:0} ms at {p.Dist:0} m " +
                                  $"(square {p.Cheb:0} m), intensity {p.IR:0.##} of {p.IRef:0.##}, range {p.R0:0.#} to {p.RR:0.#}{(p.Listed ? "" : ", not stretched")}" +
-                                 $"{(p.Game ? ", the game's own switch" : "")}";
+                                 $"{(p.Game ? ", the game's own switch" : "")}{(p.Chunk ? ", a chunk's light" : "")}";
             string Q3(IEnumerable<int> v) { var o = v.OrderBy(x => x).ToList(); return o.Count == 0 ? "-" : $"{o[0]} / {o[o.Count / 2]} / {o[o.Count - 1]}"; }
             long onSum = on.Sum(x => (long)x), unSum = unlisted.Sum(x => (long)x);
             Info($"light-reach pop-in: {frames} frames ({linearFrames} on the linear path), {flown:0} m flown, {samples.Count} lights seen on; lights on per frame " +
@@ -483,10 +501,19 @@ namespace GraphicsOverhaulSelfTest
             if (!ran) yield break;
             // A drive with no light coming in judges nothing: the town's lamps must rise through half at least 5 times.
             if (entered < 5) { Skip("light-reach pop-in: no light rises faster than its ease", $"only {entered} lights came in during the drive"); yield break; }
-            Check("light-reach pop-in: no light's contribution rises faster than the designed eases (0.05 + 3.5/s x the frame time)", pops.Count == 0,
-                  $"{pops.Count} rises in {frames} frames; worst: {string.Join("; ", pops.OrderByDescending(p => p.To - p.From).Take(5).Select(P))}");
-            Check("light-reach pop-in: no light goes from off (under 0.05) to full (over 0.9) in one frame", hard.Count == 0,
-                  $"{hard.Count}; {string.Join("; ", hard.Take(5).Select(P))}");
+            // Events aren't pop-in: the game switching one of its own lights on that isn't a chunk's (a car's headlights, an
+            // emergency light's flash) is its design, crisp in the game too. Pop-in is lights coming in by distance: the
+            // chunks' lights (DynamicLight), which the game switches by the camera's square, and any light's rise while it
+            // stays on (listing, stretching, the shadows' blend). Those fail.
+            bool Event(LrPop p) => p.Game && !p.Chunk;
+            var popsD = pops.Where(p => !Event(p)).ToList(); var hardD = hard.Where(p => !Event(p)).ToList();
+            var ev = pops.Where(Event).ToList();
+            Info($"light-reach pop-in: {ev.Count} rises are the game switching its own lights on (not chunks'); worst: " +
+                 string.Join("; ", ev.OrderByDescending(p => p.To - p.From).Take(5).Select(P)));
+            Check("light-reach pop-in: no light's contribution rises faster than the designed eases (0.05 + 3.5/s x the frame time)", popsD.Count == 0,
+                  $"{popsD.Count} rises in {frames} frames (and {ev.Count} the game's switches of its own lights); worst: {string.Join("; ", popsD.OrderByDescending(p => p.To - p.From).Take(5).Select(P))}");
+            Check("light-reach pop-in: no light goes from off (under 0.05) to full (over 0.9) in one frame", hardD.Count == 0,
+                  $"{hardD.Count}; {string.Join("; ", hardD.Take(5).Select(P))}");
         }
 
         /// <summary>One drive: from the stand along its most open line at 3 m over the ground, out and back at the speed, the

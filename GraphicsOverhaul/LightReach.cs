@@ -6,6 +6,16 @@
 // shader (DeferredShading.shader) computes the falloff from the game's own range, under a smooth window at the stretched edge:
 // the same brightness up close, the inverse square well past the old edge, and a fade to nothing. Put back after each camera.
 // Forward-drawn objects (the water) see Unity's curve over the longer range, a little brighter far out.
+// No popping (the owner: "i don't like lights popping in as i drive around the town"):
+//  - The game shows its lights by 50 m chunks inside a square of half-width 100 m x the render distance setting round each
+//    camera, fading a chunk over 1 s as it enters: at the lamps' physical brightness that edge pops. So the shader fades
+//    every point and spot light by its distance across the outer EdgeFade share of that square, to nothing at its edge. In
+//    the shader, so a light the game has just switched on is faded from its first frame, listed here or not.
+//  - Lights are found every ListSeconds (and on the render after a world chunk loads), inactive ones too, so a light the
+//    game blinks by switching its object (an emergency light's flash) stays listed. Until found a light renders at its
+//    game range under the stretched falloff, about 1/k^2 of itself; once found its range is stretched and its intensity
+//    eases from that up to its own over RampSeconds. A light the game switches back on after an OffSeconds pause or more
+//    (a street lamp at dusk, a car's) eases in from nothing the same way; quicker blinks stay crisp.
 using System;
 using System.Collections.Generic;
 using BepInEx;
@@ -19,21 +29,25 @@ namespace GraphicsOverhaul
     internal sealed class LightReach : IDisposable
     {
         public float SpotReach = 2.5f, PointReach = 2f;
-        // The game shows its lights by 50 m chunks inside a square of half-width 100 m x the render distance setting round each
-        // camera, fading a chunk over 1 s as it enters: with the lamps at their physical brightness that edge pops (the owner:
-        // "i don't like lights popping in as i drive around the town"). So each light also fades in by its distance across
-        // the outer EdgeFade share of that square, reaching nothing at its edge.
         public float EdgeFade = 0.3f;
-        private readonly List<(Light L, float Intensity)> _savedI = new List<(Light, float)>();
+        public float ListSeconds = 0.25f;   // how often the scene's lights are listed
+        public float RampSeconds = 0.4f;    // a light found or back on eases in over this (2.5/s at most on its light)
+        public float OffSeconds = 1f;       // switched off for this long or more, it eases back in
         private readonly LightingFeature _lighting;
         private readonly ModCameraHook _before, _after;
         private readonly List<Light> _lights = new List<Light>();
+        private readonly HashSet<Light> _known = new HashSet<Light>();
         private float _listedAt = -100f;
         private readonly UnityEngine.Events.UnityAction<Scene, LoadSceneMode> _onLoaded;
+        private sealed class State { public float Since, From, OffAt = -1f; public bool On; }
+        private readonly Dictionary<Light, State> _state = new Dictionary<Light, State>();
         private readonly List<(Light L, float Range)> _saved = new List<(Light, float)>();
+        private readonly List<(Light L, float Intensity)> _savedI = new List<(Light, float)>();
         private static readonly int IdReach = Shader.PropertyToID("_GOLightReach");
         /// <summary>The self-test's: the lights stretched for the last camera.</summary>
         public int LastCount { get; private set; }
+        /// <summary>The point and spot lights found in the scene, inactive ones too (check isActiveAndEnabled before use).</summary>
+        public IReadOnlyList<Light> Lights => _lights;
 
         public LightReach(BaseUnityPlugin mod, ManualLogSource log, LightingFeature lighting)
         {
@@ -41,11 +55,46 @@ namespace GraphicsOverhaul
             // Before the lamp shadows (-5), which pick lights by their reach, and after the lighting (-10).
             _before = ModCameras.OnBeforeRender(mod, "light reach", Before, -6);
             _after = ModCameras.OnAfterRender(mod, "light reach", After, -6);
-            // A chunk of the world loads as a scene, with its lights: list them on the next render, not up to a second later.
-            // Until listed a light isn't stretched or edge-faded while the shader assumes it is, so it shows shrunk and at full
-            // strength at the render distance's edge, then drops to its fade (the owner: lights popping in while driving).
+            // A chunk of the world loads as a scene, with its lights: list them on the next render.
             _onLoaded = (sc, mode) => _listedAt = -100f;
             SceneManager.sceneLoaded += _onLoaded;
+        }
+
+        /// <summary>The render distance's square round a camera (half-width, m): the game's lights are on inside it.</summary>
+        public static float Edge()
+        {
+            var save = SaveGameManager.InstanceRaw;   // TOOLKIT-GAP: the game's render distance (DynamicLightChunkUpdater)
+            var gd = save ? save.GetGraphicsData() : null;
+            return gd != null ? 2f * Mathf.Clamp(gd.renderDistance, 0.2f, 1f) * 50f : 100f;
+        }
+
+        /// <summary>Lists the scene's point and spot lights now and then; a light found for the first time eases in from what
+        /// it showed unlisted.</summary>
+        public void List()
+        {
+            if (Time.unscaledTime - _listedAt <= ListSeconds) return;
+            _listedAt = Time.unscaledTime;
+            _lights.Clear();
+            foreach (var l in UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Include, FindObjectsSortMode.None))
+                if (l.type == LightType.Spot || l.type == LightType.Point) _lights.Add(l);
+            float now = Time.unscaledTime;
+            foreach (var l in _lights)
+            {
+                if (_known.Contains(l)) continue;
+                _known.Add(l);
+                float k = l.type == LightType.Spot ? SpotReach : PointReach;
+                // On, it showed about 1/k^2 of itself unlisted (its game range under the stretched falloff): ease up from
+                // there. Off, it hasn't shown: its switching on is the game's (crisp, or eased after a long pause).
+                _state[l] = l.isActiveAndEnabled ? new State { Since = now, From = k > 1.001f ? 1f / (k * k) : 1f, On = true }
+                                                 : new State { Since = now - RampSeconds, From = 1f, On = false, OffAt = now };
+            }
+            if (_known.Count > 2 * _lights.Count + 500)
+            {
+                _known.RemoveWhere(l => !l);
+                var gone = new List<Light>();
+                foreach (var kv in _state) if (!kv.Key) gone.Add(kv.Key);
+                foreach (var l in gone) _state.Remove(l);
+            }
         }
 
         private void Before(ModCamera c)
@@ -53,29 +102,32 @@ namespace GraphicsOverhaul
             var cam = c.Camera;
             LastCount = 0;
             bool on = cam && _lighting.LinearOn(cam) && (SpotReach > 1.001f || PointReach > 1.001f);
-            Shader.SetGlobalVector(IdReach, on ? new Vector4(SpotReach, PointReach, 0, 0) : new Vector4(1, 1, 0, 0));
+            float edge = Edge();
+            Shader.SetGlobalVector(IdReach, on ? new Vector4(SpotReach, PointReach, EdgeFade > 0f ? edge : 0f, edge * (1f - EdgeFade)) : new Vector4(1, 1, 0, 0));
             if (!on) return;
-            if (Time.unscaledTime - _listedAt > 1f)   // the game turns its lights on and off by distance: list them now and then
-            {
-                _listedAt = Time.unscaledTime;
-                _lights.Clear();
-                foreach (var l in UnityEngine.Object.FindObjectsByType<Light>(FindObjectsInactive.Exclude, FindObjectsSortMode.None))
-                    if (l.type == LightType.Spot || l.type == LightType.Point) _lights.Add(l);
-            }
-            float edge = 100f;
-            var save = SaveGameManager.InstanceRaw;   // TOOLKIT-GAP: the game's render distance (DynamicLightChunkUpdater)
-            var gd = save ? save.GetGraphicsData() : null;
-            if (gd != null) edge = 2f * Mathf.Clamp(gd.renderDistance, 0.2f, 1f) * 50f;
-            var cp = cam.transform.position;
+            List();
+            float now = Time.unscaledTime;
             foreach (var l in _lights)
             {
-                if (!l || !l.isActiveAndEnabled) continue;
-                if (EdgeFade > 0f)
+                if (!l) continue;
+                if (!_state.TryGetValue(l, out var s)) _state[l] = s = new State { Since = now - RampSeconds, From = 1f, On = true };
+                if (!l.isActiveAndEnabled)
                 {
-                    var lp = l.transform.position;
-                    float cheb = Mathf.Max(Mathf.Abs(lp.x - cp.x), Mathf.Abs(lp.z - cp.z));
-                    float f = Mathf.SmoothStep(0f, 1f, Mathf.InverseLerp(edge, edge * (1f - EdgeFade), cheb));
-                    if (f < 0.999f) { _savedI.Add((l, l.intensity)); l.intensity *= f; }
+                    if (s.On) { s.On = false; s.OffAt = now; }
+                    continue;
+                }
+                if (!s.On)
+                {
+                    s.On = true;
+                    if (s.OffAt >= 0f && now - s.OffAt >= OffSeconds) { s.Since = now; s.From = 0f; }
+                }
+                // The ease, linear in the light (the shader takes the intensity to the 2.2).
+                float t = RampSeconds > 0f ? (now - s.Since) / RampSeconds : 1f;
+                if (t < 1f)
+                {
+                    float e = Mathf.Lerp(s.From, 1f, Mathf.Clamp01(t));
+                    _savedI.Add((l, l.intensity));
+                    l.intensity *= Mathf.Pow(e, 1f / 2.2f);
                 }
                 float k = l.type == LightType.Spot ? SpotReach : PointReach;
                 if (k <= 1.001f) continue;
