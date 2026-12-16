@@ -79,8 +79,11 @@ namespace GraphicsOverhaul
         // the field's tiles, so near its edge a fillet or a slope appeared or went in one frame (snow-pop, walls 25 to 32 m off).
         public float FilletFade = 6f;
         // The game's snow in the G-buffer (the textured term): its texture's blue-white (b over r, this ramp) or the palette's
-        // near-white (luminance, this ramp); a neutral grey as pale isn't snow.
-        public Vector2 SnowishLum = new Vector2(0.86f, 0.92f), SnowishBlue = new Vector2(0.02f, 0.06f);
+        // near-white (luminance, this ramp); a neutral grey as pale isn't snow. The luminance ramp sits below the village's open
+        // neutral surfaces (snowpop-w3g2-win: none under 0.84, then 21 to 531 blocks a 0.02 bin up to 0.99, smoothness 0.05): at
+        // 0.86 to 0.92 it ran across them and they flickered as the camera moved (1.2% of the view in a frame walking; 0.17% at
+        // 0.78 to 0.84, 2.3% at 0.93 to 0.95).
+        public Vector2 SnowishLum = new Vector2(0.78f, 0.84f), SnowishBlue = new Vector2(0.02f, 0.06f);
         // Roads cleared to slush (F16, the owner's concept: "roads cleared to slush with tyre tracks, pavements and verges
         // white"): the game's lanes (Road, its RoadNodeBase path; the same in 1.1) drawn into a map round the camera, LaneHalf m
         // each side of a lane's path. On a lane the cover is SlushCover of the open ground's (patchy, in the drifts' hollows

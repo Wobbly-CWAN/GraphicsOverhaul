@@ -135,22 +135,6 @@ namespace GraphicsOverhaulSelfTest
             yield return Case("clear, standing, kinds and openness 1", 2f, 0f, 0f, 1.7f, new Vector4(0f, 1f, 1f, 0f));
             yield return Case("clear, turning 30 deg/s", 6f, 0f, 30f, 1.7f, Vector4.zero);
             yield return Case("clear, walking 5 m/s", 6f, 5f, 0f, 1.7f, Vector4.zero);
-            // Probes (not checked): the textured term's luminance ramp for the palette's near-white elsewhere, and off.
-            {
-                var lumF = S.GetField("SnowishLum");
-                if (lumF != null)
-                {
-                    var lumWas = (Vector2)lumF.GetValue(_popSnow);
-                    _restore.Add(() => lumF.SetValue(_popSnow, lumWas));
-                    foreach (var ramp in new[] { new Vector2(0.93f, 0.95f), new Vector2(0.78f, 0.84f), new Vector2(2f, 3f) })
-                    {
-                        lumF.SetValue(_popSnow, ramp);
-                        yield return Case(ramp.x > 1f ? "clear, walking, probe: the palette's near-white not snow"
-                                                      : $"clear, walking, probe: the palette's near-white from {ramp.x:0.00} to {ramp.y:0.00}", 6f, 5f, 0f, 1.7f, Vector4.zero);
-                    }
-                    lumF.SetValue(_popSnow, lumWas);
-                }
-            }
             // Creeping: under 2 cm a frame every block's world point moves by the camera's step (on level ground), so the whole
             // screen matches, the far field's edges too (moving faster, only blocks that land on last frame's points match).
             yield return Case("clear, creeping 0.6 m/s", 8f, 0.6f, 0f, 1.7f, Vector4.zero);

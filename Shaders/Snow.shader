@@ -217,7 +217,9 @@ Shader "Hidden/GraphicsOverhaul/Snow"
             float open = _GOSnowSwitch.y > 0.5 ? 1 : max(GO_Open(gp, 1), saturate(fw.r * 3));
             float H = _GOSnowTrackLook.z * level * fw.r * open * lies;
             float foot = z * 2 * _GOSnowUp.w / _GOSnowClip.w;
-            float buried = saturate((H - tH) / max(0.03, 2 * foot) + 0.5) * saturate((tH + 0.15) / 0.05);
+            // Taken by how much snow the fillet holds (H over 2 cm), so a wall's foot below the ground in front, buried by any
+            // fillet, doesn't flip on or off as the fillet's share crosses a line (snowpop-w3g2-win: walls 4 to 22 m off).
+            float buried = saturate((H - tH) / max(0.03, 2 * foot) + 0.5) * saturate((tH + 0.15) / 0.05) * saturate(H / 0.02);
             if (buried < 0.01) return float4(g0.rgb, 0);
             float sl = 2 * H * sqrt(saturate(tH / max(H, 1e-3))) / max(0.1, _GOSnowFilletPar.y);
             nNew = normalize(lerp(n, normalize(float3(nh.x * sl, 1, nh.y * sl)), buried));
