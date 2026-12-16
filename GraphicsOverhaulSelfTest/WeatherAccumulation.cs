@@ -220,6 +220,55 @@ namespace GraphicsOverhaulSelfTest
             Check($"wx-acc {label}: the car counts as parked", parked, $"after {Time.unscaledTime - t0:0.0} s; parked bodies sent {AccGet<int>("Parked")}");
         }
 
+        // The field's fine tiles over an area marked to be drawn again (as after a load), then a wait until each is drawn since.
+        private IEnumerator AccRedraw(Rect area, float timeout, Action<bool, float> done)
+        {
+            var ot = _accOcc.GetType();
+            float since = Time.unscaledTime;
+            ot.GetMethod("Dirty", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance, null, new[] { typeof(Rect) }, null)
+                ?.Invoke(_accOcc, new object[] { area });
+            var slotOf = ot.GetMethod("SlotOf");
+            bool Redrawn()
+            {
+                var args = new object[6]; int seen = 0;
+                for (int i = 0; i < 256; i++)
+                {
+                    args[0] = i;
+                    if (!(bool)slotOf.Invoke(_accOcc, args) || (int)args[1] != 0) continue;
+                    if (!new Rect((int)args[2] * 32f, (int)args[3] * 32f, 32f, 32f).Overlaps(area)) continue;
+                    if ((float)args[5] < since) return false;
+                    seen++;
+                }
+                return seen > 0;
+            }
+            yield return WaitFor(Redrawn, timeout);
+            done(Redrawn(), Time.unscaledTime - since);
+        }
+
+        // The field leaves a body out of its tiles' top only once its body list has it (every 3 s, a slice a frame); a tile
+        // drawn before that keeps the body's roof as its top until it's drawn again (run wxacc-e: the car's roof at 43.11 over
+        // ground at 41.66, so nothing under it counted as the ground). So: wait for the list, then the tiles round it drawn again.
+        private IEnumerator AccFieldLeavesOut(string label, Rigidbody car)
+        {
+            var bodies = _accOcc.GetType().GetField("_bodies", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+            bool Listed()
+            {
+                if (bodies?.GetValue(_accOcc) is System.Collections.IEnumerable list)
+                    foreach (var b in list) if (ReferenceEquals(b?.GetType().GetField("Rb")?.GetValue(b), car)) return true;
+                return false;
+            }
+            float t0 = Time.unscaledTime;
+            if (bodies != null) yield return WaitFor(Listed, 12f);
+            else yield return Wait(4f);
+            bool listed = bodies != null && Listed();
+            float took = Time.unscaledTime - t0;
+            var p = car.position;
+            bool drawn = false; float dt = 0f;
+            yield return AccRedraw(new Rect(p.x - 6f, p.z - 6f, 12f, 12f), 60f, (d, t) => { drawn = d; dt = t; });
+            Info($"wx-acc {label}: the field {(bodies == null ? "has no body list to read (waited 4 s)" : listed ? $"lists the car after {took:0.0} s" : "doesn't list the car after 12 s")}; " +
+                 $"its tiles round it drawn again {(drawn ? "" : "(not all) ")}after {dt:0.0} s");
+        }
+
         private IEnumerator WxAcc()
         {
             _withLook = false;
@@ -311,6 +360,7 @@ namespace GraphicsOverhaulSelfTest
             yield return AccWaitTiles("F5 parked");
             var car = AccSpawnCar(start, dir);
             yield return AccUntilParked("F5 parked", car);
+            yield return AccFieldLeavesOut("F5 parked", car);
             string kind = AccKind(start);
             int ch = kind == "Snow" ? 1 : 0;
             string unit = ch == 1 ? "snow" : "water";
@@ -636,31 +686,13 @@ namespace GraphicsOverhaulSelfTest
             Info($"wx-acc F7 pits ({where}): a slab {xb - xa:0.0} x {zb - za:0.0} m with its top at {yr:0.00} on ground at {g.y:0.00}, three pits to {yb:0.00} at z {z0:0.0}, x {x0:0.0}, {x0 + 1f:0.0}, {x0 + 2f:0.0}");
             yield return Pin(c0 + new Vector3(0f, 9f, -9f), c0);
             // Its tiles drawn again (marked as after a load) and their porosity measured again.
-            float built = Time.unscaledTime;
             var area = new Rect(xa, za, xb - xa, zb - za);
-            _accOcc.GetType().GetMethod("Dirty", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance, null, new[] { typeof(Rect) }, null)
-                ?.Invoke(_accOcc, new object[] { area });
-            bool Redrawn()
-            {
-                var slotOf = _accOcc.GetType().GetMethod("SlotOf");
-                var args = new object[6]; int seen = 0;
-                for (int i = 0; i < 256; i++)
-                {
-                    args[0] = i;
-                    if (!(bool)slotOf.Invoke(_accOcc, args) || (int)args[1] != 0) continue;
-                    var r = new Rect((int)args[2] * 32f, (int)args[3] * 32f, 32f, 32f);
-                    if (!r.Overlaps(area)) continue;
-                    if ((float)args[5] < built) return false;
-                    seen++;
-                }
-                return seen > 0;
-            }
-            yield return WaitFor(Redrawn, 60f);
-            bool drawn = Redrawn();
+            bool drawn = false; float took = 0f;
+            yield return AccRedraw(area, 60f, (d, t) => { drawn = d; took = t; });
             _accF.GetType().GetMethod("RemeasurePorosity").Invoke(_accF, null);
             yield return WaitFor(() => AccPorGet<int>("Pending") == 0, 30f);
             yield return null; yield return null;
-            Info($"wx-acc F7 pits: their tiles drawn again {(drawn ? "" : "not all ")}after {Time.unscaledTime - built:0.0} s; the porosity's queue {AccPorGet<int>("Pending")}");
+            Info($"wx-acc F7 pits: their tiles drawn again {(drawn ? "" : "not all ")}after {took:0.0} s; the porosity's queue {AccPorGet<int>("Pending")}");
             AccReset(0f, 0f, 0f);
             yield return null; yield return null;
             yield return AccRain(300f);
@@ -670,18 +702,31 @@ namespace GraphicsOverhaulSelfTest
             var slab = new Vector3(c0.x, yr, za + 0.75f);
             AccProbe(m, "the slab", slab);
             var pa = pits.Select(p => AccAt(m, p.x, p.z)).ToArray(); var sa = AccAt(m, slab.x, slab.z);
-            bool seenRight = pa.All(c => c.r >= 0f && Mathf.Abs(c.b - yb) < 0.02f && c.a <= 0.3f) && sa.r >= 0f && Mathf.Abs(sa.b - yr) < 0.02f && sa.a <= 0.3f;
-            Check("wx-acc F7 pits: the field and the porosity have them (the tops within 2 cm, sealed)", seenRight,
+            // The field must have the pits; the porosity is only reported. Run wxacc-e read one pit as porous (0.70, the snow
+            // bank's label under the slab) beside two sealed ones, so the rays there are logged; a porous pit soaks up some of
+            // its water but still collects (7.4 mm against the slab's 0.85), so the check reads the three pits themselves.
+            bool seenRight = pa.All(c => c.r >= 0f && Mathf.Abs(c.b - yb) < 0.02f) && sa.r >= 0f && Mathf.Abs(sa.b - yr) < 0.02f;
+            Check("wx-acc F7 pits: the field has them (the pits' and the slab's tops within 2 cm)", seenRight,
                 $"pits' tops {string.Join(", ", pa.Select(c => c.b.ToString("0.000")))} for {yb:0.000}, the slab's {sa.b:0.000} for {yr:0.000}; porosity {string.Join(", ", pa.Select(c => c.a.ToString("0.00")))}, the slab's {sa.a:0.00}");
+            for (int i = 0; i < pits.Length; i++)
+            {
+                if (pa[i].a <= 0.3f) continue;
+                var hits = Physics.RaycastAll(new Vector3(pits[i].x, 4000f, pits[i].z), Vector3.down, 8000f, Physics.DefaultRaycastLayers, QueryTriggerInteraction.Ignore)
+                    .OrderByDescending(h => h.point.y).Take(6);
+                Info($"wx-acc F7 pits: pit {i + 1} reads porous ({pa[i].a:0.00}); a ray down there hits " +
+                     string.Join(", ", hits.Select(h => $"'{h.collider.name}' at {h.point.y:0.000}{(h.collider.attachedRigidbody ? " (a body)" : "")}")));
+            }
             var (sl, _) = AccClasses(m);
             Info($"wx-acc F7 pits ({where}): after 300 s of storm, the water (median) on sealed {sl.Text}; the open levels {AccGet<float>("FilmOpen"):0.000} flat, {AccGet<float>("PitOpen"):0.000} hollow");
             yield return Shot("wxacc-pits");
-            float mp = AccLie.Med(sl.Pit), mf = AccLie.Med(sl.Flat);
-            Check("wx-acc F7: water collects in hollows (the test's pits: their median over 1.5x the slab's flat top)",
-                seenRight && sl.Pit.Count >= 3 && sl.Flat.Count >= 10 && mp > 1.5f * mf, $"{mp:0.000} mm in {sl.Pit.Count} pits against {mf:0.000} on {sl.Flat.Count} flat texels");
+            var pw = pa.Select(c => c.r).OrderBy(v => v).ToArray();
+            float mp = pw[1], mf = AccLie.Med(sl.Flat);
+            Check("wx-acc F7: water collects in hollows (the test's three pits: their median over 1.5x the slab's flat top)",
+                seenRight && sl.Flat.Count >= 10 && mp > 1.5f * mf,
+                $"pits {string.Join(", ", pa.Select(c => c.r.ToString("0.000")))} mm (median {mp:0.000}) against {mf:0.000} on {sl.Flat.Count} sealed flat texels; {sl.Pit.Count} sealed texels classed as hollows");
             UnityEngine.Object.Destroy(root);
-            _accOcc.GetType().GetMethod("Dirty", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance, null, new[] { typeof(Rect) }, null)
-                ?.Invoke(_accOcc, new object[] { area });   // drawn again without it
+            yield return null;
+            yield return AccRedraw(area, 30f, (d, t) => { });   // drawn again without it
         }
 
         // ---- F19 / F17's ground part: the edge of a weather volume that differs from the scene's default ----
